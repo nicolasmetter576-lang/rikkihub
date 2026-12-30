@@ -23,6 +23,7 @@ import androidx.navigation3.scene.Scene
 import androidx.navigation3.scene.SceneStrategy
 import androidx.navigation3.scene.SceneStrategyScope
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.pages.home.HomeDetailPlaceholder
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 
 private const val DESTINATION = "rikkihub.screen"
@@ -77,12 +78,35 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
     override fun SceneStrategyScope<NavKey>.calculateScene(entries: List<NavEntry<NavKey>>): Scene<NavKey>? {
         val screens = entries.map { it.metadata[DESTINATION] as? Screen ?: return null }
         val top = screens.last()
-        val index = directoryIndex(screens.dropLast(1), top)
+        if (top == Screen.Home) {
+            val home = entries.last()
+            val prior = entries.dropLast(1)
+            return object : Scene<NavKey> {
+                override val key = home.contentKey
+                override val previousEntries = prior
+                override val entries = listOf(home)
+                override val content: @Composable () -> Unit = {
+                    Row(Modifier.fillMaxSize().background(LocalFinishes.current.paper)) {
+                        CompositionLocalProvider(LocalDirectory provides true, LocalDetail provides null) {
+                            Box(
+                                Modifier.width(334.dp).fillMaxHeight().testTag("tablet_directory")
+                            ) { home.Content() }
+                        }
+                        VerticalDivider()
+                        Box(Modifier.weight(1f).fillMaxHeight().clipToBounds().testTag("tablet_detail")) {
+                            HomeDetailPlaceholder()
+                        }
+                    }
+                }
+            }
+        }
+        val homePairedChat = top is Screen.Chat && screens.getOrNull(screens.lastIndex - 1) == Screen.Home
+        val index = if (homePairedChat) screens.lastIndex - 1 else directoryIndex(screens.dropLast(1), top)
         if (index < 0 && top !is Screen.MemoryFile &&
             top !is Screen.BoardLibrary && top !is Screen.Dice && top !is Screen.Lorebook && top !is Screen.Prompts &&
             top !is Screen.WorkspaceDeviceDirectory && top !is Screen.WorkspaceLanSync && top.directory == null && top !in setOf(
                 Screen.Setting, Screen.Assistant, Screen.Backup, Screen.Stats, Screen.Workspaces,
-                Screen.Characters, Screen.Skills, Screen.Persona,
+                Screen.Characters, Screen.Skills, Screen.Persona, Screen.Profile,
             ) && !top.results
         ) return null
         val list = entries.getOrNull(index)
@@ -107,7 +131,7 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
                         val maximum = when {
                             top is Screen.Chat || top is Screen.WorkspaceDetail ||
                                 top is Screen.AssistantPrompt -> Modifier
-                            top is Screen.MemoryFile -> Modifier.widthIn(max = 760.dp)
+                            top is Screen.MemoryFile || top == Screen.Profile -> Modifier.widthIn(max = 760.dp)
                             isForm || top.results -> Modifier.widthIn(max = 680.dp)
                             else -> Modifier.widthIn(max = 1000.dp)
                         }
@@ -120,7 +144,9 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
                                 translationX = 16.dp.toPx() * (1f - entrance.value)
                                 alpha = .72f + .28f * entrance.value
                             }) {
-                                key(detail.contentKey) { detail.Content() }
+                                CompositionLocalProvider(LocalHomeTwoPaneDetail provides homePairedChat) {
+                                    key(detail.contentKey) { detail.Content() }
+                                }
                             }
                         }
                     }

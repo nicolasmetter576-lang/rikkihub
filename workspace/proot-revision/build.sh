@@ -59,6 +59,6 @@ for abi in x86_64 arm64-v8a; do
   cp "$tree/talloc/talloc.h" "$prefix/include/"
   cp "$tree/shmem/shm.h" "$prefix/include/sys/"
   # API 24 keeps the default launcher free of libandroid.so, which every command would have to load.
-  launcher "$abi" "$tree/src" 24 5.1.107.96-rikki libproot
-  launcher "$abi" "$tree/src-agy" 28 5.1.107.96-rikki-revision libproot_agy
+  launcher "$abi" "$tree/src" 24 5.1.107.105-rikki libproot
+  launcher "$abi" "$tree/src-agy" 28 5.1.107.105-rikki-revision libproot_agy
 done

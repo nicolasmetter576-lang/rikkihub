@@ -46,7 +46,7 @@ internal fun createDiscoveryTool(
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    putPathProperty(false, workspace.remoteEnabled, allowRealAbsolutePath)
+                    putPathProperty(false, workspace.isSsh, allowRealAbsolutePath, isSandbox = workspace.isSandbox)
                     if (search) put("query", buildJsonObject {
                         put("type", "string")
                         put("description", "Literal text to find, ignoring case.")
@@ -71,7 +71,7 @@ internal fun createDiscoveryTool(
                 val base = cwd?.takeUnless { it.isBlank() || it == "." } ?: filesScope.orEmpty()
                 when {
                     base.isEmpty() -> "/workspace"
-                    base.startsWith('/') || workspace.remoteEnabled && me.rerere.workspace.ssh.SshRemotePaths.isStrictWindowsAbsolutePath(base) -> base
+                    base.startsWith('/') || workspace.isSsh && me.rerere.workspace.ssh.SshRemotePaths.isStrictWindowsAbsolutePath(base) -> base
                     else -> WorkspaceFilesScope.guestPath(base)
                 }
             } else repo.readPath(workspace, params, filesScope)
@@ -91,10 +91,24 @@ internal suspend fun WorkspaceRepository.readPath(
     workspace: WorkspaceEntity,
     params: JsonObject,
     scope: String?,
+    withoutWake: Boolean = false,
 ): String {
-    val exact = params.absolutePath("path", workspace.remoteEnabled, exactName = true)
-    if (exact == exact.trimEnd() || statRootfs(workspace.id, exact, scope).exists) return exact
-    return params.absolutePath("path", workspace.remoteEnabled)
+    val exact = params.absolutePath("path", remoteEnabled = workspace.isSsh, exactName = true)
+    if (exact == exact.trimEnd()) return exact
+    val exists = if (withoutWake && workspace.isSandbox) {
+        try {
+            statRootfsWithoutWake(workspace.id, exact, scope).exists
+        } catch (_: me.rerere.workspace.sandbox.SandboxNotCreatedException) {
+            false
+        } catch (_: me.rerere.workspace.sandbox.SandboxPausedException) {
+            // Never wake a PAUSED cloud sandbox during approval preview; keep exact path consistent.
+            return exact
+        }
+    } else {
+        statRootfs(workspace.id, exact, scope).exists
+    }
+    if (exists) return exact
+    return params.absolutePath("path", remoteEnabled = workspace.isSsh)
 }
 
 // A cursor describes a position, never a number of rows to skip. Its version index
@@ -260,13 +274,19 @@ private fun fingerprint(value: String) =
     MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).toHexString()
 
 internal suspend fun WorkspaceRepository.discover(
-    workspaceId: String, path: String, scope: String?, recursive: Boolean, query: String?, cursor: String?,
+    workspaceId: String,
+    path: String,
+    scope: String?,
+    recursive: Boolean,
+    query: String?,
+    cursor: String?,
+    backgroundLogOwnerDir: java.io.File? = null,
 ): String {
     val context = currentCoroutineContext()
     val review = context[WorkRun]?.takeIf { it.task.independent }
     val key = fingerprint(listOf(workspaceId, path, scope, recursive.toString(), query).joinToString("\u0000") { "${it?.length}:$it" })
     if (cursor?.startsWith("changes:") == true) return DiscoveryChanges.resume(cursor, key)
-    val info = statRootfs(workspaceId, path, scope)
+    val info = statRootfs(workspaceId, path, scope, backgroundLogOwnerDir = backgroundLogOwnerDir)
     require(info.exists) { "Path does not exist: $path" }
     val order = compareBy<WorkspaceFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() }.thenBy { it.name }
 
@@ -301,14 +321,14 @@ internal suspend fun WorkspaceRepository.discover(
                 if (page.more) break
                 if (entry.isDirectory) {
                     if (root || recursive) {
-                        val children = listRootfs(workspaceId, name, scope).sortedWith(order)
+                        val children = listRootfs(workspaceId, name, scope, backgroundLogOwnerDir = backgroundLogOwnerDir).sortedWith(order)
                         for (child in children.asReversed()) pending.addLast(child)
                     }
                 } else if (query != null) {
                     val hash = MessageDigest.getInstance("SHA-256")
                     val matches = mutableListOf<JsonObject>()
                     var collected = 0
-                    readRootfsBounded(workspaceId, name, Long.MAX_VALUE, scope) { raw ->
+                    readRootfsBounded(workspaceId, name, Long.MAX_VALUE, scope, backgroundLogOwnerDir = backgroundLogOwnerDir) { raw ->
                         val reader = InputStreamReader(DigestInputStream(raw, hash), Charsets.UTF_8.newDecoder())
                         val buffer = CharArray(8192)
                         var carry = ""

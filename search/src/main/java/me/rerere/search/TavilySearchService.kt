@@ -34,7 +34,7 @@ object TavilySearchService : SearchService<SearchServiceOptions.TavilyOptions> {
             properties = buildJsonObject {
                 put("query", buildJsonObject {
                     put("type", "string")
-                    put("description", "search keyword")
+                    put("description", SEARCH_QUERY_DESCRIPTION)
                 })
                 put("topic", buildJsonObject {
                     put("type", "string")

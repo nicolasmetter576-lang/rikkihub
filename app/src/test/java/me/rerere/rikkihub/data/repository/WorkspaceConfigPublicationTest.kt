@@ -109,7 +109,7 @@ class WorkspaceConfigPublicationTest {
                 ws(),
                 ws(toolEnablement = """{"workspace_shell":false}"""),
             ),
-            setOf(BuiltinToolIds.WORKSPACE_SHELL),
+            setOf(BuiltinToolIds.WORKSPACE_SHELL) + WorkspaceToolEnablement.backgroundShellIds,
         )
     }
 
@@ -121,7 +121,7 @@ class WorkspaceConfigPublicationTest {
                 ws(toolEnablement = """{"workspace_shell":false}"""),
                 ws(),
             ),
-            setOf(BuiltinToolIds.WORKSPACE_SHELL),
+            setOf(BuiltinToolIds.WORKSPACE_SHELL) + WorkspaceToolEnablement.backgroundShellIds,
         )
     }
 
@@ -256,7 +256,7 @@ class WorkspaceConfigPublicationTest {
         val after = before.copy(subagentPresets = "[]", toolEnablement = "{\"bash\":false,\"workspace_shell\":false}")
         assertToolPolicy(workspaceConfigChangeSpec(before, after), setOf(
             BuiltinToolIds.SUBAGENT, BuiltinToolIds.BASH, BuiltinToolIds.WORKSPACE_SHELL,
-        ))
+        ) + WorkspaceToolEnablement.backgroundShellIds)
     }
 
     @Test

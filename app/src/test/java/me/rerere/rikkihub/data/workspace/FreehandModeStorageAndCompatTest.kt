@@ -244,7 +244,7 @@ class FreehandModeStorageAndCompatTest {
         repo.setMode(row.id, WorkspaceMode.NORMAL)
         repo.setMode(row.id, WorkspaceMode.FREEHAND)
         val judge = buildWorkspacePendingToolJudge(dao.getById(row.id), emptyMap(), runtimeGate = gate)
-        assertEquals("EPOCH_REVOKED", judge.resolve(pending(beforeSwitch), "m").reason)
+        assertEquals("VIEW_STALE", judge.resolve(pending(beforeSwitch), "m").reason)
     }
 
     @Test

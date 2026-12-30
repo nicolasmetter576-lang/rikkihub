@@ -459,8 +459,8 @@ class WorkspaceRemoteRoutesTest {
 
 
 
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
-            mutate(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) =
+            mutate(id) { it.copy(backendKind = backendKind, updatedAt = updatedAt) }
 
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) =
             mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }

@@ -27,8 +27,12 @@ import java.util.Locale
 
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 
@@ -225,6 +229,40 @@ fun Route.settingsRoutes(
                 settings.copy(sharedCliWorkspaceId = raw)
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok", "sharedCliWorkspaceId" to (raw ?: "")))
+        }
+
+        post("/display/latex") {
+            val body = call.receive<JsonObject>()
+            val enabled = (body["enabled"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                ?: throw BadRequestException("'enabled' must be a boolean")
+            settingsStore.update { settings ->
+                settings.copy(displaySetting = settings.displaySetting.copy(enableLatexRendering = enabled))
+            }
+            call.respond(
+                HttpStatusCode.OK,
+                buildJsonObject {
+                    put("status", "ok")
+                    put("enableLatexRendering", enabled)
+                },
+            )
+        }
+
+        post("/display/scroll-mode") {
+            val body = call.receive<JsonObject>()
+            val rawMode = (body["mode"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val mode = me.rerere.rikkihub.data.datastore.ChatScrollMode.fromStorage(rawMode)
+                ?: throw BadRequestException("'mode' must be FOLLOW_REPLY, PIN_MESSAGE, or MANUAL")
+            settingsStore.update { settings ->
+                settings.copy(displaySetting = settings.displaySetting.withChatScrollMode(mode))
+            }
+            call.respond(
+                HttpStatusCode.OK,
+                buildJsonObject {
+                    put("status", "ok")
+                    put("chatScrollMode", mode.name)
+                    put("enableAutoScroll", mode == me.rerere.rikkihub.data.datastore.ChatScrollMode.FOLLOW_REPLY)
+                },
+            )
         }
     }
 }

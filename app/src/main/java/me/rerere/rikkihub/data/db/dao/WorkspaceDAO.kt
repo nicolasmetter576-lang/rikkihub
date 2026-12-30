@@ -12,6 +12,7 @@ import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 @Dao
 interface WorkspaceDAO {
@@ -82,8 +83,8 @@ interface WorkspaceDAO {
     @Query("UPDATE workspaces SET first_message_file_snapshot_depth = :depth, updated_at = :updatedAt WHERE id = :id")
     suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int
 
-    @Query("UPDATE workspaces SET remote_enabled = :enabled, updated_at = :updatedAt WHERE id = :id")
-    suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int
+    @Query("UPDATE workspaces SET remote_enabled = :backendKind, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setBackendKind(id: String, backendKind: WorkspaceBackendKind, updatedAt: Long): Int
 
     @Query("UPDATE workspaces SET freehand = :enabled, updated_at = :updatedAt WHERE id = :id")
     suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int
@@ -156,7 +157,7 @@ interface WorkspaceDAO {
             patch.firstMessageFileSnapshotDepth?.let { setFirstMessageFileSnapshotDepth(id, it, now) }
             patch.toolApprovals?.let { updateToolApprovalsJson(id, it, now) }
             patch.toolEnablement?.let { updateToolEnablementJson(id, it, now) }
-            patch.remoteEnabled?.let { setRemoteEnabled(id, it, now) }
+            patch.backendKind?.let { setBackendKind(id, it, now) }
             patch.freehand?.let { setFreehand(id, it, now) }
             patch.codemodeMode?.let { setCodemodeMode(id, it, now) }
             patch.codemodeApproval?.let { setCodemodeApproval(id, it, now) }

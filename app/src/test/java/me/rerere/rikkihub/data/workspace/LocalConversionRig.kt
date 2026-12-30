@@ -95,7 +95,7 @@ internal class LocalConversionRig(base: File) : AutoCloseable {
 
     suspend fun remoteWorkspace() = WorkspaceEntity(
         id = "w", name = "Novel", root = "w", createdAt = 1, updatedAt = 1,
-        shellStatus = WorkspaceShellStatus.DISABLED.name, remoteEnabled = true,
+        shellStatus = WorkspaceShellStatus.DISABLED.name, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
     ).also { dao.insert(it) }
 
     fun pcFile(rel: String, text: String) = File(pc, rel).apply { parentFile.mkdirs(); writeText(text) }
@@ -143,8 +143,8 @@ internal class LocalConversionRig(base: File) : AutoCloseable {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
-            patch(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) =
+            patch(id) { it.copy(backendKind = backendKind, updatedAt = updatedAt) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
             patch(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0

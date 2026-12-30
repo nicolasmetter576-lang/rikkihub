@@ -85,7 +85,7 @@ class InteractionsRequestTest {
         assertNull(level("gemini-3-flash-preview", ReasoningLevel.AUTO))
         assertEquals("minimal", level("gemini-3-flash-preview", ReasoningLevel.OFF))
         assertEquals("low", level("gemini-2.5-flash", ReasoningLevel.OFF))
-        assertEquals("high", level("gemini-2.5-pro", ReasoningLevel.XHIGH))
+        assertEquals("xhigh", level("gemini-2.5-pro", ReasoningLevel.XHIGH))
     }
 
     @Test fun `image model requests formats and omits unsupported system instruction`() {

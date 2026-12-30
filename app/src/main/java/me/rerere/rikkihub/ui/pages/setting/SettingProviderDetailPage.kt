@@ -131,7 +131,10 @@ import me.rerere.rikkihub.ui.pages.setting.components.AntigravityProviderConfigu
 import me.rerere.rikkihub.ui.pages.setting.components.DevinProviderConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderConfigure
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderConnectionTester
-import me.rerere.rikkihub.ui.pages.setting.components.SettingProviderBalanceOption
+import me.rerere.ai.provider.effectiveQuotaQuery
+import me.rerere.ai.provider.supportsCustomQuotaQuery
+import me.rerere.ai.provider.withQuotaQuery
+import me.rerere.rikkihub.ui.pages.setting.components.SettingProviderQuotaQuery
 import me.rerere.rikkihub.ui.pages.setting.components.isUsingDefaultBaseUrl
 import me.rerere.rikkihub.ui.pages.setting.components.resetBaseUrlToDefault
 import me.rerere.rikkihub.ui.pages.setting.components.withProviderReferencePrices
@@ -146,10 +149,22 @@ import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.uuid.Uuid
+import android.net.Uri
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.MAX_MODEL_CONTEXT_LENGTH
+import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.ui.components.ui.AIAvatarEditorRow
+import me.rerere.rikkihub.ui.components.ui.AIAvatarPickerSheet
+import me.rerere.rikkihub.ui.components.ui.rememberAIAvatarImagePicker
 import me.rerere.rikkihub.utils.formatNumber
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
+import kotlinx.coroutines.delay
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 
@@ -158,10 +173,11 @@ internal fun ProviderDraft<ProviderSetting>.mergeConfiguration(current: Provider
     if (current == base) return edited
     if (base::class != edited::class) {
         // A type conversion is a complete configuration. Only the independent list controls can be replayed.
-        require(current.copyProvider(models = base.models, enabled = base.enabled) == base)
+        require(current.copyProvider(models = base.models, enabled = base.enabled, avatar = base.avatar) == base)
         return edited.copyProvider(
             models = current.models,
             enabled = if (edited.enabled == base.enabled) current.enabled else edited.enabled,
+            avatar = if (edited.avatar == base.avatar) current.avatar else edited.avatar,
         )
     }
     return mergeObjectEdits(ProviderSetting.serializer(), base, edited, current).copyProvider(
@@ -216,6 +232,39 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
         vm.updateSettings { latest -> latest.copy(providers = latest.providers.filter { it.id != provider.id }) }
         navController.popBackStack()
     }
+    var showProviderAvatarPicker by remember { mutableStateOf(false) }
+    val pickAvatarImage = rememberAIAvatarImagePicker()
+    val commitProviderChange: suspend ((ProviderSetting) -> ProviderSetting) -> Boolean = { change ->
+        vm.saveProvider { latest ->
+            latest.copy(
+                providers = latest.providers.map { item ->
+                    if (item.id == id) change(item) else item
+                }
+            )
+        }.await()
+    }
+    val commitProviderAvatar: suspend (AIAvatar?) -> Boolean = { nextAvatar ->
+        val saved = commitProviderChange { it.copyProvider(avatar = nextAvatar) }
+        if (saved) {
+            vm.providerDraft?.takeIf { it.base.id == id }?.let { draft ->
+                vm.providerDraft = ProviderDraft(
+                    base = draft.base.copyProvider(avatar = nextAvatar),
+                    edited = draft.edited.copyProvider(avatar = nextAvatar),
+                )
+            }
+        }
+        saved
+    }
+
+    if (showProviderAvatarPicker) {
+        AIAvatarPickerSheet(
+            name = provider.name,
+            currentAvatar = provider.avatar,
+            onPickImage = pickAvatarImage,
+            onDismiss = { showProviderAvatarPicker = false },
+            onCommit = commitProviderAvatar,
+        )
+    }
 
     Scaffold(
         containerColor = LocalFinishes.current.linen,
@@ -227,9 +276,13 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { showProviderAvatarPicker = true }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
                     ) {
-                        AutoAIIcon(provider.name, modifier = Modifier.size(22.dp))
+                        AutoAIIcon(provider = provider, modifier = Modifier.size(24.dp))
                         Text(text = provider.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
@@ -276,7 +329,22 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
         }
     ) {
         if (provider is ProviderSetting.AntigravityCli) {
-            AntigravityCliProviderConfigure(settings, provider, Modifier.padding(it).consumeWindowInsets(it)) { change ->
+            AntigravityCliProviderConfigure(
+                settings = settings,
+                provider = provider,
+                modifier = Modifier.padding(it).consumeWindowInsets(it),
+                onEditProviderAvatar = { showProviderAvatarPicker = true },
+                onPickImage = pickAvatarImage,
+                onCommitModelAvatar = { targetModel, nextAvatar ->
+                    vm.saveProvider { latest ->
+                        latest.copy(providers = latest.providers.map { item ->
+                            if (item.id == id && item is ProviderSetting.AntigravityCli) {
+                                item.editModel(targetModel.copy(avatar = nextAvatar))
+                            } else item
+                        })
+                    }.await()
+                },
+            ) { change ->
                 vm.updateSettings { latest ->
                     latest.copy(providers = latest.providers.map { item ->
                         if (item.id == id && item is ProviderSetting.AntigravityCli) change(item) else item
@@ -292,13 +360,23 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                 .consumeWindowInsets(it)
         ) { page ->
             if (provider is ProviderSetting.Siwc) {
-                SiwcProviderConfigure(provider, onEnable = { enabled ->
-                    vm.updateSettings { latest ->
-                        latest.copy(providers = latest.providers.map {
-                            if (it.id == provider.id && it is ProviderSetting.Siwc) it.copy(enabled = enabled) else it
-                        })
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (page == 0) {
+                        AIAvatarEditorRow(
+                            name = provider.name,
+                            avatar = provider.avatar,
+                            onClick = { showProviderAvatarPicker = true },
+                            modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                        )
                     }
-                }, showModels = page == 1)
+                    SiwcProviderConfigure(provider, onEnable = { enabled ->
+                        vm.updateSettings { latest ->
+                            latest.copy(providers = latest.providers.map {
+                                if (it.id == provider.id && it is ProviderSetting.Siwc) it.copy(enabled = enabled) else it
+                            })
+                        }
+                    }, showModels = page == 1)
+                }
                 return@HorizontalPager
             }
             when (page) {
@@ -337,7 +415,8 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                         },
                         onDelete = {
                             onDelete()
-                        }
+                        },
+                        onEditAvatar = { showProviderAvatarPicker = true },
                     )
                 }
 
@@ -345,6 +424,8 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                     SettingProviderModelPage(
                         provider = provider,
                         onEdit = onEdit,
+                        onCommitProvider = commitProviderChange,
+                        onPickImage = pickAvatarImage,
                         onFillReferencePrices = onFillReferencePrices,
                     )
                 }
@@ -362,28 +443,53 @@ private fun SettingProviderConfigPage(
     onSave: (ProviderSetting) -> Unit,
     onEdit: (ProviderSetting) -> Unit,
     onModelsRefreshed: (List<Model>) -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onEditAvatar: () -> Unit,
 ) {
     if (provider is ProviderSetting.Antigravity) {
-        AntigravityProviderConfigure(
-            provider = provider,
-            login = login,
-            onEdit = onEdit,
-            onModelsRefreshed = onModelsRefreshed,
-        )
+        Column(modifier = Modifier.fillMaxSize()) {
+            AIAvatarEditorRow(
+                name = provider.name,
+                avatar = provider.avatar,
+                onClick = onEditAvatar,
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+            )
+            AntigravityProviderConfigure(
+                provider = provider,
+                login = login,
+                onEdit = onEdit,
+                onModelsRefreshed = onModelsRefreshed,
+            )
+        }
         return
     }
     if (provider is ProviderSetting.Devin) {
-        DevinProviderConfigure(
-            provider = provider,
-            login = login,
-            onEdit = onEdit,
-            onModelsRefreshed = onModelsRefreshed,
-        )
+        Column(modifier = Modifier.fillMaxSize()) {
+            AIAvatarEditorRow(
+                name = provider.name,
+                avatar = provider.avatar,
+                onClick = onEditAvatar,
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+            )
+            DevinProviderConfigure(
+                provider = provider,
+                login = login,
+                onEdit = onEdit,
+                onModelsRefreshed = onModelsRefreshed,
+            )
+        }
         return
     }
     if (provider is ProviderSetting.Codex) {
-        CodexProviderConfigure(provider, onEdit)
+        Column(modifier = Modifier.fillMaxSize()) {
+            AIAvatarEditorRow(
+                name = provider.name,
+                avatar = provider.avatar,
+                onClick = onEditAvatar,
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+            )
+            CodexProviderConfigure(provider, onEdit)
+        }
         return
     }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -396,6 +502,12 @@ private fun SettingProviderConfigPage(
             .padding(AppSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        AIAvatarEditorRow(
+            name = provider.name,
+            avatar = provider.avatar,
+            onClick = onEditAvatar,
+        )
+
         ProviderConfigure(
             provider = internalProvider,
             onEdit = onDraft,
@@ -406,11 +518,11 @@ private fun SettingProviderConfigPage(
             onUpdate = { onDraft(internalProvider.copyProvider(customHeaders = it)) },
         )
 
-        if (internalProvider is ProviderSetting.OpenAI) {
-            SettingProviderBalanceOption(
+        if (internalProvider.supportsCustomQuotaQuery) {
+            SettingProviderQuotaQuery(
                 provider = internalProvider,
-                balanceOption = internalProvider.balanceOption,
-                onEdit = { onDraft(internalProvider.copyProvider(balanceOption = it)) }
+                query = internalProvider.effectiveQuotaQuery(),
+                onEdit = { onDraft(internalProvider.withQuotaQuery(it)) },
             )
             ProviderBalanceText(providerSetting = provider, style = MaterialTheme.typography.labelSmall)
         }
@@ -502,11 +614,15 @@ private fun SettingProviderConfigPage(
 private fun SettingProviderModelPage(
     provider: ProviderSetting,
     onEdit: (ProviderSetting) -> Unit,
+    onCommitProvider: suspend ((ProviderSetting) -> ProviderSetting) -> Boolean,
+    onPickImage: ((Uri) -> Unit) -> Unit,
     onFillReferencePrices: () -> Unit,
 ) {
     ModelList(
         providerSetting = provider,
         onUpdateProvider = onEdit,
+        onCommitProvider = onCommitProvider,
+        onPickImage = onPickImage,
         onFillReferencePrices = onFillReferencePrices,
     )
 }
@@ -515,12 +631,14 @@ private fun SettingProviderModelPage(
 private fun ModelList(
     providerSetting: ProviderSetting,
     onUpdateProvider: (ProviderSetting) -> Unit,
+    onCommitProvider: suspend ((ProviderSetting) -> ProviderSetting) -> Boolean,
+    onPickImage: ((Uri) -> Unit) -> Unit,
     onFillReferencePrices: () -> Unit,
 ) {
     val providerManager = koinInject<ProviderManager>()
     val catalog by koinInject<ModelsDevUpdater>().status.collectAsStateWithLifecycle()
-    // 增删、排序已添加的模型不影响远端列表，去掉 models 再作为 key，避免每次编辑都重新请求
-    val listKey = remember(providerSetting) { providerSetting.copyProvider(models = emptyList()) }
+    // 增删、排序已添加的模型或修改展示头像不影响远端列表，去掉 models/avatar 再作为 key
+    val listKey = remember(providerSetting) { providerSetting.copyProvider(models = emptyList(), avatar = null) }
     var refreshCount by remember { mutableIntStateOf(0) }
     val remoteModels by produceState(RemoteModels(), listKey, refreshCount) {
         value = value.copy(loading = true, error = null)
@@ -617,9 +735,10 @@ private fun ModelList(
                             onDelete = {
                                 onUpdateProvider(providerSetting.delModel(item))
                             },
-                            onEdit = { editedModel ->
-                                onUpdateProvider(providerSetting.editModel(editedModel))
+                            onCommitEdit = { editedModel ->
+                                onCommitProvider { latest -> latest.editModel(editedModel) }
                             },
+                            onPickImage = onPickImage,
                             parentProvider = providerSetting,
                             modifier = Modifier
                                 .longPressDraggableHandle()
@@ -650,6 +769,10 @@ private fun ModelList(
                 onAddModel = {
                     onUpdateProvider(providerSetting.addModel(it))
                 },
+                onCommitAddModel = { addedModel ->
+                    onCommitProvider { latest -> latest.addModel(addedModel) }
+                },
+                onPickImage = onPickImage,
                 onRemoveModel = {
                     onUpdateProvider(providerSetting.delModel(it))
                 },
@@ -672,11 +795,48 @@ private fun ModelSettingsForm(
     model: Model,
     onModelChange: (Model) -> Unit,
     isEdit: Boolean,
-    parentProvider: ProviderSetting? = null
+    parentProvider: ProviderSetting? = null,
+    onPickImage: ((Uri) -> Unit) -> Unit,
+    onTrackDraftAvatarPath: ((String) -> Unit)? = null,
 ) {
     val pagerState = rememberPagerState { 3 }
     val scope = rememberCoroutineScope()
     val catalog by koinInject<ModelsDevUpdater>().status.collectAsStateWithLifecycle()
+    val filesManager = koinInject<FilesManager>()
+    var showAvatarPicker by remember { mutableStateOf(false) }
+
+    val draftAvatarPath = model.avatar?.imagePathOrNull
+    LaunchedEffect(draftAvatarPath) {
+        val owner = "model-edit:${model.id}"
+        if (draftAvatarPath == null) {
+            filesManager.attachmentLeases.releaseExcept(owner, emptySet())
+            return@LaunchedEffect
+        }
+        try {
+            while (true) {
+                filesManager.attachmentLeases.renew(draftAvatarPath, owner = owner)
+                delay(3 * 60 * 1000L)
+            }
+        } finally {
+            filesManager.attachmentLeases.releaseExcept(owner, emptySet())
+        }
+    }
+
+    if (showAvatarPicker) {
+        AIAvatarPickerSheet(
+            name = model.modelId.ifBlank { model.displayName },
+            currentAvatar = model.avatar,
+            providerAvatar = parentProvider?.avatar,
+            releaseLeaseOnCommit = false,
+            onPickImage = onPickImage,
+            onDismiss = { showAvatarPicker = false },
+            onCommit = { nextAvatar ->
+                nextAvatar?.imagePathOrNull?.let { onTrackDraftAvatarPath?.invoke(it) }
+                onModelChange(model.copy(avatar = nextAvatar))
+                true
+            },
+        )
+    }
 
     fun setModelId(id: String) {
         onModelChange(model.copy(modelId = id, displayName = id).withKnownCapabilities())
@@ -707,6 +867,13 @@ private fun ModelSettingsForm(
                             .padding(vertical = 16.dp)
                             .verticalScroll(rememberScrollState())
                     ) {
+                        AIAvatarEditorRow(
+                            name = model.modelId.ifBlank { model.displayName },
+                            avatar = model.avatar,
+                            providerAvatar = parentProvider?.avatar,
+                            onClick = { showAvatarPicker = true },
+                        )
+
                         OutlinedTextField(
                             value = model.modelId,
                             onValueChange = {
@@ -887,14 +1054,16 @@ private fun AddModelButton(
     selectedModels: List<Model>,
     expanded: Boolean,
     onAddModel: (Model) -> Unit,
+    onCommitAddModel: suspend (Model) -> Boolean,
+    onPickImage: ((Uri) -> Unit) -> Unit,
     onRemoveModel: (Model) -> Unit,
     parentProvider: ProviderSetting,
     onUpdateProvider: (ProviderSetting) -> Unit
 ) {
-    val dialogState = useEditState<Model> {
-        onAddModel(it.copy(displayName = it.displayName.trim()))
-    }
+    val dialogState = useEditState<Model> {}
     val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
+    val saveFailedText = stringResource(R.string.ai_avatar_save_failed)
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -902,6 +1071,7 @@ private fun AddModelButton(
     ) {
         ModelPicker(
             codex = parentProvider is ProviderSetting.Codex,
+            providerAvatar = parentProvider.avatar,
             remoteModels = remoteModels,
             onRefresh = onRefresh,
             selectedModels = selectedModels,
@@ -944,15 +1114,31 @@ private fun AddModelButton(
 
     if (dialogState.isEditing) {
         dialogState.currentState?.let { modelState ->
+            val filesManager = koinInject<FilesManager>()
+            val uploadedDraftPaths = remember(modelState.id) { mutableSetOf<String>() }
+            var confirmed by remember(modelState.id) { mutableStateOf(false) }
+            var savingModel by remember(modelState.id) { mutableStateOf(false) }
+            val latestAvatarPath by rememberUpdatedState(modelState.avatar?.imagePathOrNull)
+            DisposableEffect(modelState.id) {
+                onDispose {
+                    val kept = if (confirmed) latestAvatarPath else null
+                    val abandoned = uploadedDraftPaths.filter { it != kept }
+                    if (abandoned.isNotEmpty()) {
+                        filesManager.releaseDedicatedAvatarPaths(abandoned, reason = "model-draft-discarded")
+                    }
+                    uploadedDraftPaths.forEach { filesManager.attachmentLeases.release(it) }
+                }
+            }
             val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
             ModalBottomSheet(
                 onDismissRequest = {
-                    dialogState.dismiss()
+                    if (!savingModel) dialogState.dismiss()
                 },
                 sheetState = sheetState,
                 sheetGesturesEnabled = false,
                 dragHandle = {
                     IconButton(
+                        enabled = !savingModel,
                         onClick = {
                             scope.launch {
                                 sheetState.hide()
@@ -986,7 +1172,9 @@ private fun AddModelButton(
                             model = modelState,
                             onModelChange = { dialogState.currentState = it },
                             isEdit = false,
-                            parentProvider = parentProvider
+                            parentProvider = parentProvider,
+                            onPickImage = onPickImage,
+                            onTrackDraftAvatarPath = { uploadedDraftPaths += it },
                         )
                     }
 
@@ -995,6 +1183,7 @@ private fun AddModelButton(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         TextButton(
+                            enabled = !savingModel,
                             onClick = {
                                 dialogState.dismiss()
                             },
@@ -1002,9 +1191,22 @@ private fun AddModelButton(
                             Text(stringResource(R.string.cancel))
                         }
                         TextButton(
+                            enabled = !savingModel && modelState.modelId.isNotBlank() && modelState.displayName.isNotBlank(),
                             onClick = {
-                                if (modelState.modelId.isNotBlank() && modelState.displayName.isNotBlank()) {
-                                    dialogState.confirm()
+                                if (savingModel || modelState.modelId.isBlank() || modelState.displayName.isBlank()) return@TextButton
+                                scope.launch {
+                                    savingModel = true
+                                    try {
+                                        val committed = onCommitAddModel(modelState.copy(displayName = modelState.displayName.trim()))
+                                        if (committed) {
+                                            confirmed = true
+                                            dialogState.dismiss()
+                                        } else {
+                                            toaster.show(saveFailedText, type = ToastType.Error)
+                                        }
+                                    } finally {
+                                        savingModel = false
+                                    }
                                 }
                             },
                         ) {
@@ -1020,6 +1222,7 @@ private fun AddModelButton(
 @Composable
 private fun ModelPicker(
     codex: Boolean,
+    providerAvatar: AIAvatar? = null,
     remoteModels: RemoteModels,
     onRefresh: () -> Unit,
     selectedModels: List<Model>,
@@ -1134,8 +1337,10 @@ private fun ModelPicker(
                                     .padding(8.dp),
                             ) {
                                 AutoAIIcon(
-                                    it.modelId,
-                                    Modifier.size(32.dp)
+                                    name = it.modelId,
+                                    avatar = it.avatar,
+                                    providerAvatar = providerAvatar,
+                                    modifier = Modifier.size(32.dp)
                                 )
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(
@@ -1512,22 +1717,38 @@ private fun ModelCard(
     divider: Boolean,
     modifier: Modifier = Modifier,
     onDelete: () -> Unit,
-    onEdit: (Model) -> Unit,
+    onCommitEdit: suspend (Model) -> Boolean,
+    onPickImage: ((Uri) -> Unit) -> Unit,
     parentProvider: ProviderSetting
 ) {
-    val dialogState = useEditState<Model> {
-        onEdit(it.copy(displayName = it.displayName.trim()))
-    }
+    val dialogState = useEditState<Model> {}
     val swipeToDismissBoxState = rememberSwipeToDismissBoxState()
     val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
+    val saveFailedText = stringResource(R.string.ai_avatar_save_failed)
 
 
     if (dialogState.isEditing) {
         dialogState.currentState?.let { editingModel ->
+            val filesManager = koinInject<FilesManager>()
+            val uploadedDraftPaths = remember(editingModel.id) { mutableSetOf<String>() }
+            var confirmed by remember(editingModel.id) { mutableStateOf(false) }
+            var savingModel by remember(editingModel.id) { mutableStateOf(false) }
+            val latestAvatarPath by rememberUpdatedState(editingModel.avatar?.imagePathOrNull)
+            DisposableEffect(editingModel.id) {
+                onDispose {
+                    val kept = if (confirmed) latestAvatarPath else null
+                    val abandoned = uploadedDraftPaths.filter { it != kept }
+                    if (abandoned.isNotEmpty()) {
+                        filesManager.releaseDedicatedAvatarPaths(abandoned, reason = "model-draft-discarded")
+                    }
+                    uploadedDraftPaths.forEach { filesManager.attachmentLeases.release(it) }
+                }
+            }
             val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
             ModalBottomSheet(
                 onDismissRequest = {
-                    dialogState.dismiss()
+                    if (!savingModel) dialogState.dismiss()
                 },
                 sheetState = sheetState,
                 sheetGesturesEnabled = false,
@@ -1545,6 +1766,7 @@ private fun ModelCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         IconButton(
+                            enabled = !savingModel,
                             onClick = {
                                 scope.launch {
                                     sheetState.hide()
@@ -1571,7 +1793,9 @@ private fun ModelCard(
                             model = editingModel,
                             onModelChange = { dialogState.currentState = it },
                             isEdit = true,
-                            parentProvider = parentProvider
+                            parentProvider = parentProvider,
+                            onPickImage = onPickImage,
+                            onTrackDraftAvatarPath = { uploadedDraftPaths += it },
                         )
                     }
 
@@ -1580,6 +1804,7 @@ private fun ModelCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         TextButton(
+                            enabled = !savingModel,
                             onClick = {
                                 dialogState.dismiss()
                             },
@@ -1587,9 +1812,22 @@ private fun ModelCard(
                             Text(stringResource(R.string.cancel))
                         }
                         TextButton(
+                            enabled = !savingModel && editingModel.displayName.isNotBlank(),
                             onClick = {
-                                if (editingModel.displayName.isNotBlank()) {
-                                    dialogState.confirm()
+                                if (savingModel || editingModel.displayName.isBlank()) return@TextButton
+                                scope.launch {
+                                    savingModel = true
+                                    try {
+                                        val committed = onCommitEdit(editingModel.copy(displayName = editingModel.displayName.trim()))
+                                        if (committed) {
+                                            confirmed = true
+                                            dialogState.dismiss()
+                                        } else {
+                                            toaster.show(saveFailedText, type = ToastType.Error)
+                                        }
+                                    } finally {
+                                        savingModel = false
+                                    }
                                 }
                             },
                         ) {
@@ -1654,7 +1892,8 @@ private fun ModelCard(
                     shape = MaterialTheme.shapes.small,
                 ) {
                     AutoAIIcon(
-                        name = model.modelId,
+                        model = model,
+                        providerAvatar = parentProvider.avatar,
                         modifier = Modifier.size(36.dp),
                     )
                 }
@@ -1881,7 +2120,7 @@ private fun ProviderOverrideSettings(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         AutoAIIcon(
-                            providerOverride.name,
+                            provider = providerOverride,
                             modifier = Modifier.size(24.dp)
                         )
                         Text(
@@ -1914,6 +2153,7 @@ private fun ProviderOverrideSettings(
                         id = Uuid.random(),
                         builtIn = false,
                         models = emptyList(), // 这里必须设置为空，不然会导致循环依赖JSON
+                        avatar = null,
                     )
                     showProviderConfig = true
                 },
@@ -1975,7 +2215,7 @@ private fun ProviderOverrideSettings(
                         }
                         TextButton(
                             onClick = {
-                                onUpdateProviderOverride(internalProvider.copyProvider(name = internalProvider.name.trim()))
+                                onUpdateProviderOverride(internalProvider.copyProvider(name = internalProvider.name.trim(), avatar = null))
                                 showProviderConfig = false
                                 editingProvider = null
                             },

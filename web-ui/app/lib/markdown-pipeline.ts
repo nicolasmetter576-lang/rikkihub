@@ -22,6 +22,15 @@ type PluggableList = NonNullable<StreamdownProps["rehypePlugins"]>;
 
 export const REMARK_PLUGINS: StreamdownProps["remarkPlugins"] = [remarkGfm, remarkMath];
 
+/** 关闭 LaTeX 渲染时的 remark 链（不解析 $ / $$ 数学语法，保留原始金额与源码） */
+export const REMARK_PLUGINS_NO_LATEX: StreamdownProps["remarkPlugins"] = [remarkGfm];
+
+export function markdownRemarkPlugins(
+  enableLatexRendering = true,
+): StreamdownProps["remarkPlugins"] {
+  return enableLatexRendering ? REMARK_PLUGINS : REMARK_PLUGINS_NO_LATEX;
+}
+
 /** 默认聊天渲染链（含 rehype-raw，raw HTML 生效） */
 export const REHYPE_PLUGINS: PluggableList = [
   [rehypeKatex, { trust: true, strict: false }],
@@ -33,8 +42,20 @@ export const REHYPE_PLUGINS_SAFE: PluggableList = [
   [rehypeKatex, { trust: false, strict: false }],
 ];
 
-export function markdownRehypePlugins(allowRawHtml: boolean): PluggableList {
-  return allowRawHtml ? REHYPE_PLUGINS : REHYPE_PLUGINS_SAFE;
+/** 关闭 LaTeX 渲染时的默认渲染链（保留 rehype-raw，不执行 KaTeX） */
+export const REHYPE_PLUGINS_NO_LATEX: PluggableList = [rehypeRaw];
+
+/** 关闭 LaTeX 渲染时的安全渲染链（无 rehype-raw，不执行 KaTeX） */
+export const REHYPE_PLUGINS_SAFE_NO_LATEX: PluggableList = [];
+
+export function markdownRehypePlugins(
+  allowRawHtml: boolean,
+  enableLatexRendering = true,
+): PluggableList {
+  if (enableLatexRendering) {
+    return allowRawHtml ? REHYPE_PLUGINS : REHYPE_PLUGINS_SAFE;
+  }
+  return allowRawHtml ? REHYPE_PLUGINS_NO_LATEX : REHYPE_PLUGINS_SAFE_NO_LATEX;
 }
 
 const SAFE_URL_PROTOCOLS = new Set([

@@ -32,20 +32,23 @@ export function CliPicker({
   const assistant = useSettingsStore(s => s.settings?.assistants.find(a => a.id === assistantId));
   const sharedId = useSettingsStore(s => s.settings?.sharedCliWorkspaceId);
   const host = assistant?.workspaceId ?? sharedId;
-  const workspace = useQuery({
-    queryKey: workspaceQueryKeys.list,
-    queryFn: () => workspaceApi.list(),
-    enabled: !!assistant?.workspaceId,
-    staleTime: 30_000,
-    select: items => items.find(item => item.id === assistant?.workspaceId),
-  }).data;
   const query = useQuery({
-    queryKey: ["cli-choices", assistantId, conversationId, host, assistant?.defaultCliAgentId, agentId, hasHistory, permissionMode, revision, freehand, workspace?.updatedAt],
+    queryKey: ["cli-choices", assistantId, conversationId, host, assistant?.defaultCliAgentId, agentId, hasHistory, permissionMode, revision, freehand],
     queryFn: ({ signal }) => fetchCliChoices(assistantId, conversationId, false, signal),
     gcTime: 0,
     retry: false,
   });
   const choices = query.data;
+  const effectiveWorkspaceId = choices
+    ? (choices.workspaceId ?? null)
+    : (conversationId ? null : (assistant?.workspaceId ?? null));
+  const workspace = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: () => workspaceApi.list(),
+    enabled: !!effectiveWorkspaceId,
+    staleTime: 30_000,
+    select: items => items.find(item => item.id === effectiveWorkspaceId),
+  }).data;
   const changed = choices && (
     (choices.effectiveAgentId ?? null) !== agentId || choices.hasHistory !== hasHistory ||
     !!choices.effectiveFreehand !== freehand ||
@@ -128,7 +131,7 @@ export function CliPicker({
       )}
       {query.isPending && <p role="status">{t("conversations.cli.preview_loading")}</p>}
       {choices && <>
-        {(inFreehand || freehand) && !choices.shared && (
+        {(inFreehand || freehand) && !choices.shared && choices.reason !== "locked_empty" && (
           <p className="font-medium wrap-anywhere">
             {location && `${location.name} · `}
             {inFreehand && "Freehand · "}
@@ -141,7 +144,9 @@ export function CliPicker({
           })}</p>
         )}
         {unavailable && <p role="status" className="wrap-anywhere">{unavailable}</p>}
-        {choices.reason === "missing" || (remote && !unavailable) ? (
+        {choices.reason === "locked_empty" ? (
+          <p className="text-muted-foreground">{t("input:workspace.cli_locked_empty")}</p>
+        ) : choices.reason === "missing" || (remote && !unavailable) ? (
           <p className="text-muted-foreground">{t(`conversations.cli.picker_${choices.reason}`)}</p>
         ) : agentId && !current ? (
           <p className="text-destructive">{t("conversations.cli.picker_removed")}</p>

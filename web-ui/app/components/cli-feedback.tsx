@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useStickToBottomContext } from "use-stick-to-bottom";
+import { stopConversationStickToBottom } from "~/components/extended/conversation";
 import { ModelPicker } from "./input/model-list";
 import { saveModelSlot } from "./input/cli-catalog";
 import { recoveryActions, recoveryBody, type CliFailure, type RecoveryAction, type RefineProgress } from "~/lib/cli-recovery";
@@ -75,6 +76,7 @@ export function RefineAnchor({ messageId, version }: { messageId: string; versio
     const paragraphs = message.querySelectorAll("p, pre, li, blockquote");
     const saved = anchor.current;
     if (saved && paragraphs[saved.index]) {
+      stopConversationStickToBottom(viewport);
       stopScroll();
       viewport.scrollTop += paragraphs[saved.index].getBoundingClientRect().top - saved.top;
     }

@@ -14,8 +14,11 @@ import type {
   ConversationNodeUpdateEventDto,
   ConversationQueueEventDto,
   ConversationSnapshotEventDto,
+  ConversationTurnResultEventDto,
   MessageQueueDto,
 } from "../types";
+
+const MAX_TURN_RESULTS = 32;
 
 export const NODE_UPDATE_FLUSH_MS = 30;
 const RETRY_MIN_MS = 1_000;
@@ -44,6 +47,8 @@ export interface ConversationStreamState {
   compressSuggestion: { percent: number; exact: boolean } | null;
   /** Stateful conversation-scoped errors replayed on connect/reconnect until dismissed or cleared. */
   generationErrors: ConversationErrorDto[];
+  /** Bounded authoritative turn outcomes (published / ended) keyed by operationId. */
+  turnResults: Record<string, ConversationTurnResultEventDto>;
   status: ConversationSyncStatus;
   error: string | null;
 }
@@ -99,6 +104,7 @@ export function createConversationStream(id: string | null, deps: StreamDependen
     compressState: null,
     compressSuggestion: null,
     generationErrors: [] as ConversationErrorDto[],
+    turnResults: {} as Record<string, ConversationTurnResultEventDto>,
     error: null,
   };
   let state: ConversationStreamState = { ...empty, status: id ? "connecting" : "idle" };
@@ -298,6 +304,26 @@ export function createConversationStream(id: string | null, deps: StreamDependen
             const payload = data as ConversationErrorsEventDto;
             if (payload.type === event && payload.conversationId === id && Array.isArray(payload.errors)) {
               publish({ generationErrors: payload.errors });
+            }
+          } else if (event === "turn_result") {
+            const payload = data as ConversationTurnResultEventDto;
+            if (
+              payload.type === event &&
+              payload.conversationId === id &&
+              typeof payload.operationId === "string" &&
+              (payload.kind === "send" || payload.kind === "regenerate") &&
+              (payload.status === "published" || payload.status === "ended")
+            ) {
+              const existing = state.turnResults[payload.operationId];
+              if (existing?.status === "ended") return;
+              if (existing?.status === "published" && payload.status === "ended") return;
+              if (existing?.status === "published" && existing.kind === "send") return;
+              const next: Record<string, ConversationTurnResultEventDto> = {};
+              const entries = Object.entries(state.turnResults).filter(([key]) => key !== payload.operationId);
+              const trimmed = entries.length >= MAX_TURN_RESULTS ? entries.slice(entries.length - (MAX_TURN_RESULTS - 1)) : entries;
+              for (const [key, value] of trimmed) next[key] = value;
+              next[payload.operationId] = payload;
+              publish({ turnResults: next });
             }
           } else if (event === "error") {
             const payload = data as ConversationErrorEventDto;

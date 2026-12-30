@@ -140,6 +140,9 @@ import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
 import me.rerere.rikkihub.data.model.GenerationPhase
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.PendingToolRef
@@ -1597,14 +1600,17 @@ internal fun resolveSendBlockedReason(
     isRemoteWorkspace: Boolean = false,
     remoteWorkspaceMessage: String? = null,
     sharedCliAvailable: Boolean = false,
+    lockedEmptyWorkspaceMessage: String? = null,
 ): String? {
     val cli = conversation.cliSession
     return if (cli != null) {
-        val assistant = settings.getAssistantById(conversation.assistantId)
-        val hasWorkspaceOrShared = assistant?.workspaceId != null || sharedCliAvailable
+        val primaryWorkspaceId = conversation.effectivePrimaryWorkspaceId(settings)
+        val lockedEmpty = conversation.isWorkspaceSelectionCorrupted || conversation.isLockedToEmptyWorkspace
+        val hasWorkspaceOrShared = primaryWorkspaceId != null || (!lockedEmpty && sharedCliAvailable)
         when {
+            lockedEmpty -> lockedEmptyWorkspaceMessage ?: noWorkspaceMessage
             !hasWorkspaceOrShared -> noWorkspaceMessage
-            assistant?.workspaceId != null && isRemoteWorkspace -> remoteWorkspaceMessage ?: noWorkspaceMessage
+            primaryWorkspaceId != null && isRemoteWorkspace -> remoteWorkspaceMessage ?: noWorkspaceMessage
             CliAgent.find(settings, cli.agentId) == null -> noAgentMessage
             else -> null
         }

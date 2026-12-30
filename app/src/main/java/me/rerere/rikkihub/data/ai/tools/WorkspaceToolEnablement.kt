@@ -9,13 +9,21 @@ import me.rerere.rikkihub.utils.JsonInstant
 
 object WorkspaceToolEnablement {
     val discoveryIds = setOf(BuiltinToolIds.WORKSPACE_LIST_FILES, BuiltinToolIds.WORKSPACE_SEARCH)
-    val actionIds get() = configurableIds + discoveryIds
-    fun actionsFor(mode: WorkspaceMode): List<String> = idsFor(mode).let {
-        if (BuiltinToolIds.WORKSPACE_READ_FILE in it) it + discoveryIds else it
+    val backgroundShellIds = setOf(BuiltinToolIds.WORKSPACE_SHELL_OUTPUT, BuiltinToolIds.WORKSPACE_SHELL_KILL)
+    val actionIds get() = configurableIds + discoveryIds + backgroundShellIds
+    fun actionsFor(mode: WorkspaceMode): List<String> = idsFor(mode).let { ids ->
+        buildList {
+            addAll(ids)
+            if (BuiltinToolIds.WORKSPACE_READ_FILE in ids) addAll(discoveryIds)
+            if (BuiltinToolIds.WORKSPACE_SHELL in ids) addAll(backgroundShellIds)
+        }
     }
 
-    fun settingId(id: String): String =
-        if (id in discoveryIds) BuiltinToolIds.WORKSPACE_READ_FILE else id
+    fun settingId(id: String): String = when (id) {
+        in discoveryIds -> BuiltinToolIds.WORKSPACE_READ_FILE
+        in backgroundShellIds -> BuiltinToolIds.WORKSPACE_SHELL
+        else -> id
+    }
 
 
     /**

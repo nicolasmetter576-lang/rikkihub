@@ -1,11 +1,17 @@
 package me.rerere.workspace
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 class WorkspaceManager(
     private val baseDir: File,
@@ -102,6 +108,346 @@ class WorkspaceManager(
         listOf(filesDir(root), privateLinuxDir(root), tempDir(root)),
     ) { WorkspaceSafeDelete.deleteTreeNoFollow(workspaceDir(root)) }
 
+    /**
+     * Ensures `workspaces/<root>` exists as a real (non-symlink) `0700` directory under the verified
+     * real `baseDir`, without creating `linux/` or following symlinks. Must only be invoked for a
+     * live, gate-verified local workspace (never after `closeWorkspace` or during cleanup).
+     */
+    fun ensureWorkspaceParentDirNoFollow(root: String) {
+        requireValidRoot(root)
+        val basePath = baseDir.toPath()
+        if (!Files.exists(basePath, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(basePath)
+        }
+        require(!Files.isSymbolicLink(basePath) && Files.isDirectory(basePath, LinkOption.NOFOLLOW_LINKS)) {
+            "Workspaces base directory is unavailable or a symbolic link"
+        }
+        val ops = selectRootfsFsOps()
+        val canonicalBase = baseDir.canonicalFile
+        val rootSeg = RawSegment.fromUtf8(root)
+        ops.openRootDir(canonicalBase).use { wsBase ->
+            val existing = ops.statAtNoFollow(wsBase, rootSeg)
+            if (existing == null) {
+                try {
+                    ops.mkdirAt(wsBase, rootSeg, PosixMode.OWNER_RWX)
+                } catch (e: PosixIoException) {
+                    if (e.errno != PosixErrno.EEXIST) throw e
+                }
+            }
+            val verified = ops.statAtNoFollow(wsBase, rootSeg)
+                ?: throw IOException("Workspace directory missing after creation")
+            require(!verified.isSymlink && verified.isDir) {
+                "Workspace directory is unavailable or a symbolic link"
+            }
+        }
+    }
+
+    /**
+     * Lossless clone of [sharedLinuxDir] into an exclusive `linux.staging.<rand>` directory beside
+     * `workspaces/<root>/linux` (Section 2 & 3.2 of `设计-13共享克隆修复.md`).
+     *
+     * Holds `WorkspaceFileMutations.withSuspendingLocks(shared, privateLinux)` then
+     * `RootfsPatcher.withPatchLock(shared)`. Uses cooperative coroutine cancellation without
+     * `runInterruptible` and preserves/restores any external thread interrupt flag outside cleanup.
+     */
+    suspend fun cloneSharedRootfs(
+        sharedLinuxDir: File,
+        runtimeBaseDir: File,
+        root: String,
+        skipRelativePrefixes: Set<String> = WorkspaceSafeDelete.DEFAULT_CLONE_EXCLUDES,
+        onEntry: ((Int) -> Unit)? = null,
+    ): ClonedStagingResult {
+        requireValidRoot(root)
+        val sharedPath = sharedLinuxDir.toPath()
+        require(!Files.isSymbolicLink(sharedPath) && Files.isDirectory(sharedPath, LinkOption.NOFOLLOW_LINKS)) {
+            "Shared rootfs directory is unavailable or a symbolic link"
+        }
+        val wsDir = workspaceDir(root)
+        val wsDirPath = wsDir.toPath()
+        require(!Files.isSymbolicLink(wsDirPath) && Files.isDirectory(wsDirPath, LinkOption.NOFOLLOW_LINKS)) {
+            "Workspace directory is unavailable or a symbolic link"
+        }
+        val privLinux = privateLinuxDir(root)
+        if (Files.isSymbolicLink(privLinux.toPath())) {
+            throw OrphanIsolatedDirConflictException(
+                "已有独立环境残留，已保留。请先备份，确认不再需要后再清理残留。",
+                PrivateLinuxConflictReason.SYMLINK,
+            )
+        }
+        val cloneContext = currentCoroutineContext()
+        return WorkspaceFileMutations.withSuspendingLocks(listOf(sharedLinuxDir, privLinux)) {
+            cloneContext.ensureActive()
+            RootfsPatcher.withPatchLock(sharedLinuxDir) {
+                val externalInterrupt = Thread.interrupted()
+                try {
+                    RootfsCloneEngine(selectRootfsFsOps()).cloneIntoExclusiveStaging(
+                        runtimeBaseDir = runtimeBaseDir,
+                        sharedName = sharedLinuxDir.name,
+                        workspacesBaseDir = baseDir,
+                        workspaceRootName = root,
+                        skipRelativePrefixes = skipRelativePrefixes,
+                        checkCancelled = { cloneContext.ensureActive() },
+                        onEntry = onEntry,
+                    )
+                } finally {
+                    if (externalInterrupt) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Probes `workspaces/<root>/linux` from the verified real parent without modifying permissions or following symlinks. */
+    fun probePrivateLinuxDir(root: String): PrivateLinuxProbeResult {
+        requireValidRoot(root)
+        return probePrivateLinuxDirNoModify(baseDir, root)
+    }
+
+    fun verifyStagingIdentity(root: String, stagingName: String, expectedIdentity: NodeIdentity): Boolean {
+        requireValidRoot(root)
+        val ops = selectRootfsFsOps()
+        val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return false
+        return runCatching {
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                val wsStat = ops.statAtNoFollow(wsBase, RawSegment.fromUtf8(root)) ?: return@use false
+                if (!wsStat.isDir) return@use false
+                ops.openDirNoFollow(wsBase, RawSegment.fromUtf8(root)).use { wsDir ->
+                    val st = ops.statAtNoFollow(wsDir, RawSegment.fromUtf8(stagingName)) ?: return@use false
+                    st.isDir && st.identity == expectedIdentity
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    /** Same-parent `renameat(staging -> linux)` after verifying staging identity; kernel rejects replacing non-empty dir. */
+    fun publishClonedStaging(root: String, stagingName: String, expectedStagingIdentity: NodeIdentity) {
+        requireValidRoot(root)
+        val ops = selectRootfsFsOps()
+        val canonicalBase = baseDir.canonicalFile
+        ops.openRootDir(canonicalBase).use { wsBase ->
+            val wsStat = ops.statAtNoFollow(wsBase, RawSegment.fromUtf8(root))
+                ?: throw RootfsCloneException("工作区目录不存在，无法发布独立环境")
+            if (!wsStat.isDir) throw RootfsCloneException("工作区目录类型异常，无法发布独立环境")
+            ops.openDirNoFollow(wsBase, RawSegment.fromUtf8(root)).use { wsDir ->
+                val stagingSeg = RawSegment.fromUtf8(stagingName)
+                val linuxSeg = RawSegment.fromUtf8(LINUX_DIR)
+                val st = ops.statAtNoFollow(wsDir, stagingSeg)
+                    ?: throw RootfsCloneException("暂存目录已消失，无法发布独立环境")
+                if (!st.isDir || st.identity != expectedStagingIdentity) {
+                    throw RootfsCloneException("暂存目录身份已变化，已中止发布")
+                }
+                try {
+                    ops.renameAt(wsDir, stagingSeg, wsDir, linuxSeg)
+                } catch (e: PosixIoException) {
+                    if (e.errno == PosixErrno.ENOTEMPTY || e.errno == PosixErrno.EEXIST || e.errno == PosixErrno.ENOTDIR) {
+                        throw OrphanIsolatedDirConflictException(
+                            "已有独立环境残留，已保留。请先备份，确认不再需要后再清理残留。",
+                            PrivateLinuxConflictReason.NON_EMPTY_DIR,
+                        )
+                    }
+                    throw RootfsCloneException("发布独立环境改名失败: errno=${e.errno}", cause = e)
+                }
+            }
+        }
+    }
+
+    /** Moves published `linux` back to [stagingName] iff it still matches [expectedIdentity], optionally restoring an empty `linux` dir. */
+    fun rollbackPublishedLinux(
+        root: String,
+        stagingName: String,
+        expectedIdentity: NodeIdentity,
+        restoreEmptyDirMode: Int?,
+    ): Boolean {
+        requireValidRoot(root)
+        val ops = selectRootfsFsOps()
+        val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return false
+        return runCatching {
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                val wsStat = ops.statAtNoFollow(wsBase, RawSegment.fromUtf8(root)) ?: return@use false
+                if (!wsStat.isDir) return@use false
+                ops.openDirNoFollow(wsBase, RawSegment.fromUtf8(root)).use { wsDir ->
+                    val linuxSeg = RawSegment.fromUtf8(LINUX_DIR)
+                    val stagingSeg = RawSegment.fromUtf8(stagingName)
+                    val cur = ops.statAtNoFollow(wsDir, linuxSeg) ?: return@use false
+                    if (!cur.isDir || cur.identity != expectedIdentity) return@use false
+                    ops.renameAt(wsDir, linuxSeg, wsDir, stagingSeg)
+                    if (restoreEmptyDirMode != null) {
+                        runCatching {
+                            ops.mkdirAt(wsDir, linuxSeg, PosixMode.OWNER_RWX)
+                            ops.openDirNoFollow(wsDir, linuxSeg).use { emptyDir ->
+                                ops.fchmodDir(emptyDir, restoreEmptyDirMode)
+                            }
+                        }
+                    }
+                    true
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    /** Deletes [stagingName] inside `workspaces/<root>` iff it matches [expectedIdentity]; absent workspace/staging returns true without mkdirs. */
+    fun deleteStagingIfMatches(root: String, stagingName: String, expectedIdentity: NodeIdentity): Boolean {
+        requireValidRoot(root)
+        val ops = selectRootfsFsOps()
+        val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return true
+        if (!Files.exists(canonicalBase.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
+        return runCatching {
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                val wsStat = ops.statAtNoFollow(wsBase, RawSegment.fromUtf8(root)) ?: return@use true
+                if (!wsStat.isDir) return@use false
+                ops.openDirNoFollow(wsBase, RawSegment.fromUtf8(root)).use { wsDir ->
+                    deleteChildMatchingIdentity(ops, wsDir, RawSegment.fromUtf8(stagingName), expectedIdentity)
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Cleans an orphaned `workspaces/<root>/linux` entry under the `filesDir` write lock (matching
+     * [deleteWorkspace] without resolving a potentially symlinked `linux`). Symlinks are unlinked
+     * directly; files/directories are atomically renamed to a unique `linux.trash.<rand>` before deletion
+     * with NO fallback deletion of the fixed `linux` path on rename failure.
+     */
+    suspend fun cleanOrphanPrivateLinux(root: String, onDisplaced: () -> Unit): Long {
+        requireValidRoot(root)
+        return WorkspaceFileMutations.withSuspendingLock(filesDir(root)) {
+            val ops = selectRootfsFsOps()
+            val canonicalBase = baseDir.canonicalFile
+            if (!Files.exists(canonicalBase.toPath(), LinkOption.NOFOLLOW_LINKS)) return@withSuspendingLock 0L
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                val wsSeg = RawSegment.fromUtf8(root)
+                val wsStat = ops.statAtNoFollow(wsBase, wsSeg) ?: return@withSuspendingLock 0L
+                if (!wsStat.isDir) throw IOException("工作区目录类型异常，无法清理残留")
+                ops.openDirNoFollow(wsBase, wsSeg).use { wsDir ->
+                    val linuxSeg = RawSegment.fromUtf8(LINUX_DIR)
+                    val linuxStat = ops.statAtNoFollow(wsDir, linuxSeg) ?: return@withSuspendingLock 0L
+                    if (linuxStat.isSymlink) {
+                        ops.unlinkAt(wsDir, linuxSeg, removeDir = false)
+                        ProotShellRunner.invalidatePatchedLinuxDir(privateLinuxDir(root))
+                        onDisplaced()
+                        return@withSuspendingLock 0L
+                    }
+                    val verifiedSize = when {
+                        linuxStat.isRegularFile -> linuxStat.size
+                        linuxStat.isDir -> WorkspaceSafeDelete.directorySizeBytesNoFollow(privateLinuxDir(root))
+                        else -> 0L
+                    }
+                    var trashSeg: RawSegment? = null
+                    repeat(5) {
+                        val candidate = RawSegment.fromUtf8("linux.trash.${CloneJournalCodec.randomHex(12)}")
+                        if (ops.statAtNoFollow(wsDir, candidate) == null) {
+                            trashSeg = candidate
+                            return@repeat
+                        }
+                    }
+                    val chosenTrash = trashSeg ?: throw IOException("无法生成唯一的残留清理临时名")
+                    currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable) {
+                        ops.renameAt(wsDir, linuxSeg, wsDir, chosenTrash)
+                        ProotShellRunner.invalidatePatchedLinuxDir(privateLinuxDir(root))
+                        onDisplaced()
+                        val deleted = deleteEntryNoFollow(ops, wsDir, chosenTrash)
+                        if (!deleted) {
+                            throw IOException("残留独立目录已移出但清理未完成，将在下次启动时继续删除")
+                        }
+                        verifiedSize
+                    }
+                }
+            }
+        }
+    }
+
+    data class SweepCandidate(val name: String, val identity: NodeIdentity)
+    data class WorkspaceSweepSnapshot(val workspaceIdentity: NodeIdentity, val candidates: List<SweepCandidate>)
+
+    fun listWorkspaceRootNamesNoFollow(): List<String> {
+        val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return emptyList()
+        if (!Files.isDirectory(canonicalBase.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        val ops = selectRootfsFsOps()
+        val names = ArrayList<String>()
+        runCatching {
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                ops.openDirCursor(wsBase).use { cursor ->
+                    while (true) {
+                        val batch = cursor.nextBatch(128)
+                        if (batch.isEmpty()) break
+                        for (seg in batch) {
+                            val name = seg.utf8Display()
+                            if (name.endsWith(".remote") || !name.matches(ROOT_NAME_REGEX) || name == "." || name == "..") {
+                                continue
+                            }
+                            val st = ops.statAtNoFollow(wsBase, seg) ?: continue
+                            if (st.isDir) names += name
+                        }
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    fun snapshotWorkspaceSweepCandidates(root: String): WorkspaceSweepSnapshot? {
+        if (!root.matches(ROOT_NAME_REGEX) || root == "." || root == "..") return null
+        val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull() ?: return null
+        val ops = selectRootfsFsOps()
+        return runCatching {
+            ops.openRootDir(canonicalBase).use { wsBase ->
+                val wsSeg = RawSegment.fromUtf8(root)
+                val wsStat = ops.statAtNoFollow(wsBase, wsSeg) ?: return@use null
+                if (!wsStat.isDir) return@use null
+                val candidates = ArrayList<SweepCandidate>()
+                ops.openDirNoFollow(wsBase, wsSeg).use { wsDir ->
+                    ops.openDirCursor(wsDir).use { cursor ->
+                        while (true) {
+                            val batch = cursor.nextBatch(128)
+                            if (batch.isEmpty()) break
+                            for (seg in batch) {
+                                val name = seg.utf8Display()
+                                if (!name.startsWith("linux.trash.") && !name.startsWith("linux.staging.")) continue
+                                val st = ops.statAtNoFollow(wsDir, seg) ?: continue
+                                candidates += SweepCandidate(name, st.identity)
+                            }
+                        }
+                    }
+                }
+                WorkspaceSweepSnapshot(wsStat.identity, candidates)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun deleteSweepCandidateVerified(
+        root: String,
+        workspaceIdentity: NodeIdentity,
+        candidate: SweepCandidate,
+        acquireWriteLock: Boolean,
+    ): Boolean {
+        if (!root.matches(ROOT_NAME_REGEX) || root == "." || root == "..") return false
+        val action: () -> Boolean = {
+            val canonicalBase = runCatching { baseDir.canonicalFile }.getOrNull()
+            if (canonicalBase == null) {
+                false
+            } else {
+                val ops = selectRootfsFsOps()
+                runCatching {
+                    ops.openRootDir(canonicalBase).use { wsBase ->
+                        val wsSeg = RawSegment.fromUtf8(root)
+                        val wsStat = ops.statAtNoFollow(wsBase, wsSeg) ?: return@use false
+                        if (!wsStat.isDir || wsStat.identity != workspaceIdentity) return@use false
+                        ops.openDirNoFollow(wsBase, wsSeg).use { wsDir ->
+                            deleteChildMatchingIdentity(ops, wsDir, RawSegment.fromUtf8(candidate.name), candidate.identity)
+                        }
+                    }
+                }.getOrDefault(false)
+            }
+        }
+        return if (acquireWriteLock) {
+            WorkspaceFileMutations.withSuspendingLock(filesDir(root)) { action() }
+        } else {
+            action()
+        }
+    }
+
     fun listFiles(
         root: String,
         path: String = "",
@@ -154,6 +500,10 @@ class WorkspaceManager(
     /** FILES only; unlike mkdir, never adopts an existing directory or creates parents. */
     fun createDirectory(root: String, path: String): WorkspaceFileEntry =
         fileSystem.createDirectory(filesDir(root), path)
+
+    /** Exclusive empty directory creation in [area] (FILES or LINUX); never adopts existing dirs or creates parents. */
+    fun createDirectory(root: String, path: String, area: WorkspaceStorageArea): WorkspaceFileEntry =
+        fileSystem.createDirectory(areaDir(root, area), path)
 
     fun writeText(
         root: String,
@@ -266,16 +616,35 @@ class WorkspaceManager(
         allowSystemRootfs: Boolean = true,
         exactName: Boolean = false,
     ): RootfsLocation {
-        val normalizedRaw = path.replace('\\', '/')
-        require('\u0000' !in normalizedRaw && normalizedRaw.trim().startsWith("/")) { "Invalid rootfs path" }
-        require(normalizedRaw.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
-        val normalized = if (exactName) normalizedRaw.trimStart() else normalizedRaw.trim()
-        val trimmed = "/" + normalized.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+        val trimmed = normalizeGuestPath(path, exactName)
 
         // Internal runtime/handoff directories are strictly for PRoot guest programs (xdg-open / bash HISTFILE),
         // never accessible via host file tools.
         if (isReservedFileToolPath(trimmed)) {
             throw IllegalArgumentException("Access to internal runtime path is not allowed: $path")
+        }
+
+        // /tmp/rikkihub/background is strictly owner-scoped and read-only for file tools:
+        // never fall through to shared/private /tmp when no explicit required owner mount is passed.
+        if (isReadOnlyFileToolPath(trimmed)) {
+            val bgMount = mounts.firstOrNull {
+                it.required && it.target.trimEnd('/') == BACKGROUND_LOG_GUEST_DIR
+            } ?: throw IllegalArgumentException(
+                "Background task log directory is not mounted for this context: $path"
+            )
+            val sourcePath = bgMount.source.toPath()
+            require(!Files.isSymbolicLink(sourcePath)) {
+                "Background task log mount source must not be a symbolic link"
+            }
+            val source = bgMount.source.canonicalFile
+            require(source == bgMount.source.absoluteFile.normalize()) {
+                "Background task log mount source changed: ${bgMount.target}"
+            }
+            require(Files.isDirectory(source.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                "Background task log directory is unavailable: ${bgMount.target}"
+            }
+            val rel = trimmed.removePrefix(BACKGROUND_LOG_GUEST_DIR).trimStart('/')
+            return RootfsLocation(source, rel)
         }
 
         // /device 是保留命名空间: 未配置 / 未知 alias / source 失效都明确报错,
@@ -305,7 +674,10 @@ class WorkspaceManager(
         }
 
         sortedBindMounts(mounts)
-            .filterNot { isReservedFileToolPath(it.target.trimEnd('/')) }
+            .filterNot { mount ->
+                val target = mount.target.trimEnd('/')
+                isReservedFileToolPath(target) || isReadOnlyFileToolPath(target)
+            }
             .forEach { mount ->
                 val target = mount.target.trimEnd('/')
                 if (trimmed == target) return RootfsLocation(mount.source, "")
@@ -373,8 +745,8 @@ class WorkspaceManager(
         allowSystemRootfs: Boolean = true,
     ) {
         val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
-        file.requireReadableFile(path)
-        outputStream.use { out -> file.inputStream().use { it.copyTo(out) } }
+        val input = openRootfsInputStream(file, path)
+        outputStream.use { out -> input.use { it.copyTo(out) } }
     }
 
     fun openRootfsFileBounded(
@@ -386,8 +758,7 @@ class WorkspaceManager(
         allowSystemRootfs: Boolean = true,
     ): InputStream {
         val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
-        file.requireReadableFile(path)
-        return BoundedRootfsInputStream(file.inputStream(), maxBytes)
+        return BoundedRootfsInputStream(openRootfsInputStream(file, path), maxBytes)
     }
 
     fun rootfsStat(
@@ -398,7 +769,7 @@ class WorkspaceManager(
         allowSystemRootfs: Boolean = true,
     ): WorkspacePathInfo {
         val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
-        val file = fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
+        val file = resolveVerifiedLocationFile(location, path, noFollow = isReadOnlyFileToolPath(normalizeGuestPath(path, exactName = true)))
         return WorkspacePathInfo(
             path = path,
             exists = file.exists(),
@@ -416,19 +787,22 @@ class WorkspaceManager(
         filesScope: String? = null,
         allowSystemRootfs: Boolean = true,
     ): List<WorkspaceFileEntry> {
+        val readOnlyBg = isReadOnlyFileToolPath(normalizeGuestPath(path, exactName = true))
         val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
-        val file = fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
+        val file = resolveVerifiedLocationFile(location, path, noFollow = readOnlyBg)
         require(file.exists()) { "The path $path does not exist. Please provide a valid path." }
         require(file.isDirectory) { "Path is not a directory: $path" }
         val prefix = path.trimEnd('/').ifBlank { "" }
-        return fileSystem.list(location.rootDir, location.relativePath).map { entry ->
-            val absolute = if (prefix.isEmpty() || prefix == "/") {
-                "/${entry.name}"
-            } else {
-                "$prefix/${entry.name}"
+        return fileSystem.list(location.rootDir, location.relativePath)
+            .let { entries -> if (readOnlyBg) entries.filterNot { it.symbolicLink } else entries }
+            .map { entry ->
+                val absolute = if (prefix.isEmpty() || prefix == "/") {
+                    "/${entry.name}"
+                } else {
+                    "$prefix/${entry.name}"
+                }
+                entry.copy(path = absolute)
             }
-            entry.copy(path = absolute)
-        }
     }
 
     fun writeRootfsText(
@@ -453,6 +827,9 @@ class WorkspaceManager(
             }
             workspaceCreationSegments(path.removePrefix("/"))
         }
+        if (isReadOnlyFileToolPath(normalizeGuestPath(path, exactName = true))) {
+            throw IllegalArgumentException("Background task log directory is read-only: $path")
+        }
         val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
         val relative = location.relativePath.ifBlank {
             error("Refusing to write workspace root: $path")
@@ -469,12 +846,15 @@ class WorkspaceManager(
         filesScope: String? = null,
         allowSystemRootfs: Boolean = true,
     ): Boolean {
+        if (isReadOnlyFileToolPath(normalizeGuestPath(path, exactName = true))) {
+            throw IllegalArgumentException("Background task log directory is read-only: $path")
+        }
         val file = resolveRootfsFile(root, path, mounts, filesScope, allowSystemRootfs)
-        if (!java.nio.file.Files.exists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
-        require(!java.nio.file.Files.isDirectory(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        require(!Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             "Refusing to delete directory via deleteRootfsFile: $path"
         }
-        return java.nio.file.Files.deleteIfExists(file.toPath())
+        return Files.deleteIfExists(file.toPath())
     }
 
     /**
@@ -489,7 +869,57 @@ class WorkspaceManager(
         allowSystemRootfs: Boolean = true,
     ): File {
         val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
-        return fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
+        return resolveVerifiedLocationFile(
+            location = location,
+            guestPath = path,
+            noFollow = isReadOnlyFileToolPath(normalizeGuestPath(path, exactName = true)),
+        )
+    }
+
+    private fun resolveVerifiedLocationFile(
+        location: RootfsLocation,
+        guestPath: String,
+        noFollow: Boolean,
+    ): File {
+        val canonicalRoot = location.rootDir.canonicalFile
+        if (noFollow && location.relativePath.isNotEmpty()) {
+            var current = canonicalRoot
+            for (segment in location.relativePath.split('/').filter { it.isNotEmpty() && it != "." }) {
+                current = File(current, segment)
+                require(!Files.isSymbolicLink(current.toPath())) {
+                    "Refusing to follow symbolic link in background log directory: $guestPath"
+                }
+            }
+        }
+        val resolved = fileSystem.resolveStoredPath(canonicalRoot, location.relativePath)
+        if (noFollow) {
+            require(!Files.isSymbolicLink(resolved.toPath())) {
+                "Refusing to follow symbolic link in background log directory: $guestPath"
+            }
+        }
+        return resolved
+    }
+
+    private fun openRootfsInputStream(file: File, guestPath: String): InputStream {
+        if (isReadOnlyFileToolPath(normalizeGuestPath(guestPath, exactName = true))) {
+            val path = file.toPath()
+            require(Files.exists(path, LinkOption.NOFOLLOW_LINKS)) { "File does not exist: $guestPath" }
+            require(!Files.isSymbolicLink(path)) {
+                "Refusing to follow symbolic link in background log directory: $guestPath"
+            }
+            require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) { "Path is not a file: $guestPath" }
+            return Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)
+        }
+        file.requireReadableFile(guestPath)
+        return file.inputStream()
+    }
+
+    private fun normalizeGuestPath(path: String, exactName: Boolean = false): String {
+        val normalizedRaw = path.replace('\\', '/')
+        require('\u0000' !in normalizedRaw && normalizedRaw.trim().startsWith("/")) { "Invalid rootfs path" }
+        require(normalizedRaw.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
+        val normalized = if (exactName) normalizedRaw.trimStart() else normalizedRaw.trim()
+        return "/" + normalized.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
     }
 
     private fun File.requireReadableFile(path: String) {
@@ -580,7 +1010,103 @@ class WorkspaceManager(
         deviceMounts: List<WorkspaceDeviceMount> = emptyList(),
         /** [WorkspaceFilesScope]; [cwd] stays FILES-relative and must be inside it (blank = the scope). */
         filesScope: String? = null,
+        /** Optional per-command binds (e.g. same-owner `/tmp/rikkihub/background` prepared via [prepareBackgroundLogBindMount]). */
+        extraBinds: List<WorkspaceBindMount> = emptyList(),
     ): WorkspaceCommandResult {
+        val context = buildShellContext(
+            root = root,
+            command = command,
+            cwd = cwd,
+            timeoutMillis = timeoutMillis,
+            stdin = stdin,
+            exposedTargets = exposedTargets,
+            shellCompatibilityMode = shellCompatibilityMode,
+            deviceMounts = deviceMounts,
+            filesScope = filesScope,
+            extraBinds = extraBinds,
+        )
+        return shellRunner.execute(context)
+    }
+
+    /**
+     * Prepares the owner-scoped `/tmp/rikkihub/background` bind mount and creates the real non-symlink
+     * nested mountpoint under shared `guest-tmp` or private `linux/tmp` so PRoot binds it cleanly after `/tmp`.
+     */
+    fun prepareBackgroundLogBindMount(root: String, ownerLogDir: File): WorkspaceBindMount {
+        val verifiedOwnerLogDir = WorkspaceBackgroundLog.resolveOwnerLogDir(ownerLogDir, createIfMissing = true)
+        val ownerPath = verifiedOwnerLogDir.toPath()
+        val forbiddenRoots = listOf(
+            filesDir(root),
+            linuxDir(root),
+            privateLinuxDir(root),
+            tempDir(root),
+        ).map { it.canonicalFile.toPath() }
+        require(forbiddenRoots.none { ownerPath.startsWith(it) }) {
+            "Background log directory must live outside workspace files, rootfs, and temp directories"
+        }
+        ensureBackgroundLogMountPoint(root)
+        return WorkspaceBindMount(
+            source = verifiedOwnerLogDir,
+            target = BACKGROUND_LOG_GUEST_DIR,
+            required = true,
+        )
+    }
+
+    /**
+     * Starts a local background shell command using the same cwd, filesScope, device mounts,
+     * shared runtime isolation, and compatibility settings as [executeCommand], without foreground timeout.
+     */
+    fun startBackgroundCommand(
+        root: String,
+        command: String,
+        taskId: String,
+        ownerLogDir: File,
+        cwd: String = "",
+        exposedTargets: Set<String> = OPTIONAL_AGENT_MOUNT_TARGETS,
+        shellCompatibilityMode: Boolean = false,
+        deviceMounts: List<WorkspaceDeviceMount> = emptyList(),
+        filesScope: String? = null,
+        extraBinds: List<WorkspaceBindMount> = emptyList(),
+        maxLogBytes: Long = WorkspaceBackgroundLog.DEFAULT_MAX_LOG_BYTES,
+    ): WorkspaceBackgroundCommand {
+        WorkspaceBackgroundLog.validateTaskId(taskId)
+        require(extraBinds.none { it.target.trimEnd('/') == BACKGROUND_LOG_GUEST_DIR }) {
+            "Background log mount is managed automatically and cannot be overridden in extraBinds"
+        }
+        val backgroundMount = prepareBackgroundLogBindMount(root, ownerLogDir)
+        val logFile = WorkspaceBackgroundLog.resolveLogFileForCreation(backgroundMount.source, taskId)
+        val context = buildShellContext(
+            root = root,
+            command = command,
+            cwd = cwd,
+            timeoutMillis = 0L,
+            stdin = null,
+            exposedTargets = exposedTargets,
+            shellCompatibilityMode = shellCompatibilityMode,
+            deviceMounts = deviceMounts,
+            filesScope = filesScope,
+            extraBinds = extraBinds + backgroundMount,
+        )
+        return shellRunner.startBackground(
+            context = context,
+            logFile = logFile,
+            taskId = taskId,
+            maxLogBytes = maxLogBytes,
+        )
+    }
+
+    private fun buildShellContext(
+        root: String,
+        command: String,
+        cwd: String,
+        timeoutMillis: Long,
+        stdin: ByteArray?,
+        exposedTargets: Set<String>,
+        shellCompatibilityMode: Boolean,
+        deviceMounts: List<WorkspaceDeviceMount>,
+        filesScope: String?,
+        extraBinds: List<WorkspaceBindMount>,
+    ): WorkspaceShellContext {
         require(command.isNotBlank()) { "Command is required" }
         val effectiveCwd = if (filesScope == null) cwd else {
             val relative = WorkspaceFilesScope.normalize(cwd) ?: filesScope
@@ -592,27 +1118,50 @@ class WorkspaceManager(
         require(workingDir.exists()) { "Working directory does not exist: $effectiveCwd" }
         require(workingDir.isDirectory) { "Working path is not a directory: $effectiveCwd" }
 
-        return shellRunner.execute(
-            WorkspaceShellContext(
+        return WorkspaceShellContext(
+            root = root,
+            command = command,
+            cwd = effectiveCwd,
+            filesDir = filesDir(root),
+            linuxDir = linuxDir(root),
+            tempDir = tempDir(root),
+            workingDir = workingDir,
+            timeoutMillis = timeoutMillis,
+            stdin = stdin,
+            bindMounts = buildRuntimeBindMounts(
                 root = root,
-                command = command,
-                cwd = effectiveCwd,
-                filesDir = filesDir(root),
-                linuxDir = linuxDir(root),
-                tempDir = tempDir(root),
-                workingDir = workingDir,
-                timeoutMillis = timeoutMillis,
-                stdin = stdin,
-                bindMounts = buildRuntimeBindMounts(
-                    root = root,
-                    exposedTargets = exposedTargets,
-                    deviceMounts = deviceMounts,
-                ),
+                exposedTargets = exposedTargets,
                 deviceMounts = deviceMounts,
-                shellCompatibilityMode = shellCompatibilityMode,
-                filesScope = filesScope,
-            )
+                extraBinds = extraBinds,
+            ),
+            deviceMounts = deviceMounts,
+            shellCompatibilityMode = shellCompatibilityMode,
+            filesScope = filesScope,
         )
+    }
+
+    private fun ensureBackgroundLogMountPoint(root: String) {
+        if (isSharedRuntime(root)) {
+            val guestTmp = ensureGuestTempDir(File(tempDir(root), GUEST_TMP_SUBDIR))
+            resolveVerifiedRootfsTempDir(guestTmp, BACKGROUND_LOG_TMP_RELATIVE_PATH, createIfMissing = true)
+                ?: throw IllegalStateException("Unsafe background log mountpoint under shared guest tmp")
+            return
+        }
+        val linux = linuxDir(root)
+        val linuxPath = linux.toPath()
+        if (Files.isSymbolicLink(linuxPath)) {
+            throw IllegalStateException("Workspace rootfs directory must not be a symbolic link")
+        }
+        if (!Files.isDirectory(linuxPath, LinkOption.NOFOLLOW_LINKS)) {
+            return
+        }
+        RootfsPatcher.withPatchLock(linux) {
+            val tmpDir = resolveVerifiedRootfsTempDir(linux, "tmp", createIfMissing = true)
+                ?: throw IllegalStateException("Unsafe /tmp directory in workspace rootfs")
+            applyTempDirStickyMode(tmpDir)
+            resolveVerifiedRootfsTempDir(tmpDir, BACKGROUND_LOG_TMP_RELATIVE_PATH, createIfMissing = true)
+                ?: throw IllegalStateException("Unsafe background log mountpoint under rootfs /tmp")
+        }
     }
 
     private fun requireValidRoot(root: String) {
@@ -626,7 +1175,7 @@ class WorkspaceManager(
         WorkspaceStorageArea.LINUX -> linuxDir(root)
     }
 
-    fun cleanupAllTempDirs() {
+    fun cleanupAllTempDirs(skipShared: Boolean = false) {
         val roots = baseDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
         for (dir in roots) {
             val root = dir.name
@@ -641,29 +1190,31 @@ class WorkspaceManager(
             }
         }
         // Clean shared runtime /tmp and /var/tmp contents once under patch lock, preserving mountpoint dirs
-        sharedLinuxDirProvider?.invoke()?.takeIf { it.isDirectory }?.let(::cleanRootfsTempContents)
+        if (!skipShared) {
+            sharedLinuxDirProvider?.invoke()?.takeIf { it.isDirectory }?.let(::cleanRootfsTempContents)
+        }
     }
 
     private fun cleanRootfsTempContents(rootfsDir: File) {
         RootfsPatcher.withPatchLock(rootfsDir) {
-            listOf(File(rootfsDir, "tmp"), File(rootfsDir, "var/tmp")).forEach { dir ->
-                if (dir.isDirectory) {
-                    WorkspaceSafeDelete.cleanDirectoryContentsNoFollow(dir)
-                    dir.setReadable(true, false)
-                    dir.setWritable(true, false)
-                    dir.setExecutable(true, false)
-                }
+            ROOTFS_TEMP_RELATIVE_PATHS.forEach { rel ->
+                val dir = resolveVerifiedRootfsTempDir(rootfsDir, rel, createIfMissing = false) ?: return@forEach
+                WorkspaceSafeDelete.cleanDirectoryContentsNoFollow(dir)
+                applyTempDirStickyMode(dir)
             }
         }
     }
 
     companion object {
-        /** Creates & canonicalizes a guest-writable tmp directory (`0777` + canonical path for Android `/data/data` symlink). */
+        /** Creates & canonicalizes a guest-writable tmp directory (`01777` + canonical path for Android `/data/data` symlink). */
         fun ensureGuestTempDir(dir: File): File {
-            dir.mkdirs()
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
+            val path = dir.toPath()
+            if (!Files.isSymbolicLink(path)) {
+                dir.mkdirs()
+            }
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                applyTempDirStickyMode(dir)
+            }
             return dir.canonicalFile
         }
 
@@ -685,6 +1236,12 @@ class WorkspaceManager(
             return FILE_TOOL_RESERVED_PATHS.any { reserved ->
                 clean == reserved || clean.startsWith("$reserved/")
             }
+        }
+
+        /** True when [normalizedGuestPath] targets the owner-scoped background log directory (read-only for file tools). */
+        fun isReadOnlyFileToolPath(normalizedGuestPath: String): Boolean {
+            val clean = normalizedGuestPath.trimEnd('/').ifEmpty { "/" }
+            return clean == BACKGROUND_LOG_GUEST_DIR || clean.startsWith("$BACKGROUND_LOG_GUEST_DIR/")
         }
 
         /** Rootfs 是否可用，以 /bin/sh 存在为准 */
@@ -710,6 +1267,8 @@ class WorkspaceManager(
         const val GUEST_TMP_SUBDIR = "guest-tmp"
         const val GUEST_VAR_TMP_SUBDIR = "guest-var-tmp"
         const val GUEST_WS_STATE_DIR = "/run/rikkihub/ws_state"
+        const val BACKGROUND_LOG_GUEST_DIR = "/tmp/rikkihub/background"
+        private const val BACKGROUND_LOG_TMP_RELATIVE_PATH = "rikkihub/background"
         const val SHARED_HISTFILE = "$GUEST_WS_STATE_DIR/.bash_history"
         const val DEFAULT_COMMAND_TIMEOUT_MS = 30_000L
 

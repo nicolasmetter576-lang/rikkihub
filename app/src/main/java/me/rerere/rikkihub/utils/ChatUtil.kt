@@ -21,9 +21,10 @@ fun navigateToChatPage(
     messageId: Uuid? = null,
     matchText: String = "",
     matchOffset: Int = 0,
+    assistantId: Uuid? = null,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
-    val screen = chatScreen(chatId, initText, initFiles, nodeId, characterId)
+    val screen = chatScreen(chatId, initText, initFiles, nodeId, characterId, assistantId)
     if (nodeId != null) {
         navigator.openChatJump(
             screen = screen,
@@ -41,19 +42,21 @@ fun navigateToChatPage(
     }
 }
 
-/** 聊天页的路由；[characterId] 只在会话还不存在时生效（新建一个和这个角色的会话）。 */
+/** 聊天页的路由；[characterId] 与 [assistantId] 只在会话还不存在时生效（新建会话）。 */
 internal fun chatScreen(
     chatId: Uuid,
     initText: String? = null,
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,
     characterId: Uuid? = null,
+    assistantId: Uuid? = null,
 ) = Screen.Chat(
     id = chatId.toString(),
     text = initText,
     files = initFiles.map { it.toString() },
     nodeId = nodeId?.toString(),
     characterId = characterId?.toString(),
+    assistantId = assistantId?.toString(),
 )
 
 fun Context.copyMessageToClipboard(message: UIMessage) {

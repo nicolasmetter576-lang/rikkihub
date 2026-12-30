@@ -178,7 +178,7 @@ class WorkspaceRetirementInstrumentedTest {
         try {
             val dao = room.workspaceDao()
             val remotes = room.workspaceRemoteConfigDao()
-            dao.setRemoteEnabled("normal", true, 3L)
+            dao.setBackendKind("normal", me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, 3L)
             remotes.upsert(WorkspaceRemoteConfigEntity(
                 workspaceId = "normal", host = "old.invalid", username = "writer", remotePath = "/files", updatedAt = 3L,
             ))

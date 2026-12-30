@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.datastore
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.utils.JsonInstant
 
@@ -23,6 +24,16 @@ internal fun applyDisplaySettingsPatch(
     for (key in changed) {
         val value = after[key]
         if (value == null) patched.remove(key) else patched[key] = value
+    }
+    val scrollModeChanged = "chatScrollMode" in changed
+    val autoScrollChanged = "enableAutoScroll" in changed
+    if (!scrollModeChanged && autoScrollChanged) {
+        val mode = if (next.enableAutoScroll) ChatScrollMode.FOLLOW_REPLY else ChatScrollMode.MANUAL
+        patched["chatScrollMode"] = JsonPrimitive(mode.name)
+    } else if (scrollModeChanged && !autoScrollChanged) {
+        ChatScrollMode.fromStorage(next.chatScrollMode)?.let { mode ->
+            patched["enableAutoScroll"] = JsonPrimitive(mode == ChatScrollMode.FOLLOW_REPLY)
+        }
     }
     return JsonInstant.decodeFromJsonElement(DisplaySetting.serializer(), JsonObject(patched))
 }

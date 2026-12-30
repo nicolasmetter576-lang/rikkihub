@@ -12,6 +12,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -24,14 +25,19 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import java.util.UUID
 import me.rerere.ai.provider.providers.openai.ResponseAPI
 import me.rerere.ai.provider.providers.openai.ResponseApiStreamDecoder
+import me.rerere.ai.provider.providers.openai.SIWC_REASONING_ACCOUNT_KEY
+import me.rerere.ai.provider.providers.openai.SIWC_REASONING_MODEL_KEY
 import me.rerere.ai.provider.stream.DecodeResult
+import me.rerere.ai.ui.OpenAIReasoningMetadata
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.UIMessageAnnotation
+import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.common.http.SseEvent
 import me.rerere.common.http.sseFlow
@@ -39,8 +45,13 @@ import me.rerere.rikkihub.data.ai.UsageAccountSlot
 import me.rerere.rikkihub.data.datastore.DEFAULT_SIWC_PROVIDER_ID
 import okhttp3.Request
 
+internal val SiwcAccount.reasoningAccountKey: String
+    get() {
+        val raw = subject?.takeIf { it.isNotBlank() }?.let { "$clientId:$it" } ?: clientId
+        return UUID.nameUUIDFromBytes("siwc-account:$raw".encodeToByteArray()).toString()
+    }
+
 internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetting.Siwc> {
-    private val responses = ResponseAPI(accounts.protocol.client)
     private val generationCalls = accounts.protocol.client.generationCalls(GenerationTrace.newPool())
 
     // Remote settings and generic provider probes must never cause an account request.
@@ -68,10 +79,31 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
 
     internal fun body(messages: List<UIMessage>, params: TextGenerationParams, account: SiwcAccount): JsonObject {
         val slug = params.model.modelId
+        val accountKey = account.reasoningAccountKey
         if (BuiltInTools.Search in params.model.tools && slug in account.noSearch) throw SiwcFailure("search_unavailable")
         val history = messages.map { message ->
-            message.copy(parts = message.parts.filterNot {
-                it is UIMessagePart.Reasoning || it is UIMessagePart.ServerTool
+            val matchingEncryptedIds = message.parts
+                .filterIsInstance<UIMessagePart.Reasoning>()
+                .mapNotNull { part ->
+                    if (!part.matchesSiwcProvenance(accountKey, slug)) return@mapNotNull null
+                    val meta = part.metadataAs<OpenAIReasoningMetadata>()
+                    meta?.reasoningId?.takeIf { !meta.encryptedContent.isNullOrBlank() }
+                }
+                .toSet()
+            message.copy(parts = message.parts.filter { part ->
+                when (part) {
+                    is UIMessagePart.ServerTool -> false
+                    is UIMessagePart.Reasoning -> {
+                        if (!part.matchesSiwcProvenance(accountKey, slug)) {
+                            false
+                        } else {
+                            val meta = part.metadataAs<OpenAIReasoningMetadata>()
+                            !meta?.encryptedContent.isNullOrBlank() ||
+                                (meta?.reasoningId != null && meta.reasoningId in matchingEncryptedIds)
+                        }
+                    }
+                    else -> true
+                }
             })
         }
         if (history.lastOrNull()?.parts?.any { it is UIMessagePart.Audio || it is UIMessagePart.Video } == true) {
@@ -83,7 +115,11 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
             requestConversationTitle = false,
         )
         // Enforce workspace exclusions on the flat functions before grouping them for SIWC.
-        val raw = responses.buildRequestBody(ProviderSetting.OpenAI(), history, safe, stream = true)
+        val raw = ResponseAPI(
+            client = accounts.protocol.client,
+            siwcAccount = accountKey,
+            siwcModel = slug,
+        ).buildRequestBody(ProviderSetting.OpenAI(), history, safe, stream = true)
         val tools = (raw["tools"] as? JsonArray).orEmpty().map { it.jsonObject }
         val functions = tools.filter { it.field("type") == "function" }
         return buildJsonObject {
@@ -102,6 +138,10 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
                 if (effort != null) put("effort", effort)
                 if (summary) put("summary", "auto")
             })
+            put("include", buildJsonArray {
+                add("reasoning.encrypted_content")
+            })
+            params.sessionId?.takeIf { it.isNotBlank() }?.let { put("prompt_cache_key", it) }
             if (tools.isNotEmpty()) put("tools", buildJsonArray {
                 if (functions.isNotEmpty()) add(buildJsonObject {
                     put("type", "namespace")
@@ -127,11 +167,19 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
         accounts.authorized(permit, params.model) { account ->
             val access = account.tokens!!.access!!
             val payload = body(messages, params, account)
+            val sessionId = params.sessionId?.takeIf { it.isNotBlank() }
             val request = Request.Builder().url("$SIWC_RESOURCE/responses")
                 .header("Authorization", "Bearer $access").header("Accept", "text/event-stream")
+                .apply {
+                    if (sessionId != null) {
+                        header("session-id", sessionId)
+                        header("thread-id", sessionId)
+                        header("x-client-request-id", sessionId)
+                    }
+                }
                 .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .post(Json.streamingJsonObjectBody(payload).once()).build()
-            val decoder = SiwcEvents()
+            val decoder = SiwcEvents(account.reasoningAccountKey, params.model.modelId)
             var completed = false
             generationCalls.sseFlow(request, ::siwcHttpError).takeWhile { event ->
                 when (event) {
@@ -158,10 +206,26 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
     }.flowOn(Dispatchers.IO)
 }
 
-private class SiwcEvents {
+private fun UIMessagePart.Reasoning.matchesSiwcProvenance(accountKey: String, modelSlug: String): Boolean {
+    val meta = metadata ?: return false
+    return meta.field(SIWC_REASONING_ACCOUNT_KEY) == accountKey &&
+        meta.field(SIWC_REASONING_MODEL_KEY) == modelSlug
+}
+
+private class SiwcEvents(
+    private val accountKey: String,
+    private val modelSlug: String,
+) {
     private val decoder = ResponseApiStreamDecoder()
     private val citations = mutableSetOf<UIMessageAnnotation.UrlCitation>()
     private val functions = mutableSetOf<String>()
+
+    private fun JsonObject?.withSiwcProvenance(): JsonObject = JsonObject(
+        orEmpty() + mapOf(
+            SIWC_REASONING_ACCOUNT_KEY to JsonPrimitive(accountKey),
+            SIWC_REASONING_MODEL_KEY to JsonPrimitive(modelSlug),
+        ),
+    )
 
     fun accept(data: JsonObject): DecodeResult {
         val response = data["response"] as? JsonObject
@@ -209,11 +273,11 @@ private class SiwcEvents {
         if (result.completed != (type == "response.completed")) throw SiwcFailure("stream_incomplete")
         for (chunk in result.chunks) {
             chunks += when (chunk) {
-                is StreamChunk.ReasoningStart -> chunk.copy(metadata = null)
-                is StreamChunk.ReasoningDelta -> chunk.copy(metadata = null)
-                is StreamChunk.ReasoningEnd -> chunk.copy(metadata = null)
                 is StreamChunk.ServerToolStart -> chunk.copy(metadata = null)
                 is StreamChunk.ServerToolEnd -> chunk.copy(metadata = null)
+                is StreamChunk.ReasoningStart -> chunk.copy(metadata = chunk.metadata.withSiwcProvenance())
+                is StreamChunk.ReasoningDelta -> chunk.copy(metadata = chunk.metadata.withSiwcProvenance())
+                is StreamChunk.ReasoningEnd -> chunk.copy(metadata = chunk.metadata.withSiwcProvenance())
                 else -> chunk
             }
         }

@@ -77,6 +77,8 @@ export interface ContextCheckpointMetadata {
   summarizedCount?: number | null;
   supersededCheckpointNodeId?: string | null;
   usage?: TokenUsage | null;
+  inTurnContinuation?: boolean;
+  anchorUserMessageId?: string | null;
 }
 
 /**
@@ -86,4 +88,6 @@ export interface ContextCheckpointMetadata {
 export interface ModelSnapshot {
   modelId: string;
   displayName: string;
+  avatar?: { kind: string; value: string } | null;
+  providerAvatar?: { kind: string; value: string } | null;
 }

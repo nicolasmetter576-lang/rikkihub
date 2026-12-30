@@ -120,6 +120,9 @@ class WebWorkspaceTerminalManager(
         if (!isStandaloneShared) {
             val workspace = workspaceRepository.getById(workspaceId)
                 ?: throw NotFoundException("Workspace not found")
+            if (workspace.isSandbox) {
+                throw BadRequestException("Interactive terminal is not supported for cloud sandbox workspaces")
+            }
             if (!workspace.remoteEnabled && workspace.shellStatus != WorkspaceShellStatus.READY.name) {
                 throw BadRequestException("Workspace shell is not ready")
             }

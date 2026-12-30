@@ -27,10 +27,12 @@ import {
   PackageOpen,
   Pencil,
   RefreshCw,
+  Terminal,
   Upload,
   X,
   CopyPlus,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
@@ -60,9 +62,11 @@ import {
   formatWorkspaceBytes,
   isWorkspaceAbortError,
   isWorkspaceArchiveName,
+  isWorkspaceShellReady,
   parentWorkspacePath,
   saveBlobAs,
   workspaceApi,
+  workspaceQueryKeys,
   workspaceFileUrl,
   workspaceFileBrowserKey,
   workspaceGuestPath,
@@ -131,6 +135,9 @@ function SyncBadge({
 
 export interface WorkspaceChatPanelProps {
   workspaceId: string;
+  /** Optional ordered bound workspace IDs for switching browsing workspace in multi-workspace chats. */
+  workspaceIds?: string[];
+  onSelectWorkspace?: (workspaceId: string) => void;
   /**
    * 专注模式：本面板只放编辑器（正文居中），文件列表 portal 到 [listContainer]
    * （聊天页最右侧的面板）。编辑器始终留在本组件里、不重新挂载，撤销历史/推敲/自动保存都保留。
@@ -149,6 +156,8 @@ const otherPane = (index: PaneIndex): PaneIndex => (index === 0 ? 1 : 0);
 
 export function WorkspaceChatPanel({
   workspaceId,
+  workspaceIds,
+  onSelectWorkspace,
   focus = false,
   compact = false,
   listContainer = null,
@@ -156,6 +165,17 @@ export function WorkspaceChatPanel({
   onSplitChange,
 }: WorkspaceChatPanelProps): React.JSX.Element {
   const { t, i18n } = useTranslation("workspace");
+  const multiIds = React.useMemo(
+    () => (workspaceIds && workspaceIds.length > 1 ? workspaceIds : []),
+    [workspaceIds],
+  );
+  const { data: workspaceList = [] } = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: () => workspaceApi.list(),
+    enabled: multiIds.length > 1,
+    staleTime: 30_000,
+    retry: false,
+  });
   const [workspace, setWorkspace] = React.useState<Workspace | null>(null);
   const [workspaceError, setWorkspaceError] = React.useState(false);
   const [path, setPath] = React.useState("");
@@ -210,13 +230,19 @@ export function WorkspaceChatPanel({
   }, [loadWorkspace]);
 
   const [batchBusy, setBatchBusy] = React.useState(false);
+  const [sandboxWakeAllowed, setSandboxWakeAllowed] = React.useState(false);
+  React.useEffect(() => {
+    setSandboxWakeAllowed(false);
+  }, [workspaceId]);
   const topology = workspace ? workspaceFileBrowserKey(workspace) : undefined;
   const { directoryKey, entries: sortedEntries, selection, reload: loadEntries, loading: listLoading, error: listError } =
     useWorkspaceDirectory(workspaceId, "FILES", path, {
       enabled: !!workspace,
       topology,
       view: listVisible ? "list" : main.openFile?.path,
+      noWake: !sandboxWakeAllowed,
     });
+  const listErrorCode = listError && typeof listError === "object" && "errorCode" in listError ? listError.errorCode : undefined;
 
   const { dragActive, uploadRef, dragHandlers, handleFileInputChange } = useWorkspaceDragUpload({
     workspaceId,
@@ -582,10 +608,24 @@ export function WorkspaceChatPanel({
           </div>
         ) : listError ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-            <p className="text-sm text-muted-foreground">{t("chat_panel.load_failed")}</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => void loadEntries()}>
-              {t("chat_panel.retry")}
-            </Button>
+            <p className="text-sm text-muted-foreground">
+              {listErrorCode === "SANDBOX_PAUSED"
+                ? t("sandbox.paused_files_notice")
+                : listErrorCode === "SANDBOX_LOST"
+                  ? t("sandbox.lost_files_notice")
+                  : listErrorCode === "SANDBOX_CONFIG_MISSING"
+                    ? t("sandbox.needs_config_notice")
+                    : t("chat_panel.load_failed")}
+            </p>
+            {listErrorCode === "SANDBOX_PAUSED" ? (
+              <Button type="button" size="sm" onClick={() => setSandboxWakeAllowed(true)}>
+                {t("sandbox.paused_wake_action")}
+              </Button>
+            ) : (
+              <Button type="button" size="sm" variant="outline" onClick={() => void loadEntries()}>
+                {t("chat_panel.retry")}
+              </Button>
+            )}
           </div>
         ) : sortedEntries.length === 0 ? (
           <div className="flex h-full items-center justify-center p-6 text-center">
@@ -702,7 +742,7 @@ export function WorkspaceChatPanel({
   );
 
   const listFooter = (
-      <div className="border-t px-3 py-1.5">
+      <div className="flex items-center justify-between gap-2 border-t px-3 py-1.5">
         <Link
           to={`/workspaces/${workspaceId}`}
           className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
@@ -710,6 +750,16 @@ export function WorkspaceChatPanel({
           <ExternalLink className="size-3" />
           {t("chat_panel.open_workspace")}
         </Link>
+        {workspace && isWorkspaceShellReady(workspace) ? (
+          <Link
+            to={`/workspaces/${workspaceId}?tab=terminal`}
+            className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+            data-testid="workspace-chat-panel-terminal"
+          >
+            <Terminal className="size-3" />
+            {t("detail.terminal")}
+          </Link>
+        ) : null}
       </div>
 
   );
@@ -832,6 +882,33 @@ export function WorkspaceChatPanel({
       <WorkspaceEditorRouterGuard entries={panes.map(pane => ({ session: pane.session, requestLeave: pane.requestLeave }))} />
       {paneA.guard}
       {paneB.guard}
+      {multiIds.length > 1 && onSelectWorkspace ? (
+        <div
+          className="flex items-center gap-1 overflow-x-auto border-b px-2 py-1"
+          data-testid="workspace-chat-panel-switcher"
+        >
+          {multiIds.map((id, index) => {
+            const label = workspaceList.find(item => item.id === id)?.name ?? id.slice(0, 8);
+            const selected = id === workspaceId;
+            return (
+              <Button
+                key={id}
+                type="button"
+                size="xs"
+                variant={selected ? "secondary" : "ghost"}
+                aria-pressed={selected}
+                className="shrink-0 max-w-44"
+                onClick={() => { if (!selected) onSelectWorkspace(id); }}
+              >
+                <span className="truncate">{label}</span>
+                {index === 0 ? (
+                  <span className="ml-1 text-[10px] text-muted-foreground">{t("input:workspace.primary_badge")}</span>
+                ) : null}
+              </Button>
+            );
+          })}
+        </div>
+      ) : null}
       {!split && main.openFile ? main.notice : null}
       {split ? (
         <div className="flex items-center gap-1 border-b px-3 py-1.5" data-testid="workspace-split-header">

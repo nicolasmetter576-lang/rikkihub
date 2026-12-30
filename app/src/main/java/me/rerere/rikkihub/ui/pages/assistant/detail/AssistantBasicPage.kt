@@ -54,15 +54,19 @@ import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.ui.components.ai.AssistantCardConfigDialog
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
+import me.rerere.rikkihub.ui.components.ai.WorkspaceSelectSheet
 import me.rerere.rikkihub.ui.components.ai.assistantCardSummary
 import me.rerere.rikkihub.ui.components.ai.ReasoningButton
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.FormItem
-import me.rerere.rikkihub.ui.components.ui.Select
 import me.rerere.rikkihub.ui.components.ui.TagsInput
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.pages.chat.CollaborationSheet
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.choosesMode
@@ -227,6 +231,32 @@ internal fun AssistantBasicContent(
 
             HorizontalDivider()
 
+            var showWorkspaceSheet by remember(assistant.id) { mutableStateOf(false) }
+            val navController = LocalNavController.current
+            val pendingWorkspace = WorkspaceSelection.pendingFor(assistant.id)
+            val displayedWorkspaceIds = pendingWorkspace?.workspaceIds ?: assistant.workspaceIds
+            val primaryWorkspace = displayedWorkspaceIds.firstOrNull()?.let { id ->
+                workspaces.find { it.id == id.toString() }
+            }
+            val extraCount = (displayedWorkspaceIds.size - 1).coerceAtLeast(0)
+            val workspaceSummary = when {
+                pendingWorkspace != null -> {
+                    if (primaryWorkspace == null) stringResource(R.string.workspace_binding_updating)
+                    else {
+                        val label = if (extraCount > 0) {
+                            stringResource(R.string.workspace_bound_more, primaryWorkspace.name, extraCount)
+                        } else primaryWorkspace.name
+                        stringResource(R.string.workspace_binding_progress, label)
+                    }
+                }
+                displayedWorkspaceIds.isEmpty() -> stringResource(R.string.workspace_no_binding)
+                else -> {
+                    val primaryName = primaryWorkspace?.name ?: stringResource(R.string.workspace_binding_updating)
+                    if (extraCount > 0) {
+                        stringResource(R.string.workspace_bound_more, primaryName, extraCount)
+                    } else primaryName
+                }
+            }
             FormItem(
                 label = {
                     Text(stringResource(R.string.assistant_page_workspace))
@@ -234,19 +264,31 @@ internal fun AssistantBasicContent(
                 description = {
                     Text(stringResource(R.string.assistant_page_workspace_desc))
                 },
-                modifier = Modifier.padding(8.dp),
-            ) {
-                val selectedWorkspace = workspaces.find { it.id == assistant.workspaceId?.toString() }
-                Select(
-                    options = listOf<WorkspaceEntity?>(null) + workspaces,
-                    selectedOption = selectedWorkspace,
-                    onOptionSelected = { workspace ->
-                        vm.changeWorkspace(assistant, bindingId, workspace?.id?.let(Uuid::parse))
+                tail = {
+                    TextButton(onClick = { showWorkspaceSheet = true }) {
+                        Text(
+                            text = workspaceSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .clickable { showWorkspaceSheet = true }
+                    .padding(8.dp),
+            )
+            if (showWorkspaceSheet) {
+                WorkspaceSelectSheet(
+                    selectedWorkspaceIds = displayedWorkspaceIds,
+                    workspaces = workspaces,
+                    onChangeWorkspaces = { ids ->
+                        vm.changeWorkspaces(assistant, bindingId, ids)
                     },
-                    modifier = Modifier.fillMaxWidth(),
-                    optionToString = { workspace ->
-                        workspace?.name ?: stringResource(R.string.workspace_no_binding)
+                    onManage = {
+                        showWorkspaceSheet = false
+                        navController.navigate(Screen.Workspaces)
                     },
+                    onDismiss = { showWorkspaceSheet = false },
                 )
             }
 

@@ -35,6 +35,7 @@ dependencies {
     implementation(libs.jsch)
     implementation(libs.bcprov.jdk18on)
     implementation(libs.bcpkix.jdk18on)
+    implementation(libs.okhttp)
     testImplementation(libs.junit)
     testImplementation(libs.sshd.core)
     testImplementation(libs.sshd.sftp)

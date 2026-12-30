@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.data.datastore.ChatScrollMode
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.ui.pages.chat.cli.CliSessionSheet
@@ -82,7 +83,9 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -100,6 +103,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -124,6 +128,9 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.MessageMultiple02
+import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.context.LocalHomeTwoPaneDetail
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
@@ -165,6 +172,8 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -176,6 +185,9 @@ import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.WorkTask
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.ChatError
+import me.rerere.rikkihub.data.model.ReplyPoint
+import me.rerere.rikkihub.service.TurnOutcome
+import me.rerere.rikkihub.service.TurnOutcomeKind
 import me.rerere.rikkihub.service.CompressState
 import me.rerere.rikkihub.service.CompressStatus
 import me.rerere.rikkihub.service.CompressOrigin
@@ -333,34 +345,168 @@ internal fun resolveChatResumeAction(
     return ChatResumeAction.None
 }
 
+private enum class RegenHandoverMatch {
+    NONE,
+    SAME_SOURCE,
+    PENDING_LOOKUP,
+    MATCHED_COMMIT,
+    ENDED_FAILURE,
+}
+
+private data class DeferredRegenResume(
+    val reading: ChatReadingPosition,
+    val mainAnchor: String,
+    val branchSwitched: Boolean,
+)
+
+private data class LastVisibleChatSnapshot(
+    val owner: ChatDraft.Owner,
+    val draft: ChatDraft,
+    val mainAnchor: String,
+    val conversation: Conversation,
+    val visibleNodes: List<MessageNode>,
+    val reading: ChatReadingPosition,
+)
+
 @Composable
-fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, characterId: Uuid? = null) {
+fun ChatPage(
+    id: Uuid,
+    text: String?,
+    files: List<Uri>,
+    nodeId: Uuid? = null,
+    characterId: Uuid? = null,
+    assistantId: Uuid? = null,
+) {
     val drafts = koinViewModel<ChatDraftStore>(viewModelStoreOwner = LocalContext.current as ComponentActivity)
     val vm: ChatVM = koinViewModel(
         key = id.toString(),
-        parameters = { parametersOf(id.toString(), characterId, drafts) },
+        parameters = { parametersOf(id.toString(), characterId, drafts, assistantId) },
     )
     val draftHost = LocalTablet.current
     if (!vm.ready) return
     val chatListState = rememberLazyListState()
+    val programmaticScrollCounter = remember(chatListState) { ChatProgrammaticScrollCounter() }
     val activeReading = remember(chatListState) { mutableStateOf<ChatReadingPosition?>(null) }
-    DisposableEffect(id, chatListState) {
-        onDispose {
-            if (draftHost?.enabled == true) {
-                val list = chatListState.layoutInfo
-                val first = list.visibleItemsInfo.firstOrNull { it.index == chatListState.firstVisibleItemIndex }
-                val r = activeReading.value
-                val atBottom = chatListState.isAtChatBottom() ||
-                    r?.settlingToBottom == true ||
-                    (list.visibleItemsInfo.isEmpty() && r?.pinnedToBottom == true)
-                if (first != null || atBottom) {
-                    draftHost.session.locations[id] = TabletSession.ChatLocation(
-                        key = first?.key?.toString().orEmpty(),
-                        offset = if (first != null) chatListState.firstVisibleItemScrollOffset else 0,
-                        atBottom = atBottom,
-                    )
-                }
+    val lastRenderedSnapshot = remember(id, chatListState) { mutableStateOf<LastVisibleChatSnapshot?>(null) }
+    var visitToken by remember(id, vm, chatListState) { mutableLongStateOf(0L) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun shouldSkipDirectRegenSourcePositionSave(
+        anchor: String,
+        targetReading: ChatReadingPosition?,
+    ): Boolean {
+        if (targetReading?.preservedDirectRegenSourceAnchor == anchor) return true
+        val handover = vm.activeRegenHandover ?: return false
+        return handover.directAnchor &&
+            !handover.userTakenOver &&
+            visitToken != 0L &&
+            handover.intent.visitToken == visitToken &&
+            handover.sourceMainAnchor == anchor
+    }
+
+    fun saveVisibleSnapshot(persistDraft: Boolean, persistTablet: Boolean) {
+        val snap = lastRenderedSnapshot.value
+        val nodes = snap?.visibleNodes ?: vm.workspaceView(vm.conversation.value, vm.settings.value)
+            .messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
+        val r = snap?.reading ?: activeReading.value
+        val conv = snap?.conversation ?: vm.workspaceView(vm.conversation.value, vm.settings.value)
+        val anchor = snap?.mainAnchor ?: "main/${conv.replyPathKey}"
+        val skipDirectRegenSourceSave = shouldSkipDirectRegenSourcePositionSave(anchor, r)
+        val index = chatListState.firstVisibleItemIndex
+        val visibleItems = chatListState.layoutInfo.visibleItemsInfo
+        val firstItem = visibleItems.firstOrNull { it.index == index }
+        val firstNode = nodes.getOrNull(index)?.takeIf { it.id == firstItem?.key }
+        val atBottom = r?.isEffectivelyAtBottom(chatListState) ?: chatListState.isAtChatBottom()
+        val pinAnchor = r?.persistedPinAnchorNodeId()
+        val pinAnchorMsg = r?.persistedPinAnchorMessageId()
+
+        if (persistDraft && snap != null && !skipDirectRegenSourceSave) {
+            if (firstNode != null) {
+                val current = ChatDraft.Position(
+                    firstNode.id,
+                    firstNode.currentMessage.id,
+                    chatListState.firstVisibleItemScrollOffset,
+                    atBottom,
+                    pinAnchorNodeId = pinAnchor,
+                    pinAnchorMessageId = pinAnchorMsg,
+                )
+                snap.draft.savePosition(snap.mainAnchor, index, snap.reading.saved(current))
+                drafts.save(vm.conversation.value, snap.draft)
+            } else if (atBottom && nodes.isNotEmpty()) {
+                val last = nodes.last()
+                snap.draft.savePosition(
+                    snap.mainAnchor,
+                    nodes.lastIndex,
+                    ChatDraft.Position(last.id, last.currentMessage.id, 0, atBottom = true),
+                )
+                drafts.save(vm.conversation.value, snap.draft)
             }
+        }
+        if (persistTablet && draftHost?.enabled == true && !skipDirectRegenSourceSave && (firstNode != null || atBottom)) {
+            draftHost.session.locations[id] = TabletSession.ChatLocation(
+                key = firstNode?.id?.toString().orEmpty(),
+                offset = if (firstNode != null) chatListState.firstVisibleItemScrollOffset else 0,
+                atBottom = atBottom,
+                generation = conv.generation,
+                replyPathKey = conv.replyPathKey,
+                messageId = firstNode?.currentMessage?.id,
+                pinAnchorNodeId = pinAnchor,
+                pinAnchorMessageId = pinAnchorMsg,
+                assistantId = conv.assistantId,
+            )
+        }
+    }
+
+    // 在 draftOwner 门禁之前持有访问令牌与真实离页/暂停监听，避免草稿交接期间误杀本地滚动意图
+    DisposableEffect(id, vm, chatListState, lifecycleOwner) {
+        val pageVisible = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            (draftHost?.enabled != true || (draftHost.activeChatId == id && draftHost.chatVisible && !draftHost.leaving))
+        if (pageVisible) {
+            visitToken = vm.beginPageVisit()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    saveVisibleSnapshot(persistDraft = true, persistTablet = true)
+                    val current = visitToken
+                    if (current != 0L) {
+                        vm.endPageVisit(current)
+                        visitToken = 0L
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    val activeNow = draftHost?.enabled != true ||
+                        (draftHost.activeChatId == id && draftHost.chatVisible && !draftHost.leaving)
+                    if (activeNow && visitToken == 0L) {
+                        visitToken = vm.beginPageVisit()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            saveVisibleSnapshot(persistDraft = false, persistTablet = true)
+            val current = visitToken
+            if (current != 0L) {
+                vm.endPageVisit(current)
+                visitToken = 0L
+            }
+        }
+    }
+
+    LaunchedEffect(id, draftHost?.enabled, draftHost?.activeChatId, draftHost?.chatVisible, draftHost?.leaving) {
+        if (draftHost?.enabled != true) return@LaunchedEffect
+        val activeNow = draftHost.activeChatId == id && draftHost.chatVisible && !draftHost.leaving
+        if (!activeNow) {
+            if (visitToken != 0L) {
+                saveVisibleSnapshot(persistDraft = true, persistTablet = true)
+                vm.endPageVisit(visitToken)
+                visitToken = 0L
+            }
+        } else if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && visitToken == 0L) {
+            visitToken = vm.beginPageVisit()
         }
     }
     val filesManager: FilesManager = koinInject()
@@ -371,6 +517,17 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val observed by vm.conversation.collectAsStateWithLifecycle()
     val conversation = vm.workspaceView(observed, setting)
     if (conversation.draftOwner != vm.draft.owner) return
+    val visibleNodes = remember(conversation.messageNodes) {
+        conversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
+    }
+    val localScrollIntent by vm.localScrollIntent.collectAsStateWithLifecycle()
+    val turnOutcomes by vm.turnOutcomes.collectAsStateWithLifecycle()
+    val scrollMode = setting.displaySetting.resolvedChatScrollMode()
+    LaunchedEffect(scrollMode) {
+        if (scrollMode != ChatScrollMode.PIN_MESSAGE) {
+            vm.clearRegenerateHandover()
+        }
+    }
     val draft = vm.draft
     SideEffect { draft.displayed = conversation }
     LifecycleResumeEffect(draft) {
@@ -393,12 +550,15 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
 
-    // 新会话发出第一条消息前，跟随抽屉当前选中的文件夹
+    val imMode = navController.isImMode
+    val homeTwoPane = LocalHomeTwoPaneDetail.current
+    // 新会话发出第一条消息前：经典模式跟随抽屉当前选中的文件夹；IM 模式不套用经典筛选，保留空白草稿自身有效文件夹
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
     val drawerFilter by drawerVm.filter.collectAsStateWithLifecycle()
-    val selectedFolderId = (drawerFilter as? DrawerFilter.Folder)?.id
-    LaunchedEffect(selectedFolderId) {
-        vm.updateDraftFolder(selectedFolderId)
+    val drawerBatch by drawerVm.batch.collectAsStateWithLifecycle()
+    val selectedFolderId = if (imMode) null else (drawerFilter as? DrawerFilter.Folder)?.id
+    LaunchedEffect(imMode, conversation.id, selectedFolderId) {
+        vm.updateDraftFolder(selectedFolderId, preserveExisting = imMode)
     }
 
     val drawerCoordinator = remember { ChatDrawerCoordinator() }
@@ -409,19 +569,22 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val assistant = remember(setting.assistants, conversation.assistantId, setting.assistantId) {
         setting.getAssistantById(conversation.assistantId) ?: setting.getCurrentAssistant()
     }
-    val workspaceId = assistant.workspaceId?.toString()
+    val effectiveWorkspaceIds = remember(conversation.workspaceSelection, conversation.assistantId, setting.assistants) {
+        conversation.effectiveWorkspaceIds(setting).map { it.toString() }
+    }
+    val workspaceId = effectiveWorkspaceIds.firstOrNull()
     // A new state per conversation/workspace/scope closes the preview; the callback below is keyed on
     // it, so it never keeps writing to the state of a conversation that has since loaded or changed.
     val previewRequestState = remember(
-        conversation.id, workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped,
+        conversation.id, effectiveWorkspaceIds, conversation.workspaceCwd, conversation.workspaceCwdScoped,
     ) { mutableStateOf<WorkspacePreviewRequest?>(null) }
     var previewRequest by previewRequestState
     var filesOpen by rememberSaveable { mutableStateOf(false) }
     var lastWorkspaceId by rememberSaveable { mutableStateOf(workspaceId) }
     val focusManager = LocalFocusManager.current
 
-    LaunchedEffect(workspaceId) {
-        if (ChatWorkspaceSwipe.shouldResetFilesOpen(lastWorkspaceId, workspaceId)) {
+    LaunchedEffect(workspaceId, effectiveWorkspaceIds) {
+        if (effectiveWorkspaceIds.isEmpty() || ChatWorkspaceSwipe.shouldResetFilesOpen(lastWorkspaceId, workspaceId)) {
             lastWorkspaceId = workspaceId
             filesOpen = false
             drawerCoordinator.release(ChatWorkspaceSwipe.DrawerOwner.Files)
@@ -451,6 +614,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         SideEffect {
             draftHost.messagePath = path
             draftHost.workspace = workspaceId
+            draftHost.workspaceIds = effectiveWorkspaceIds
             draftHost.overlay = !coveredByMaterial && (drawerOpen || drawerDragging || filesOpen)
             draftHost.closeDrawer = { drawerOpen = false }
         }
@@ -540,19 +704,163 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         imported = true
     }
 
+    fun evaluateRegenHandover(
+        handover: ChatVM.ActiveRegenHandover?,
+        currentVisitToken: Long,
+        currentScrollMode: ChatScrollMode,
+        conv: Conversation,
+        nodes: List<MessageNode>,
+        anchor: String,
+        outcomes: Map<Uuid, TurnOutcome>,
+        verifiedReplyPoint: ReplyPoint? = null,
+    ): RegenHandoverMatch {
+        if (handover == null || currentVisitToken == 0L || handover.intent.visitToken != currentVisitToken) {
+            return RegenHandoverMatch.NONE
+        }
+        val intent = handover.intent
+        if (intent.conversationId != conv.id ||
+            intent.assistantId != conv.assistantId ||
+            intent.generation != conv.generation
+        ) {
+            return RegenHandoverMatch.NONE
+        }
+        val userMatches = nodes.any {
+            it.id == intent.userNodeId && it.currentMessage.id == handover.userMessageId
+        }
+        if (!userMatches) return RegenHandoverMatch.NONE
+        val prefix = intent.prefixNodeIds
+        val prefixMatches = prefix.isEmpty() ||
+            (nodes.size >= prefix.size && prefix.indices.all { idx -> nodes[idx].id == prefix[idx] })
+        if (!prefixMatches) return RegenHandoverMatch.NONE
+
+        if (currentScrollMode != ChatScrollMode.PIN_MESSAGE) return RegenHandoverMatch.NONE
+
+        if (!handover.directAnchor) {
+            val answerId = handover.answerMessageId
+            val matchesAnswer = answerId == null || nodes.any { it.currentMessage.id == answerId }
+            if (!matchesAnswer) return RegenHandoverMatch.NONE
+            return if (handover.sourceMainAnchor != null && anchor == handover.sourceMainAnchor) {
+                RegenHandoverMatch.SAME_SOURCE
+            } else {
+                RegenHandoverMatch.MATCHED_COMMIT
+            }
+        }
+
+        val answerNodeId = intent.originalAnswerNodeId ?: return RegenHandoverMatch.NONE
+        val originalAnswerId = handover.originalAnswerMessageId ?: return RegenHandoverMatch.NONE
+        val sourceAnchor = handover.sourceMainAnchor ?: return RegenHandoverMatch.NONE
+        val currentAnswerId = nodes.firstOrNull { it.id == answerNodeId }?.currentMessage?.id
+        val outcome = outcomes[intent.operationId]
+
+        val published = (outcome as? TurnOutcome.Published)?.takeIf {
+            it.kind == TurnOutcomeKind.REGENERATE &&
+                it.assistantId == intent.assistantId &&
+                it.generation == intent.generation &&
+                it.userNodeId == intent.userNodeId &&
+                it.userMessageId == handover.userMessageId &&
+                it.answerMessageId != null &&
+                it.answerMessageId != originalAnswerId
+        }
+        if (published != null) {
+            return when {
+                currentAnswerId == published.answerMessageId && anchor != sourceAnchor -> RegenHandoverMatch.MATCHED_COMMIT
+                anchor == sourceAnchor && currentAnswerId == originalAnswerId -> RegenHandoverMatch.SAME_SOURCE
+                else -> RegenHandoverMatch.NONE
+            }
+        }
+
+        if (anchor == sourceAnchor) {
+            if (outcome is TurnOutcome.Ended) return RegenHandoverMatch.ENDED_FAILURE
+            return if (currentAnswerId == originalAnswerId) RegenHandoverMatch.SAME_SOURCE else RegenHandoverMatch.NONE
+        }
+
+        if (currentAnswerId == null || currentAnswerId == originalAnswerId ||
+            currentAnswerId in handover.originalAnswerMessageIds
+        ) {
+            return RegenHandoverMatch.NONE
+        }
+
+        val pointMatches = verifiedReplyPoint != null &&
+            verifiedReplyPoint.chatId == conv.id &&
+            verifiedReplyPoint.generation == conv.generation &&
+            verifiedReplyPoint.assistantId == conv.assistantId &&
+            verifiedReplyPoint.questionNode == intent.userNodeId &&
+            verifiedReplyPoint.question == handover.userMessageId &&
+            verifiedReplyPoint.anchor == answerNodeId &&
+            verifiedReplyPoint.from == originalAnswerId &&
+            verifiedReplyPoint.to == currentAnswerId
+        if (pointMatches) return RegenHandoverMatch.MATCHED_COMMIT
+
+        return RegenHandoverMatch.PENDING_LOOKUP
+    }
+
     val mainAnchor = "main/${conversation.replyPathKey}"
     val reading = remember(chatListState, draft, mainAnchor) {
-        ChatReadingPosition(chatListState).also { activeReading.value = it }
+        val previous = activeReading.value
+        val handover = vm.activeRegenHandover
+        ChatReadingPosition(chatListState, programmaticScrollCounter = programmaticScrollCounter).also { next ->
+            when (
+                evaluateRegenHandover(
+                    handover = handover,
+                    currentVisitToken = visitToken,
+                    currentScrollMode = scrollMode,
+                    conv = conversation,
+                    nodes = visibleNodes,
+                    anchor = mainAnchor,
+                    outcomes = turnOutcomes,
+                )
+            ) {
+                RegenHandoverMatch.MATCHED_COMMIT -> {
+                    val h = handover!!
+                    next.carryOverFrom(
+                        previous = previous,
+                        operationId = h.intent.operationId,
+                        anchorNodeId = h.intent.userNodeId,
+                        anchorMessageId = h.userMessageId,
+                        keepActivePin = !h.userTakenOver,
+                    )
+                }
+                RegenHandoverMatch.PENDING_LOOKUP -> {
+                    val h = handover!!
+                    next.preparePendingRegenHandover(
+                        previous = previous,
+                        anchorNodeId = h.intent.userNodeId,
+                        anchorMessageId = h.userMessageId,
+                        keepActivePin = !h.userTakenOver,
+                    )
+                }
+                else -> Unit
+            }
+            activeReading.value = next
+        }
     }
-    SideEffect { activeReading.value = reading }
-    val pathNodes by key(mainAnchor) { rememberUpdatedState(conversation.messageNodes) }
+    SideEffect {
+        activeReading.value = reading
+        reading.onUserTakeover = {
+            reading.clearPreservedDirectRegenSourceAnchor()
+            if (visitToken != 0L) {
+                vm.invalidateLocalScrollIntent(visitToken = visitToken)
+                vm.markRegenerateHandoverTakenOver(visitToken)
+            }
+            vm.chatListInitialized = true
+        }
+        lastRenderedSnapshot.value = LastVisibleChatSnapshot(
+            owner = conversation.draftOwner,
+            draft = draft,
+            mainAnchor = mainAnchor,
+            conversation = conversation,
+            visibleNodes = visibleNodes,
+            reading = reading,
+        )
+    }
+    val pathVisibleNodes by key(mainAnchor) { rememberUpdatedState(visibleNodes) }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
     var skipSavedRestoreAnchor by remember(chatListState, draft) { mutableStateOf<String?>(null) }
-    LaunchedEffect(jump, nodeId, conversation.messageNodes.size, mainAnchor) {
-        val nodes = conversation.messageNodes
+    LaunchedEffect(jump, nodeId, visibleNodes.size, mainAnchor) {
+        val nodes = visibleNodes
         if (jump != null) {
-            reading.releaseBottomPin(suppressCurrentLayout = true)
-            reading.cancel()
+            reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
+            reading.clearPinPadding()
             skipSavedRestoreAnchor = mainAnchor
             val index = nodes.indexOfFirst {
                 it.id == jump.node && (jump.message == null || it.currentMessage.id.toString() == jump.message)
@@ -572,38 +880,225 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             if (draftHost.session.jump === jump) draftHost.session.jump = null
             vm.chatListInitialized = true
         } else if (!vm.chatListInitialized && nodes.isNotEmpty()) {
+            // 新空聊由本页首发出现第一条可见节点时，不跑默认到底、不清空本地发送意图，交由 ChatMessagePinEffect 消费
+            val activeFirstIntent = vm.localScrollIntent.value?.takeIf { intent ->
+                visitToken != 0L &&
+                    intent.visitToken == visitToken &&
+                    intent.conversationId == conversation.id &&
+                    intent.assistantId == conversation.assistantId &&
+                    intent.generation == conversation.generation &&
+                    vm.turnOutcomes.value[intent.operationId] !is TurnOutcome.Ended
+            }
+            if (activeFirstIntent != null) return@LaunchedEffect
+
             val location = draftHost?.session?.locations?.get(id)
+            val locationMatches = location != null &&
+                (location.replyPathKey == null ||
+                    (location.generation == conversation.generation &&
+                        location.replyPathKey == conversation.replyPathKey &&
+                        (location.assistantId == null || location.assistantId == conversation.assistantId)))
             when {
                 nodeId != null -> {
-                    reading.releaseBottomPin(suppressCurrentLayout = true)
-                    reading.cancel()
+                    reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                    reading.clearPinPadding()
                     val index = nodes.indexOfFirst { it.id == nodeId }
                     if (index >= 0) chatListState.scrollToItem(index, 0)
+                    vm.chatListInitialized = true
                 }
-                location != null && !location.atBottom -> {
-                    val index = nodes.indexOfFirst { it.id.toString() == location.key }
+                locationMatches && !location!!.atBottom -> {
+                    val index = nodes.indexOfFirst {
+                        it.id.toString() == location.key &&
+                            (location.messageId == null || it.currentMessage.id == location.messageId)
+                    }
                     if (index >= 0) {
-                        reading.releaseBottomPin(suppressCurrentLayout = true)
-                        reading.cancel()
-                        chatListState.scrollToItem(index, location.offset)
+                        skipSavedRestoreAnchor = mainAnchor
+                        val pinNode = location.pinAnchorNodeId?.let { pinId ->
+                            nodes.firstOrNull {
+                                it.id == pinId &&
+                                    (location.pinAnchorMessageId == null || it.currentMessage.id == location.pinAnchorMessageId)
+                            }
+                        }
+                        if (pinNode != null) {
+                            reading.restorePinPadding(pinNode.id, index, location.offset, pinNode.currentMessage.id)
+                        } else {
+                            reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                            reading.clearPinPadding()
+                            chatListState.scrollToItem(index, location.offset)
+                        }
+                        vm.chatListInitialized = true
                     } else {
-                        reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                        val position = draft.positions[mainAnchor]
+                        val anchor = draft.anchors[mainAnchor]
+                        when (
+                            val action = resolveChatResumeAction(
+                                position = position,
+                                anchor = anchor,
+                                nodes = nodes,
+                                replyAnchorIds = conversation.replyAnchorIds,
+                                branchSwitched = false,
+                                chatListInitialized = true,
+                                nodeId = null,
+                                loading = loadingJob != null,
+                            )
+                        ) {
+                            ChatResumeAction.None, ChatResumeAction.ScrollToBottom -> {
+                                reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                            }
+                            is ChatResumeAction.RestorePosition -> {
+                                skipSavedRestoreAnchor = mainAnchor
+                                val pinNode = position?.pinAnchorNodeId?.let { pinId ->
+                                    nodes.firstOrNull {
+                                        it.id == pinId &&
+                                            (position.pinAnchorMessageId == null || it.currentMessage.id == position.pinAnchorMessageId)
+                                    }
+                                }
+                                if (pinNode != null) {
+                                    reading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
+                                    if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
+                                    else reading.cancel()
+                                } else {
+                                    reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                                    reading.clearPinPadding()
+                                    if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
+                                    else reading.cancel()
+                                    chatListState.scrollToItem(action.index, action.offset)
+                                }
+                            }
+                            is ChatResumeAction.RestoreLegacyAnchor -> {
+                                skipSavedRestoreAnchor = mainAnchor
+                                reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                                reading.clearPinPadding()
+                                chatListState.scrollToItem(action.index, action.offset)
+                            }
+                            is ChatResumeAction.JumpToIndex -> {
+                                skipSavedRestoreAnchor = mainAnchor
+                                reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                                reading.clearPinPadding()
+                                chatListState.scrollToItem(action.index)
+                            }
+                        }
+                        vm.chatListInitialized = true
                     }
                 }
-                else -> {
+                locationMatches && location!!.atBottom -> {
+                    skipSavedRestoreAnchor = mainAnchor
                     reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                    vm.chatListInitialized = true
+                }
+                else -> {
+                    val position = draft.positions[mainAnchor]
+                    val anchor = draft.anchors[mainAnchor]
+                    when (
+                        val action = resolveChatResumeAction(
+                            position = position,
+                            anchor = anchor,
+                            nodes = nodes,
+                            replyAnchorIds = conversation.replyAnchorIds,
+                            branchSwitched = false,
+                            chatListInitialized = true,
+                            nodeId = null,
+                            loading = loadingJob != null,
+                        )
+                    ) {
+                        ChatResumeAction.None, ChatResumeAction.ScrollToBottom -> {
+                            reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                        }
+                        is ChatResumeAction.RestorePosition -> {
+                            skipSavedRestoreAnchor = mainAnchor
+                            val pinNode = position?.pinAnchorNodeId?.let { pinId ->
+                                nodes.firstOrNull {
+                                    it.id == pinId &&
+                                        (position.pinAnchorMessageId == null || it.currentMessage.id == position.pinAnchorMessageId)
+                                }
+                            }
+                            if (pinNode != null) {
+                                reading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
+                                if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
+                                else reading.cancel()
+                            } else {
+                                reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                                reading.clearPinPadding()
+                                if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
+                                else reading.cancel()
+                                chatListState.scrollToItem(action.index, action.offset)
+                            }
+                        }
+                        is ChatResumeAction.RestoreLegacyAnchor -> {
+                            skipSavedRestoreAnchor = mainAnchor
+                            reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                            reading.clearPinPadding()
+                            chatListState.scrollToItem(action.index, action.offset)
+                        }
+                        is ChatResumeAction.JumpToIndex -> {
+                            skipSavedRestoreAnchor = mainAnchor
+                            reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                            reading.clearPinPadding()
+                            chatListState.scrollToItem(action.index)
+                        }
+                    }
+                    vm.chatListInitialized = true
                 }
             }
-            vm.chatListInitialized = true
         }
     }
+    fun applyResumeAction(
+        action: ChatResumeAction,
+        position: ChatDraft.Position?,
+        nodes: List<MessageNode>,
+        targetReading: ChatReadingPosition,
+    ) {
+        when (action) {
+            ChatResumeAction.None -> Unit
+            ChatResumeAction.ScrollToBottom -> {
+                targetReading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+            }
+            is ChatResumeAction.RestorePosition -> {
+                val pinNode = position?.pinAnchorNodeId?.let { pinId ->
+                    nodes.firstOrNull {
+                        it.id == pinId &&
+                            (position.pinAnchorMessageId == null || it.currentMessage.id == position.pinAnchorMessageId)
+                    }
+                }
+                if (pinNode != null) {
+                    targetReading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
+                    if (action.restoreTextAnchor && position != null) {
+                        targetReading.restore(action.index, position)
+                    } else {
+                        targetReading.cancel()
+                    }
+                } else {
+                    targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                    targetReading.clearPinPadding()
+                    if (action.restoreTextAnchor && position != null) {
+                        targetReading.restore(action.index, position)
+                    } else {
+                        targetReading.cancel()
+                    }
+                    chatListState.requestScrollToItem(action.index, action.offset)
+                }
+            }
+            is ChatResumeAction.RestoreLegacyAnchor -> {
+                targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                targetReading.clearPinPadding()
+                chatListState.requestScrollToItem(action.index, action.offset)
+            }
+            is ChatResumeAction.JumpToIndex -> {
+                targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+                targetReading.clearPinPadding()
+                chatListState.requestScrollToItem(action.index)
+            }
+        }
+    }
+
+    var deferredRegenResume by remember(chatListState, draft) { mutableStateOf<DeferredRegenResume?>(null) }
+
     LifecycleResumeEffect(draft, mainAnchor, chatListState) {
         val liveConversation = vm.workspaceView(vm.conversation.value, vm.settings.value)
         val liveAnchor = "main/${liveConversation.replyPathKey}"
         val ownerMatches = liveConversation.draftOwner == draft.owner &&
             liveConversation.draftOwner == conversation.draftOwner &&
             liveAnchor == mainAnchor
-        val liveNodes = liveConversation.messageNodes
+        val liveVisibleNodes = liveConversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
         val liveLoading = vm.conversationJob.value != null
         var resumedForOwner = false
         if (ownerMatches) {
@@ -612,76 +1107,334 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             vm.lastMainAnchor = mainAnchor
             val anchor = draft.anchors[mainAnchor]
             val position = draft.positions[mainAnchor]
-            val suppressSavedRestore = jump != null || reading.pendingSearchLocate != null || skipSavedRestoreAnchor == mainAnchor
+            val activeRegenIntent = (vm.localScrollIntent.value as? ChatVM.LocalScrollIntent.Regenerate)
+                ?.takeIf { intent ->
+                    visitToken != 0L &&
+                        intent.visitToken == visitToken &&
+                        intent.conversationId == liveConversation.id &&
+                        intent.assistantId == liveConversation.assistantId &&
+                        intent.generation == liveConversation.generation &&
+                        vm.turnOutcomes.value[intent.operationId] !is TurnOutcome.Ended
+                }
+            val pendingRegenTransition = if (activeRegenIntent != null) {
+                val userMatches = liveVisibleNodes.any { node ->
+                    node.id == activeRegenIntent.userNodeId &&
+                        (activeRegenIntent.allowUserReplacement ||
+                            node.currentMessage.id == activeRegenIntent.originalUserMessageId)
+                }
+                val prefixMatches = activeRegenIntent.prefixNodeIds.isEmpty() ||
+                    liveVisibleNodes.take(activeRegenIntent.prefixNodeIds.size).map { it.id } == activeRegenIntent.prefixNodeIds
+                if (userMatches && prefixMatches) {
+                    true
+                } else {
+                    vm.invalidateLocalScrollIntent(activeRegenIntent.visitToken, activeRegenIntent.seq, activeRegenIntent.operationId)
+                    false
+                }
+            } else false
+            val currentHandover = vm.activeRegenHandover
+            val handoverMatch = evaluateRegenHandover(
+                handover = currentHandover,
+                currentVisitToken = visitToken,
+                currentScrollMode = vm.settings.value.displaySetting.resolvedChatScrollMode(),
+                conv = liveConversation,
+                nodes = liveVisibleNodes,
+                anchor = mainAnchor,
+                outcomes = vm.turnOutcomes.value,
+            )
+            val carriedRegenCommit = when (handoverMatch) {
+                RegenHandoverMatch.MATCHED_COMMIT,
+                RegenHandoverMatch.SAME_SOURCE,
+                RegenHandoverMatch.ENDED_FAILURE,
+                -> {
+                    deferredRegenResume = null
+                    true
+                }
+                RegenHandoverMatch.PENDING_LOOKUP -> {
+                    deferredRegenResume = DeferredRegenResume(reading, mainAnchor, branchSwitched)
+                    true
+                }
+                RegenHandoverMatch.NONE -> {
+                    deferredRegenResume = null
+                    if (branchSwitched && currentHandover != null) {
+                        vm.clearRegenerateHandover(currentHandover.intent.operationId)
+                    }
+                    false
+                }
+            }
+            val suppressSavedRestore = jump != null ||
+                reading.pendingSearchLocate != null ||
+                skipSavedRestoreAnchor == mainAnchor ||
+                pendingRegenTransition ||
+                carriedRegenCommit
             if (skipSavedRestoreAnchor == mainAnchor && jump == null && reading.pendingSearchLocate == null) {
                 skipSavedRestoreAnchor = null
             }
-            if (!suppressSavedRestore && (nodeId == null || vm.chatListInitialized) && liveNodes.isNotEmpty()) {
-                when (
-                    val action = resolveChatResumeAction(
-                        position = position,
-                        anchor = anchor,
-                        nodes = liveNodes,
-                        replyAnchorIds = liveConversation.replyAnchorIds,
-                        branchSwitched = branchSwitched,
-                        chatListInitialized = vm.chatListInitialized,
-                        nodeId = nodeId,
-                        loading = liveLoading,
-                    )
-                ) {
-                    ChatResumeAction.None -> Unit
-                    ChatResumeAction.ScrollToBottom -> {
-                        reading.requestScrollToBottom(liveNodes.size + 5, minItems = liveNodes.size + 1)
-                    }
-                    is ChatResumeAction.RestorePosition -> {
-                        reading.releaseBottomPin(suppressCurrentLayout = true)
-                        if (action.restoreTextAnchor && position != null) {
-                            reading.restore(action.index, position)
-                        } else {
-                            reading.cancel()
-                        }
-                        chatListState.requestScrollToItem(action.index, action.offset)
-                    }
-                    is ChatResumeAction.RestoreLegacyAnchor -> {
-                        reading.releaseBottomPin(suppressCurrentLayout = true)
-                        reading.cancel()
-                        chatListState.requestScrollToItem(action.index, action.offset)
-                    }
-                    is ChatResumeAction.JumpToIndex -> {
-                        reading.releaseBottomPin(suppressCurrentLayout = true)
-                        reading.cancel()
-                        chatListState.requestScrollToItem(action.index)
-                    }
-                }
+            if (!suppressSavedRestore && (nodeId == null || vm.chatListInitialized) && liveVisibleNodes.isNotEmpty()) {
+                val action = resolveChatResumeAction(
+                    position = position,
+                    anchor = anchor,
+                    nodes = liveVisibleNodes,
+                    replyAnchorIds = liveConversation.replyAnchorIds,
+                    branchSwitched = branchSwitched,
+                    chatListInitialized = vm.chatListInitialized,
+                    nodeId = nodeId,
+                    loading = liveLoading,
+                )
+                applyResumeAction(action, position, liveVisibleNodes, reading)
                 if (anchor != null || position != null) vm.chatListInitialized = true
             }
         }
         onPauseOrDispose {
             if (!resumedForOwner) return@onPauseOrDispose
-            val index = chatListState.firstVisibleItemIndex
-            val visibleItems = chatListState.layoutInfo.visibleItemsInfo
-            val key = visibleItems.firstOrNull { it.index == index }?.key
-            val first = pathNodes.getOrNull(index)
-            val visibleEmpty = visibleItems.isEmpty()
-            val atBottom = chatListState.isAtChatBottom() ||
-                reading.settlingToBottom ||
-                (visibleEmpty && reading.pinnedToBottom)
-            if (first != null && first.id == key) {
-                val offset = chatListState.firstVisibleItemScrollOffset
-                val current = ChatDraft.Position(first.id, first.currentMessage.id, offset, atBottom)
-                draft.savePosition(mainAnchor, index, reading.saved(current))
-                drafts.save(vm.conversation.value, draft)
-            } else if (atBottom && pathNodes.isNotEmpty()) {
-                val last = pathNodes.last()
-                draft.savePosition(
-                    mainAnchor,
-                    pathNodes.lastIndex,
-                    ChatDraft.Position(last.id, last.currentMessage.id, 0, atBottom = true),
-                )
-                drafts.save(vm.conversation.value, draft)
+            if (!shouldSkipDirectRegenSourcePositionSave(mainAnchor, reading)) {
+                val index = chatListState.firstVisibleItemIndex
+                val visibleItems = chatListState.layoutInfo.visibleItemsInfo
+                val key = visibleItems.firstOrNull { it.index == index }?.key
+                val first = pathVisibleNodes.getOrNull(index)
+                val atBottom = reading.isEffectivelyAtBottom(chatListState)
+                val pinAnchor = reading.persistedPinAnchorNodeId()
+                val pinAnchorMsg = reading.persistedPinAnchorMessageId()
+                if (first != null && first.id == key) {
+                    val offset = chatListState.firstVisibleItemScrollOffset
+                    val current = ChatDraft.Position(
+                        first.id,
+                        first.currentMessage.id,
+                        offset,
+                        atBottom,
+                        pinAnchorNodeId = pinAnchor,
+                        pinAnchorMessageId = pinAnchorMsg,
+                    )
+                    draft.savePosition(mainAnchor, index, reading.saved(current))
+                    drafts.save(vm.conversation.value, draft)
+                } else if (atBottom && pathVisibleNodes.isNotEmpty()) {
+                    val last = pathVisibleNodes.last()
+                    draft.savePosition(
+                        mainAnchor,
+                        pathVisibleNodes.lastIndex,
+                        ChatDraft.Position(last.id, last.currentMessage.id, 0, atBottom = true),
+                    )
+                    drafts.save(vm.conversation.value, draft)
+                }
             }
             skipSavedRestoreAnchor = null
             reading.cancel()
+        }
+    }
+
+    val latestSettingState by rememberUpdatedState(setting)
+    val latestVisitTokenState by rememberUpdatedState(visitToken)
+    val latestConversationState by rememberUpdatedState(conversation)
+    val latestVisibleNodesState by rememberUpdatedState(visibleNodes)
+    val latestReadingState by rememberUpdatedState(reading)
+    val latestTurnOutcomesState by rememberUpdatedState(turnOutcomes)
+    val latestLoadingState by rememberUpdatedState(loadingJob != null)
+
+    fun runDeferredRegenResume(targetReading: ChatReadingPosition, conv: Conversation, nodes: List<MessageNode>) {
+        val deferred = deferredRegenResume ?: return
+        val currentAnchor = "main/${conv.replyPathKey}"
+        if (deferred.reading !== targetReading || deferred.mainAnchor != currentAnchor) {
+            deferredRegenResume = null
+            return
+        }
+        deferredRegenResume = null
+        if ((nodeId != null && !vm.chatListInitialized) || nodes.isEmpty()) return
+        val position = draft.positions[currentAnchor]
+        val anchor = draft.anchors[currentAnchor]
+        val action = resolveChatResumeAction(
+            position = position,
+            anchor = anchor,
+            nodes = nodes,
+            replyAnchorIds = conv.replyAnchorIds,
+            branchSwitched = deferred.branchSwitched,
+            chatListInitialized = vm.chatListInitialized,
+            nodeId = nodeId,
+            loading = latestLoadingState,
+        )
+        applyResumeAction(action, position, nodes, targetReading)
+        if (anchor != null || position != null) vm.chatListInitialized = true
+    }
+
+    fun rollbackEndedDirectRegen(
+        handover: ChatVM.ActiveRegenHandover,
+        targetReading: ChatReadingPosition,
+        conv: Conversation,
+        nodes: List<MessageNode>,
+    ) {
+        val currentAnchor = "main/${conv.replyPathKey}"
+        deferredRegenResume = null
+        vm.clearRegenerateHandover(handover.intent.operationId)
+        if (handover.userTakenOver || currentAnchor != handover.sourceMainAnchor) return
+        targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
+        targetReading.clearPinPadding()
+        targetReading.clearPreservedDirectRegenSourceAnchor()
+        if (nodes.isEmpty()) return
+        val position = draft.positions[currentAnchor]
+        val anchor = draft.anchors[currentAnchor]
+        val action = resolveChatResumeAction(
+            position = position,
+            anchor = anchor,
+            nodes = nodes,
+            replyAnchorIds = conv.replyAnchorIds,
+            branchSwitched = false,
+            chatListInitialized = true,
+            nodeId = null,
+            loading = false,
+        )
+        applyResumeAction(action, position, nodes, targetReading)
+    }
+
+    val activeHandover = vm.activeRegenHandover
+    val handoverOperationId = activeHandover?.intent?.operationId
+    val handoverSelectedAnswerId = activeHandover?.intent?.originalAnswerNodeId?.let { answerNodeId ->
+        visibleNodes.firstOrNull { it.id == answerNodeId }?.currentMessage?.id
+    }
+    val handoverOutcome = handoverOperationId?.let { turnOutcomes[it] }
+    LaunchedEffect(reading, handoverOperationId, handoverSelectedAnswerId, handoverOutcome) {
+        val currentHandover = vm.activeRegenHandover
+        val currentConv = latestConversationState
+        val currentNodes = latestVisibleNodesState
+        val currentAnchor = "main/${currentConv.replyPathKey}"
+        val currentVisit = latestVisitTokenState
+        val currentMode = latestSettingState.displaySetting.resolvedChatScrollMode()
+        val currentOutcomes = latestTurnOutcomesState
+        if (currentHandover == null) {
+            reading.clearPendingRegenHandover()
+            runDeferredRegenResume(reading, currentConv, currentNodes)
+            return@LaunchedEffect
+        }
+        if (currentHandover.intent.operationId != handoverOperationId || currentAnchor != mainAnchor) {
+            return@LaunchedEffect
+        }
+        when (
+            evaluateRegenHandover(
+                handover = currentHandover,
+                currentVisitToken = currentVisit,
+                currentScrollMode = currentMode,
+                conv = currentConv,
+                nodes = currentNodes,
+                anchor = currentAnchor,
+                outcomes = currentOutcomes,
+            )
+        ) {
+            RegenHandoverMatch.SAME_SOURCE -> Unit
+            RegenHandoverMatch.MATCHED_COMMIT -> {
+                reading.carryOverFrom(
+                    previous = null,
+                    operationId = currentHandover.intent.operationId,
+                    anchorNodeId = currentHandover.intent.userNodeId,
+                    anchorMessageId = currentHandover.userMessageId,
+                    keepActivePin = !currentHandover.userTakenOver,
+                )
+                deferredRegenResume = null
+                vm.clearRegenerateHandover(currentHandover.intent.operationId)
+            }
+            RegenHandoverMatch.ENDED_FAILURE -> {
+                rollbackEndedDirectRegen(currentHandover, reading, currentConv, currentNodes)
+            }
+            RegenHandoverMatch.NONE -> {
+                reading.clearPendingRegenHandover()
+                vm.clearRegenerateHandover(currentHandover.intent.operationId)
+                runDeferredRegenResume(reading, currentConv, currentNodes)
+            }
+            RegenHandoverMatch.PENDING_LOOKUP -> {
+                val point = withContext(Dispatchers.IO) {
+                    vm.lookupReplyPoint(currentHandover.intent.operationId)
+                }
+                val afterHandover = vm.activeRegenHandover ?: run {
+                    reading.clearPendingRegenHandover()
+                    runDeferredRegenResume(reading, latestConversationState, latestVisibleNodesState)
+                    return@LaunchedEffect
+                }
+                if (afterHandover.intent.operationId != currentHandover.intent.operationId) return@LaunchedEffect
+                val afterConv = latestConversationState
+                val afterNodes = latestVisibleNodesState
+                val afterAnchor = "main/${afterConv.replyPathKey}"
+                if (afterAnchor != mainAnchor) return@LaunchedEffect
+                val afterVisit = latestVisitTokenState
+                val afterMode = latestSettingState.displaySetting.resolvedChatScrollMode()
+                val afterOutcomes = latestTurnOutcomesState
+                when (
+                    evaluateRegenHandover(
+                        handover = afterHandover,
+                        currentVisitToken = afterVisit,
+                        currentScrollMode = afterMode,
+                        conv = afterConv,
+                        nodes = afterNodes,
+                        anchor = afterAnchor,
+                        outcomes = afterOutcomes,
+                        verifiedReplyPoint = point,
+                    )
+                ) {
+                    RegenHandoverMatch.MATCHED_COMMIT -> {
+                        reading.carryOverFrom(
+                            previous = null,
+                            operationId = afterHandover.intent.operationId,
+                            anchorNodeId = afterHandover.intent.userNodeId,
+                            anchorMessageId = afterHandover.userMessageId,
+                            keepActivePin = !afterHandover.userTakenOver,
+                        )
+                        deferredRegenResume = null
+                        vm.clearRegenerateHandover(afterHandover.intent.operationId)
+                    }
+                    RegenHandoverMatch.ENDED_FAILURE -> {
+                        rollbackEndedDirectRegen(afterHandover, reading, afterConv, afterNodes)
+                    }
+                    RegenHandoverMatch.SAME_SOURCE -> Unit
+                    RegenHandoverMatch.PENDING_LOOKUP, RegenHandoverMatch.NONE -> {
+                        reading.clearPendingRegenHandover()
+                        vm.clearRegenerateHandover(afterHandover.intent.operationId)
+                        runDeferredRegenResume(reading, afterConv, afterNodes)
+                    }
+                }
+            }
+        }
+    }
+
+    val handleDirectRegeneratePinAdmitted: (
+        ChatVM.LocalScrollIntent.Regenerate,
+        String,
+        Uuid,
+        Set<Uuid>,
+    ) -> Unit = { intent, sourceMainAnchor, originalAnswerMessageId, originalAnswerMessageIds ->
+        val currentVisit = latestVisitTokenState
+        val currentMode = latestSettingState.displaySetting.resolvedChatScrollMode()
+        val snap = lastRenderedSnapshot.value
+        val currentConv = latestConversationState
+        val currentReading = latestReadingState
+        val currentNodes = latestVisibleNodesState
+        val currentMainAnchor = "main/${currentConv.replyPathKey}"
+        if (currentVisit != 0L &&
+            intent.visitToken == currentVisit &&
+            currentMode == ChatScrollMode.PIN_MESSAGE &&
+            currentMainAnchor == sourceMainAnchor &&
+            currentConv.id == intent.conversationId &&
+            currentConv.assistantId == intent.assistantId &&
+            currentConv.generation == intent.generation &&
+            snap != null &&
+            snap.mainAnchor == sourceMainAnchor &&
+            snap.owner == currentConv.draftOwner &&
+            currentNodes.any {
+                it.id == intent.userNodeId &&
+                    it.currentMessage.id == intent.originalUserMessageId &&
+                    it.isAnchorableUserNode()
+            }
+        ) {
+            saveVisibleSnapshot(persistDraft = true, persistTablet = true)
+            if (vm.beginDirectRegenerateHandover(
+                    intent = intent,
+                    sourceMainAnchor = sourceMainAnchor,
+                    originalAnswerMessageId = originalAnswerMessageId,
+                    originalAnswerMessageIds = originalAnswerMessageIds,
+                )
+            ) {
+                vm.chatListInitialized = true
+                currentReading.activatePinAnchor(
+                    nodeId = intent.userNodeId,
+                    messageId = intent.originalUserMessageId,
+                    operationId = intent.operationId,
+                    preservedSourceAnchor = sourceMainAnchor,
+                )
+            }
         }
     }
 
@@ -710,6 +1463,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
 
     ChatWorkspaceFilesHost(
         workspaceId = workspaceId,
+        workspaceIds = effectiveWorkspaceIds,
+        conversationId = conversation.id.toString(),
         isOpen = filesOpen && workspaceId == lastWorkspaceId,
         onOpenChange = {
             if (it && draftHost?.enabled == true && workspaceId != null) {
@@ -761,20 +1516,22 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                     ChatConversationDrawerHost(
                         isOpen = drawerOpen && !coveredByMaterial,
                         onOpenChange = { drawerOpen = it },
-                        canOpenByGesture = !coveredByMaterial && !isBigScreen && canOpenConversationByGesture,
+                        canOpenByGesture = !imMode && !coveredByMaterial && !isBigScreen && canOpenConversationByGesture,
                         permanent = isBigScreen,
                         keepKeyboard = rail,
                         coordinator = drawerCoordinator,
                         onDraggingChange = { drawerDragging = it },
                         drawerContent = { contentVisible ->
-                            ChatDrawerContent(
-                                navController = navController,
-                                currentId = conversation.id,
-                                vm = vm,
-                                settings = setting,
-                                contentVisible = contentVisible,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            if (!imMode || contentVisible || drawerBatch != null) {
+                                ChatDrawerContent(
+                                    navController = navController,
+                                    currentId = conversation.id,
+                                    vm = vm,
+                                    settings = setting,
+                                    contentVisible = contentVisible,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         },
                     ) {
                         ChatPageContent(
@@ -804,18 +1561,29 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             chatListState = chatListState,
                             enableWebSearch = enableWebSearch,
                             currentChatModel = currentChatModel,
-                            bigScreen = isBigScreen || rail,
+                            bigScreen = isBigScreen || rail || homeTwoPane,
                             workspaceBound = workspaceId != null,
                             previewRequest = previewRequest,
                             onPreviewFile = handlePreviewFile,
                             errors = errors,
                             onDismissError = handleDismissError,
                             onClearAllErrors = handleClearAllErrors,
+                            visibleNodes = visibleNodes,
+                            activeVisitToken = visitToken,
+                            localScrollIntent = localScrollIntent,
+                            turnOutcomes = turnOutcomes,
+                            onDirectRegeneratePinAdmitted = handleDirectRegeneratePinAdmitted,
                         )
                     }
                 }
                 TabletRail(visible = rail) {
-                    if (drawerOpen) drawerOpen = false else openConversationDrawer()
+                    if (imMode) {
+                        draftHost?.close(all = true)
+                    } else if (drawerOpen) {
+                        drawerOpen = false
+                    } else {
+                        openConversationDrawer()
+                    }
                 }
             }
         }
@@ -920,18 +1688,34 @@ private fun ChatPageContent(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    visibleNodes: List<MessageNode>,
+    activeVisitToken: Long,
+    localScrollIntent: ChatVM.LocalScrollIntent?,
+    turnOutcomes: Map<Uuid, TurnOutcome>,
+    onDirectRegeneratePinAdmitted: (ChatVM.LocalScrollIntent.Regenerate, String, Uuid, Set<Uuid>) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val readingPosition by rememberUpdatedState(LocalChatReadingPosition.current)
     fun requestMainItem(index: Int) {
-        readingPosition?.releaseBottomPin(suppressCurrentLayout = true)
-        readingPosition?.cancel()
+        readingPosition?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
+        readingPosition?.clearPinPadding()
         chatListState.requestScrollToItem(index)
     }
     fun requestMainBottom(index: Int, minItems: Int = 0) {
         val reading = readingPosition
         if (reading != null) {
-            reading.requestScrollToBottom(index, minItems = minItems)
+            val hadPadding = reading.hasPinPadding
+            reading.onUserTakeover?.invoke()
+            reading.releaseActiveMessagePin()
+            reading.clearPinPadding()
+            if (hadPadding) {
+                scope.launch {
+                    withFrameNanos {}
+                    reading.requestScrollToBottom(index, minItems = minItems)
+                }
+            } else {
+                reading.requestScrollToBottom(index, minItems = minItems)
+            }
         } else {
             chatListState.requestScrollToItem(index)
         }
@@ -966,8 +1750,7 @@ private fun ChatPageContent(
     val draft = vm.draft
     val replies = remember(draft.main, chatListState) {
         ReplySelection(draft.main, chatListState) { index, offset ->
-            readingPosition?.releaseBottomPin(suppressCurrentLayout = true)
-            readingPosition?.cancel()
+            readingPosition?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
             chatListState.requestScrollToItem(index, offset)
         }
     }
@@ -1169,6 +1952,28 @@ private fun ChatPageContent(
             onDismiss = { board.selectedWork = null; showWork = false },
         )
     }
+    var showBackgroundTasks by remember(conversation.id) { mutableStateOf(false) }
+    val backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager = koinInject()
+    val backgroundTasks by remember(backgroundShellManager, conversation.id) {
+        backgroundShellManager.observeTasks(conversation.id)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val backgroundKeepAliveState by backgroundShellManager.keepAliveState.collectAsStateWithLifecycle()
+    LaunchedEffect(backgroundShellManager, conversation.id) {
+        backgroundShellManager.listTasks(conversation.id)
+    }
+    if (showBackgroundTasks) {
+        val bgCommands = remember(conversation.messageNodes) {
+            me.rerere.rikkihub.ui.components.ai.extractBackgroundTaskCommands(conversation)
+        }
+        me.rerere.rikkihub.ui.components.ai.BackgroundTasksSheet(
+            conversationId = conversation.id,
+            tasks = backgroundTasks,
+            keepAliveState = backgroundKeepAliveState,
+            commandsByTaskId = bgCommands,
+            onStop = { taskId -> backgroundShellManager.stopByUser(conversation.id, taskId) },
+            onDismiss = { showBackgroundTasks = false },
+        )
+    }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var pendingStaleEdit by remember(inputState) { mutableStateOf<PendingMessageEdit?>(null) }
     var pendingStaleSelection by remember(conversation.draftOwner, conversation.replyEpoch, inputState) {
@@ -1254,8 +2059,14 @@ private fun ChatPageContent(
     ) {
         value = workspaceRepository.resolveSharedCliWorkspaceId(setting.sharedCliWorkspaceId)
     }
-    val cliWorkspaceId = assistant.workspaceId?.toString() ?: sharedCliWorkspaceId
-    val cliUsesSharedWorkspace = assistant.workspaceId == null && sharedCliWorkspaceId != null
+    val effectivePrimaryWorkspaceId = workspaceTarget?.workspaceId
+    val effectiveWorkspaceIds = remember(workspaceTarget?.workspaceIds) {
+        workspaceTarget?.workspaceIds.orEmpty().map { it.toString() }
+    }
+    val isLockedEmptyWorkspace = conversation.isLockedToEmptyWorkspace
+    val cliWorkspaceId = effectivePrimaryWorkspaceId?.toString()
+        ?: sharedCliWorkspaceId.takeUnless { isLockedEmptyWorkspace }
+    val cliUsesSharedWorkspace = !isLockedEmptyWorkspace && effectivePrimaryWorkspaceId == null && sharedCliWorkspaceId != null
     val cliWorkspace = remember(cliWorkspaceId, allWorkspaces) {
         if (cliWorkspaceId == null || cliWorkspaceId == WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
             null
@@ -1264,7 +2075,7 @@ private fun ChatPageContent(
         }
     }
     val freehandWorkspace = cliWorkspace?.takeIf {
-        it.mode == WorkspaceMode.FREEHAND && assistant.workspaceId?.toString() == it.id
+        it.mode == WorkspaceMode.FREEHAND && effectivePrimaryWorkspaceId?.toString() == it.id
     }
     val freehandLocation = freehandWorkspace?.let { workspace ->
         val location = if (workspace.remoteEnabled) {
@@ -1296,7 +2107,7 @@ private fun ChatPageContent(
         }
         val id = conversation.id
         val target = workspaceTarget ?: return
-        val binding = WorkspaceSelection.pendingFor(target.assistantId)
+        val binding = WorkspaceSelection.pendingFor(target, conversation.id)
         val commandText = inputState.textContent.text
         val commandFiles = inputState.messageContent
         requestingCompact = true
@@ -1551,9 +2362,9 @@ private fun ChatPageContent(
     val noWorkspaceError = stringResource(R.string.cli_error_no_workspace)
     val remoteWorkspaceCliError = stringResource(R.string.cli_error_remote_workspace)
     val completionProviders = remember(
-        assistant.workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped, workspaceRepository, cliProvider,
+        effectivePrimaryWorkspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped, workspaceRepository, cliProvider,
     ) {
-        listOfNotNull(cliProvider) + assistant.workspaceId?.let { workspaceId ->
+        listOfNotNull(cliProvider) + effectivePrimaryWorkspaceId?.let { workspaceId ->
             listOf(
                 WorkspaceCompletionProvider(
                     workspaceId = workspaceId.toString(),
@@ -1601,7 +2412,7 @@ private fun ChatPageContent(
                     }
                 }
                 AssistiveChatCommand.SCROLL_BOTTOM ->
-                    requestMainBottom(conversation.messageNodes.size + 5)
+                    requestMainBottom(visibleNodes.size + 5, minItems = visibleNodes.size + 1)
                 AssistiveChatCommand.DICTATE -> Unit
                 is AssistiveChatCommand.Context -> {
                     stewardViewActive = false
@@ -1611,7 +2422,7 @@ private fun ChatPageContent(
                     showContextBreakdownSheet = contextAnchor == null
                 }
                 is AssistiveChatCommand.Cli -> {
-                    if (command.target != workspaceTarget || WorkspaceSelection.pendingFor(conversation.assistantId) != null) {
+                    if (command.target != workspaceTarget || WorkspaceSelection.pendingFor(conversation) != null) {
                         toaster.show(context.getString(R.string.workspace_send_changed), type = ToastType.Error)
                         return@LaunchedEffect
                     }
@@ -1677,7 +2488,7 @@ private fun ChatPageContent(
             return true
         }
         val main = inputState.getContents()
-        val binding = WorkspaceSelection.pendingFor(conversation.assistantId)
+        val binding = WorkspaceSelection.pendingFor(conversation)
         if (main.isNotEmpty()) {
             if (conversation.cliSession == null && currentChatModel == null) {
                 toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
@@ -1694,6 +2505,7 @@ private fun ChatPageContent(
             }
         }
         val target = conversation.id
+        val capturedVisitToken = vm.currentPageVisitToken()
         val originalText = inputState.textContent.text.toString()
         val originalParts = inputState.messageContent
         val originalNotes = inputState.notes
@@ -1750,7 +2562,7 @@ private fun ChatPageContent(
                     toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
                 }
                 if (main.isNotEmpty() && vm.conversation.value.draftOwner == conversation.draftOwner) {
-                    if (!vm.handleMessageSend(main, answer, expectedWorkspace = workspaceTarget, binding = binding)) return@launch
+                    if (!vm.handleMessageSend(main, answer, expectedWorkspace = workspaceTarget, binding = binding, visitToken = capturedVisitToken)) return@launch
                     val sent = originalParts.filterNot { part -> direct.any { it === part } }
                     inputState.messageContent = inputState.messageContent.filterNot { part -> sent.any { it === part } }
                     inputState.notes = inputState.notes - originalNotes.toSet()
@@ -1760,7 +2572,6 @@ private fun ChatPageContent(
                         inputState.textContent.edit { replace(0, originalText.length, "") }
                     }
                     vm.drafts.save(vm.conversation.value, draft)
-                    if (binding == null) requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1853,14 +2664,13 @@ private fun ChatPageContent(
                     }
                     TextButton(
                         enabled = original != null && target == workspaceTarget && inputState.getContents() == pendingParts &&
-                            !inputState.isEditing() && WorkspaceSelection.pendingFor(conversation.assistantId) == null,
+                            !inputState.isEditing() && WorkspaceSelection.pendingFor(conversation) == null,
                         onClick = {
                             vm.dismissAttachedSendChoice()
                             if (original != null && inputState.getContents() == pendingParts &&
                                 vm.handleMessageSend(pendingParts, pendingAnswer, expectedWorkspace = target, binding = null, skip = original)
                             ) {
                                 inputState.clearInput()
-                                requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                             }
                         },
                     ) {
@@ -1877,6 +2687,40 @@ private fun ChatPageContent(
     }
     var pendingRegeneration by remember(conversation.id, workspaceTarget) {
         mutableStateOf<PendingRegeneration?>(null)
+    }
+    val regenTabletHost = LocalTablet.current
+    val latestDirectPinEligible by rememberUpdatedState(
+        !previewMode &&
+            !stewardViewActive &&
+            activeVisitToken != 0L &&
+            (regenTabletHost?.enabled != true ||
+                (regenTabletHost.activeChatId == conversation.id &&
+                    regenTabletHost.chatVisible &&
+                    !regenTabletHost.leaving)) &&
+            setting.displaySetting.resolvedChatScrollMode() == ChatScrollMode.PIN_MESSAGE,
+    )
+    val latestOnDirectRegeneratePinAdmitted by rememberUpdatedState(onDirectRegeneratePinAdmitted)
+    fun submitRegenerate(
+        message: UIMessage,
+        target: WorkspaceTarget,
+        source: Conversation,
+        includeOnce: Boolean = false,
+    ) {
+        vm.regenerateAtMessage(
+            message = message,
+            target = target,
+            includeOnce = includeOnce,
+            source = source,
+            directPinEligible = latestDirectPinEligible,
+            onDirectPinAdmitted = { intent, sourceMainAnchor, originalAnswerMessageId, originalAnswerMessageIds ->
+                latestOnDirectRegeneratePinAdmitted(
+                    intent,
+                    sourceMainAnchor,
+                    originalAnswerMessageId,
+                    originalAnswerMessageIds,
+                )
+            },
+        )
     }
     val handleRegenerate = remember(vm, board, context, toaster, workspaceTarget) {
         regenerate@{ msg: UIMessage ->
@@ -1897,7 +2741,7 @@ private fun ChatPageContent(
             val excluded = current.excludedAgyQuestion(msg).isNotEmpty()
             if (excluded || current.cliSession != null && !agy && msg.role == MessageRole.USER) {
                 pendingRegeneration = PendingRegeneration(msg, excluded, current)
-            } else vm.regenerateAtMessage(msg, workspaceTarget, source = current)
+            } else submitRegenerate(msg, workspaceTarget, source = current)
         }
     }
     pendingRegeneration?.let { (message, excluded, source) ->
@@ -1915,7 +2759,9 @@ private fun ChatPageContent(
                         current.agyQuestion(message)?.let { current.agyFollowing(it) } !=
                         source.agyQuestion(message)?.let { source.agyFollowing(it) }
                     ) toaster.show(context.getString(R.string.history_edit_changed))
-                    else if (workspaceTarget != null) vm.regenerateAtMessage(message, workspaceTarget, includeOnce = excluded, source = source)
+                    else if (workspaceTarget != null) {
+                        submitRegenerate(message, workspaceTarget, source = source, includeOnce = excluded)
+                    }
                 }) { Text(stringResource(if (excluded) R.string.history_answer_once else R.string.regenerate)) }
             },
             dismissButton = { TextButton(onClick = { pendingRegeneration = null }) { Text(stringResource(R.string.cancel)) } },
@@ -2053,7 +2899,12 @@ private fun ChatPageContent(
     if (!previewMode && !stewardViewActive && !replies.ownsKeyboard &&
         (inputHost?.enabled != true || inputHost.chatVisible && inputHost.activeChatId == conversation.id && composerFocused)
     ) {
-        ImeLazyListAutoScroller(chatListState)
+        ImeLazyListAutoScroller(
+            lazyListState = chatListState,
+            allowsImeScroll = { delta -> readingPosition?.allowsImeScroll(delta) ?: true },
+            imeScrollDelta = { delta -> readingPosition?.computeImeScrollDelta(delta, visibleNodes.lastIndex) ?: delta },
+            onImeHeightChanged = { height -> readingPosition?.onImeHeightChanged(height) },
+        )
     }
     val dictation = LocalASRState.current
     val openCompanion: () -> Unit = {
@@ -2187,7 +3038,7 @@ private fun ChatPageContent(
         )
     }
     val locateReply: (ReplyNote) -> Unit = { note ->
-        val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id == note.message }
+        val index = visibleNodes.indexOfFirst { it.currentMessage.id == note.message }
         if (index < 0) toaster.show(context.getString(R.string.reply_note_source_gone), type = ToastType.Info)
         else {
             requestMainItem(index)
@@ -2274,7 +3125,6 @@ private fun ChatPageContent(
                 boardToCompanion -> sendToCompanion(text)
                 else -> {
                     vm.handleMessageSend(listOf(UIMessagePart.Text(text)), fromBoard = true, expectedWorkspace = workspaceTarget)
-                    requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 }
             }
         }
@@ -2319,7 +3169,8 @@ private fun ChatPageContent(
                     onOpenDrawer = onOpenDrawer,
                     previewMode = previewMode,
                     freehandLocation = freehandLocation,
-                    workspaceBound = freehandWorkspace != null || (assistant.workspaceId == null && conversation.characterId == null) ||
+                    workspaceBound = freehandWorkspace != null ||
+                        (!isLockedEmptyWorkspace && effectivePrimaryWorkspaceId == null && conversation.characterId == null) ||
                         (workspaceBound && cliWorkspace?.remoteEnabled != true),
                     cliState = when {
                         conversation.cliSession == null -> CliBarState.OFF
@@ -2336,7 +3187,13 @@ private fun ChatPageContent(
                     stewardViewActive = stewardViewActive,
                     stewardSubtitle = if (library == null && route.mode == CollaborationMode.FUSION) stringResource(R.string.collab_checking) else stewardSubtitle,
                     onNewChat = {
-                        navigateToChatPage(navController)
+                        if (navController.isImMode) {
+                            val targetAssistant = setting.assistants
+                                .firstOrNull { it.id == conversation.assistantId && it.enabled }?.id
+                            navigateToChatPage(navController, assistantId = targetAssistant)
+                        } else {
+                            navigateToChatPage(navController)
+                        }
                     },
                     onClickMenu = {
                         previewMode = !previewMode
@@ -2447,6 +3304,13 @@ private fun ChatPageContent(
                         onStop = ::stopWork, onTree = { treeRoot = it },
                         onPost = { navController.navigate(Screen.Work("projects", target = "post", id = it)) },
                     )
+                    if (!cliEnabled && !stewardViewActive) {
+                        me.rerere.rikkihub.ui.components.ai.BackgroundTasksStrip(
+                            tasks = backgroundTasks,
+                            keepAliveState = backgroundKeepAliveState,
+                            onOpen = { showBackgroundTasks = true },
+                        )
+                    }
                     SpecialistMemoryReviews(conversation.id.toString())
                     if (stewardViewActive) {
                         val activity = companionActivity
@@ -2651,7 +3515,7 @@ private fun ChatPageContent(
                                     return@rememberSendAction
                                 }
                                 if (conversation.cliSession != null && !inputState.isEditing()) {
-                                    val linking = WorkspaceSelection.pendingFor(conversation.assistantId) != null
+                                    val linking = WorkspaceSelection.pendingFor(conversation) != null
                                     if (!linking && cliWorkspace?.remoteEnabled == true) {
                                         toaster.show(remoteWorkspaceCliError, type = ToastType.Error)
                                         return@rememberSendAction
@@ -2715,9 +3579,6 @@ private fun ChatPageContent(
                                     submitEdit()
                                 } else {
                                     if (!vm.handleMessageSend(inputState.getContents(), expectedWorkspace = workspaceTarget)) return@rememberSendAction
-                                    if (draft.pending.none { !it.submitting }) {
-                                        requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
-                                    }
                                     inputState.clearInput()
                                 }
                             },
@@ -2728,9 +3589,6 @@ private fun ChatPageContent(
                                     submitEdit()
                                 } else {
                                     if (!vm.handleMessageSend(inputState.getContents(), answer = false, expectedWorkspace = workspaceTarget)) return@rememberSendAction
-                                    if (draft.pending.none { !it.submitting }) {
-                                        requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
-                                    }
                                     inputState.clearInput()
                                 }
                             },
@@ -2770,7 +3628,7 @@ private fun ChatPageContent(
                         }
                     },
             ) {
-                val chatWorkspaceId = assistant.workspaceId?.toString()
+                val chatWorkspaceId = effectivePrimaryWorkspaceId?.toString()
                 val chatWorkspaceImages = remember(chatWorkspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped) {
                     workspaceImageContext(chatWorkspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped)
                 }
@@ -2961,17 +3819,43 @@ private fun ChatPageContent(
                             onCancelAttachedSend = vm::cancelAttachedSend,
                             onReconnectHistory = if (isAgy) vm::openHistoryReview else null,
                             workspaceConnectedReply = connectedReply?.let(Uuid::parse),
+                            visibleNodes = visibleNodes,
+                            scrollActive = !previewMode && !stewardViewActive && activeVisitToken != 0L &&
+                                (inputHost?.enabled != true || (inputHost.activeChatId == conversation.id && inputHost.chatVisible && !inputHost.leaving)),
+                            localScrollIntent = localScrollIntent,
+                            turnOutcomes = turnOutcomes,
+                            activeVisitToken = activeVisitToken,
+                            onIntentConsumed = { intent, published ->
+                                vm.invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+                                if (intent is ChatVM.LocalScrollIntent.Regenerate &&
+                                    setting.displaySetting.resolvedChatScrollMode() == ChatScrollMode.PIN_MESSAGE
+                                ) {
+                                    vm.recordConsumedRegenerate(
+                                        intent,
+                                        published,
+                                        sourceMainAnchor = "main/${conversation.replyPathKey}",
+                                    )
+                                }
+                                vm.chatListInitialized = true
+                            },
+                            onIntentInvalidated = { intent ->
+                                vm.invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+                            },
                         )
                     }
-                    if (previewRequest != null && chatWorkspaceId != null) {
+                    val previewWorkspaceId = previewRequest?.workspaceId
+                        ?.takeIf { it in effectiveWorkspaceIds }
+                        ?: chatWorkspaceId
+                    if (previewRequest != null && previewWorkspaceId != null) {
+                        val isPrimaryPreview = previewWorkspaceId == chatWorkspaceId
                         EditedFilePreview(
-                            workspaceId = chatWorkspaceId,
+                            workspaceId = previewWorkspaceId,
                             path = previewRequest.path,
                             fallbackPath = previewRequest.fallbackPath,
                             startLine = previewRequest.startLine,
                             endLine = previewRequest.endLine,
-                            workspaceCwd = conversation.workspaceCwd,
-                            workspaceCwdScoped = conversation.workspaceCwdScoped,
+                            workspaceCwd = if (isPrimaryPreview) conversation.workspaceCwd else null,
+                            workspaceCwdScoped = isPrimaryPreview && conversation.workspaceCwdScoped,
                             onDismiss = { onPreviewFile(null) },
                             onQuote = { quoteText ->
                                 if (insertQuote(quoteText, null)) onPreviewFile(null)
@@ -2980,7 +3864,7 @@ private fun ChatPageContent(
                                 onPreviewFile(null)
                                 navController.navigate(
                                     Screen.WorkspaceFileEditor(
-                                        chatWorkspaceId,
+                                        previewWorkspaceId,
                                         me.rerere.workspace.WorkspaceStorageArea.FILES.name,
                                         relativePath,
                                         reveal = reveal,
@@ -3082,6 +3966,7 @@ private fun ChatPageContent(
                 setting = setting,
                 conversation = conversation,
                 assistant = assistant,
+                allWorkspaces = allWorkspaces,
                 vm = vm,
                 attachmentPickerActions = attachmentPickerActions,
                 onUpdateAssistant = onUpdateAssistant,
@@ -3248,7 +4133,7 @@ private fun ChatPageContent(
                         }
                     } else {
                         previewMode = false
-                        val idx = conversation.messageNodes.indexOfFirst { it.id == targetNodeId }
+                        val idx = visibleNodes.indexOfFirst { it.id == targetNodeId }
                         if (idx >= 0) {
                             requestMainItem(idx)
                         }
@@ -3296,9 +4181,13 @@ private fun ChatPageContent(
                 if (showCompanion) put("companion", companionTitle)
                 put("expert:00000000-0000-0000-0000-000000000000", stringResource(R.string.ctx_worker))
                 for (preset in route.presets) if (preset.enabled) put("expert:${preset.id}", preset.name)
-                val local = allWorkspaces.firstOrNull { it.id == assistant.workspaceId?.toString() }
-                local?.let { WorkspaceSubagentPresets.tryParse(it.subagentPresets) }.orEmpty()
-                    .filter { it.enabled && it.libraryPresetId == null }.forEach { put("expert:${it.id}", it.name) }
+                val boundIds = effectiveWorkspaceIds.toSet()
+                allWorkspaces.filter { it.id in boundIds }.forEach { ws ->
+                    WorkspaceSubagentPresets.tryParse(ws.subagentPresets)
+                        .orEmpty()
+                        .filter { it.enabled && it.libraryPresetId == null }
+                        .forEach { put("expert:${it.id}", it.name) }
+                }
             }
             var previewTarget by remember(conversation.id, inspectorRole) { mutableStateOf<WorkspaceTarget?>(null) }
             ContextUsageBreakdownSheet(
@@ -3329,7 +4218,7 @@ private fun ChatPageContent(
                 },
                 onSource = { section ->
                     val sourceId = section.messageId?.substringBefore("/tool/") ?: return@ContextUsageBreakdownSheet
-                    val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id.toString() == sourceId }
+                    val index = visibleNodes.indexOfFirst { it.currentMessage.id.toString() == sourceId }
                     if (index >= 0) {
                         showContextBreakdownSheet = false
                         stewardViewActive = false
@@ -3343,7 +4232,7 @@ private fun ChatPageContent(
                 onLoad = {
                     val target = if (inspectorRole == "main") {
                         val seen = requireNotNull(workspaceTarget)
-                        WorkspaceSelection.pendingFor(seen.assistantId)?.resolve(seen) ?: seen
+                        WorkspaceSelection.pendingFor(seen, conversation.id)?.resolve(seen) ?: seen
                     } else null
                     vm.inspectContext(inspectorRole, draftSnapshot, target).also { previewTarget = target }
                 },
@@ -3356,7 +4245,7 @@ private fun ChatPageContent(
                     inputState.directAttachments.isEmpty() && loadingJob == null
                 ) { token ->
                     require(inputState.getContents() == draftSnapshot) { context.getString(R.string.context_preview_stale) }
-                    require(previewTarget == workspaceTarget && WorkspaceSelection.pendingFor(conversation.assistantId) == null) {
+                    require(previewTarget == workspaceTarget && WorkspaceSelection.pendingFor(conversation) == null) {
                         context.getString(R.string.context_preview_stale)
                     }
                     if (!vm.handleMessageSend(draftSnapshot, expectedWorkspace = previewTarget, previewToken = token)) {
@@ -3364,7 +4253,6 @@ private fun ChatPageContent(
                     }
                     inputState.clearInput()
                     showContextBreakdownSheet = false
-                    requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 } else null,
                 onDismiss = { showContextBreakdownSheet = false },
                 onOpenCompress = if (inspectorRole == (if (stewardViewActive) "companion" else "main")) ({
@@ -3635,6 +4523,7 @@ private fun ChatFilesPickerSheet(
     setting: Settings,
     conversation: Conversation,
     assistant: Assistant,
+    allWorkspaces: List<me.rerere.rikkihub.data.db.entity.WorkspaceEntity>,
     vm: ChatVM,
     attachmentPickerActions: ChatAttachmentPickerActions,
     onUpdateAssistant: (Assistant) -> Unit,
@@ -3685,7 +4574,8 @@ private fun ChatFilesPickerSheet(
                 onOpenCompressDialog()
             },
             onUpdateAssistant = onUpdateAssistant,
-            onChangeWorkspace = { vm.changeWorkspace(assistant, setting.workspaceBinding(assistant.id), it) },
+            onChangeWorkspaces = { vm.changeWorkspaces(conversation, setting, it, allWorkspaces) },
+            onToggleWorkspaceLock = { vm.toggleWorkspaceLock(conversation, setting, allWorkspaces) },
             onChangeDirectory = { patch ->
                 conversation.workspaceTarget(setting)?.let { vm.changeDirectory(it, patch) }
             },
@@ -3767,6 +4657,7 @@ private fun TopBar(
     onNewChat: () -> Unit,
     onUpdateTitle: (String) -> Unit
 ) {
+    val imMode = LocalNavController.current.isImMode
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
@@ -3776,11 +4667,15 @@ private fun TopBar(
         colors = titleColors(),
         navigationIcon = {
             if (!bigScreen) {
-                IconButton(
-                    onClick = onOpenDrawer,
-                    modifier = Modifier.size(40.dp).testTag("chat_drawer_button"),
-                ) {
-                    TitleGlyph(Glyphs.Menu, stringResource(R.string.menu))
+                if (imMode) {
+                    BackButton(modifier = Modifier.size(40.dp).testTag("chat_back_button"))
+                } else {
+                    IconButton(
+                        onClick = onOpenDrawer,
+                        modifier = Modifier.size(40.dp).testTag("chat_drawer_button"),
+                    ) {
+                        TitleGlyph(Glyphs.Menu, stringResource(R.string.menu))
+                    }
                 }
             }
         },
@@ -3884,6 +4779,19 @@ private fun TopBar(
             // 工作区文件改由右边缘滑动打开；这个位置给工作区 CLI
             if (workspaceBound || cliAgentId != null) {
                 CliTopBarButton(state = cliState, onClick = onOpenCli)
+            }
+
+            if (imMode && !stewardViewActive) {
+                IconButton(
+                    modifier = Modifier.size(36.dp).testTag("chat_assistant_drawer_button"),
+                    onClick = onOpenDrawer,
+                ) {
+                    Icon(
+                        HugeIcons.MessageMultiple02,
+                        contentDescription = stringResource(R.string.home_current_assistant_chats),
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
             }
 
             IconButton(

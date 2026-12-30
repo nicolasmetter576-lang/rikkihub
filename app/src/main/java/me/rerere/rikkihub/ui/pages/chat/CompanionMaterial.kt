@@ -68,6 +68,7 @@ import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceImageContext
@@ -252,7 +253,9 @@ internal fun MaterialSheet(
     val adding = addition != null && addition.recipient?.key == selected?.key
     val busy = draft.busy || input.savingSketch || draft.pickingDocuments || adding
     val workspace = workspaceImageContext(
-        route.assistant.workspaceId?.toString(), route.conversation.workspaceCwd, route.conversation.workspaceCwdScoped,
+        route.conversation.effectivePrimaryWorkspaceId(route.settings)?.toString(),
+        route.conversation.workspaceCwd,
+        route.conversation.workspaceCwdScoped,
     )
     var notes by remember { mutableStateOf(false) }
     var browsing by remember { mutableStateOf(false) }
@@ -564,18 +567,41 @@ private fun MaterialWorkspacePicker(
     onPick: (List<WorkspaceFileEntry>, WorkspaceRepository) -> Unit,
 ) {
     val repository: WorkspaceRepository = koinInject()
+    val sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService = koinInject()
     val root = if (workspace.filesScope == null) WorkspaceManager.ROOTFS_WORKSPACE_DIR else workspace.cwd
     var selected by remember(workspace) { mutableStateOf<Map<String, WorkspaceFileEntry>>(emptyMap()) }
     var path by rememberSaveable(workspace) { mutableStateOf(workspace.cwd) }
     val folders = rememberSaveableStateHolder()
     var reload by remember { mutableStateOf(0) }
-    var files by remember(workspace, path, reload) { mutableStateOf<List<WorkspaceFileEntry>?>(null) }
-    var failed by remember(workspace, path, reload) { mutableStateOf(false) }
-    LaunchedEffect(workspace, path, reload) {
+    var wakeSandbox by remember(workspace) { mutableStateOf(false) }
+    var sandboxPaused by remember(workspace, path, reload, wakeSandbox) { mutableStateOf(false) }
+    var files by remember(workspace, path, reload, wakeSandbox) { mutableStateOf<List<WorkspaceFileEntry>?>(null) }
+    var failed by remember(workspace, path, reload, wakeSandbox) { mutableStateOf(false) }
+    LaunchedEffect(workspace, path, reload, wakeSandbox) {
         try {
+            val entity = repository.getById(workspace.workspaceId)
+            if (entity?.isSandbox == true && !wakeSandbox) {
+                val snap = sandboxService.getStatus(workspace.workspaceId, refreshRemote = true)
+                when {
+                    snap == null || snap.needsConfiguration || snap.status == me.rerere.workspace.sandbox.SandboxStatus.LOST -> {
+                        failed = true
+                        return@LaunchedEffect
+                    }
+                    snap.config.sandboxId.isNullOrBlank() || snap.status == me.rerere.workspace.sandbox.SandboxStatus.NONE -> {
+                        files = emptyList()
+                        return@LaunchedEffect
+                    }
+                    snap.status == me.rerere.workspace.sandbox.SandboxStatus.PAUSED -> {
+                        sandboxPaused = true
+                        return@LaunchedEffect
+                    }
+                }
+            }
             files = repository.listRootfs(workspace.workspaceId, path, workspace.filesScope)
         } catch (e: CancellationException) {
             throw e
+        } catch (_: me.rerere.workspace.sandbox.SandboxPausedException) {
+            sandboxPaused = true
         } catch (_: Exception) {
             failed = true
         }
@@ -600,6 +626,10 @@ private fun MaterialWorkspacePicker(
             )
             val visible = remember(files, filter) { files.orEmpty().filter { it.name.contains(filter, ignoreCase = true) } }
             when {
+                sandboxPaused -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.workspace_sandbox_paused_files_notice), Modifier.weight(1f).padding(AppSpacing.sm))
+                    TextButton(onClick = { wakeSandbox = true }) { Text(stringResource(R.string.workspace_sandbox_paused_wake_action)) }
+                }
                 failed -> Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.collab_unreadable), Modifier.weight(1f).padding(AppSpacing.sm))
                     TextButton(onClick = { reload++ }) { Text(stringResource(R.string.collab_retry)) }

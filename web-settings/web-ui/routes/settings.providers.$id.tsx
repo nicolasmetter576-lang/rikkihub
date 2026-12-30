@@ -14,7 +14,9 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
+import { AIIcon } from "~/components/ui/ai-icon";
 import { Button } from "~/components/ui/button";
+import { AIAvatarEditor, submitPendingModelAvatar, type PendingAvatarSelection } from "@overlay/components/settings/ai-avatar-editor";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
@@ -39,6 +41,7 @@ import {
   buildServiceAccountsPayload,
   toApiKeyDraftItems,
   toServiceAccountDraftItems,
+  vertexSaInteractionsStatus,
 } from "@overlay/lib/provider-credentials";
 import { parseProviderHeaders, providerHeadersDraft, providerHeadersPayload } from "@overlay/lib/provider-headers";
 import { getDisplayName, getModelDisplayName } from "~/lib/display";
@@ -197,7 +200,7 @@ export function connectionEditFor(provider: ProviderProfile, changes: Connection
 }
 
 function sameConnection(left: ProviderDraft | ProviderProfile, right: ProviderDraft | ProviderProfile) {
-  return hashKey([{ ...left, models: undefined }]) === hashKey([{ ...right, models: undefined }]);
+  return hashKey([{ ...left, models: undefined, avatar: undefined }]) === hashKey([{ ...right, models: undefined, avatar: undefined }]);
 }
 
 export function buildProviderConnectionRequest(
@@ -278,6 +281,7 @@ type ModelEdit = {
   capabilitiesEdited: boolean;
   changed: boolean;
   saving?: symbol;
+  pendingAvatar?: PendingAvatarSelection | null;
 };
 
 type ModelEditors = {
@@ -549,6 +553,10 @@ function ProviderDetail({ id }: { id?: string }) {
 
   const closeModelEditor = (row: string) => {
     setEditors(current => {
+      const prev = current.rows.get(row);
+      if (prev?.pendingAvatar?.kind === "image") {
+        URL.revokeObjectURL(prev.pendingAvatar.previewUrl);
+      }
       const rows = new Map(current.rows);
       rows.delete(row);
       return { active: current.active === row ? null : current.active, rows };
@@ -561,6 +569,8 @@ function ProviderDetail({ id }: { id?: string }) {
     return (
       <ProviderModelEditor
         codex={type === "codex"}
+        providerId={provider.id}
+        providerAvatar={provider.avatar}
         providerScope={{ type: draft.type, useResponseApi: draft.useResponseApi }}
         row={row}
         model={model ?? edit.model}
@@ -574,14 +584,26 @@ function ProviderDetail({ id }: { id?: string }) {
           const submitted = { ...edit, saving: Symbol(), changed: true };
           setEditors(current => ({ ...current, rows: new Map(current.rows).set(row, submitted) }));
           try {
+            const { avatar: _omitAvatar, ...modelFields } = edit.model;
             const payload = {
               ...(type === "codex" && row === addRow ? { codexManualContext: false } : {}),
-              ...edit.model, customHeaders, customBodies,
+              ...modelFields, customHeaders, customBodies,
             };
             const path = `providers/${provider.id}/models`;
-            const saved = row === addRow
+            let saved = row === addRow
               ? await api.post<ProviderModel>(path, payload)
               : await api.put<ProviderModel>(`${path}/${row}`, payload);
+            if (row === addRow && edit.pendingAvatar) {
+              try {
+                saved = await submitPendingModelAvatar(provider.id, saved.id, edit.pendingAvatar);
+              } catch (avatarError) {
+                reportSettingsError(avatarError, t("providers.avatar.save_failed"));
+              } finally {
+                if (edit.pendingAvatar.kind === "image") {
+                  URL.revokeObjectURL(edit.pendingAvatar.previewUrl);
+                }
+              }
+            }
             if (session !== panelSession()) return;
             if (row === addRow) addModel(saved);
             else updateModels(models => models.map(item => item.id === row ? saved : item));
@@ -593,7 +615,7 @@ function ProviderDetail({ id }: { id?: string }) {
               // A POST assigns a new id. Further edits now belong to that saved model.
               if (latest !== submitted) {
                 rows.set(saved.id, {
-                  ...latest, saving: undefined, model: { ...latest.model, id: saved.id },
+                  ...latest, saving: undefined, pendingAvatar: null, model: { ...latest.model, id: saved.id, avatar: saved.avatar },
                   headers: latest.headers === submitted.headers ? JSON.stringify(saved.customHeaders ?? [], null, 2) : latest.headers,
                   bodies: latest.bodies === submitted.bodies ? JSON.stringify(saved.customBodies ?? [], null, 2) : latest.bodies,
                 });
@@ -615,11 +637,24 @@ function ProviderDetail({ id }: { id?: string }) {
     );
   };
 
+  const vertexSaInteractions = vertexSaInteractionsStatus({
+    enabled: type === "google" && draft.vertexAI && draft.useServiceAccount && draft.useInteractionsApi,
+    defaultLocation: draft.location ?? "us-central1",
+    rotationStrategy: draft.rotationStrategy,
+    accounts: draft.serviceAccounts,
+  });
+
   return (
     <div className="space-y-3">
       <ProviderConnectionHeader
         draft={draft} dirty={dirty} saving={saving} builtinLocked={builtinLocked}
         onSave={() => void saveConfig()} onDelete={() => setDeleteOpen(true)}
+      />
+      <AIAvatarEditor
+        name={draft.name || provider.name}
+        mode="provider"
+        avatar={provider.avatar}
+        providerId={provider.id}
       />
 
       {type === "codex" && <CodexAccounts />}
@@ -749,11 +784,21 @@ function ProviderDetail({ id }: { id?: string }) {
                 <SettingsSwitchRow
                   label={t("providers.fields.use_interactions_api")}
                   checked={draft.useInteractionsApi}
-                  disabled={draft.vertexAI || saving}
+                  disabled={(draft.vertexAI && !draft.useServiceAccount) || saving}
                   onCheckedChange={(checked) => updateDraft({ useInteractionsApi: checked })}
                 />
                 <p className="px-2 text-xs text-muted-foreground">
-                  {t(draft.vertexAI ? "providers.interactions_vertex_hint" : "providers.interactions_hint")}
+                  {!draft.vertexAI
+                    ? t("providers.interactions_hint")
+                    : !draft.useServiceAccount
+                      ? t("providers.interactions_vertex_hint")
+                      : draft.useInteractionsApi && vertexSaInteractions.active && vertexSaInteractions.unsupportedEnabledCount > 0
+                        ? t("providers.interactions_vertex_sa_skipped_hint", {
+                            count: vertexSaInteractions.unsupportedEnabledCount,
+                          })
+                        : draft.useInteractionsApi && !vertexSaInteractions.active && vertexSaInteractions.supportedEnabledCount > 0
+                          ? t("providers.interactions_vertex_sa_mixed_fallback_hint")
+                          : t("providers.interactions_vertex_sa_hint")}
                 </p>
               </div>
               {draft.vertexAI ? (
@@ -795,6 +840,7 @@ function ProviderDetail({ id }: { id?: string }) {
                 items={draft.serviceAccounts}
                 expectedTarget={expectedTarget}
                 rotationStrategy={draft.rotationStrategy}
+                interactionsActive={vertexSaInteractions.active}
                 refreshSignal={revision}
                 onChangeItems={(serviceAccounts) => updateDraft({ serviceAccounts })}
                 onChangeStrategy={(rotationStrategy) => updateDraft({ rotationStrategy })}
@@ -847,14 +893,17 @@ function ProviderDetail({ id }: { id?: string }) {
               <div className="flex min-h-12 items-center justify-between gap-3 px-3 py-2">
                 <button
                   type="button"
-                  className="min-w-0 flex-1 text-left"
+                  className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                   aria-expanded={editors.active === model.id}
                   onClick={event => openModelEditor(event.currentTarget, model)}
                 >
-                  <p className="truncate font-medium">{name}</p>
-                  <p className="truncate text-xs text-muted-foreground">
-                    {model.modelId} · {modelOption(model.type)}
-                  </p>
+                  <AIIcon name={model.modelId} avatar={model.avatar} providerAvatar={provider.avatar} size={28} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium">{name}</p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {model.modelId} · {modelOption(model.type)}
+                    </p>
+                  </div>
                 </button>
                 {edit?.changed && <span className="text-xs text-muted-foreground">
                   {t(edit.saving ? "common.saving" : "common.unsaved")}
@@ -981,9 +1030,11 @@ function parseJsonList(text: string) {
 }
 
 function ProviderModelEditor({
-  codex, providerScope, row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
+  codex, providerId, providerAvatar, providerScope, row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
 }: {
   codex: boolean;
+  providerId: string;
+  providerAvatar?: import("@overlay/types/settings").AIAvatar | null;
   providerScope: EffectiveProviderScope;
   row: string;
   model: ProviderModel;
@@ -1082,6 +1133,16 @@ function ProviderModelEditor({
 
   return (
     <div hidden={!active} className="space-y-3 rounded-lg border p-3">
+      <AIAvatarEditor
+        name={modelDraft.modelId || modelDraft.displayName}
+        mode="model"
+        avatar={model.avatar}
+        providerAvatar={providerAvatar}
+        providerId={providerId}
+        modelId={draftIsNew ? undefined : row}
+        pending={edit.pendingAvatar}
+        onPendingChange={(pendingAvatar) => update({ pendingAvatar })}
+      />
       <div className="grid gap-4 md:grid-cols-2">
         <SettingsField label={t("providers.fields.model_id")}>
           <Input

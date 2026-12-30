@@ -58,7 +58,13 @@ import {
 import { safeStringArray } from "~/lib/type-guards";
 import api, { ApiError } from "~/services/api";
 import { workspaceBindingCommitted } from "~/services/events";
-import { commitWorkspace, workspaceExpectation } from "~/lib/workspace-binding";
+import {
+  assistantWorkspaceIds,
+  commitWorkspace,
+  normalizeWorkspaceIds,
+  sameIdList,
+  workspaceExpectation,
+} from "~/lib/workspace-binding";
 import { useSettingsStore } from "~/stores";
 import type {
   AssistantProfile,
@@ -823,9 +829,12 @@ function AssistantEditor({ id }: { id?: string }) {
   const cliModel = isCliModel(settings, modelChoice.modelId);
   const modelContextLength = chatModels.find(({ model }) => model.id === modelChoice.modelId)?.model.contextLength ?? null;
   const defaultLocked = isDefaultAssistant(assistant.id);
-  const baseline = edits.workspaceId?.workspace;
-  const workspaceChanged = baseline && (baseline.expectedWorkspaceBindingId !== assistant.workspaceBindingId ||
-    baseline.expectedWorkspaceId !== (assistant.workspaceId ?? null));
+  const baseline = edits.workspaceId?.workspace ?? edits.extraWorkspaceIds?.workspace;
+  const workspaceChanged = baseline && (
+    baseline.expectedWorkspaceBindingId !== assistant.workspaceBindingId ||
+    baseline.expectedWorkspaceId !== (assistant.workspaceId ?? null) ||
+    !sameIdList(baseline.expectedExtraWorkspaceIds, assistant.extraWorkspaceIds ?? [])
+  );
 
   const updateDraft = (patch: Partial<AssistantProfile>) => {
     setHeld(assistant);
@@ -833,14 +842,29 @@ function AssistantEditor({ id }: { id?: string }) {
       const next = { ...current };
       for (const [key, value] of Object.entries(patch)) {
         const base = latest[key];
-        if (Array.isArray(value) && Array.isArray(base)) {
+        if (key === "extraWorkspaceIds") {
+          const nextArr = Array.isArray(value) ? value : [];
+          const baseArr = Array.isArray(base) ? base : [];
+          if (sameIdList(nextArr, baseArr) && !saving) {
+            delete next[key];
+          } else {
+            next[key] = {
+              value: nextArr,
+              removed: difference(baseArr, nextArr),
+              workspace: current[key]?.workspace ?? current.workspaceId?.workspace ?? workspaceExpectation(assistant),
+            };
+          }
+        } else if (Array.isArray(value) && Array.isArray(base)) {
           const change = { value: difference(value, base), removed: difference(base, value) };
           if (!change.value.length && !change.removed.length && !saving) delete next[key];
           else next[key] = change;
         } else if ((value ?? null) === (base ?? null) && !saving) {
           delete next[key];
         } else if (key === "workspaceId") {
-          next[key] = { value, workspace: current[key]?.workspace ?? workspaceExpectation(assistant) };
+          next[key] = {
+            value,
+            workspace: current[key]?.workspace ?? current.extraWorkspaceIds?.workspace ?? workspaceExpectation(assistant),
+          };
         } else {
           next[key] = { value: value ?? null };
         }
@@ -1133,7 +1157,7 @@ function AssistantEditor({ id }: { id?: string }) {
         }
         return true;
       }
-      const editingWorkspace = "workspaceId" in changes;
+      const editingWorkspace = "workspaceId" in changes || "extraWorkspaceIds" in changes;
       const confirmCommittedChanges = (
         saved: AssistantProfile,
         rejectedPromptIds: ReadonlySet<string>,
@@ -1143,7 +1167,7 @@ function AssistantEditor({ id }: { id?: string }) {
           Object.entries(current).filter(([key, edit]) => {
             if (key === "name" && pendingRename !== undefined && edit.value === pendingRename) return false;
             return edit !== edits[key];
-          }).map(([key, edit]) => key === "workspaceId" && editingWorkspace
+          }).map(([key, edit]) => (key === "workspaceId" || key === "extraWorkspaceIds") && editingWorkspace
             ? [key, { ...edit, workspace: workspaceExpectation(saved) }] : [key, edit]),
         ));
         if (hasPromptChangesToSend) {
@@ -1227,12 +1251,24 @@ function AssistantEditor({ id }: { id?: string }) {
       let saved: AssistantProfile;
       try {
         if (editingWorkspace) {
+          const targetIds = normalizeWorkspaceIds(assistantWorkspaceIds(draft), workspaces);
+          const workspaceChanges = {
+            ...changes,
+            workspaceId: targetIds[0] ?? null,
+            extraWorkspaceIds: targetIds.slice(1),
+          };
+          const workspaceRemoved = {
+            ...removed,
+            extraWorkspaceIds: difference(assistant.extraWorkspaceIds ?? [], targetIds.slice(1)),
+          };
           saved = await commitWorkspace(
             assistant,
-            draft.workspaceId ?? null,
+            targetIds,
             (fields) => api.patch<AssistantProfile>(
               `assistants/${assistant.id}`,
-              hasPromptExtras ? { changes, removed, ...promptExtras, ...fields } : { changes, removed, ...fields },
+              hasPromptExtras
+                ? { changes: workspaceChanges, removed: workspaceRemoved, ...promptExtras, ...fields }
+                : { changes: workspaceChanges, removed: workspaceRemoved, ...fields },
               { retry: 0 },
             ),
             baseline ?? null,
@@ -1646,40 +1682,127 @@ function AssistantEditor({ id }: { id?: string }) {
               open={collaborationOpen} onOpenChange={setCollaborationOpen} />
           </SettingsField>
         ) : null}
-        {canWorkspaces ? (
-          <div className="min-w-0 space-y-1">
-          <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
-          {(workspaceList.data || draft.workspaceId) && <SettingsSelectField
-            label={t("assistants.fields.workspace")}
-            value={draft.workspaceId || "__none__"}
-            onValueChange={(value) => updateDraft({ workspaceId: value === "__none__" ? null : value })}
-            options={[
-              { value: "__none__", label: t("assistants.fields.no_workspace") },
-              ...(draft.workspaceId && !workspaces.some(item => item.id === draft.workspaceId) ? [{
-                value: draft.workspaceId,
-                label: t(workspaceList.data && !workspaceList.error ? "assistants.workspace_missing" : "assistants.workspace_unknown"),
-              }] : []),
-              ...workspaces.map((workspace) => ({
-                value: workspace.id,
-                label: workspace.name,
-              })),
-            ]}
-          />}
-          {workspaceChanged && !saving && (
-            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
-              <span>{t("input:workspace.settings_changed", { name: assistant.workspaceId
-                ? workspaces.find(item => item.id === assistant.workspaceId)?.name ?? t("assistants.workspace_unknown")
-                : t("input:workspace.unbound") })}</span>
-              <Button size="sm" variant="outline" onClick={() => setEdits(current => ({
-                ...current, workspaceId: { ...current.workspaceId, workspace: workspaceExpectation(assistant) },
-              }))}>{t("input:workspace.keep_edit")}</Button>
-              <Button size="sm" variant="outline" onClick={() => updateDraft({ workspaceId: assistant.workspaceId ?? null })}>
-                {t("input:workspace.use_current")}
-              </Button>
+        {canWorkspaces ? (() => {
+          const localWorkspaces = workspaces.filter((ws) => !ws.remoteEnabled);
+          const remoteWorkspaces = workspaces.filter((ws) => ws.remoteEnabled);
+          const draftIds = assistantWorkspaceIds(draft);
+          const selectedLocalId = draftIds.find((id) => {
+            const ws = workspaces.find((item) => item.id === id);
+            return ws != null && !ws.remoteEnabled;
+          }) ?? null;
+          const selectedSet = new Set(draftIds);
+          const applyDraftWorkspaces = (nextRaw: string[]) => {
+            const normalized = normalizeWorkspaceIds(nextRaw, workspaces);
+            updateDraft({
+              workspaceId: normalized[0] ?? null,
+              extraWorkspaceIds: normalized.slice(1),
+            });
+          };
+          const selectLocal = (nextLocal: string | null) => {
+            const withoutLocals = draftIds.filter((id) => {
+              const ws = workspaces.find((item) => item.id === id);
+              return !ws || ws.remoteEnabled;
+            });
+            applyDraftWorkspaces(nextLocal ? [nextLocal, ...withoutLocals] : withoutLocals);
+          };
+          const toggleRemote = (remoteId: string, enabled: boolean) => {
+            const next = enabled
+              ? (selectedSet.has(remoteId) ? draftIds : [...draftIds, remoteId])
+              : draftIds.filter((id) => id !== remoteId);
+            applyDraftWorkspaces(next);
+          };
+          const unknownSelectedIds = draftIds.filter((id) => !workspaces.some((item) => item.id === id));
+          return (
+            <div className="min-w-0 space-y-2">
+              <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
+              {(workspaceList.data || draftIds.length > 0) && (
+                <>
+                  <SettingsSelectField
+                    label={remoteWorkspaces.length > 0
+                      ? `${t("assistants.fields.workspace")} · ${t("input:workspace.section_local")}`
+                      : t("assistants.fields.workspace")}
+                    value={selectedLocalId || "__none__"}
+                    onValueChange={(value) => selectLocal(value === "__none__" ? null : value)}
+                    options={[
+                      {
+                        value: "__none__",
+                        label: remoteWorkspaces.length > 0
+                          ? t("input:workspace.no_local")
+                          : t("assistants.fields.no_workspace"),
+                      },
+                      ...(selectedLocalId && !localWorkspaces.some((item) => item.id === selectedLocalId) ? [{
+                        value: selectedLocalId,
+                        label: t(workspaceList.data && !workspaceList.error ? "assistants.workspace_missing" : "assistants.workspace_unknown"),
+                      }] : []),
+                      ...localWorkspaces.map((workspace) => ({
+                        value: workspace.id,
+                        label: workspace.name,
+                      })),
+                    ]}
+                  />
+                  {remoteWorkspaces.length > 0 ? (
+                    <div className="space-y-1.5 rounded-lg border p-3">
+                      <p className="text-xs font-medium text-muted-foreground">{t("input:workspace.section_remote")}</p>
+                      <div className="space-y-1">
+                        {remoteWorkspaces.map((workspace) => {
+                          const checked = selectedSet.has(workspace.id);
+                          const isPrimary = draftIds[0] === workspace.id && draftIds.length > 1;
+                          return (
+                            <label
+                              key={workspace.id}
+                              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/60"
+                            >
+                              <span className="min-w-0 flex-1 truncate">
+                                {workspace.name}
+                                {isPrimary ? (
+                                  <span className="ml-1.5 rounded bg-primary/10 px-1 text-[10px] text-primary">
+                                    {t("input:workspace.primary_badge")}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <Switch
+                                size="sm"
+                                checked={checked}
+                                onCheckedChange={(nextChecked) => toggleRemote(workspace.id, nextChecked)}
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                  {unknownSelectedIds.length > 0 && workspaceList.data && !workspaceList.error ? (
+                    <p className="text-xs text-destructive">{t("assistants.workspace_missing")}</p>
+                  ) : null}
+                </>
+              )}
+              {workspaceChanged && !saving && (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+                  <span>{t("input:workspace.settings_changed", {
+                    name: assistant.workspaceId
+                      ? (() => {
+                          const primary = workspaces.find(item => item.id === assistant.workspaceId)?.name ?? t("assistants.workspace_unknown");
+                          const extra = assistant.extraWorkspaceIds?.length ?? 0;
+                          return extra > 0 ? `${primary} +${extra}` : primary;
+                        })()
+                      : t("input:workspace.unbound"),
+                  })}</span>
+                  <Button size="sm" variant="outline" onClick={() => setEdits(current => ({
+                    ...current,
+                    ...(current.workspaceId ? { workspaceId: { ...current.workspaceId, workspace: workspaceExpectation(assistant) } } : {}),
+                    ...(current.extraWorkspaceIds ? { extraWorkspaceIds: { ...current.extraWorkspaceIds, workspace: workspaceExpectation(assistant) } } : {}),
+                  }))}>{t("input:workspace.keep_edit")}</Button>
+                  <Button size="sm" variant="outline" onClick={() => updateDraft({
+                    workspaceId: assistant.workspaceId ?? null,
+                    extraWorkspaceIds: assistant.extraWorkspaceIds ?? [],
+                  })}>
+                    {t("input:workspace.use_current")}
+                  </Button>
+                </div>
+              )}
             </div>
-          )}
-          </div>
-        ) : null}
+          );
+        })() : null}
         {canLocalTools && draft.enableTimeReminder ? (
           <SettingsField
             label={t("assistants.fields.time_reminder_interval")}

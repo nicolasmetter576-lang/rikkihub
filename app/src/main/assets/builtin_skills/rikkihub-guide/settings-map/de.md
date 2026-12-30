@@ -37,15 +37,17 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Token- & Kontext-Statistiken anzeigen [switch]
   - Denkinhalt anzeigen [switch]
   - Denken automatisch einklappen [switch]
+  - Stil für Denken & Tool-Schritte
   - Lange eigene Nachrichten einklappen [switch]
   - Einklappen ab (Zeichen)
 - Allgemein
+  - IM-Modus
   - Neuer Chat beim Start
   - Neuer Chat beim Assistentenwechsel
   - Senden mit Enter [switch]
   - Nachrichtensprung anzeigen [switch]
   - Position der Nachrichten-Sprungleiste [switch]
-  - Automatisches Scrollen [switch]
+  - Nach dem Senden
   - Ladeanzeige im App-Symbol-Stil verwenden [switch]
   - Weichzeichner-Effekt aktivieren [switch]
   - Haptisches Feedback bei der Nachrichtengenerierung [switch]
@@ -130,6 +132,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Automatische Wiederholung [switch]
   - Modellverbindung aktiv halten [switch]
   - Bei Drosselung erneut versuchen [switch]
+  - HTTP/1.1 erzwingen
   - Proxy
   - Verbindung testen
 - MCP

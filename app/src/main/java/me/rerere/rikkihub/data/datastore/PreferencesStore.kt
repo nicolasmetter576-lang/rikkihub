@@ -51,6 +51,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -86,6 +87,14 @@ import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import kotlinx.serialization.builtins.ListSerializer
 import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
+import me.rerere.rikkihub.data.model.normalizeWorkspaceIds
+import me.rerere.rikkihub.data.model.withWorkspaceIds
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV6Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV7Migration
@@ -243,6 +252,7 @@ class SettingsStore private constructor(
     private val launchCounter: LaunchCounterStore = LaunchCounterStore(),
     private val templateInvalidator: (() -> Unit)? = null,
     private val workspaceExists: suspend SettingsStore.(String) -> Boolean = { get<WorkspaceDAO>().getById(it) != null },
+    private val workspaceEntity: suspend SettingsStore.(String) -> WorkspaceEntity? = { get<WorkspaceDAO>().getById(it) },
 ) : KoinComponent {
     constructor(context: Context, scope: AppScope) : this(
         dataStore = context.settingsStore,
@@ -313,6 +323,7 @@ class SettingsStore private constructor(
             scope: CoroutineScope,
             launchCountFile: java.io.File? = null,
             workspaceExists: suspend SettingsStore.(String) -> Boolean = { true },
+            workspaceEntity: suspend SettingsStore.(String) -> WorkspaceEntity? = { null },
         ) = SettingsStore(
             dataStore = dataStore,
             mutationRuntime = runtime,
@@ -320,6 +331,7 @@ class SettingsStore private constructor(
             launchCounter = LaunchCounterStore(launchCountFile),
             templateInvalidator = {},
             workspaceExists = workspaceExists,
+            workspaceEntity = workspaceEntity,
         )
         private val SETTINGS_MUTATION_LEDGER = stringPreferencesKey("settings_mutation_ledger")
         internal const val DEFAULT_DISTILL_SETTINGS_RESTORE_GENERATION = "initial"
@@ -908,16 +920,25 @@ class SettingsStore private constructor(
         if (id != null && !workspaceExists(id.toString())) throw MutationConflictException("WORKSPACE_CHANGED")
     }
 
+    private suspend fun requireWorkspacesExist(ids: Collection<Uuid>) {
+        for (id in ids) {
+            if (!workspaceExists(id.toString())) throw MutationConflictException("WORKSPACE_CHANGED")
+        }
+    }
+
     // Serialize removal with the existence check in a binding commit. No runtime or file work under this lock.
+    internal suspend fun <T> withWorkspaceDeleteLock(block: suspend () -> T): T =
+        updateMutex.withLock { block() }
+
     internal suspend fun deleteWorkspaceRow(dao: WorkspaceDAO, id: String): Int =
-        updateMutex.withLock { dao.deleteById(id) }
+        withWorkspaceDeleteLock { dao.deleteById(id) }
 
     internal suspend fun <T> withCurrentWorkspaceBinding(
         assistantId: Uuid,
         bindingId: String,
         block: suspend (Settings) -> T,
     ): T = withWorkspaceBindingSnapshot(assistantId, bindingId) { current ->
-        requireWorkspaceExists(current.getAssistantById(assistantId)?.workspaceId)
+        requireWorkspacesExist(current.getAssistantById(assistantId)?.workspaceIds.orEmpty())
         block(current)
     }
 
@@ -938,7 +959,39 @@ class SettingsStore private constructor(
         }
     }
 
-    internal data class WorkspaceExpectation(val workspaceId: Uuid?, val bindingId: String?)
+    /** 会话作用域的强校验绑定锁：在设置写锁内基于最新设置重算会话有效绑定，并校验全部有效工作区实体仍存在。 */
+    internal suspend fun <T> withCurrentWorkspaceBinding(
+        conversation: Conversation,
+        expectedBindingId: String,
+        block: suspend (Settings) -> T,
+    ): T = withWorkspaceBindingSnapshot(conversation, expectedBindingId) { current ->
+        if (conversation.isWorkspaceSelectionCorrupted) throw MutationConflictException("WORKSPACE_CHANGED")
+        requireWorkspacesExist(conversation.effectiveWorkspaceIds(current))
+        block(current)
+    }
+
+    /** 会话作用域快照锁：校验会话有效绑定号未变（闭锁会话只看其自身锁态与助手存活，不把锁 changeId 当助手号比较）。 */
+    internal suspend fun <T> withWorkspaceBindingSnapshot(
+        conversation: Conversation,
+        expectedBindingId: String,
+        block: suspend (Settings) -> T,
+    ): T {
+        ensureInitialized()
+        return updateMutex.withLock {
+            val current = stamped(dataStore.data.first())
+            val actual = conversation.effectiveWorkspaceBindingId(current)
+            if (actual == null || actual != expectedBindingId) {
+                throw MutationConflictException("WORKSPACE_CHANGED")
+            }
+            block(current)
+        }
+    }
+
+    internal data class WorkspaceExpectation(
+        val workspaceId: Uuid?,
+        val bindingId: String?,
+        val extraWorkspaceIds: List<Uuid>? = null,
+    )
 
     internal data class WorkspaceCommit(val assistant: Assistant, val bindingId: String, val bindingOperation: String?)
 
@@ -958,7 +1011,38 @@ class SettingsStore private constructor(
         editRequest: JsonObject?,
         edit: (Settings, Assistant) -> Assistant,
     ): WorkspaceCommit {
-        val write = WorkspaceWrite(assistantId, workspaceId, expected, bindingOperation?.toString(), editRequest, edit)
+        val write = WorkspaceWrite(assistantId, workspaceId, null, expected, bindingOperation?.toString(), editRequest, edit)
+        mutateInternal(
+            operationId = "workspace:${bindingOperation ?: Uuid.random()}",
+            actor = MutationActor.APP,
+            expected = ExpectedVersions.EMPTY,
+            requestFingerprint = write.fingerprint,
+            replaceAll = false,
+            workspaceOrigin = WorkspaceOrigin.MANUAL,
+            workspaceWrite = write,
+        ) { current -> write.apply(current) }
+        return write.commit
+    }
+
+    /** 多工作区有序绑定写接口：校验全部 ID 存在、按规则规范化（最多 1 本地置首 + 远程保序）并原子提交。 */
+    internal suspend fun changeWorkspaces(
+        assistantId: Uuid,
+        workspaceIds: List<Uuid>,
+        expected: WorkspaceExpectation?,
+        bindingOperation: Uuid?,
+        editRequest: JsonObject? = null,
+        edit: (Settings, Assistant) -> Assistant = { _, assistant -> assistant },
+    ): WorkspaceCommit {
+        val distinctIds = workspaceIds.distinct()
+        val write = WorkspaceWrite(
+            assistantId = assistantId,
+            workspaceId = distinctIds.firstOrNull(),
+            workspaceIds = distinctIds,
+            expected = expected,
+            operation = bindingOperation?.toString(),
+            editRequest = editRequest,
+            edit = edit,
+        )
         mutateInternal(
             operationId = "workspace:${bindingOperation ?: Uuid.random()}",
             actor = MutationActor.APP,
@@ -974,20 +1058,35 @@ class SettingsStore private constructor(
     private class WorkspaceWrite(
         val assistantId: Uuid,
         val workspaceId: Uuid?,
+        val workspaceIds: List<Uuid>?,
         val expected: WorkspaceExpectation?,
         val operation: String?,
         val editRequest: JsonObject?,
         private val edit: (Settings, Assistant) -> Assistant,
     ) {
         lateinit var commit: WorkspaceCommit
+        var normalizedIds: List<Uuid>? = workspaceIds
         var fingerprint = if (operation == null) "" else fingerprintOf(editRequest)
         var editKeys: Set<String> = emptySet()
 
+        fun resolvedIds(): List<Uuid>? = normalizedIds ?: workspaceIds
+
+        fun targetIdsToCheck(): List<Uuid> = resolvedIds() ?: listOfNotNull(workspaceId)
+
         private fun fingerprintOf(fields: JsonObject?) = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
             put("assistantId", assistantId.toString())
-            put("workspaceId", workspaceId?.toString())
+            if (workspaceIds != null) {
+                put("workspaceIds", buildJsonArray { workspaceIds.forEach { add(JsonPrimitive(it.toString())) } })
+            } else {
+                put("workspaceId", workspaceId?.toString())
+            }
             if (expected != null) {
                 put("expectedWorkspaceId", expected.workspaceId?.toString())
+                if (expected.extraWorkspaceIds != null) {
+                    put("expectedExtraWorkspaceIds", buildJsonArray {
+                        expected.extraWorkspaceIds.forEach { add(JsonPrimitive(it.toString())) }
+                    })
+                }
                 put("expectedWorkspaceBindingId", expected.bindingId)
             }
             if (fields != null) put(if (editRequest == null) "editedFields" else "request", fields)
@@ -996,23 +1095,29 @@ class SettingsStore private constructor(
         fun apply(current: Settings, replay: SettingsOperationReceipt? = null): Settings {
             val original = current.getAssistantById(assistantId) ?: throw MutationConflictException("WORKSPACE_CHANGED")
             val binding = current.workspaceBinding(assistantId)
+            val targetList = resolvedIds()
             if (replay != null) {
-                if (replay.workspaceBindingId != binding || original.workspaceId != workspaceId) {
+                val idsMatch = if (targetList != null) original.workspaceIds == targetList else original.workspaceId == workspaceId
+                if (replay.workspaceBindingId != binding || !idsMatch) {
                     throw MutationConflictException("WORKSPACE_CHANGED")
                 }
                 // The typed request already includes every submitted field, including removals.
                 if (editRequest != null) return current
-            } else if (expected != null && (original.workspaceId != expected.workspaceId ||
-                    expected.bindingId != null && binding != expected.bindingId)
+            } else if (expected != null && (
+                    original.workspaceId != expected.workspaceId ||
+                        (expected.extraWorkspaceIds != null && original.extraWorkspaceIds != expected.extraWorkspaceIds) ||
+                        (expected.bindingId != null && binding != expected.bindingId)
+                    )
             ) {
                 throw MutationConflictException("WORKSPACE_CHANGED")
             }
 
-            val bound = original.withWorkspace(workspaceId)
+            val bound = if (targetList != null) original.withWorkspaceIds(targetList) else original.withWorkspace(workspaceId)
             val edited = edit(current, bound).let { result ->
                 if (result === bound) bound else result.copy(
                     id = assistantId,
                     workspaceId = bound.workspaceId,
+                    extraWorkspaceIds = bound.extraWorkspaceIds,
                     defaultCliAgentId = bound.defaultCliAgentId,
                     defaultCliPermissionMode = bound.defaultCliPermissionMode,
                     collaboration = bound.collaboration,
@@ -1166,6 +1271,14 @@ class SettingsStore private constructor(
                 ) {
                     throw MutationConflictException("DISTILL_SETTINGS_GENERATION_CHANGED")
                 }
+                if (workspaceWrite != null && workspaceWrite.workspaceIds != null) {
+                    val entities = workspaceWrite.workspaceIds.mapNotNull { id -> workspaceEntity(id.toString()) }
+                    workspaceWrite.normalizedIds = normalizeWorkspaceIds(
+                        workspaceWrite.workspaceIds,
+                        entities,
+                        preserveUnknown = true,
+                    )
+                }
                 ledger.receipts[operationId]?.let { previous ->
                     if (workspaceWrite != null) {
                         if (previous.epoch != epoch) throw MutationConflictException("WORKSPACE_CHANGED")
@@ -1175,7 +1288,7 @@ class SettingsStore private constructor(
                         if (previous.requestFingerprint != workspaceWrite.fingerprint) {
                             throw MutationConflictException("WORKSPACE_CHANGED")
                         }
-                        requireWorkspaceExists(workspaceWrite.workspaceId)
+                        requireWorkspacesExist(workspaceWrite.targetIdsToCheck())
                         workspaceWrite.capture(current)
                     } else if (previous.epoch != epoch || previous.requestFingerprint != requestFingerprint) {
                         throw MutationConflictException("operation identity or storage epoch changed")
@@ -1209,14 +1322,16 @@ class SettingsStore private constructor(
                     .filter { val b = objectsBefore[it]; val a = objectsAfter[it]; b !== a && b != a }.toSet()
                 mutationRuntime.checkWriteAdmission(MutationDomain.SETTINGS, changedKeys, operationId, actor)
                 if (workspaceWrite != null && workspaceWrite.editRequest == null) {
-                    requireWorkspaceExists(workspaceWrite.workspaceId)
+                    requireWorkspacesExist(workspaceWrite.targetIdsToCheck())
                 } else if (!replaceAll) {
                     for (key in changedKeys) {
                         val assistant = objectsAfter[key] as? Assistant ?: continue
                         val old = objectsBefore[key] as? Assistant
                         // A legacy clone can carry an unavailable reference. Validate new choices, not copied data.
                         if (old == null && workspaceOrigin == WorkspaceOrigin.OTHER) continue
-                        if (old?.workspaceId != assistant.workspaceId) requireWorkspaceExists(assistant.workspaceId)
+                        val oldSet = old?.workspaceIds?.toSet().orEmpty()
+                        val addedIds = assistant.workspaceIds.filterNot { it in oldSet }
+                        if (addedIds.isNotEmpty()) requireWorkspacesExist(addedIds)
                     }
                 }
                 val oldCollections = settingsCollections(cleanBase)
@@ -1286,10 +1401,20 @@ class SettingsStore private constructor(
                 lastCommitted = savedPrefs to canonicalPub
                 settingsFlow.value = remember(canonicalPub)
                 workspaceWrite?.capture(canonicalPub)
+                if (prev != null && prev.providers !== canonicalPub.providers) {
+                    val removedAvatars = prev.collectDedicatedAvatarPaths() - canonicalPub.collectDedicatedAvatarPaths()
+                    if (removedAvatars.isNotEmpty()) {
+                        onDedicatedAvatarsReleased?.invoke(removedAvatars)
+                    }
+                }
             }
         }
         return outcome
     }
+
+    /** 设置提交后释放的专用头像相对路径通知回调（用于写入延迟清理保留表）。 */
+    @Volatile
+    var onDedicatedAvatarsReleased: ((Set<String>) -> Unit)? = null
 
     suspend fun currentSettingsToken(objectKey: String): VersionToken? {
         ensureInitialized()
@@ -1603,20 +1728,30 @@ class SettingsStore private constructor(
         val validDiceIds = settings.dice.mapTo(HashSet()) { it.id }
         val asrProviders = settings.asrProviders.distinctByPreservingIdentity { it.id }
 
+        fun List<Model>.stripOverwriteAvatars(): List<Model> =
+            mapPreservingIdentity { model ->
+                val overwrite = model.providerOverwrite
+                if (overwrite?.avatar != null) {
+                    model.copy(providerOverwrite = overwrite.copyProvider(avatar = null))
+                } else {
+                    model
+                }
+            }
+
         val providers = settings.providers
             .distinctByPreservingIdentity { it.id }
             .mapPreservingIdentity { rawProvider ->
                 val provider = backfillBuiltInProviderMeta(rawProvider)
                 when (provider) {
                     is ProviderSetting.OpenAI -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
                         if (models === provider.models && apiKeys === provider.apiKeys) provider
                         else provider.copy(models = models, apiKeys = apiKeys)
                     }
 
                     is ProviderSetting.Google -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
                         val serviceAccounts = provider.serviceAccounts.distinctByPreservingIdentity { account -> account.id }
                         if (models === provider.models && apiKeys === provider.apiKeys && serviceAccounts === provider.serviceAccounts) provider
@@ -1624,25 +1759,25 @@ class SettingsStore private constructor(
                     }
 
                     is ProviderSetting.Claude -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         val apiKeys = provider.apiKeys.distinctByPreservingIdentity { entry -> entry.id }
                         if (models === provider.models && apiKeys === provider.apiKeys) provider
                         else provider.copy(models = models, apiKeys = apiKeys)
                     }
 
                     is ProviderSetting.Siwc -> {
-                        val models = provider.models.distinctByPreservingIdentity { it.id }
+                        val models = provider.models.distinctByPreservingIdentity { it.id }.stripOverwriteAvatars()
                         if (models === provider.models && provider.customHeaders.isEmpty()) provider
                         else provider.copy(models = models, customHeaders = emptyList())
                     }
 
                     is ProviderSetting.Codex -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         if (models === provider.models) provider else provider.copy(models = models)
                     }
 
                     is ProviderSetting.Devin -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         if (models === provider.models) provider else provider.copy(models = models)
                     }
 
@@ -1653,7 +1788,7 @@ class SettingsStore private constructor(
                     }
 
                     is ProviderSetting.Antigravity -> {
-                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }
+                        val models = provider.models.distinctByPreservingIdentity { model -> model.id }.stripOverwriteAvatars()
                         if (models === provider.models) provider else provider.copy(models = models)
                     }
                 }
@@ -1662,7 +1797,15 @@ class SettingsStore private constructor(
         val assistants = settings.assistants
             .distinctByPreservingIdentity { it.id }
             .mapPreservingIdentity { rawAssistant ->
-                val assistant = rawAssistant.detachDistillLinks()
+                val detached = rawAssistant.detachDistillLinks()
+                val canonicalIds = detached.workspaceIds
+                val expectedPrimary = canonicalIds.firstOrNull()
+                val expectedExtras = if (canonicalIds.size > 1) canonicalIds.drop(1) else emptyList()
+                val assistant = if (detached.workspaceId == expectedPrimary && detached.extraWorkspaceIds == expectedExtras) {
+                    detached
+                } else {
+                    detached.copy(workspaceId = expectedPrimary, extraWorkspaceIds = expectedExtras)
+                }
                 val mcpServers = assistant.mcpServers.retainAllPreservingIdentity(validMcpServerIds)
                 val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
                 val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)
@@ -2097,6 +2240,27 @@ enum class ChatFontFamily {
 }
 
 @Serializable
+enum class ChainOfThoughtStyle {
+    CARD,
+    TEXT,
+}
+
+enum class ChatScrollMode {
+    FOLLOW_REPLY,
+    PIN_MESSAGE,
+    MANUAL;
+
+    companion object {
+        fun fromStorage(raw: String?): ChatScrollMode? = when (raw?.trim()?.uppercase()) {
+            "FOLLOW_REPLY" -> FOLLOW_REPLY
+            "PIN_MESSAGE" -> PIN_MESSAGE
+            "MANUAL" -> MANUAL
+            else -> null
+        }
+    }
+}
+
+@Serializable
 data class DisplaySetting(
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
@@ -2110,6 +2274,7 @@ data class DisplaySetting(
     val showTokenUsage: Boolean = true,
     val showThinkingContent: Boolean = true,
     val autoCloseThinking: Boolean = true,
+    val chainOfThoughtStyle: ChainOfThoughtStyle = ChainOfThoughtStyle.CARD,
     // 超过 collapseLongUserMessageChars 字（至少 50）的用户消息折叠成几行，带展开按钮
     val collapseLongUserMessages: Boolean = false,
     val collapseLongUserMessageChars: Int = 500,
@@ -2168,6 +2333,7 @@ data class DisplaySetting(
     val pasteLongTextThreshold: Int = 1000,
     val sendOnEnter: Boolean = false,
     val enableAutoScroll: Boolean = true,
+    val chatScrollMode: String? = null,
     val enableLatexRendering: Boolean = true,
     // 用主题色标出正文里引号括起来的文字（App 聊天消息）
     val enableQuoteHighlight: Boolean = false,
@@ -2179,7 +2345,16 @@ data class DisplaySetting(
     val volumeKeyScrollRatio: Float = 1.0f,
     // 抽屉会话列表的排序依据，只影响 App 抽屉；Web 与历史页仍按更新时间
     val conversationSortOrder: ConversationSortOrder = ConversationSortOrder.UPDATE_TIME,
-)
+) {
+    fun resolvedChatScrollMode(): ChatScrollMode =
+        ChatScrollMode.fromStorage(chatScrollMode)
+            ?: if (enableAutoScroll) ChatScrollMode.FOLLOW_REPLY else ChatScrollMode.MANUAL
+
+    fun withChatScrollMode(mode: ChatScrollMode): DisplaySetting = copy(
+        chatScrollMode = mode.name,
+        enableAutoScroll = mode == ChatScrollMode.FOLLOW_REPLY,
+    )
+}
 
 @Serializable
 data class WebDavConfig(
@@ -2225,6 +2400,7 @@ internal fun Model.cliModelIdentity(keepCapabilities: Boolean): Model {
         id = id, modelId = modelId, displayName = displayName,
         inputModalities = if (keepCapabilities) inputModalities else listOf(me.rerere.ai.provider.Modality.TEXT),
         abilities = if (keepCapabilities) abilities else emptyList(),
+        avatar = avatar,
     )
     return if (this == clean) this else clean
 }
@@ -2274,6 +2450,16 @@ internal fun Settings.reconcileCliEfforts(old: Settings): Settings {
         qubagu = qubagu.copy(refineCliEffort = retain(qubagu.refineModelId, old.qubagu.refineModelId, qubagu.refineCliEffort)),
     )
     return if (updated == this) this else updated
+}
+
+internal fun Settings.collectDedicatedAvatarPaths(): Set<String> = buildSet {
+    providers.forEach { provider ->
+        provider.avatar?.imagePathOrNull?.let(::add)
+        provider.models.forEach { model ->
+            model.avatar?.imagePathOrNull?.let(::add)
+            model.providerOverwrite?.avatar?.imagePathOrNull?.let(::add)
+        }
+    }
 }
 
 fun Settings.isNotConfigured() = providers.all { it.models.isEmpty() }
@@ -2391,7 +2577,7 @@ fun Model.findProvider(providers: List<ProviderSetting>, checkOverwrite: Boolean
     if (checkOverwrite && providerOverwrite != null && provider !is ProviderSetting.AntigravityCli &&
         providerOverwrite !is ProviderSetting.AntigravityCli
     ) {
-        return providerOverwrite.copyProvider(models = emptyList())
+        return providerOverwrite.copyProvider(models = emptyList(), avatar = null)
     }
     return provider
 }
@@ -2461,12 +2647,21 @@ private val DEFAULT_PROVIDERS_BY_ID: Map<Uuid, ProviderSetting> = DEFAULT_PROVID
 
 internal fun backfillBuiltInProviderMeta(provider: ProviderSetting): ProviderSetting {
     val defaultProvider = DEFAULT_PROVIDERS_BY_ID[provider.id] ?: return provider
-    if (provider.builtIn == defaultProvider.builtIn) {
-        return provider
+    var updated = if (provider.builtIn == defaultProvider.builtIn) {
+        provider
+    } else {
+        provider.copyProvider(builtIn = defaultProvider.builtIn)
     }
-    return provider.copyProvider(
-        builtIn = defaultProvider.builtIn,
-    )
+    if (
+        updated is ProviderSetting.OpenAI &&
+        defaultProvider is ProviderSetting.OpenAI &&
+        defaultProvider.quotaQuery != null &&
+        updated.quotaQuery == null &&
+        updated.balanceOption == me.rerere.ai.provider.BalanceOption()
+    ) {
+        updated = updated.copy(quotaQuery = defaultProvider.quotaQuery)
+    }
+    return updated
 }
 
 private inline fun <T, K> List<T>.distinctByPreservingIdentity(selector: (T) -> K): List<T> {

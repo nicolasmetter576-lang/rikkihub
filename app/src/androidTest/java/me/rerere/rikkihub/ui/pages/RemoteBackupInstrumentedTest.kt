@@ -758,7 +758,7 @@ class RemoteBackupInstrumentedTest {
 
     private fun mount(kind: Kind) {
         instrumentation.runOnMainSync {
-            vm = BackupVM(context, store, koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get())
+            vm = BackupVM(context, store, koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get(), koin.get())
         }
         show(kind.tab) { BackupPage(vm!!) }
         clickNode(kind.tab) { node(kind.tab) }

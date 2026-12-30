@@ -575,8 +575,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### PRoot 5.1.107.96 • libproot_exec.so, libproot_loader.so, libproot_agy_exec.so, libproot_agy_loader.so
-https://raw.githubusercontent.com/termux/proot/v5.1.107.96/COPYING
+### PRoot 5.1.107.105 • libproot_exec.so, libproot_loader.so, libproot_agy_exec.so, libproot_agy_loader.so
+https://raw.githubusercontent.com/termux/proot/v5.1.107.105/COPYING
 GPL-2.0-or-later
 
 The copyright holder for PRoot and CARE is STMicroelectronics, these
@@ -634,7 +634,7 @@ Paul GHALEB <paul.ghaleb@st.com>
  * 02110-1301 USA.
  */
 
-All four files were rebuilt with changes by RikkiHub contributors (2026-12-18, 2026-12-25),
+All four files were rebuilt with changes by RikkiHub contributors (2026-12-18, 2026-12-25, 2026-12-28),
 including two later upstream fixes. The Antigravity revision executables include further changes.
 Source, modifications and relink instructions: workspace/proot-revision/ in the source release.
 

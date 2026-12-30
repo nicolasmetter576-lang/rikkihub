@@ -37,15 +37,17 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 토큰 및 컨텍스트 통계 표시 [switch]
   - 생각 내용 표시 [switch]
   - 사고 자동 접기 [switch]
+  - 사고 및 도구 단계 스타일
   - 긴 사용자 메시지 접기 [switch]
   - 접는 기준(글자 수)
 - 일반
+  - IM 모드
   - 앱 시작 시 새 채팅 생성
   - 어시스턴트 전환 시 새 채팅 생성
   - Enter 키로 전송 [switch]
   - 메시지 점프 버튼 표시 [switch]
   - 메시지 점퍼 위치 [switch]
-  - 자동 스크롤 [switch]
+  - 전송 후 스크롤
   - 앱 아이콘 스타일 로딩 표시기 사용 [switch]
   - 흐림 효과 활성화 [switch]
   - 메시지 생성 진동 효과 활성화 [switch]
@@ -130,6 +132,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 자동 재시도 [switch]
   - 모델 연결 하트비트 [switch]
   - 요청 제한 시 재시도 [switch]
+  - HTTP/1.1 강제 사용
   - 프록시
   - 연결 테스트
 - MCP

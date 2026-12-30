@@ -1,6 +1,7 @@
 import i18next from "i18next";
 
 import type { ConversationDto, ImagePart, MessageDto, UIMessagePart } from "~/types";
+import { isNoticeOnly } from "~/types/helpers";
 
 import { isRemoteHttpUrl, isTemporaryImagePart, resolveFileUrl } from "~/lib/files";
 import { stripTitleFromParts } from "~/lib/message-title";
@@ -220,6 +221,25 @@ export function convertMessageToMarkdown(
   return lines.join("\n").trim();
 }
 
+function formatExportMessageTime(createdAt?: string): string | null {
+  if (!createdAt?.trim()) return null;
+  const date = new Date(createdAt);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatRoleHeading(role: string, createdAt?: string): string {
+  const roleLabel =
+    role === "USER"
+      ? "## User"
+      : role === "ASSISTANT"
+        ? "## Assistant"
+        : `## ${role}`;
+  const formattedTime = formatExportMessageTime(createdAt);
+  return formattedTime ? `${roleLabel} · *${formattedTime}*` : roleLabel;
+}
+
 export function convertConversationToMarkdown(
   detail: ConversationDto,
   includeReasoning: boolean,
@@ -235,16 +255,9 @@ export function convertConversationToMarkdown(
 
   for (const node of detail.messages) {
     const message = node.messages[node.selectIndex] ?? node.messages[0];
-    if (!message) continue;
+    if (!message || isNoticeOnly(message)) continue;
 
-    const roleLabel =
-      message.role === "USER"
-        ? "## User"
-        : message.role === "ASSISTANT"
-          ? "## Assistant"
-          : `## ${message.role}`;
-
-    lines.push(roleLabel);
+    lines.push(formatRoleHeading(message.role, message.createdAt));
     lines.push("");
 
     for (const part of stripTitleFromParts(message.parts, message.role)) {
@@ -301,16 +314,9 @@ export async function exportConversationToMarkdownAsync(
 
   for (const node of detail.messages) {
     const message = node.messages[node.selectIndex] ?? node.messages[0];
-    if (!message) continue;
+    if (!message || isNoticeOnly(message)) continue;
 
-    const roleLabel =
-      message.role === "USER"
-        ? "## User"
-        : message.role === "ASSISTANT"
-          ? "## Assistant"
-          : `## ${message.role}`;
-
-    lines.push(roleLabel);
+    lines.push(formatRoleHeading(message.role, message.createdAt));
     lines.push("");
 
     for (const part of stripTitleFromParts(message.parts, message.role)) {

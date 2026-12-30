@@ -129,6 +129,9 @@ import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.ui.hooks.readStringPreference
 import me.rerere.rikkihub.ui.hooks.rememberCustomAsrState
 import me.rerere.rikkihub.ui.hooks.rememberCustomTtsState
+import me.rerere.rikkihub.ui.hooks.writeBooleanPreference
+import me.rerere.rikkihub.ui.pages.home.HomePage
+import me.rerere.rikkihub.ui.pages.home.ProfilePage
 import me.rerere.rikkihub.ui.pages.assistant.AssistantPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantBasicPage
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantDetailPage
@@ -236,6 +239,7 @@ private const val ACTION_TRANSLATE = "me.rerere.rikkihub.action.TRANSLATE"
 private const val ACTION_IMAGE_GEN = "me.rerere.rikkihub.action.IMAGE_GEN"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkihub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
+const val IM_MODE_PREFERENCE = "im_mode"
 
 /** 打开指定会话的聊天页 */
 fun conversationIntent(context: Context, conversationId: String): Intent =
@@ -504,10 +508,23 @@ class RouteActivity : ComponentActivity() {
             else -> mediaCreationDestination(intent)
                 ?: parseConversationDestination(intent.getStringExtra(EXTRA_CONVERSATION_ID))
         }
-        if (destination != null && backStack.lastOrNull() != destination) {
+        if (destination is Screen.Chat && rootNavigator.isImMode) {
+            rootNavigator.openNotificationChat(destination)
+        } else if (destination != null && backStack.lastOrNull() != destination) {
             rootNavigator.navigate(destination)
         }
     }
+
+    private fun classicStartChat(): Screen.Chat = Screen.Chat(
+        id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
+            Uuid.random().toString()
+        } else {
+            readStringPreference("lastConversationId", null)
+                ?.let(Uuid::parseOrNull)
+                ?.toString()
+                ?: Uuid.random().toString()
+        }
+    )
 
     private fun extractShareStreamUri(intent: Intent): String? =
         runCatching { IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.toString() }
@@ -616,25 +633,27 @@ class RouteActivity : ComponentActivity() {
         }
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
 
-        val startScreen = remember {
-            Screen.Chat(
-                id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
-                    Uuid.random().toString()
-                } else {
-                    readStringPreference("lastConversationId", null)
-                        ?.let(Uuid::parseOrNull)
-                        ?.toString()
-                        ?: Uuid.random().toString()
-                }
-            )
+        val initialImMode = remember { readBooleanPreference(IM_MODE_PREFERENCE, false) }
+        val startScreen: Screen = remember {
+            if (initialImMode) Screen.Home else classicStartChat()
         }
 
         val backStack = rememberNavBackStack(startScreen)
-        sanitizeRestoredNavBackStack(backStack) { startScreen }
+        remember(backStack) {
+            sanitizeRestoredNavBackStack(backStack) { startScreen }
+            reconcileRestoredImModeRoot(backStack, initialImMode, ::classicStartChat)
+            true
+        }
         val tabletSession: TabletSession = viewModel()
         val layoutScope = rememberCoroutineScope()
         val tablet = remember(backStack) { TabletState(tabletSession, backStack, layoutScope) }
-        val navigator = remember(backStack) { Navigator(backStack).also { it.tablet = tablet } }
+        val navigator = remember(backStack) {
+            Navigator(backStack).also {
+                it.tablet = tablet
+                it.classicStartChat = ::classicStartChat
+                it.persistImMode = { enabled -> writeBooleanPreference(IM_MODE_PREFERENCE, enabled) }
+            }
+        }
         SideEffect {
             navigator.assistantId = settings.assistantId.toString()
             rootNavigator = navigator
@@ -678,6 +697,17 @@ class RouteActivity : ComponentActivity() {
                         .background(MaterialTheme.colorScheme.background)
                 ) {
                     val destinations = entryProvider<NavKey> {
+                        entry<Screen.Home>(
+                            metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
+                                + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
+                        ) {
+                            HomePage()
+                        }
+
+                        entry<Screen.Profile> {
+                            ProfilePage()
+                        }
+
                         entry<Screen.Chat>(
                             metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
                                 + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
@@ -688,6 +718,7 @@ class RouteActivity : ComponentActivity() {
                                 files = key.files.map { it.toUri() },
                                 nodeId = key.nodeId?.let { Uuid.parse(it) },
                                 characterId = key.characterId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                                assistantId = key.assistantId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                             )
                         }
 
@@ -1227,6 +1258,12 @@ class RouteActivity : ComponentActivity() {
 
 sealed interface Screen : NavKey {
     @Serializable
+    data object Home : Screen
+
+    @Serializable
+    data object Profile : Screen
+
+    @Serializable
     data class Chat(
         val id: String,
         val text: String? = null,
@@ -1234,6 +1271,8 @@ sealed interface Screen : NavKey {
         val nodeId: String? = null,
         // 新会话要聊的角色（会话已存在时忽略）
         val characterId: String? = null,
+        // 新会话指定的助手（已存会话及有效原草稿仍按自身归属打开）
+        val assistantId: String? = null,
     ) : Screen
 
     @Serializable
@@ -1564,7 +1603,7 @@ internal fun parseMediaCreationDestination(sessionId: String?): Screen.MediaCrea
 
 internal fun sanitizeRestoredNavBackStack(
     backStack: MutableList<NavKey>,
-    fallbackStart: () -> Screen.Chat,
+    fallbackStart: () -> Screen,
 ) {
     var i = 0
     while (i < backStack.size) {
@@ -1578,14 +1617,17 @@ internal fun sanitizeRestoredNavBackStack(
                 val canonicalId = parsedId.toString()
                 val canonicalNodeId = entry.nodeId?.let(Uuid::parseOrNull)?.toString()
                 val canonicalCharacterId = entry.characterId?.let(Uuid::parseOrNull)?.toString()
+                val canonicalAssistantId = entry.assistantId?.let(Uuid::parseOrNull)?.toString()
                 if (canonicalId != entry.id ||
                     canonicalNodeId != entry.nodeId ||
-                    canonicalCharacterId != entry.characterId
+                    canonicalCharacterId != entry.characterId ||
+                    canonicalAssistantId != entry.assistantId
                 ) {
                     backStack[i] = entry.copy(
                         id = canonicalId,
                         nodeId = canonicalNodeId,
                         characterId = canonicalCharacterId,
+                        assistantId = canonicalAssistantId,
                     )
                 }
             }
@@ -1606,6 +1648,36 @@ internal fun sanitizeRestoredNavBackStack(
     }
     if (backStack.isEmpty()) {
         backStack.add(fallbackStart())
+    }
+}
+
+internal fun reconcileRestoredImModeRoot(
+    backStack: MutableList<NavKey>,
+    imMode: Boolean,
+    classicStartChat: () -> Screen.Chat,
+) {
+    if (imMode) {
+        if (backStack.firstOrNull() == Screen.Home) {
+            for (index in backStack.lastIndex downTo 1) {
+                if (backStack[index] == Screen.Home) backStack.removeAt(index)
+            }
+        } else {
+            backStack.removeAll { it == Screen.Home }
+            backStack.add(0, Screen.Home)
+        }
+    } else {
+        backStack.removeAll { it == Screen.Home || it == Screen.Profile }
+        if (backStack.isEmpty()) {
+            backStack.add(classicStartChat())
+        } else if (backStack.firstOrNull() !is Screen.Chat) {
+            val fallback = classicStartChat()
+            val candidate = if (backStack.any { it is Screen.Chat && it.id == fallback.id }) {
+                Screen.Chat(id = Uuid.random().toString())
+            } else {
+                fallback
+            }
+            backStack.add(0, candidate)
+        }
     }
 }
 

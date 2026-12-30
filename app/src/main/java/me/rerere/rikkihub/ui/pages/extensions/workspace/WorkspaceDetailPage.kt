@@ -174,6 +174,9 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (change.generating) Text(stringResource(R.string.workspace_switch_interrupt))
                 if (change.unconfirmed) Text(stringResource(R.string.workspace_switch_unconfirmed))
+                if (change.backgroundTaskCount > 0) {
+                    Text(stringResource(R.string.background_tasks_confirm_switch_workspace, change.backgroundTaskCount))
+                }
                 if (terminalCount > 0) Text(stringResource(R.string.workspace_switch_terminals, terminalCount))
             }
         }
@@ -191,7 +194,12 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
     ) { Text(stringResource(R.string.workspace_codemode_off_active_text)) }
     var showInstallDialog by remember { mutableStateOf(false) }
     var showRemoteDialog by remember { mutableStateOf(false) }
+    var showSandboxDialog by remember { mutableStateOf(false) }
     val remoteStatus by vm.remoteStatus.collectAsStateWithLifecycle()
+    val sandboxStatus by vm.sandboxStatus.collectAsStateWithLifecycle()
+    val sandboxActionBusy by vm.sandboxActionBusy.collectAsStateWithLifecycle()
+    val sandboxActionError by vm.sandboxActionError.collectAsStateWithLifecycle()
+    val sandboxResetFailure by vm.sandboxResetFailure.collectAsStateWithLifecycle()
     val localTransfer by vm.localTransfer.collectAsStateWithLifecycle()
     val hasConversionBaseline by vm.hasConversionBaseline.collectAsStateWithLifecycle()
     val unboundLocalFiles by vm.unboundLocalFiles.collectAsStateWithLifecycle()
@@ -223,7 +231,7 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
                     }) {
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
-                    if (state.workspace?.shellReady == true) {
+                    if (state.workspace?.shellReady == true && state.workspace?.isSandbox != true) {
                         IconButton(onClick = { navController.navigate(Screen.WorkspaceTerminal(id)) }) {
                             Icon(HugeIcons.ComputerTerminal01, contentDescription = null)
                         }
@@ -257,6 +265,27 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
                     workspace = state.workspace,
                     remoteStatus = remoteStatus,
                     onOpenRemoteConfig = { showRemoteDialog = true },
+                    sandboxStatus = sandboxStatus,
+                    sandboxActionBusy = sandboxActionBusy,
+                    sandboxActionError = sandboxActionError,
+                    sandboxResetFailure = sandboxResetFailure,
+                    onDismissSandboxResetFailure = vm::dismissSandboxResetFailure,
+                    onRefreshSandboxStatus = vm::refreshSandboxStatus,
+                    onPauseSandbox = vm::pauseSandbox,
+                    onResetSandbox = { expectedSandboxId ->
+                        vm.resetSandbox(
+                            expectedSandboxId = expectedSandboxId,
+                            forceClearLocalWithoutKill = false,
+                        )
+                    },
+                    onForceClearLocalResetSandbox = { expectedSandboxId ->
+                        vm.resetSandbox(
+                            expectedSandboxId = expectedSandboxId,
+                            forceClearLocalWithoutKill = true,
+                        )
+                    },
+                    onClearSandboxUncertain = vm::clearSandboxUncertainCreate,
+                    onOpenSandboxConfig = { showSandboxDialog = true },
                     localTransfer = localTransfer,
                     hasConversionBaseline = hasConversionBaseline,
                     onLocalTransferRequest = { localTransferRequest = it },
@@ -401,23 +430,23 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
         onOpenLanSync = { navController.navigate(Screen.WorkspaceLanSync(id)) },
     )
 
-    if (showRemoteDialog) {
+    if (showRemoteDialog && state.workspace?.isSandbox != true) {
         val ws = state.workspace
         WorkspaceRemoteConfigDialog(
             title = stringResource(R.string.workspace_remote_title),
             workspaceId = id,
             initialStatus = remoteStatus,
-            allowUnbind = ws?.remoteEnabled == true,
+            allowUnbind = ws?.isSsh == true,
             onTestAndBrowse = vm::testAndBrowseRemote,
             onSave = vm::saveRemote,
-            onUnbind = if (ws?.remoteEnabled == true) vm::unbindRemote else null,
+            onUnbind = if (ws?.isSsh == true) vm::unbindRemote else null,
             notice = listOfNotNull(
                 if (unboundLocalFiles) stringResource(R.string.workspace_remote_local_files_notice) else null,
                 if (ws?.mode == WorkspaceMode.FREEHAND) stringResource(R.string.freehand_ssh_upload) else null,
             ).joinToString("\n").ifEmpty { null },
             extraActions = if (localTransfer == null || localTransfer?.status == WorkspaceTransferState.Status.DONE) {
                 {
-                    LocalTransferPanelActions(isRemote = ws?.remoteEnabled == true, hasBaseline = hasConversionBaseline) {
+                    LocalTransferPanelActions(isRemote = ws?.isSsh == true, hasBaseline = hasConversionBaseline) {
                         showRemoteDialog = false
                         localTransferRequest = it
                     }
@@ -426,6 +455,17 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
                 null
             },
             onDismiss = { showRemoteDialog = false },
+        )
+    }
+
+    if (showSandboxDialog && state.workspace?.isSandbox == true) {
+        WorkspaceSandboxEditorDialog(
+            title = stringResource(R.string.workspace_sandbox_title_edit),
+            workspaceId = id,
+            initialSnapshot = sandboxStatus,
+            onTestConnection = vm::testSandboxConnection,
+            onSave = vm::saveSandboxConfig,
+            onDismiss = { showSandboxDialog = false },
         )
     }
 
@@ -478,6 +518,17 @@ private fun WorkspaceBasicPage(
     workspace: WorkspaceEntity?,
     remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus?,
     onOpenRemoteConfig: () -> Unit,
+    sandboxStatus: me.rerere.rikkihub.data.workspace.WorkspaceSandboxStatusSnapshot?,
+    sandboxActionBusy: Boolean,
+    sandboxActionError: String?,
+    sandboxResetFailure: SandboxResetFailure?,
+    onDismissSandboxResetFailure: () -> Unit,
+    onRefreshSandboxStatus: () -> Unit,
+    onPauseSandbox: () -> Unit,
+    onResetSandbox: (expectedSandboxId: String?) -> Unit,
+    onForceClearLocalResetSandbox: (expectedSandboxId: String?) -> Unit,
+    onClearSandboxUncertain: () -> Unit,
+    onOpenSandboxConfig: () -> Unit,
     localTransfer: me.rerere.rikkihub.data.workspace.WorkspaceTransferState?,
     hasConversionBaseline: Boolean,
     onLocalTransferRequest: (LocalTransferRequest) -> Unit,
@@ -513,8 +564,10 @@ private fun WorkspaceBasicPage(
     onCodemodeModeChange: (CodemodeMode) -> Unit,
     onOpenCodemodeApproval: () -> Unit,
 ) {
-    val freehand = workspace?.mode == WorkspaceMode.FREEHAND
+    val freehand = workspace?.mode == WorkspaceMode.FREEHAND && workspace.isSandbox.not()
     val shellStatus = workspace?.shellStatus
+    val isSandbox = workspace?.isSandbox == true
+    val isSsh = workspace?.isSsh == true
     val isRemote = workspace?.remoteEnabled == true
     val installing = installProgress != null || shellStatus == WorkspaceShellStatus.INSTALLING.name
     val rootfsReady = shellStatus == WorkspaceShellStatus.READY.name
@@ -537,6 +590,24 @@ private fun WorkspaceBasicPage(
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (isSandbox) {
+            item {
+                WorkspaceSandboxCard(
+                    snapshot = sandboxStatus,
+                    busy = sandboxActionBusy,
+                    error = sandboxActionError,
+                    resetFailure = sandboxResetFailure,
+                    onDismissResetFailure = onDismissSandboxResetFailure,
+                    onRefreshStatus = onRefreshSandboxStatus,
+                    onPause = onPauseSandbox,
+                    onReset = onResetSandbox,
+                    onForceClearLocalReset = onForceClearLocalResetSandbox,
+                    onClearUncertain = onClearSandboxUncertain,
+                    onEdit = onOpenSandboxConfig,
+                    modifier = groupModifier,
+                )
+            }
+        }
         item {
             CardGroup(
                 modifier = groupModifier,
@@ -548,46 +619,48 @@ private fun WorkspaceBasicPage(
                         WorkspaceRowValue(workspace?.name ?: stringResource(R.string.workspace_detail_loading))
                     },
                 )
-                item(
-                    onClick = if (workspace != null) onOpenRemoteConfig else null,
-                    headlineContent = { Text(stringResource(R.string.workspace_remote_title)) },
-                    supportingContent = {
-                        val cfg = remoteStatus?.config
-                        Text(
-                            when {
-                                isRemote && cfg != null -> stringResource(
-                                    R.string.workspace_remote_desc_connected,
-                                    "${cfg.username}@${cfg.host}:${cfg.port}",
-                                    cfg.remotePath,
-                                )
-                                hasConversionBaseline -> stringResource(R.string.workspace_converted_desc)
-                                else -> stringResource(R.string.workspace_remote_desc_disconnected)
-                            },
-                        )
-                    },
-                    trailingContent = {
-                        FilledTonalButton(
-                            onClick = onOpenRemoteConfig,
-                            enabled = workspace != null,
-                            contentPadding = ButtonDefaults.SmallContentPadding,
-                        ) {
+                if (!isSandbox) {
+                    item(
+                        onClick = if (workspace != null) onOpenRemoteConfig else null,
+                        headlineContent = { Text(stringResource(R.string.workspace_remote_title)) },
+                        supportingContent = {
+                            val cfg = remoteStatus?.config
                             Text(
-                                stringResource(
-                                    if (isRemote) R.string.workspace_remote_action_edit
-                                    else R.string.workspace_remote_action_connect,
-                                ),
+                                when {
+                                    isSsh && cfg != null -> stringResource(
+                                        R.string.workspace_remote_desc_connected,
+                                        "${cfg.username}@${cfg.host}:${cfg.port}",
+                                        cfg.remotePath,
+                                    )
+                                    hasConversionBaseline -> stringResource(R.string.workspace_converted_desc)
+                                    else -> stringResource(R.string.workspace_remote_desc_disconnected)
+                                },
                             )
-                        }
-                    },
-                )
-                if (workspace != null) {
-                    localTransferItem(
-                        transfer = localTransfer,
-                        onRequest = onLocalTransferRequest,
-                        onCancel = onCancelLocalTransfer,
-                        onAbandon = onAbandonConversion,
-                        onClose = onCloseLocalTransfer,
+                        },
+                        trailingContent = {
+                            FilledTonalButton(
+                                onClick = onOpenRemoteConfig,
+                                enabled = workspace != null,
+                                contentPadding = ButtonDefaults.SmallContentPadding,
+                            ) {
+                                Text(
+                                    stringResource(
+                                        if (isSsh) R.string.workspace_remote_action_edit
+                                        else R.string.workspace_remote_action_connect,
+                                    ),
+                                )
+                            }
+                        },
                     )
+                    if (workspace != null) {
+                        localTransferItem(
+                            transfer = localTransfer,
+                            onRequest = onLocalTransferRequest,
+                            onCancel = onCancelLocalTransfer,
+                            onAbandon = onAbandonConversion,
+                            onClose = onCloseLocalTransfer,
+                        )
+                    }
                 }
                 if (!isRemote) {
                     item(
@@ -701,7 +774,7 @@ private fun WorkspaceBasicPage(
                         )
                     }
                 }
-                if (workspace != null) {
+                if (workspace != null && !isSandbox) {
                     item(
                         headlineContent = { Text(stringResource(R.string.workspace_detail_mode_title)) },
                         supportingContent = {
@@ -709,7 +782,7 @@ private fun WorkspaceBasicPage(
                                 WorkspaceModeSelector(
                                     selected = workspace.mode,
                                     onSelect = onModeChange,
-                                    remote = isRemote,
+                                    remote = isSsh,
                                     workspace = workspace,
                                     host = remoteStatus?.config?.host,
                                     assistantCount = assistants.size,
@@ -834,15 +907,17 @@ private fun WorkspaceBasicPage(
                         trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
                     )
                 }
-                item(
-                    onClick = if (isRemote) ({ onLocalTransferRequest(LocalTransferRequest.CONVERT) }) else onOpenLanSync,
-                    leadingContent = { Icon(HugeIcons.ComputerPhoneSync, contentDescription = null) },
-                    headlineContent = { Text(stringResource(R.string.lan_sync_title)) },
-                    supportingContent = {
-                        Text(stringResource(if (isRemote) R.string.workspace_convert_action else R.string.lan_sync_workspace_entry_desc))
-                    },
-                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                )
+                if (!isSandbox) {
+                    item(
+                        onClick = if (isSsh) ({ onLocalTransferRequest(LocalTransferRequest.CONVERT) }) else onOpenLanSync,
+                        leadingContent = { Icon(HugeIcons.ComputerPhoneSync, contentDescription = null) },
+                        headlineContent = { Text(stringResource(R.string.lan_sync_title)) },
+                        supportingContent = {
+                            Text(stringResource(if (isSsh) R.string.workspace_convert_action else R.string.lan_sync_workspace_entry_desc))
+                        },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
+                }
             }
         }
 
@@ -1189,7 +1264,10 @@ private fun WorkspaceToolApprovalGroup(
         title = {
             WorkspaceGroupTitle(
                 stringResource(R.string.workspace_detail_tool_approval),
-                stringResource(R.string.workspace_detail_tool_approval_desc),
+                stringResource(
+                    if (workspace?.isSandbox == true) R.string.workspace_sandbox_approval_hint
+                    else R.string.workspace_detail_tool_approval_desc,
+                ),
             )
         },
     ) {

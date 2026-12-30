@@ -83,7 +83,7 @@ class FreehandSshEditTest {
         val local = LocalWorkspaceBackend(manager, RootfsInstaller(manager), tmp.root, null)
         val dao = FakeWorkspaceDAO()
         val id = Uuid.random()
-        row = WorkspaceEntity(id.toString(), "pc", "pc", createdAt = 1, updatedAt = 2, remoteEnabled = true, freehand = true)
+        row = WorkspaceEntity(id.toString(), "pc", "pc", createdAt = 1, updatedAt = 2, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, freehand = true)
         dao.insert(row)
         val settings = SettingsStore.forTesting(
             PreferenceDataStoreFactory.create(scope = scope) { File(tmp.root, "settings.preferences_pb") },

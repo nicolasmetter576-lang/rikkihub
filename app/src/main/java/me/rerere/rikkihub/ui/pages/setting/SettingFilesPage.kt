@@ -148,8 +148,13 @@ fun SettingFilesPage(
     var showCleanSheet by remember { mutableStateOf(false) }
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
     var cleaning by remember { mutableStateOf(false) }
-    val files = remember(filesManager, selectedFolder) { filesManager.observe(selectedFolder) }
+    val rawFiles = remember(filesManager, selectedFolder) { filesManager.observe(selectedFolder) }
         .collectAsState(initial = emptyList()).value
+    val files = remember(rawFiles, selectedFolder) {
+        if (selectedFolder == FileFolders.UPLOAD) {
+            rawFiles.filterNot { me.rerere.ai.provider.AIAvatar.isDedicatedAvatarPrefix(it.relativePath) }
+        } else rawFiles
+    }
     val totalSize = remember(files) { files.sumOf { it.sizeBytes }.fileSizeToString() }
 
     if (pendingDelete != null) {

@@ -53,21 +53,30 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.DiffMetadata
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.AlertCircle
 import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkihub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkihub.ui.pages.chat.LocalChatWait
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.AppScope
@@ -81,6 +90,8 @@ import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.ui.components.message.tools.AcpToolUI
 import me.rerere.rikkihub.ui.components.message.tools.CommandToolUI
 import me.rerere.rikkihub.ui.components.message.tools.EditFileToolUI
+import me.rerere.rikkihub.ui.components.message.tools.multiWorkspaceName
+import me.rerere.rikkihub.ui.components.message.tools.withWorkspacePrefix
 import me.rerere.rikkihub.ui.components.message.tools.ToolReviewApprovalButtons
 import me.rerere.rikkihub.ui.components.message.tools.ToolReviewChangeSection
 import me.rerere.rikkihub.ui.components.message.tools.ToolReviewDiffBlock
@@ -99,6 +110,10 @@ import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkihub.ui.components.ui.DotLoading
 import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
+import me.rerere.rikkihub.ui.components.ui.stepIconTint
+import me.rerere.rikkihub.ui.components.ui.stepLabelColor
+import me.rerere.rikkihub.ui.components.ui.stepLabelMaxLines
+import me.rerere.rikkihub.ui.components.ui.stepLabelTextStyle
 import me.rerere.rikkihub.ui.modifier.shimmer
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.time.Clock
@@ -108,32 +123,52 @@ import kotlin.time.DurationUnit
 
 private const val ASK_USER_TOOL_NAME = BuiltinToolIds.ASK_USER
 
+private fun isToolOutputFailed(outputJson: JsonElement?): Boolean {
+    val obj = outputJson as? JsonObject ?: return false
+    val hasError = when (val error = obj["error"]) {
+        null, is JsonNull -> false
+        is JsonPrimitive -> when {
+            error.isString -> error.content.isNotBlank()
+            error.booleanOrNull != null -> error.booleanOrNull == true
+            error.intOrNull != null -> error.intOrNull != 0
+            else -> true
+        }
+        is JsonObject -> error.isNotEmpty()
+        is JsonArray -> error.isNotEmpty()
+    }
+    if (hasError) return true
+    if ((obj["timedOut"] as? JsonPrimitive)?.booleanOrNull == true) return true
+    val exitCode = ((obj["exitCode"] ?: obj["exit_code"]) as? JsonPrimitive)?.intOrNull
+    return exitCode != null && exitCode != 0
+}
+
 @Composable
 fun ChainOfThoughtScope.ChatMessageServerToolStep(
     tool: UIMessagePart.ServerTool,
     loading: Boolean = false,
 ) {
     val isStepLoading = loading && !tool.isFinished
+    val failed = tool.status == ServerToolStatus.FAILED
     ChainOfThoughtStep(
         icon = {
             if (isStepLoading) {
                 DotLoading(size = 10.dp)
             } else {
                 Icon(
-                    imageVector = HugeIcons.Tools,
+                    imageVector = if (failed && style == ChainOfThoughtStyle.TEXT) HugeIcons.AlertCircle else HugeIcons.Tools,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
-                    tint = LocalContentColor.current.copy(alpha = 0.7f),
+                    tint = stepIconTint(failed = failed),
                 )
             }
         },
         label = {
             Text(
                 text = stringResource(R.string.chat_message_tool_call_generic, tool.toolName),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.secondary,
+                style = stepLabelTextStyle,
+                color = stepLabelColor(failed = failed),
                 modifier = Modifier.shimmer(isLoading = isStepLoading),
-                maxLines = 2,
+                maxLines = stepLabelMaxLines,
                 overflow = TextOverflow.Ellipsis,
             )
         },
@@ -177,8 +212,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     }
     var showResult by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(true) }
-    val context = remember(tool, tool.metadata, loading, memoryId, outputJson, onToolApproval, workspaceCwd) {
+    // 文本样式下工具摘要默认收起，卡片样式保持默认展开
+    var expanded by remember(style) { mutableStateOf(style == ChainOfThoughtStyle.CARD) }
+    val context = remember(tool, tool.metadata, loading, memoryId, outputJson, onToolApproval, workspaceCwd, conversationId) {
         ToolUIContext(
             tool = tool,
             // Arguments still streaming in are a JSON prefix; execution always parses them strictly.
@@ -189,6 +225,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             onToolApproval = onToolApproval,
             onOpenPreview = { showResult = true },
             workspaceCwd = workspaceCwd,
+            conversationId = conversationId,
         )
     }
     val command = if (renderer === CommandToolUI) context.commandStatus() else null
@@ -237,29 +274,44 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val hasExtraContent = (!suppressAcpRendererSummary && renderer.hasSummary(context)) ||
         review != null || contact?.text != null || contact?.error != null ||
         isDenied || images.isNotEmpty() || commandOutput
+    val failed = isDenied ||
+        command == R.string.freehand_command_unknown ||
+        AcpParts.status(tool) == "failed" ||
+        contact?.error != null ||
+        isToolOutputFailed(outputJson)
+    // 文本样式下普通摘要收起，但待审批、被拒绝、有图片输出、协作同步等待或未知命令提示须保持可见
+    val alwaysShowContent = isPending || isDenied || images.isNotEmpty() || waiting ||
+        command == R.string.freehand_command_unknown
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
         onExpandedChange = { expanded = it },
+        contentVisible = expanded || alwaysShowContent,
         icon = {
             if (running) {
                 DotLoading(
                     size = 10.dp
                 )
             } else {
+                val showAlert = failed && style == ChainOfThoughtStyle.TEXT
                 Icon(
-                    imageVector = renderer.icon(context),
+                    imageVector = if (showAlert) HugeIcons.AlertCircle else renderer.icon(context),
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
-                    tint = LocalContentColor.current.copy(alpha = 0.7f)
+                    tint = stepIconTint(failed = failed)
                 )
             }
         },
         label = {
             if (waiting && conversationId != null) CompanionCallProgress(conversationId, tool)
             else {
-                val baseTitle = if (label != null) stringResource(label)
+                val rawBaseTitle = if (label != null) stringResource(label)
                     else review?.takeUnless { it.isCommand }?.localizedTitle() ?: renderer.title(context)
+                val baseTitle = if (label == null && renderer !== CommandToolUI) {
+                    rawBaseTitle.withWorkspacePrefix(context.multiWorkspaceName())
+                } else {
+                    rawBaseTitle
+                }
                 val wait = LocalChatWait.current?.state?.takeIf { loading && messageId != null && it.replyId == messageId }
                 val waitLabel = when {
                     wait?.reason == "approval" && isPending -> R.string.cli_wait_approval
@@ -273,18 +325,18 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 ) "${stringResource(R.string.cli_tool_cancelled)} · $baseTitle" else baseTitle
                 Text(
                     text = displayTitle,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = stepLabelTextStyle,
                     color = if (command == R.string.freehand_command_unknown) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.secondary,
+                        else stepLabelColor(failed = failed),
                     modifier = Modifier.shimmer(isLoading = running),
                     // 子代理摘要包含模型与统计，允许换行，不能把末尾的耗时/token 隐藏。
-                    maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else 2,
+                    maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else stepLabelMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         },
         extra = if (isPending && onToolApproval != null && !renderer.rendersOwnPendingActions &&
-            !(reviewProvidesPendingActions && expanded)
+            !(reviewProvidesPendingActions && (expanded || alwaysShowContent))
         ) {
             {
                 Row(
@@ -317,7 +369,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 Text(
                     text = duration.toString(DurationUnit.SECONDS, 1),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = stepLabelColor(),
                     modifier = Modifier.shimmer(isLoading = loading),
                 )
             }
@@ -459,7 +511,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = nonCommandReview.localizedTitle() ?: renderer.title(context),
+                            text = (nonCommandReview.localizedTitle() ?: renderer.title(context))
+                                .withWorkspacePrefix(context.multiWorkspaceName()),
                             style = MaterialTheme.typography.titleMedium,
                         )
                         ToolReviewMetaBlock(review = nonCommandReview, isPending = isPending)
@@ -677,11 +730,12 @@ private fun ChainOfThoughtScope.AskUserToolStep(
 
     val firstQuestion = questions.firstOrNull()?.question ?: "..."
 
-    var expanded by remember { mutableStateOf(true) }
+    var expanded by remember(style) { mutableStateOf(style == ChainOfThoughtStyle.CARD || isPending) }
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
         onExpandedChange = { expanded = it },
+        contentVisible = expanded || isPending,
         icon = {
             if (loading) {
                 DotLoading(size = 10.dp)
@@ -690,7 +744,7 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                     imageVector = HugeIcons.BubbleChatQuestion,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
-                    tint = LocalContentColor.current.copy(alpha = 0.7f)
+                    tint = stepIconTint()
                 )
             }
         },
@@ -700,10 +754,10 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                     R.string.chat_message_tool_ask_questions,
                     questions.size
                 ),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.secondary,
+                style = stepLabelTextStyle,
+                color = stepLabelColor(),
                 modifier = Modifier.shimmer(isLoading = loading),
-                maxLines = 2,
+                maxLines = stepLabelMaxLines,
                 overflow = TextOverflow.Ellipsis,
             )
         },

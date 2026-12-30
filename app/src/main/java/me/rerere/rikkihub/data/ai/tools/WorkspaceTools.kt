@@ -29,11 +29,19 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
+import me.rerere.rikkihub.data.freehand.FreehandCommand
+import me.rerere.rikkihub.data.model.withWorkspaceIds
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
 import me.rerere.rikkihub.utils.workspaceEditDiff
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
+import me.rerere.rikkihub.service.BackgroundShellManager
+import me.rerere.rikkihub.service.BackgroundTaskAccessDeniedException
+import me.rerere.rikkihub.service.BackgroundTaskLimitExceededException
+import me.rerere.rikkihub.service.BackgroundTaskNotFoundException
+import me.rerere.rikkihub.service.BackgroundTaskOwner
 import me.rerere.rikkihub.service.FileReadCoverage
 import me.rerere.rikkihub.service.WorkRun
 import java.io.OutputStream
@@ -54,6 +62,7 @@ import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeExecutionElement
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeImageVaultElement
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeSubagentGrantElement
+import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import org.koin.java.KoinJavaComponent.getKoin
 
@@ -74,17 +83,29 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     BuiltinToolIds.SUBAGENT to false,
 )
 
+internal data class WorkspaceBackgroundContext(
+    val manager: BackgroundShellManager,
+    val conversationId: Uuid,
+    val generation: Long,
+    val bindingId: String?,
+    val resolveOriginNodeId: (messageId: String?) -> Uuid? = { null },
+)
+
 fun resolveWorkspaceToolApproval(
     name: String,
     overrides: Map<String, Boolean>,
     remoteEnabled: Boolean = false,
-): Boolean = overrides[WorkspaceToolEnablement.settingId(name)] ?: when {
-    remoteEnabled && (
-        name == BuiltinToolIds.WORKSPACE_SHELL ||
-            name == BuiltinToolIds.BASH ||
-            name == BuiltinToolIds.SUBAGENT
-        ) -> true
-    else -> WorkspaceToolDefaultApprovals[name] ?: false
+): Boolean {
+    if (name == BuiltinToolIds.WORKSPACE_SHELL_OUTPUT) return false
+    return overrides[WorkspaceToolEnablement.settingId(name)] ?: when {
+        remoteEnabled && (
+            name == BuiltinToolIds.WORKSPACE_SHELL ||
+                name == BuiltinToolIds.WORKSPACE_SHELL_KILL ||
+                name == BuiltinToolIds.BASH ||
+                name == BuiltinToolIds.SUBAGENT
+            ) -> true
+        else -> WorkspaceToolDefaultApprovals[name] ?: false
+    }
 }
 
 fun resolveFreehandBashApproval(
@@ -114,7 +135,10 @@ suspend fun createWorkspaceTools(
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
     val workspace = preloadedWorkspace ?: workspaceRepository.getById(workspaceId) ?: return emptyList()
-    val remotePath = if (workspace.remoteEnabled) workspaceRepository.remotePath(workspace.id) else null
+    val remotePath = if (workspace.isSsh) workspaceRepository.remotePath(workspace.id) else null
+    val sandboxCfg = if (workspace.isSandbox) workspaceRepository.sandboxConfig(workspace.id) else null
+    val sandboxPublicHost = if (workspace.isSandbox) workspaceRepository.sandboxEffectivePublicHost(workspace.id) else null
+    val sandboxPublicAccessEnabled = if (workspace.isSandbox) workspaceRepository.sandboxPublicAccessEnabled(workspace.id) else false
     return buildWorkspaceTools(
         workspace = workspace,
         workspaceRepository = workspaceRepository,
@@ -126,6 +150,10 @@ suspend fun createWorkspaceTools(
         loadWorkspace = { id -> workspaceRepository.getById(id) },
         filesScope = filesScope,
         remotePath = remotePath,
+        sandboxWorkspaceDir = sandboxCfg?.normalizedWorkspaceDir(),
+        sandboxEffectivePublicHost = sandboxPublicHost,
+        sandboxPublicAccessEnabled = sandboxPublicAccessEnabled,
+        sandboxViewToken = if (workspace.isSandbox) workspaceRepository.sandboxViewToken(workspace.id) else null,
     )
 }
 
@@ -153,26 +181,38 @@ internal fun buildWorkspaceTools(
     subagentCatalog: SubagentCatalogSnapshot? = null,
     /** Working-directory confinement ([me.rerere.workspace.WorkspaceFilesScope]); null = whole workspace. */
     filesScope: String? = null,
-    /** Raw configured remote directory path (when workspace.remoteEnabled == true). */
+    /** Raw configured remote directory path (when workspace.isSsh == true). */
     remotePath: String? = null,
     allowedStableIds: Set<String>? = null,
+    backgroundContext: WorkspaceBackgroundContext? = null,
+    sandboxWorkspaceDir: String? = null,
+    sandboxEffectivePublicHost: String? = null,
+    sandboxPublicAccessEnabled: Boolean = !sandboxEffectivePublicHost.isNullOrBlank(),
+    sandboxViewToken: String? = null,
 ): List<Tool> {
     // schema 过滤口径与守卫一致：目录损坏（!filesReady）一个工具都不声明；未装 Linux 时文件/子代理/作品/codemode 工具正常声明，命令行工具由 hasToolBackend 过滤
     if (!workspace.filesReady) return emptyList()
     val approvalOverrides = workspace.toolApprovalOverrides()
     fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides, workspace.remoteEnabled)
-    val remoteContext = if (workspace.remoteEnabled) {
+    val remoteContext = if (workspace.isSsh) {
         me.rerere.rikkihub.data.workspace.buildRemotePromptContext(remotePath, filesScope)
     } else {
         null
     }
     val directPlaceholders = builtinToolPlaceholders(cwd = cwd, workspaceName = workspace.name)
     fun defaultDesc(stableId: String): String {
-        val raw = remoteContext?.let {
-            me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(
+        val raw = when {
+            workspace.isSandbox -> me.rerere.rikkihub.data.workspace.sandboxWorkspaceToolDescription(
                 stableId = stableId,
-                context = it,
+                workspaceDir = sandboxWorkspaceDir,
+                effectivePublicHost = sandboxEffectivePublicHost,
+                publicAccessEnabled = sandboxPublicAccessEnabled,
             )
+            remoteContext != null -> me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(
+                stableId = stableId,
+                context = remoteContext,
+            )
+            else -> null
         } ?: BuiltinToolCatalog.require(stableId).defaultDescription
         return interpolateToolText(raw, directPlaceholders)
     }
@@ -182,14 +222,14 @@ internal fun buildWorkspaceTools(
     }
     // 候选身份统一取装配时刻的 per-tool epoch（runner.currentToolEpoch）；
     // activationEpoch 与守卫 admission.expectedToolEpoch 同源，防关→开旧实例复活。
-    fun identityOf(stableId: String) = workspaceToolIdentity(workspace, stableId, toolRunner)
+    fun identityOf(stableId: String) = workspaceToolIdentity(workspace, stableId, toolRunner, sandboxViewToken)
     // 守卫身份与 Tool.workspaceIdentity 同源——候选 createXxx 的裸身份
     // （无 runner，epoch/session=0/null）一律覆写为带 runner 读数的签发身份，
     // 否则 admission.expectedToolEpoch 与 binding 检查形同虚设。
     fun guard(identity: WorkspaceToolIdentity) = { tool: Tool ->
         val reviewed = if (identity.stableId in setOf(
                 BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.WORKSPACE_WRITE_FILE, BuiltinToolIds.WORKSPACE_EDIT_FILE,
-                BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH,
+                BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.WORKSPACE_SHELL_KILL, BuiltinToolIds.BASH,
             ) && workspaceRepository != null
         ) {
             suspend fun verify(args: JsonElement) {
@@ -222,7 +262,7 @@ internal fun buildWorkspaceTools(
     }
 
     if (workspace.mode == WorkspaceMode.FREEHAND) {
-        if (BuiltinToolIds.BASH !in enabledIds || workspace.remoteEnabled && filesScope != null) return emptyList()
+        if (workspace.isSandbox || BuiltinToolIds.BASH !in enabledIds || workspace.isSsh && filesScope != null) return emptyList()
         val identity = identityOf(BuiltinToolIds.BASH)
         val bash = Tool(
             name = BuiltinToolIds.BASH,
@@ -268,6 +308,11 @@ internal fun buildWorkspaceTools(
                     .let(guard(identityOf(id))),
             )
         }
+        val localBackgroundContext = backgroundContext?.takeIf {
+            caller != WorkspaceToolCaller.SUBAGENT_CHILD &&
+                workspace.isLocal &&
+                workspace.mode == WorkspaceMode.NORMAL
+        }
         if (BuiltinToolIds.WORKSPACE_READ_FILE in enabledIds) {
             add(
                 createReadFileTool(
@@ -278,6 +323,7 @@ internal fun buildWorkspaceTools(
                     description = defaultDesc(BuiltinToolIds.WORKSPACE_READ_FILE),
                     allowRealAbsolutePath = allowRealAbsolutePath,
                     remotePath = remotePath,
+                    backgroundContext = localBackgroundContext,
                 ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_READ_FILE))),
             )
         }
@@ -307,11 +353,12 @@ internal fun buildWorkspaceTools(
             )
         }
         if (BuiltinToolIds.WORKSPACE_SHELL in enabledIds) {
-            val shellCwd = if (workspace.remoteEnabled) {
+            val shellCwd = if (workspace.isSsh) {
                 cwd
             } else {
                 cwd?.let(me.rerere.workspace.ssh.SshRemotePaths::stripVirtualWorkspacePrefix)
             }
+            val shellBgContext = localBackgroundContext?.takeIf { workspace.shellReady }
             add(
                 createShellTool(
                     workspace = workspace,
@@ -320,8 +367,32 @@ internal fun buildWorkspaceTools(
                     defaultCwd = shellCwd,
                     filesScope = filesScope,
                     description = defaultDesc(BuiltinToolIds.WORKSPACE_SHELL),
+                    backgroundContext = shellBgContext,
                 ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_SHELL))),
             )
+            if (shellBgContext != null) {
+                if (BuiltinToolIds.WORKSPACE_SHELL_OUTPUT in enabledIds) {
+                    add(
+                        createShellOutputTool(
+                            workspace = workspace,
+                            filesScope = filesScope,
+                            backgroundContext = shellBgContext,
+                            description = defaultDesc(BuiltinToolIds.WORKSPACE_SHELL_OUTPUT),
+                        ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_SHELL_OUTPUT))),
+                    )
+                }
+                if (BuiltinToolIds.WORKSPACE_SHELL_KILL in enabledIds) {
+                    add(
+                        createShellKillTool(
+                            workspace = workspace,
+                            needsApproval = ::needsApproval,
+                            filesScope = filesScope,
+                            backgroundContext = shellBgContext,
+                            description = defaultDesc(BuiltinToolIds.WORKSPACE_SHELL_KILL),
+                        ).let(guard(identityOf(BuiltinToolIds.WORKSPACE_SHELL_KILL))),
+                    )
+                }
+            }
         }
         if (includeSubagent && subagentHost != null && BuiltinToolIds.SUBAGENT in enabledIds) {
             val catalog = subagentCatalog ?: captureSubagentCatalog(
@@ -363,13 +434,14 @@ private fun createReadFileTool(
     description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_READ_FILE).defaultDescription,
     allowRealAbsolutePath: Boolean = false,
     remotePath: String? = null,
+    backgroundContext: WorkspaceBackgroundContext? = null,
 ) = Tool(
     name = BuiltinToolIds.WORKSPACE_READ_FILE,
     description = description,
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
+                putPathProperty(required = true, remoteEnabled = workspace.isSsh, allowRealAbsolutePath = allowRealAbsolutePath, isSandbox = workspace.isSandbox)
                 put("cursor", buildJsonObject {
                     put("type", "string")
                     put("description", "Use nextCursor to continue a directory listing, or the private cursor supplied with a task lookup to page its saved result.")
@@ -411,9 +483,21 @@ private fun createReadFileTool(
                     ?: WORKSPACE_READ_FILE_DEFAULT_MAX_CHARS, allowWholeFile = false,
             )))
         }
+        val bgOwnerDir = if (workspace.isLocal && backgroundContext != null) {
+            backgroundContext.manager.verifiedOwnerLogDirIfPresent(
+                BackgroundTaskOwner(
+                    conversationId = backgroundContext.conversationId,
+                    generation = backgroundContext.generation,
+                    workspaceId = workspace.id,
+                    workspaceName = workspace.name,
+                    bindingId = backgroundContext.bindingId,
+                    filesScope = filesScope,
+                ),
+            )
+        } else null
         try {
-            if (!paginated && repo.statRootfs(workspace.id, path, filesScope).isDirectory) {
-                val text = repo.discover(workspace.id, path, filesScope, false, null, cursor)
+            if (!paginated && repo.statRootfs(workspace.id, path, filesScope, backgroundLogOwnerDir = bgOwnerDir).isDirectory) {
+                val text = repo.discover(workspace.id, path, filesScope, false, null, cursor, backgroundLogOwnerDir = bgOwnerDir)
                 currentCoroutineContext()[WorkRun]?.observedLookup(
                     workspace, BuiltinToolIds.WORKSPACE_READ_FILE, null, filesScope, text, cursor,
                 )
@@ -443,6 +527,7 @@ private fun createReadFileTool(
                 val window = repo.readRootfsTextWindow(
                     workspace.id, path, MAX_READ_FILE_BYTES, start, if (paginated) maxChars else hardLimit, filesScope, digest,
                     observe = read?.let { it::observe },
+                    backgroundLogOwnerDir = bgOwnerDir,
                 )
                 val hash = digest.digest().toHexString()
                 review?.checkReviewSource(workspace.id, path, hash)
@@ -550,7 +635,7 @@ private fun createWriteFileTool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
+                putPathProperty(required = true, remoteEnabled = workspace.isSsh, allowRealAbsolutePath = allowRealAbsolutePath, isSandbox = workspace.isSandbox)
                 put("text", buildJsonObject {
                     put("type", "string")
                     put("description", "UTF-8 text content to write")
@@ -569,7 +654,7 @@ private fun createWriteFileTool(
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
-        val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled, exactName = true)
+        val path = params.absolutePath("path", remoteEnabled = workspace.isSsh, exactName = true)
         val text = params.string("text") ?: error("text is required")
         val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
         val entry = repo.writeToolText(workspace, path, text, overwrite, filesScope)
@@ -591,7 +676,7 @@ private fun createEditFileTool(
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true, remoteEnabled = workspace.remoteEnabled, allowRealAbsolutePath = allowRealAbsolutePath)
+                putPathProperty(required = true, remoteEnabled = workspace.isSsh, allowRealAbsolutePath = allowRealAbsolutePath, isSandbox = workspace.isSandbox)
                 put("old_text", buildJsonObject {
                     put("type", "string")
                     put("description", "Exact text to replace")
@@ -614,7 +699,7 @@ private fun createEditFileTool(
     execute = {
         val repo = requireWorkspaceRepo(workspaceRepository)
         val params = it.jsonObject
-        val path = params.absolutePath("path", remoteEnabled = workspace.remoteEnabled, exactName = true)
+        val path = params.absolutePath("path", remoteEnabled = workspace.isSsh, exactName = true)
         if (!workspace.remoteEnabled) {
             require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
                 "Path is reserved and cannot be accessed by file tools: $path"
@@ -657,44 +742,346 @@ private fun createEditFileTool(
     },
 )
 
+internal fun buildExtraFreehandShellTool(
+    workspace: WorkspaceEntity,
+    workspaceRepository: WorkspaceRepository?,
+    toolRunner: WorkspaceToolRunner?,
+    caller: WorkspaceToolCaller,
+    loadWorkspace: suspend (String) -> WorkspaceEntity?,
+    remotePath: String? = null,
+): Tool? {
+    if (workspace.mode != WorkspaceMode.FREEHAND || !workspace.filesReady || !workspace.shellReady || !workspace.isFreehandCommandEnabled()) {
+        return null
+    }
+    val approvalOverrides = workspace.toolApprovalOverrides()
+    val remoteContext = if (workspace.remoteEnabled) {
+        me.rerere.rikkihub.data.workspace.buildRemotePromptContext(remotePath, null)
+    } else null
+    val description = interpolateToolText(
+        remoteContext?.let {
+            me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(BuiltinToolIds.WORKSPACE_SHELL, it)
+        } ?: BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL).defaultDescription,
+        builtinToolPlaceholders(cwd = null, workspaceName = workspace.name),
+    )
+    val identity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_SHELL, toolRunner)
+    val raw = createShellTool(
+        workspace = workspace,
+        needsApproval = { resolveFreehandBashApproval(approvalOverrides, workspace.remoteEnabled) },
+        workspaceRepository = workspaceRepository,
+        defaultCwd = null,
+        filesScope = null,
+        description = description,
+    ).copy(workspaceIdentity = identity)
+    val reviewed = if (workspaceRepository != null) {
+        suspend fun verify(args: JsonElement) {
+            currentCoroutineContext()[ToolReview.Execution]?.check(
+                workspaceRepository, workspace, BuiltinToolIds.WORKSPACE_SHELL, args.jsonObject, null, null,
+            )
+        }
+        raw.copy(
+            prepareApprovalMetadata = { args ->
+                val input = args as? JsonObject
+                if (input == null) null else ToolReview.capture(
+                    workspaceRepository, workspace, BuiltinToolIds.WORKSPACE_SHELL, input, null, null,
+                )?.let { JsonObject(mapOf(TOOL_REVIEW to it.display)) }
+            },
+            execute = { args ->
+                verify(args)
+                raw.execute(args)
+            },
+            executeWithContext = raw.executeWithContext?.let { execute ->
+                { args, execution ->
+                    verify(args)
+                    execute(args, execution)
+                }
+            },
+        )
+    } else raw
+    return reviewed.withWorkspaceExecutionGuard(
+        identity, loadWorkspace, toolRunner, caller, workspaceRepository = workspaceRepository, filesScope = null,
+    )
+}
+
+internal fun adaptRoutedWorkspaceArgs(
+    strippedArgs: JsonObject,
+    targetTool: Tool,
+    fromFreehandBash: Boolean,
+): Result<JsonObject> {
+    if (!fromFreehandBash || targetTool.workspaceIdentity?.stableId != BuiltinToolIds.WORKSPACE_SHELL) {
+        return Result.success(strippedArgs)
+    }
+    val parsed = runCatching { FreehandCommand.parse(strippedArgs) }.getOrElse { return Result.failure(it) }
+    val clampedTimeout = parsed.timeoutSeconds.toLong().coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
+    return Result.success(
+        buildJsonObject {
+            put("command", parsed.command)
+            put("timeout", clampedTimeout)
+        },
+    )
+}
+
+internal fun workspaceRoutingErrorParts(
+    reason: String,
+    message: String,
+    allowedLabels: Collection<String>,
+): List<UIMessagePart> = listOf(
+    UIMessagePart.Text(
+        buildJsonObject {
+            put("status", "invalid_arguments")
+            put("reason", reason)
+            put("error", message)
+            if (allowedLabels.isNotEmpty()) {
+                put("valid_workspaces", buildJsonArray { allowedLabels.forEach { add(it) } })
+            }
+        }.toString(),
+    ),
+)
+
+/**
+ * 将多个工作区的同 wire 名工具合并为单条多区声明：
+ * - Schema 注入必填字符串 `workspace`（枚举严格限定为本工具可执行目标标签）；
+ * - 路由按完整字符串精确查表（不切 `#`、不猜主区），剥离 `workspace` 后直调目标原 Tool 的
+ *   `needsApproval` / `prepareApprovalMetadata` / `executeWithContext` / `execute`；
+ * - 缺失/未知/越权标签零副作用并显性返回可选值列表。
+ */
+internal fun buildRoutedMultiWorkspaceTool(
+    wireName: String,
+    baseTool: Tool,
+    targetsByLabel: Map<String, Tool>,
+    fromFreehandBash: Boolean = false,
+): Tool {
+    require(targetsByLabel.isNotEmpty())
+    val labels = targetsByLabel.keys.toList()
+
+    fun resolve(args: JsonElement): Pair<Tool, JsonObject>? {
+        val obj = args as? JsonObject ?: return null
+        val label = (obj[WORKSPACE_ROUTED_PARAM] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val target = targetsByLabel[label] ?: return null
+        val stripped = JsonObject(obj - WORKSPACE_ROUTED_PARAM)
+        val adapted = adaptRoutedWorkspaceArgs(stripped, target, fromFreehandBash).getOrNull() ?: return null
+        return target to adapted
+    }
+
+    fun routingRejection(args: JsonElement): List<UIMessagePart> {
+        val obj = args as? JsonObject
+        val raw = (obj?.get(WORKSPACE_ROUTED_PARAM) as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        return when {
+            raw.isNullOrEmpty() -> workspaceRoutingErrorParts(
+                "WORKSPACE_REQUIRED",
+                "Missing required parameter '$WORKSPACE_ROUTED_PARAM' for tool '$wireName'. Valid values: ${labels.joinToString(", ")}",
+                labels,
+            )
+            raw !in targetsByLabel -> workspaceRoutingErrorParts(
+                "WORKSPACE_INVALID",
+                "Unknown or unauthorized workspace '$raw' for tool '$wireName'. Valid values: ${labels.joinToString(", ")}",
+                labels,
+            )
+            else -> {
+                val stripped = JsonObject(obj - WORKSPACE_ROUTED_PARAM)
+                val err = adaptRoutedWorkspaceArgs(stripped, targetsByLabel.getValue(raw), fromFreehandBash).exceptionOrNull()
+                workspaceRoutingErrorParts(
+                    "INVALID_ARGUMENTS",
+                    err?.message ?: "Invalid arguments for tool '$wireName'",
+                    labels,
+                )
+            }
+        }
+    }
+
+    return baseTool.copy(
+        name = wireName,
+        parameters = {
+            val baseSchema = baseTool.parameters() as? InputSchema.Obj
+            val baseProps = baseSchema?.properties ?: JsonObject(emptyMap())
+            val backgroundLabels = if (!fromFreehandBash) {
+                targetsByLabel.entries.mapNotNull { (label, target) ->
+                    val targetProps = (target.parameters() as? InputSchema.Obj)?.properties
+                    if (targetProps != null && "run_in_background" in targetProps) label else null
+                }
+            } else emptyList()
+            val bgProp = if (backgroundLabels.isNotEmpty()) {
+                targetsByLabel.getValue(backgroundLabels.first()).parameters()
+                    .let { (it as? InputSchema.Obj)?.properties?.get("run_in_background") as? JsonObject }
+            } else null
+            val mergedProps = buildJsonObject {
+                put(WORKSPACE_ROUTED_PARAM, buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray { labels.forEach { add(it) } })
+                    put("description", "Required target workspace identifier (exact match, e.g. '${labels.first()}').")
+                })
+                baseProps.forEach { (k, v) ->
+                    if (k != WORKSPACE_ROUTED_PARAM && k != "run_in_background") put(k, v)
+                }
+                if (bgProp != null) {
+                    val baseDesc = (bgProp["description"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    val supportSuffix = " Only supported in: ${backgroundLabels.joinToString(", ")}."
+                    put("run_in_background", buildJsonObject {
+                        bgProp.forEach { (bk, bv) ->
+                            if (bk != "description") put(bk, bv)
+                        }
+                        put("description", baseDesc + supportSuffix)
+                    })
+                }
+            }
+            val mergedRequired = (listOf(WORKSPACE_ROUTED_PARAM) + baseSchema?.required.orEmpty()).distinct()
+            InputSchema.Obj(
+                properties = mergedProps,
+                required = mergedRequired,
+                additionalProperties = baseSchema?.additionalProperties,
+            )
+        },
+        needsApproval = { args ->
+            val (target, targetArgs) = resolve(args) ?: return@copy false
+            target.needsApproval(targetArgs)
+        },
+        prepareApprovalMetadata = { args ->
+            val (target, targetArgs) = resolve(args) ?: return@copy null
+            target.prepareApprovalMetadata?.invoke(targetArgs)
+        },
+        execute = { args ->
+            val (target, targetArgs) = resolve(args) ?: return@copy routingRejection(args)
+            target.execute(targetArgs)
+        },
+        executeWithContext = { args, ctx ->
+            val (target, targetArgs) = resolve(args) ?: return@copy routingRejection(args)
+            target.executeWithContext?.invoke(targetArgs, ctx) ?: target.execute(targetArgs)
+        },
+    )
+}
+
+private fun isEligibleMultiSubagentTarget(bound: BoundWorkspace): Boolean {
+    val entity = bound.slice.workspaceEntity ?: return false
+    if (!entity.filesReady || entity.mode == WorkspaceMode.FREEHAND) return false
+    if (!bound.isPrimary && !entity.isToolEnabled(BuiltinToolIds.SUBAGENT)) return false
+    return true
+}
+
+private fun targetSubagentRequiresApproval(
+    target: WorkspaceEntity,
+    defaults: GenericSubagentDefaults,
+): Boolean =
+    defaults.requireApproval ||
+        resolveWorkspaceToolApproval(
+            BuiltinToolIds.SUBAGENT,
+            target.toolApprovalOverrides(),
+            target.remoteEnabled,
+        ) ||
+        (target.effectiveCodemodeMode == CodemodeMode.ONLY &&
+            target.resolvedCodemodeApproval == CodemodeApprovalPolicy.ALWAYS)
+
 internal fun createGenericSubagentTool(
     host: WorkspaceSubagentHost,
     defaults: GenericSubagentDefaults,
     workspace: WorkspaceEntity? = null,
     repository: WorkspaceRepository? = null,
     filesScope: String? = null,
+    boundWorkspaces: List<BoundWorkspace> = emptyList(),
 ): Tool {
+    val isMulti = boundWorkspaces.size >= 2
+    val multiLabels = if (isMulti) {
+        boundWorkspaces.filter { it.isPrimary || isEligibleMultiSubagentTarget(it) }.map { it.label }
+    } else null
+
+    fun resolveRequestedLabel(args: JsonElement): String? =
+        ((args as? JsonObject)?.get(WORKSPACE_ROUTED_PARAM) as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun resolveSelectedBound(args: JsonElement): BoundWorkspace? {
+        if (!isMulti) return null
+        val rawLabel = resolveRequestedLabel(args) ?: return boundWorkspaces.first()
+        return boundWorkspaces.firstOrNull { it.label == rawLabel }
+    }
+
     suspend fun dispatch(args: JsonElement, progress: ToolExecutionContext?): List<UIMessagePart> {
         if (!host.allowGeneric || !host.dispatchCurrent()) {
             return failParts("unavailable", "Subagent dispatch is unavailable.", null, progress)
         }
+        val selectedBound = if (isMulti) {
+            val rawLabel = resolveRequestedLabel(args)
+            if (rawLabel == null) {
+                boundWorkspaces.first()
+            } else {
+                boundWorkspaces.firstOrNull { it.label == rawLabel }
+                    ?: return failParts(
+                        "unavailable",
+                        "Workspace '$rawLabel' is not in this conversation's bound workspaces. Valid values: ${multiLabels.orEmpty().joinToString(", ")}",
+                        null,
+                        progress,
+                    )
+            }
+        } else null
+        val targetWorkspace = if (selectedBound != null) selectedBound.slice.workspaceEntity else workspace
+        if (selectedBound != null && targetWorkspace != null) {
+            if (targetWorkspace.mode == WorkspaceMode.FREEHAND) {
+                return failParts(
+                    "unavailable",
+                    "Subagent dispatch is not supported for Freehand workspace '${selectedBound.label}'.",
+                    null,
+                    progress,
+                )
+            }
+            if (!selectedBound.isPrimary && !targetWorkspace.isToolEnabled(BuiltinToolIds.SUBAGENT)) {
+                return failParts(
+                    "unavailable",
+                    "Subagent dispatch is disabled for workspace '${selectedBound.label}'.",
+                    null,
+                    progress,
+                )
+            }
+        }
+        val targetCwd = if (selectedBound != null && !selectedBound.isPrimary) null else host.cwd
+        val targetScope = if (selectedBound != null && !selectedBound.isPrimary) null else filesScope
+        val childArgs = if (args is JsonObject && WORKSPACE_ROUTED_PARAM in args) {
+            JsonObject(args - WORKSPACE_ROUTED_PARAM)
+        } else args
         val overrides = host.settingsStore.settingsFlow.value.toolOverrides
-        suspend fun run(snapshot: (suspend () -> WorkspaceToolSnapshot)? = null) = WorkspaceSubagentRunner(
-            host.generationHandler, host.settingsStore, host.reminderTransformer, host.context,
-        ).run(
-            parentConversationId = host.conversationId,
-            approveWorkspace = host.approveWorkspace,
-            parentAssistant = if (snapshot == null) host.parentAssistant.withWorkspace(null) else host.parentAssistant,
-            parentModel = host.parentModel,
-            cwd = if (snapshot == null) null else host.cwd,
-            childToolSnapshotProvider = snapshot,
-            allowContext = defaults.allowContext,
-            subagentModelId = defaults.modelId,
-            subagentCliEffort = defaults.cliEffort,
-            args = args,
-            childTools = emptyList(),
-            toolContext = progress,
-            texts = host.texts.withToolNames { BuiltinToolCatalog[it]?.resolvedName(overrides) },
-            workerTools = host.workerTools,
-            additionalTools = { host.externalTools?.invoke(defaults, null).orEmpty() },
-            dispatchCurrent = host.dispatchCurrent,
-        )
-        if (workspace == null || repository == null || !workspace.filesReady) return run()
+        suspend fun run(snapshot: (suspend () -> WorkspaceToolSnapshot)? = null): List<UIMessagePart> {
+            val childAssistant = if (snapshot == null || targetWorkspace == null) {
+                host.parentAssistant.withWorkspace(null)
+            } else {
+                val targetUuid = Uuid.parseOrNull(targetWorkspace.id)
+                if (targetUuid != null) host.parentAssistant.withWorkspaceIds(listOf(targetUuid))
+                else host.parentAssistant.withWorkspace(null)
+            }
+            return WorkspaceSubagentRunner(
+                host.generationHandler, host.settingsStore, host.reminderTransformer, host.context,
+            ).run(
+                parentConversationId = host.conversationId,
+                approveWorkspace = host.approveWorkspace,
+                parentAssistant = childAssistant,
+                parentModel = host.parentModel,
+                cwd = if (snapshot == null) null else targetCwd,
+                childToolSnapshotProvider = snapshot,
+                allowContext = defaults.allowContext,
+                subagentModelId = defaults.modelId,
+                subagentCliEffort = defaults.cliEffort,
+                args = childArgs,
+                childTools = emptyList(),
+                toolContext = progress,
+                texts = host.texts.withToolNames { BuiltinToolCatalog[it]?.resolvedName(overrides) },
+                workerTools = host.workerTools,
+                additionalTools = { host.externalTools?.invoke(defaults, null).orEmpty() },
+                dispatchCurrent = host.dispatchCurrent,
+            )
+        }
+        if (targetWorkspace == null || repository == null || !targetWorkspace.filesReady) {
+            if (selectedBound != null && !selectedBound.isPrimary && (targetWorkspace == null || !targetWorkspace.filesReady)) {
+                return failParts("unavailable", "Selected workspace '${selectedBound.label}' is unavailable.", null, progress)
+            }
+            return run()
+        }
         return withWorkspaceSubagentTools(
-            workspace.id, repository, host.cwd, filesScope, WorkspaceGateToolRunner(repository.runtimeGate),
+            targetWorkspace.id, repository, targetCwd, targetScope, WorkspaceGateToolRunner(repository.runtimeGate),
             host.texts, null, loadWorkspace = {
-                val current = checkNotNull(repository.getById(workspace.id))
-                check(host.dispatchCurrent() && current.root == workspace.root && current.mode == workspace.mode)
+                val current = checkNotNull(repository.getById(targetWorkspace.id))
+                check(
+                    host.dispatchCurrent() &&
+                        current.root == targetWorkspace.root &&
+                        current.mode == targetWorkspace.mode &&
+                        current.mode != WorkspaceMode.FREEHAND &&
+                        (selectedBound == null || selectedBound.isPrimary || current.isToolEnabled(BuiltinToolIds.SUBAGENT))
+                )
                 current
             },
             context = host.context, overrides = overrides, conversationId = host.conversationId,
@@ -704,9 +1091,148 @@ internal fun createGenericSubagentTool(
     return Tool(
         name = BuiltinToolIds.SUBAGENT,
         description = "Delegate a task with the relevant context. The worker can use tools available in the current workspace when its model supports them. It does not inherit the full chat.",
-        parameters = { subagentParameters(defaults.allowContext, withoutWorkspace = workspace == null, managed = host.workerTools != null) },
-        needsApproval = { defaults.requireApproval },
+        parameters = {
+            subagentParameters(
+                defaults.allowContext,
+                withoutWorkspace = workspace == null && boundWorkspaces.isEmpty(),
+                managed = host.workerTools != null,
+                workspaceLabels = multiLabels,
+            )
+        },
+        needsApproval = { args ->
+            if (isMulti) {
+                val selected = resolveSelectedBound(args)
+                val targetEntity = selected?.slice?.workspaceEntity
+                if (selected == null || targetEntity == null || !isEligibleMultiSubagentTarget(selected)) {
+                    false
+                } else {
+                    targetSubagentRequiresApproval(targetEntity, defaults)
+                }
+            } else {
+                defaults.requireApproval ||
+                    (workspace != null &&
+                        workspace.effectiveCodemodeMode == CodemodeMode.ONLY &&
+                        workspace.resolvedCodemodeApproval == CodemodeApprovalPolicy.ALWAYS)
+            }
+        },
         execute = { dispatch(it, null) },
+        executeWithContext = ::dispatch,
+    )
+}
+
+/**
+ * 多工作区下为已有主区 `subagent` 工具注入可选 `workspace` 参数：
+ * - 缺省或等于主区标签时，剥离 `workspace` 后直调原主区工具（保持预设目录、审批与执行语义完全一致）；
+ * - 显式指定附加区标签时，仅在当前快照获授列表内放行，并为子代理构造只含该单区的切片与单区助手副本，绝不透传整组工作区。
+ */
+internal fun wrapLegacySubagentForMultiWorkspace(
+    primaryTool: Tool,
+    host: WorkspaceSubagentHost,
+    defaults: GenericSubagentDefaults,
+    repository: WorkspaceRepository,
+    boundWorkspaces: List<BoundWorkspace>,
+): Tool {
+    if (boundWorkspaces.size < 2) return primaryTool
+    val eligibleLabels = boundWorkspaces.filter { it.isPrimary || isEligibleMultiSubagentTarget(it) }.map { it.label }
+    val primaryLabel = boundWorkspaces.first().label
+    val genericDelegate = createGenericSubagentTool(
+        host = host,
+        defaults = defaults,
+        workspace = boundWorkspaces.first().slice.workspaceEntity,
+        repository = repository,
+        filesScope = boundWorkspaces.first().slice.capabilities.filesScope,
+        boundWorkspaces = boundWorkspaces,
+    )
+
+    fun resolveRequestedLabel(args: JsonElement): String? =
+        ((args as? JsonObject)?.get(WORKSPACE_ROUTED_PARAM) as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun stripped(args: JsonElement): JsonElement =
+        if (args is JsonObject && WORKSPACE_ROUTED_PARAM in args) JsonObject(args - WORKSPACE_ROUTED_PARAM) else args
+
+    suspend fun dispatch(args: JsonElement, ctx: ToolExecutionContext?): List<UIMessagePart> {
+        val requested = resolveRequestedLabel(args)
+        if (requested == null || requested == primaryLabel) {
+            val clean = stripped(args)
+            return if (ctx != null) primaryTool.executeWithContext?.invoke(clean, ctx) ?: primaryTool.execute(clean)
+            else primaryTool.execute(clean)
+        }
+        val target = boundWorkspaces.firstOrNull { it.label == requested }
+            ?: return workspaceRoutingErrorParts(
+                "WORKSPACE_INVALID",
+                "Workspace '$requested' is not bound in this conversation. Valid values: ${eligibleLabels.joinToString(", ")}",
+                eligibleLabels,
+            )
+        val targetEntity = target.slice.workspaceEntity
+        if (targetEntity == null || !targetEntity.filesReady) {
+            return failParts("unavailable", "Selected workspace '${target.label}' is unavailable.", null, ctx)
+        }
+        if (targetEntity.mode == WorkspaceMode.FREEHAND) {
+            return failParts(
+                "unavailable",
+                "Subagent dispatch is not supported for Freehand workspace '${target.label}'.",
+                null,
+                ctx,
+            )
+        }
+        if (!targetEntity.isToolEnabled(BuiltinToolIds.SUBAGENT)) {
+            return failParts(
+                "unavailable",
+                "Subagent dispatch is disabled for workspace '${target.label}'.",
+                null,
+                ctx,
+            )
+        }
+        val agent = (args as? JsonObject)?.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT
+        if (agent != WorkspaceSubagentPresets.DEFAULT_AGENT) {
+            return failParts(
+                "unavailable",
+                "Named workspace presets only belong to the primary workspace ('$primaryLabel'). Use agent='default' when delegating to '${target.label}'.",
+                null,
+                ctx,
+            )
+        }
+        return if (ctx != null) genericDelegate.executeWithContext?.invoke(args, ctx) ?: genericDelegate.execute(args)
+        else genericDelegate.execute(args)
+    }
+
+    return primaryTool.copy(
+        parameters = {
+            val baseSchema = primaryTool.parameters() as? InputSchema.Obj
+            val baseProps = baseSchema?.properties ?: JsonObject(emptyMap())
+            val mergedProps = buildJsonObject {
+                put(WORKSPACE_ROUTED_PARAM, buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray { eligibleLabels.forEach { add(it) } })
+                    put(
+                        "description",
+                        "Optional target workspace identifier for this subagent. Defaults to the primary workspace ($primaryLabel). The subagent only sees this single workspace.",
+                    )
+                })
+                baseProps.forEach { (k, v) -> if (k != WORKSPACE_ROUTED_PARAM) put(k, v) }
+            }
+            InputSchema.Obj(
+                properties = mergedProps,
+                required = baseSchema?.required.orEmpty(),
+                additionalProperties = baseSchema?.additionalProperties,
+            )
+        },
+        needsApproval = { args ->
+            val requested = resolveRequestedLabel(args)
+            if (requested == null || requested == primaryLabel) {
+                primaryTool.needsApproval(stripped(args))
+            } else {
+                val target = boundWorkspaces.firstOrNull { it.label == requested }
+                val targetEntity = target?.slice?.workspaceEntity
+                if (target == null || targetEntity == null || !isEligibleMultiSubagentTarget(target)) {
+                    false
+                } else {
+                    targetSubagentRequiresApproval(targetEntity, defaults)
+                }
+            }
+        },
+        execute = { args -> dispatch(args, null) },
         executeWithContext = ::dispatch,
     )
 }
@@ -785,7 +1311,8 @@ private suspend fun dispatchSubagent(
         return failParts("model_unavailable", "Selected preset model or configuration is unavailable", request.description)
     }
     val repo = requireWorkspaceRepo(workspaceRepository)
-    val authorization = workspaceToolIdentity(workspace, BuiltinToolIds.SUBAGENT, toolRunner)
+    val sandboxToken = if (workspace.isSandbox) repo.sandboxViewToken(workspace.id) else null
+    val authorization = workspaceToolIdentity(workspace, BuiltinToolIds.SUBAGENT, toolRunner, sandboxToken)
     val grant = currentCoroutineContext()[CodemodeSubagentGrantElement]
     suspend fun loadCurrent(): WorkspaceEntity {
         val latest = repo.getById(workspace.id)
@@ -806,36 +1333,73 @@ private suspend fun dispatchSubagent(
         return latest
     }
     val overrides = host.settingsStore.settingsFlow.value.toolOverrides
-    return withWorkspaceSubagentTools(
-        workspace.id, repo, cwd, filesScope, toolRunner, host.texts, preset, ::loadCurrent,
-        context = host.context, overrides = overrides, conversationId = host.conversationId,
-        approveScript = { input -> host.approveWorkspace?.invoke(preset?.name ?: "General", BuiltinToolIds.CODEMODE, input) == true },
-    ) { snapshot ->
-        WorkspaceSubagentRunner(
-            generationHandler = host.generationHandler,
-            settingsStore = host.settingsStore,
-            reminderTransformer = host.reminderTransformer,
-            context = host.context,
-        ).run(
-            parentConversationId = host.conversationId,
-            approveWorkspace = host.approveWorkspace,
-            parentAssistant = host.parentAssistant,
-            parentModel = host.parentModel,
-            cwd = cwd,
-            allowContext = allowContext,
-            subagentModelId = if (preset == null) catalog.genericDefaults.modelId else catalog.workspaceModelId,
-            subagentCliEffort = catalog.genericDefaults.cliEffort,
-            args = args,
-            texts = host.texts.withToolNames { BuiltinToolCatalog[it]?.resolvedName(overrides) },
-            childTools = emptyList(),
-            toolContext = toolContext,
-            childToolSnapshotProvider = snapshot,
-            preset = preset,
-            workerTools = host.workerTools,
-            additionalTools = { host.externalTools?.invoke(catalog.genericDefaults, preset).orEmpty() },
-            dispatchCurrent = host.dispatchCurrent,
-        )
-    }
+        return withWorkspaceSubagentTools(
+            workspace.id, repo, cwd, filesScope, toolRunner, host.texts, preset, ::loadCurrent,
+            context = host.context, overrides = overrides, conversationId = host.conversationId,
+            approveScript = { input -> host.approveWorkspace?.invoke(preset?.name ?: "General", BuiltinToolIds.CODEMODE, input) == true },
+        ) { snapshot ->
+            val singleWorkspaceAssistant = Uuid.parseOrNull(workspace.id)?.let {
+                host.parentAssistant.withWorkspaceIds(listOf(it))
+            } ?: host.parentAssistant
+            WorkspaceSubagentRunner(
+                generationHandler = host.generationHandler,
+                settingsStore = host.settingsStore,
+                reminderTransformer = host.reminderTransformer,
+                context = host.context,
+            ).run(
+                parentConversationId = host.conversationId,
+                approveWorkspace = host.approveWorkspace,
+                parentAssistant = singleWorkspaceAssistant,
+                parentModel = host.parentModel,
+                cwd = cwd,
+                allowContext = allowContext,
+                subagentModelId = if (preset == null) catalog.genericDefaults.modelId else catalog.workspaceModelId,
+                subagentCliEffort = catalog.genericDefaults.cliEffort,
+                args = args,
+                texts = host.texts.withToolNames { BuiltinToolCatalog[it]?.resolvedName(overrides) },
+                childTools = emptyList(),
+                toolContext = toolContext,
+                childToolSnapshotProvider = snapshot,
+                preset = preset,
+                workerTools = host.workerTools,
+                additionalTools = { host.externalTools?.invoke(catalog.genericDefaults, preset).orEmpty() },
+                dispatchCurrent = host.dispatchCurrent,
+            )
+        }
+}
+
+private fun buildBackgroundOwner(
+    backgroundContext: WorkspaceBackgroundContext,
+    workspace: WorkspaceEntity,
+    filesScope: String?,
+    toolContext: ToolExecutionContext?,
+): BackgroundTaskOwner {
+    val msgId = toolContext?.messageId
+    val parsedMessageId = msgId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+    val callId = toolContext?.toolCallId?.takeIf { it.isNotBlank() }
+    val launchOpId = if (callId != null) {
+        "${backgroundContext.conversationId}:${msgId ?: "msg"}:$callId"
+    } else null
+    return BackgroundTaskOwner(
+        conversationId = backgroundContext.conversationId,
+        generation = backgroundContext.generation,
+        workspaceId = workspace.id,
+        workspaceName = workspace.name,
+        bindingId = backgroundContext.bindingId,
+        filesScope = filesScope,
+        originNodeId = backgroundContext.resolveOriginNodeId(msgId),
+        originMessageId = parsedMessageId,
+        toolCallId = callId,
+        launchOperationId = launchOpId,
+    )
+}
+
+private fun parseRunInBackgroundArg(params: JsonObject): Boolean {
+    val element = params["run_in_background"]?.takeUnless { it is JsonNull } ?: return false
+    val primitive = element as? JsonPrimitive
+        ?: throw IllegalArgumentException("run_in_background must be a boolean")
+    return primitive.content.toBooleanStrictOrNull()
+        ?: throw IllegalArgumentException("run_in_background must be a boolean")
 }
 
 private fun createShellTool(
@@ -845,60 +1409,321 @@ private fun createShellTool(
     defaultCwd: String? = null,
     filesScope: String? = null,
     description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL).defaultDescription,
-) = Tool(
-    name = BuiltinToolIds.WORKSPACE_SHELL,
-    description = description,
-    parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("command", buildJsonObject {
-                    put("type", "string")
-                    put("description", if (workspace.remoteEnabled) "Shell command to run on the remote computer" else "Shell command to run")
-                })
-                put("cwd", buildJsonObject {
-                    put("type", "string")
-                    val baseLabel = if (workspace.remoteEnabled) "connected remote directory" else "workspace files root"
-                    val displayDefault = defaultCwd?.let { me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(it) }
-                    put(
-                        "description",
-                        if (!displayDefault.isNullOrBlank()) {
-                            "Working directory relative to the $baseLabel. Defaults to '$displayDefault'."
-                        } else {
-                            "Working directory relative to the $baseLabel. Defaults to root."
-                        },
-                    )
-                })
-                put("timeout", buildJsonObject {
-                    put("type", "integer")
-                    put(
-                        "description",
-                        "Command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS."
-                    )
-                })
-            },
-            required = listOf("command"),
-        )
-    },
-    needsApproval = { needsApproval(BuiltinToolIds.WORKSPACE_SHELL) },
-    workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_SHELL),
-    execute = {
+    backgroundContext: WorkspaceBackgroundContext? = null,
+): Tool {
+    val supportsBackground = backgroundContext != null &&
+        workspace.isLocal &&
+        workspace.mode == WorkspaceMode.NORMAL &&
+        workspace.shellReady
+
+    suspend fun runShell(args: JsonElement, toolContext: ToolExecutionContext?): List<UIMessagePart> {
         val repo = requireWorkspaceRepo(workspaceRepository)
-        val params = it.jsonObject
+        val params = args.jsonObject
         val command = params.string("command") ?: error("command is required")
         val rawCwd = params.string("cwd") ?: defaultCwd.orEmpty()
-        val cwd = if (workspace.remoteEnabled) rawCwd else me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(rawCwd)
+        val cwd = if (workspace.isSsh) rawCwd else me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(rawCwd)
+        val runInBackground = parseRunInBackgroundArg(params)
+        if (runInBackground) {
+            if (!supportsBackground || backgroundContext == null) {
+                return listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("status", "unsupported")
+                            put("error", "run_in_background is only supported in local normal workspaces in the main chat; command was not executed.")
+                        }.toString(),
+                    ),
+                )
+            }
+            val owner = buildBackgroundOwner(backgroundContext, workspace, filesScope, toolContext)
+            return try {
+                val started = backgroundContext.manager.start(owner = owner, command = command, cwd = cwd)
+                val task = started.task
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("taskId", task.taskId)
+                            put("logPath", task.logPath)
+                            put("status", task.status.wireName)
+                            put("workspaceId", task.workspaceId)
+                            if (task.workspaceName.isNotBlank()) put("workspaceName", task.workspaceName)
+                            if (started.deduplicated) put("deduplicated", true)
+                            put("note", "Prefer workspace_shell_output to read incremental output; you will be notified automatically when it exits.")
+                        }.toString(),
+                    ),
+                )
+            } catch (e: BackgroundTaskLimitExceededException) {
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("status", "limit_exceeded")
+                            put("limit", e.limit)
+                            put("error", e.message ?: "Maximum concurrent background commands reached (${e.limit}). Stop an existing task or wait for one to finish.")
+                        }.toString(),
+                    ),
+                )
+            }
+        }
         val timeoutMillis = params.string("timeout")?.toLongOrNull()
             ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
             ?.times(1_000L)
             ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
-        val result = repo.executeCommand(workspace.id, command, cwd, timeoutMillis, filesScope = filesScope)
+        val bgOwnerDir = if (supportsBackground && backgroundContext != null) {
+            backgroundContext.manager.verifiedOwnerLogDirIfPresent(
+                buildBackgroundOwner(backgroundContext, workspace, filesScope, toolContext),
+            )
+        } else null
+        val result = repo.executeCommand(
+            id = workspace.id,
+            command = command,
+            cwd = cwd,
+            timeoutMillis = timeoutMillis,
+            filesScope = filesScope,
+            backgroundLogOwnerDir = bgOwnerDir,
+        )
         val output = formatShellResult(result)
         currentCoroutineContext()[WorkRun]?.observedLookup(
             workspace, BuiltinToolIds.WORKSPACE_SHELL, cwd, filesScope, output.text, command = command,
         )
-        listOf(output)
-    },
-)
+        return listOf(output)
+    }
+
+    return Tool(
+        name = BuiltinToolIds.WORKSPACE_SHELL,
+        description = description,
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("command", buildJsonObject {
+                        put("type", "string")
+                        put(
+                            "description",
+                            when {
+                                workspace.isSandbox -> "POSIX shell command to run in the cloud sandbox"
+                                workspace.isSsh -> "Shell command to run on the remote computer"
+                                else -> "Shell command to run"
+                            },
+                        )
+                    })
+                    put("description", buildJsonObject {
+                        put("type", "string")
+                        put(
+                            "description",
+                            "Clear, concise description of what this command does in active voice, usually 5-10 words, " +
+                                "written in the user's language. It is shown to the user in place of the raw command.",
+                        )
+                    })
+                    put("cwd", buildJsonObject {
+                        put("type", "string")
+                        val baseLabel = when {
+                            workspace.isSandbox -> "sandbox workspace directory"
+                            workspace.isSsh -> "connected remote directory"
+                            else -> "workspace files root"
+                        }
+                        val displayDefault = defaultCwd?.let { me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(it) }
+                        put(
+                            "description",
+                            if (!displayDefault.isNullOrBlank()) {
+                                "Working directory relative to the $baseLabel. Defaults to '$displayDefault'."
+                            } else {
+                                "Working directory relative to the $baseLabel. Defaults to root."
+                            },
+                        )
+                    })
+                    put("timeout", buildJsonObject {
+                        put("type", "integer")
+                        put(
+                            "description",
+                            buildString {
+                                append("Command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS.")
+                                if (supportsBackground) append(" Ignored when run_in_background is true.")
+                            },
+                        )
+                    })
+                    if (supportsBackground) {
+                        put("run_in_background", buildJsonObject {
+                            put("type", "boolean")
+                            put(
+                                "description",
+                                "Start the command in the background and return a taskId and logPath immediately instead of waiting. " +
+                                    "You are notified automatically when it exits, so do not busy-poll. " +
+                                    "Use workspace_shell_output to read output early and workspace_shell_kill to stop it. Defaults to false.",
+                            )
+                        })
+                    }
+                },
+                required = listOf("command"),
+            )
+        },
+        needsApproval = { needsApproval(BuiltinToolIds.WORKSPACE_SHELL) },
+        workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_SHELL),
+        execute = { runShell(it, null) },
+        executeWithContext = { args, ctx -> runShell(args, ctx) },
+    )
+}
+
+private fun createShellOutputTool(
+    workspace: WorkspaceEntity,
+    filesScope: String?,
+    backgroundContext: WorkspaceBackgroundContext,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL_OUTPUT).defaultDescription,
+): Tool {
+    suspend fun runRead(args: JsonElement, toolContext: ToolExecutionContext?): List<UIMessagePart> {
+        val params = args.jsonObject
+        val taskId = params.string("task_id")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: error("task_id is required")
+        val waitSec = (params.string("wait")?.toLongOrNull() ?: 0L)
+            .coerceIn(0L, SHELL_TIMEOUT_MAX_SECONDS)
+        val owner = buildBackgroundOwner(backgroundContext, workspace, filesScope, toolContext)
+        return try {
+            val result = backgroundContext.manager.readOutput(
+                owner = owner,
+                taskId = taskId,
+                waitMillis = waitSec * 1_000L,
+            )
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("taskId", result.task.taskId)
+                        put("status", result.task.status.wireName)
+                        result.task.exitCode?.let { put("exitCode", it) }
+                        put("output", result.output)
+                        put("nextOffset", result.nextOffset)
+                        put("skippedBytes", result.skippedBytes)
+                        put("logPath", result.task.logPath)
+                        put("logTruncated", result.logTruncated)
+                        put("droppedBytes", result.droppedBytes)
+                        result.truncationNotice?.let { put("truncationNotice", it) }
+                        result.task.stillAlivePid?.let { put("stillAlivePid", it) }
+                        if (result.skippedBytes > 0L) {
+                            put("note", "Earlier output (${result.skippedBytes} bytes) was skipped. Full log is at ${result.task.logPath}.")
+                        }
+                    }.toString(),
+                ),
+            )
+        } catch (e: BackgroundTaskNotFoundException) {
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "not_found")
+                        put("error", e.message ?: "Background task not found: $taskId")
+                    }.toString(),
+                ),
+            )
+        } catch (e: BackgroundTaskAccessDeniedException) {
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "access_denied")
+                        put("error", e.message ?: "Access denied for background task: $taskId")
+                    }.toString(),
+                ),
+            )
+        }
+    }
+
+    return Tool(
+        name = BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
+        description = description,
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("task_id", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Task id returned by workspace_shell with run_in_background=true.")
+                    })
+                    put("wait", buildJsonObject {
+                        put("type", "integer")
+                        put(
+                            "description",
+                            "Optional seconds to wait for new output or exit before returning. Defaults to 0 (return immediately), max $SHELL_TIMEOUT_MAX_SECONDS.",
+                        )
+                    })
+                },
+                required = listOf("task_id"),
+            )
+        },
+        needsApproval = { false },
+        workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_SHELL_OUTPUT),
+        execute = { runRead(it, null) },
+        executeWithContext = { args, ctx -> runRead(args, ctx) },
+    )
+}
+
+private fun createShellKillTool(
+    workspace: WorkspaceEntity,
+    needsApproval: (String) -> Boolean,
+    filesScope: String?,
+    backgroundContext: WorkspaceBackgroundContext,
+    description: String = BuiltinToolCatalog.require(BuiltinToolIds.WORKSPACE_SHELL_KILL).defaultDescription,
+): Tool {
+    suspend fun runKill(args: JsonElement, toolContext: ToolExecutionContext?): List<UIMessagePart> {
+        val params = args.jsonObject
+        val taskId = params.string("task_id")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: error("task_id is required")
+        val owner = buildBackgroundOwner(backgroundContext, workspace, filesScope, toolContext)
+        return try {
+            val result = backgroundContext.manager.kill(owner = owner, taskId = taskId)
+            val task = result.task
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("taskId", task.taskId)
+                        put("status", task.status.wireName)
+                        put("confirmed", result.confirmed)
+                        put("alreadyFinished", result.alreadyFinished)
+                        task.exitCode?.let { put("exitCode", it) }
+                        put("logPath", task.logPath)
+                        task.stillAlivePid?.let { put("stillAlivePid", it) }
+                        if (!result.confirmed) {
+                            put(
+                                "warning",
+                                "Process exit could not be confirmed yet; task remains in '${task.status.wireName}' state and must be checked manually.",
+                            )
+                        }
+                    }.toString(),
+                ),
+            )
+        } catch (e: BackgroundTaskNotFoundException) {
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "not_found")
+                        put("error", e.message ?: "Background task not found: $taskId")
+                    }.toString(),
+                ),
+            )
+        } catch (e: BackgroundTaskAccessDeniedException) {
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "access_denied")
+                        put("error", e.message ?: "Access denied for background task: $taskId")
+                    }.toString(),
+                ),
+            )
+        }
+    }
+
+    return Tool(
+        name = BuiltinToolIds.WORKSPACE_SHELL_KILL,
+        description = description,
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("task_id", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Task id returned by workspace_shell with run_in_background=true.")
+                    })
+                },
+                required = listOf("task_id"),
+            )
+        },
+        needsApproval = { needsApproval(BuiltinToolIds.WORKSPACE_SHELL_KILL) },
+        workspaceIdentity = workspaceToolIdentity(workspace, BuiltinToolIds.WORKSPACE_SHELL_KILL),
+        execute = { runKill(it, null) },
+        executeWithContext = { args, ctx -> runKill(args, ctx) },
+    )
+}
 
 internal fun formatShellResult(
     result: WorkspaceCommandResult,
@@ -951,7 +1776,7 @@ internal fun oversizedFileReadMessage(
             BuiltinToolIds.BASH.takeIf { workspace.isFreehandCommandEnabled() && workspace.hasToolBackend(it) }
         else -> BuiltinToolIds.WORKSPACE_SHELL.takeIf { parsed.toolEnabled(it) && workspace.hasToolBackend(it) }
     }
-    val remoteNonPosix = workspace.remoteEnabled &&
+    val remoteNonPosix = workspace.isSsh &&
         me.rerere.rikkihub.data.workspace.inferRemotePathStyle(remotePath) != me.rerere.rikkihub.data.workspace.RemotePathStyle.POSIX
     val onlyMode = workspace.effectiveCodemodeMode == CodemodeMode.ONLY
     return when {
@@ -1346,10 +2171,14 @@ internal fun JsonObjectBuilder.putPathProperty(
     required: Boolean,
     remoteEnabled: Boolean = false,
     allowRealAbsolutePath: Boolean = false,
+    isSandbox: Boolean = false,
 ) {
     put("path", buildJsonObject {
         put("type", "string")
-        val desc = if (remoteEnabled) {
+        val desc = if (isSandbox) {
+            val prefix = if (required) "" else "Optional "
+            "${prefix}virtual path under /workspace (e.g. /workspace/notes.md) or an absolute POSIX path inside the cloud sandbox."
+        } else if (remoteEnabled) {
             val prefix = if (required) "" else "Optional "
             val realNote = if (allowRealAbsolutePath) {
                 " or a real absolute path inside the connected remote directory"

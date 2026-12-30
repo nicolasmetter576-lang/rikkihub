@@ -11,6 +11,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -71,6 +73,7 @@ private val sendErrors = mapOf(
     "FORK_PREFIX_CHANGED" to "The selected history changed",
     "FORK_OPERATION_CHANGED" to "The fork request changed",
     "TOOL_RESULT_CHANGED" to "Tool result changed",
+    "MESSAGE_ID_CONFLICT" to "Message ID already exists",
 )
 
 internal fun MutationConflictException.sendConflict(fallback: String? = null): Nothing {
@@ -129,10 +132,24 @@ internal suspend fun ConversationRepository.sendPhase(id: Uuid, operation: Uuid)
     return if (operationReceipt("web-send:$id:$operation")?.phase == "APPLIED") "APPLIED" else phase
 }
 
-internal suspend fun ApplicationCall.respondToSend(repository: ConversationRepository, id: Uuid, operation: Uuid?) {
+internal suspend fun ApplicationCall.respondToSend(
+    repository: ConversationRepository,
+    chatService: ChatService,
+    id: Uuid,
+    operation: Uuid?,
+) {
     // A cancellation may have reached Room while this request was waiting for admission.
     val cancelled = operation != null && repository.sendPhase(id, operation) == "CANCELLED"
-    respond(HttpStatusCode.Accepted, mapOf("status" to if (cancelled) "cancelled" else "accepted"))
+    val messageId = operation?.let { chatService.resolvedWebSendMessageId(id, it) }
+    val queueRunId = operation?.let { chatService.resolvedWebSendQueueRunId(id, it) }
+    respond(
+        HttpStatusCode.Accepted,
+        buildJsonObject {
+            put("status", if (cancelled) "cancelled" else "accepted")
+            messageId?.let { put("messageId", it.toString()) }
+            queueRunId?.let { put("queueRunId", it.toString()) }
+        },
+    )
 }
 
 internal fun SendMessageRequest.captureWorkspace(chat: ChatService, conversation: Conversation, settings: Settings) =

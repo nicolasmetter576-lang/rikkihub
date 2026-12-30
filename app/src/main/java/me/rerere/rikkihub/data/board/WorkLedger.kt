@@ -18,6 +18,10 @@ import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.ContextPolicy
+import me.rerere.rikkihub.service.StepSlotMap
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -607,8 +611,10 @@ class WorkLedger(private val db: AppDatabase) {
     suspend fun forgetConversation(id: String, deleteVersions: Boolean = false) =
         archive.forget(id, deleteVersions)
 
-    private fun key(vararg fields: String?): String =
-        MessageDigest.getInstance("SHA-256").digest(JsonInstant.encodeToString(fields.toList()).toByteArray()).toHexString()
+    companion object {
+        internal fun key(vararg fields: String?): String =
+            MessageDigest.getInstance("SHA-256").digest(JsonInstant.encodeToString(fields.toList()).toByteArray()).toHexString()
+    }
 
     private suspend fun change(task: WorkTask): WorkTask {
         val next = task.copy(revision = task.revision + 1, updatedAt = System.currentTimeMillis())
@@ -725,13 +731,21 @@ class WorkLedger(private val db: AppDatabase) {
         } ?: return@withTransaction null
         val active = startSegment(task)
         val operations = dao.operations(task.id)
+        val unconsumedReview = operations.lastOrNull {
+            it.isReview && it.name == "REVIEW" && it.attempt <= active.attempt &&
+                JsonInstant.decodeFromString<Decision>(it.scope).receivedAt == null
+        }
         if (operations.any { it.attempt == task.attempt && it.savedDecision } ||
             operations.any { it.internalRecord && it.attempt == active.attempt && it.name == "RESUME_TEXT" } ||
             !task.backend.startsWith("AGY") && operations.any { it.attempt == task.attempt && it.expiredCall } &&
+            unconsumedReview == null &&
             operations.none { it.attempt == active.attempt && it.isReview }) return@withTransaction active
         for (event in dao.pending(task.id)) {
             if (event.kind == WorkKind.RESULT && event.error == "RESULT_NOT_SELECTED") continue
             dao.update(event.copy(stage = WorkStage.CLAIMED, attempt = active.attempt, updatedAt = active.updatedAt))
+        }
+        if (unconsumedReview != null && unconsumedReview.attempt != active.attempt) {
+            dao.update(unconsumedReview.copy(attempt = active.attempt, updatedAt = active.updatedAt))
         }
         active
     }
@@ -753,10 +767,160 @@ class WorkLedger(private val db: AppDatabase) {
         true
     }
 
+    internal class LegacyHistoryEvidence(
+        val taskId: String,
+        val conversationId: String,
+        val taskAnchor: String,
+        val taskInput: String?,
+        val historyAttempt: Int,
+        val taskAttempt: Int,
+        val incomingDeliveries: Map<String, WorkDelivery>,
+        val incomingOrder: Map<String, Int>,
+        val currentClaimedIds: Set<String>,
+        val versionsById: Map<String, WorkVersion>,
+        val childrenById: Map<String, WorkTask>,
+        val sentQuestionsById: Map<String, WorkDelivery>,
+        val operations: List<WorkOperation>,
+    )
+
+    internal data class MainHistorySnapshot(
+        val attempt: Int,
+        val rawMessages: List<UIMessage>,
+        val messages: List<UIMessage>,
+        val normalizedLegacy: Boolean,
+        internal val evidence: LegacyHistoryEvidence,
+        internal val unreceivedCarrierEvents: Map<Uuid, Set<String>> = emptyMap(),
+        internal val unreceivedToolEvents: Map<Triple<Uuid, Int, Int>, Set<String>> = emptyMap(),
+    )
+
     // Replacing a history also releases its old blocks. Keep the selected pointer
     // and every block of that version in one Room snapshot.
     suspend fun history(task: WorkTask): String? = db.withTransaction {
         dao.history(task.id, task.attempt)?.historyId?.let { archive.text(it) }
+    }
+
+    /** Unified cold-read message history for non-main tasks: verifies HISTORY ownership and restores transient isSynthetic on marked deliveries. */
+    internal suspend fun historyMessages(task: WorkTask): List<UIMessage>? = db.withTransaction {
+        readHistoryMessagesInTransaction(task, exactAttempt = false)
+    }
+
+    /** Unified cold-read message history for main tasks: verifies HISTORY ownership, restores marked transient bits, and normalizes verified legacy envelopes in one Room snapshot. */
+    internal suspend fun readMainHistory(
+        task: WorkTask,
+        publicMessageIds: Set<Uuid>?,
+        exactAttempt: Boolean = false,
+    ): MainHistorySnapshot? = db.withTransaction {
+        readMainHistoryInTransaction(task, publicMessageIds, exactAttempt)
+    }
+
+    private suspend fun readHistoryMessagesInTransaction(
+        task: WorkTask,
+        exactAttempt: Boolean,
+    ): List<UIMessage>? {
+        val selected = if (exactAttempt) {
+            dao.attempt(task.id, task.attempt)
+        } else {
+            dao.history(task.id, task.attempt)
+        } ?: return null
+        val historyId = selected.historyId ?: return null
+        val version = checkNotNull(dao.version(historyId)) {
+            "任务历史版本缺失（task=${task.id}），已保留原记录。"
+        }
+        check(version.kind == "HISTORY" && version.taskId == task.id && version.conversationId == task.conversationId) {
+            "任务历史归属或类型不一致（task=${task.id}），已保留原记录。"
+        }
+        val decoded = try {
+            JsonInstant.decodeFromString<List<UIMessage>>(archive.text(version.id))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw IllegalStateException("任务历史读取或解码失败（task=${task.id}），已保留原记录。")
+        }
+        return WorkRun.restoreMarkedPrivateDeliveries(decoded)
+    }
+
+    private suspend fun readMainHistoryInTransaction(
+        task: WorkTask,
+        publicMessageIds: Set<Uuid>?,
+        exactAttempt: Boolean,
+    ): MainHistorySnapshot? {
+        val selected = if (exactAttempt) {
+            dao.attempt(task.id, task.attempt)
+        } else {
+            dao.history(task.id, task.attempt)
+        } ?: return null
+        val historyId = selected.historyId ?: return null
+        val version = checkNotNull(dao.version(historyId)) {
+            "任务历史版本缺失（task=${task.id}），已保留原记录。"
+        }
+        check(version.kind == "HISTORY" && version.taskId == task.id && version.conversationId == task.conversationId) {
+            "任务历史归属或类型不一致（task=${task.id}），已保留原记录。"
+        }
+        val rawMessages = try {
+            JsonInstant.decodeFromString<List<UIMessage>>(archive.text(version.id))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw IllegalStateException("任务历史读取或解码失败（task=${task.id}），已保留原记录。")
+        }
+        val taskInput = dao.version(task.inputId)
+            ?.takeIf { it.kind == "INPUT" && it.taskId == task.id && it.conversationId == task.conversationId }
+            ?.let { archive.text(it.id) }
+        val allDeliveries = dao.deliveries(task.id)
+        val incoming = allDeliveries.filter { it.targetId == task.id }
+        val incomingById = LinkedHashMap<String, WorkDelivery>(incoming.size)
+        val incomingOrder = HashMap<String, Int>(incoming.size)
+        val currentClaimedIds = HashSet<String>()
+        for ((idx, item) in incoming.withIndex()) {
+            incomingById[item.id] = item
+            incomingOrder[item.id] = idx
+            if (item.attempt == task.attempt && item.stage == WorkStage.CLAIMED) {
+                currentClaimedIds += item.id
+            }
+        }
+        val versionsById = HashMap<String, WorkVersion>()
+        for (item in incoming) {
+            val vid = item.versionId ?: continue
+            if (vid !in versionsById) {
+                dao.version(vid)?.let { versionsById[vid] = it }
+            }
+        }
+        val sentQuestionsById = allDeliveries
+            .filter { it.senderId == task.id && it.kind == WorkKind.QUESTION }
+            .associateBy { it.id }
+        val childrenById = dao.list(task.conversationId)
+            .filter { it.parentId == task.id }
+            .associateBy { it.id }
+        val operations = dao.operations(task.id)
+        val evidence = LegacyHistoryEvidence(
+            taskId = task.id,
+            conversationId = task.conversationId,
+            taskAnchor = task.anchor,
+            taskInput = taskInput,
+            historyAttempt = selected.attempt,
+            taskAttempt = task.attempt,
+            incomingDeliveries = incomingById,
+            incomingOrder = incomingOrder,
+            currentClaimedIds = currentClaimedIds,
+            versionsById = versionsById,
+            childrenById = childrenById,
+            sentQuestionsById = sentQuestionsById,
+            operations = operations,
+        )
+        val normalized = WorkRun.normalizeMainHistoryWithCarriers(
+            rawMessages = rawMessages,
+            evidence = evidence,
+            publicMessageIds = publicMessageIds,
+        )
+        return MainHistorySnapshot(
+            attempt = selected.attempt,
+            rawMessages = rawMessages,
+            messages = normalized.messages,
+            normalizedLegacy = normalized.messages != rawMessages,
+            evidence = evidence,
+            unreceivedCarrierEvents = normalized.unreceivedCarrierEvents,
+            unreceivedToolEvents = normalized.unreceivedToolEvents,
+        )
     }
 
     private suspend fun publishHistory(task: WorkTask, staged: WorkVersion) {
@@ -927,6 +1091,24 @@ class WorkLedger(private val db: AppDatabase) {
         ))
     }
 
+    private suspend fun returnClaimedUnsentInTransaction(active: WorkTask): Boolean {
+        val events = inbox(active)
+        if (events.isEmpty()) return false
+        val recorded = dao.operation(active.id, deliveryKey(active))?.deliveryProof()
+        if (recorded != null || events.any { it.stage != WorkStage.CLAIMED }) return false
+        val now = System.currentTimeMillis()
+        for (event in events) {
+            dao.update(event.copy(stage = WorkStage.PENDING, attempt = null, updatedAt = now))
+        }
+        return true
+    }
+
+    private suspend fun hasUnconsumedReviewInTransaction(active: WorkTask): Boolean =
+        dao.operations(active.id).any {
+            it.isReview && it.name == "REVIEW" && it.attempt <= active.attempt &&
+                JsonInstant.decodeFromString<Decision>(it.scope).receivedAt == null
+        }
+
     private suspend fun settleInbox(active: WorkTask): Boolean {
         val events = inbox(active)
         if (events.all { it.stage == WorkStage.PROCESSED }) return true
@@ -1017,7 +1199,9 @@ class WorkLedger(private val db: AppDatabase) {
 
     suspend fun awaitApproval(task: WorkTask, messageId: String): Boolean = db.withTransaction {
         val active = running(task) ?: return@withTransaction false
-        if (active.role != "main" || !settleInbox(active)) return@withTransaction false
+        if (active.role != "main") return@withTransaction false
+        returnClaimedUnsentInTransaction(active)
+        if (!settleInbox(active)) return@withTransaction false
         registerApproval(active, messageId)
         closeSegment(active, WorkStatus.PAUSED, "AWAITING_APPROVAL")
         change(active.copy(
@@ -1034,26 +1218,131 @@ class WorkLedger(private val db: AppDatabase) {
         return task to approval
     }
 
-    suspend fun approvalCurrent(conversationId: String, messageId: String, target: PendingToolRef? = null): Boolean =
-        db.withTransaction {
-            val records = dao.approvals(conversationId, messageId)
-            if (records.isEmpty()) return@withTransaction true
-            val (task, approval) = pendingApproval(records) ?: return@withTransaction false
-            if (target == null || approval.parametersHash == key(messageId)) return@withTransaction true
-            val original = approvalBatch(task) ?: return@withTransaction false
-            val part = original.parts.getOrNull(target.partIndex) as? UIMessagePart.Tool ?: return@withTransaction false
-            original.id == target.messageId && approval.parametersHash == approvalFingerprint(original) &&
-                part.isPending && part.toolCallId == target.tool.toolCallId && part.toolName == target.tool.toolName &&
-                part.input == target.tool.input
+    suspend fun approvalCurrent(
+        conversationId: String,
+        messageId: String,
+        target: PendingToolRef? = null,
+        publicMessageIds: Set<Uuid>? = null,
+        publicMessage: UIMessage? = null,
+        projectedPublicMessage: UIMessage? = null,
+    ): Boolean = db.withTransaction {
+        val records = dao.approvals(conversationId, messageId)
+        if (records.isEmpty()) return@withTransaction true
+        val (task, approval) = pendingApproval(records) ?: return@withTransaction false
+        if (target == null) return@withTransaction true
+        val isLegacyKey = approval.parametersHash == key(messageId)
+        val hasExactHistory = dao.attempt(task.id, task.attempt)?.historyId != null
+        if (!hasExactHistory) {
+            return@withTransaction isLegacyKey
         }
-
-    private suspend fun approvalBatch(task: WorkTask): UIMessage? {
-        val saved = db.withTransaction {
-            dao.attempt(task.id, task.attempt)?.historyId?.let { archive.text(it) }
-        } ?: return null
-        val messages = JsonInstant.decodeFromString<List<UIMessage>>(saved)
-        return messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT && it.getTools().any { tool -> tool.isPending } }
+        val original = try {
+            approvalBatchInTransaction(task, publicMessageIds)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return@withTransaction false
+        if (original.id != target.messageId) return@withTransaction false
+        fun matchesTarget(part: UIMessagePart?): Boolean =
+            part is UIMessagePart.Tool && part.isPending &&
+                part.toolCallId == target.tool.toolCallId &&
+                part.toolName == target.tool.toolName &&
+                part.input == target.tool.input
+        fun alignsStructurally(lhs: UIMessage, rhs: UIMessage): Boolean =
+            lhs.parts.size == rhs.parts.size && lhs.parts.indices.all { i ->
+                val a = lhs.parts[i]
+                val b = rhs.parts[i]
+                if (a is UIMessagePart.Tool) {
+                    b is UIMessagePart.Tool &&
+                        a.toolCallId == b.toolCallId &&
+                        a.toolName == b.toolName &&
+                        a.input == b.input
+                } else {
+                    b !is UIMessagePart.Tool
+                }
+            }
+        val directAligned = publicMessage == null ||
+            publicMessage.id != target.messageId ||
+            alignsStructurally(original, publicMessage)
+        if (directAligned &&
+            (isLegacyKey || approval.parametersHash == approvalFingerprint(original)) &&
+            matchesTarget(original.parts.getOrNull(target.partIndex))
+        ) {
+            return@withTransaction true
+        }
+        // Compatibility with legacy projected-fingerprint cards and cropped/same-length legacy HISTORY
+        // (including settled-prefix projections and hidden-tool + [Correction] same-length layouts).
+        val effectivePolicy = Uuid.parseOrNull(conversationId)?.let(ContextJournal::policy)
+        val projectedCandidates = buildList {
+            if (projectedPublicMessage != null && projectedPublicMessage.id == target.messageId) {
+                add(projectedPublicMessage)
+            }
+            if (effectivePolicy != null) {
+                if (publicMessage != null && publicMessage.id == target.messageId) {
+                    addAll(WorkRun.reconstructLegacyProjectedPendingCandidates(publicMessage, effectivePolicy))
+                }
+                if (directAligned) {
+                    addAll(WorkRun.reconstructLegacyProjectedPendingCandidates(original, effectivePolicy))
+                }
+            }
+        }.distinctBy { it.parts to it.sourceSlots }
+        for (projView in projectedCandidates) {
+            val slotMap = if (publicMessage != null && publicMessage.id == target.messageId) {
+                StepSlotMap.fromBases(publicMessage, projView)
+            } else {
+                StepSlotMap(
+                    messageId = target.messageId,
+                    rootMessageId = target.messageId,
+                    publicBase = null,
+                    modelBase = projView,
+                    originalPrefixSize = projView.parts.size,
+                    projectedPrefixSlots = projView.sourceSlots,
+                )
+            }
+            val projIdx = projView.parts.indices.singleOrNull { idx ->
+                slotMap.modelToOriginal(idx) == target.partIndex
+            } ?: continue
+            if (!matchesTarget(projView.parts.getOrNull(projIdx))) continue
+            // Case 1: unprojected original HISTORY with legacy projected fingerprint.
+            if (directAligned &&
+                approval.parametersHash == approvalFingerprint(projView) &&
+                matchesTarget(original.parts.getOrNull(target.partIndex))
+            ) {
+                return@withTransaction true
+            }
+            // Case 2: cropped/projected legacy HISTORY aligned to projView.
+            val hashMatches = isLegacyKey ||
+                approval.parametersHash == approvalFingerprint(original) ||
+                approval.parametersHash == approvalFingerprint(projView)
+            if (hashMatches &&
+                alignsStructurally(original, projView) &&
+                matchesTarget(original.parts.getOrNull(projIdx))
+            ) {
+                return@withTransaction true
+            }
+        }
+        false
     }
+
+    private suspend fun approvalBatchInTransaction(
+        task: WorkTask,
+        publicMessageIds: Set<Uuid>? = null,
+    ): UIMessage? {
+        val messages = if (task.role == "main") {
+            readMainHistoryInTransaction(task, publicMessageIds, exactAttempt = true)?.messages
+        } else {
+            readHistoryMessagesInTransaction(task, exactAttempt = true)
+        } ?: return null
+        val tail = if (task.role == "main") {
+            WorkRun.stripTrailingNoticesAndPrivateDeliveries(messages).first.lastOrNull()
+        } else {
+            messages.lastOrNull()
+        }
+        return tail?.takeIf { it.role == MessageRole.ASSISTANT && it.getTools().any { tool -> tool.isPending } }
+    }
+
+    private suspend fun approvalBatch(task: WorkTask, publicMessageIds: Set<Uuid>? = null): UIMessage? =
+        db.withTransaction { approvalBatchInTransaction(task, publicMessageIds) }
 
     internal suspend fun savedDecision(task: WorkTask): Uuid? =
         dao.operations(task.id).singleOrNull { it.attempt == task.attempt && it.savedDecision }
@@ -1066,23 +1355,44 @@ class WorkLedger(private val db: AppDatabase) {
     // A process can disappear after a sibling's output reached the conversation but
     // before GenerationEnd. Only the exact issuing segment may own the surviving cards.
     internal suspend fun restoreMainApprovals(
-        conversation: Conversation, originalReply: suspend (String) -> String? = { null },
+        conversation: Conversation,
+        policy: ContextPolicy? = null,
+        originalReply: suspend (String) -> String? = { null },
     ): List<PendingToolRef> {
         val candidates = dao.list(conversation.id.toString()).filter {
             it.role == "main" && !it.backend.startsWith("AGY") && it.status == WorkStatus.INTERRUPTED &&
                 it.resumeStatus in setOf(WorkStatus.RUNNING, WorkStatus.PAUSED)
         }
+        val publicMessageIds = WorkRun.allPublicMessageIds(conversation)
         val visible = conversation.currentMessages.filter { it.role == MessageRole.ASSISTANT }
+        val effectivePolicy = policy ?: ContextJournal.policy(conversation.id)
+        val projectedVisibleById = if (
+            effectivePolicy.excluded.isNotEmpty() ||
+            effectivePolicy.corrections.isNotEmpty() ||
+            effectivePolicy.temporary.isNotEmpty()
+        ) {
+            effectivePolicy.project(conversation).currentMessages
+                .filter { it.role == MessageRole.ASSISTANT }
+                .associateBy { it.id }
+        } else {
+            emptyMap()
+        }
         val recovered = mutableListOf<PendingToolRef>()
         for (task in candidates) {
             val operations = dao.operations(task.id).filter { it.attempt == task.attempt }
             val marker = operations.singleOrNull { it.isPendingApproval }
-            val batch = try {
-                approvalBatch(task)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                continue
+            val hasExactHistory = dao.attempt(task.id, task.attempt)?.historyId != null
+            val batch = if (hasExactHistory) {
+                val loaded = try {
+                    approvalBatch(task, publicMessageIds)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                loaded ?: continue
+            } else {
+                null
             }
             val shown = when {
                 marker != null -> visible.singleOrNull { it.id.toString() == marker.scope }
@@ -1101,12 +1411,109 @@ class WorkLedger(private val db: AppDatabase) {
                 }
             } ?: continue
             val id = shown.id.toString()
-            if (batch != null && (batch.id != shown.id || batch.parts.size != shown.parts.size)) continue
-            val required = (batch ?: shown).parts.mapIndexedNotNull { index, original ->
-                if (original !is UIMessagePart.Tool || !original.isPending) null else PendingToolRef(shown.id, index, original)
+            val batchAlignedToShown = batch != null &&
+                batch.id == shown.id &&
+                batch.parts.size == shown.parts.size &&
+                batch.parts.indices.all { i ->
+                    val a = batch.parts[i]
+                    val b = shown.parts[i]
+                    if (a is UIMessagePart.Tool) {
+                        b is UIMessagePart.Tool &&
+                            a.toolCallId == b.toolCallId &&
+                            a.toolName == b.toolName &&
+                            a.input == b.input
+                    } else {
+                        b !is UIMessagePart.Tool
+                    }
+                }
+            val required: List<PendingToolRef> = if (batch == null) {
+                shown.parts.mapIndexedNotNull { index, original ->
+                    if (original !is UIMessagePart.Tool || !original.isPending) null else PendingToolRef(shown.id, index, original)
+                }
+            } else if (batch.id != shown.id) {
+                continue
+            } else if (batchAlignedToShown &&
+                (marker == null || marker.parametersHash == key(id) || marker.parametersHash == approvalFingerprint(batch))
+            ) {
+                batch.parts.mapIndexedNotNull { index, original ->
+                    if (original !is UIMessagePart.Tool || !original.isPending) null else PendingToolRef(shown.id, index, original)
+                }
+            } else {
+                val projectedCandidates = buildList {
+                    projectedVisibleById[shown.id]?.let(::add)
+                    addAll(WorkRun.reconstructLegacyProjectedPendingCandidates(shown, effectivePolicy))
+                    if (batchAlignedToShown) {
+                        addAll(WorkRun.reconstructLegacyProjectedPendingCandidates(batch, effectivePolicy))
+                    }
+                }.distinctBy { it.parts to it.sourceSlots }
+                var matchedRefs: List<PendingToolRef>? = null
+                for (projectedShown in projectedCandidates) {
+                    val slotMap = StepSlotMap.fromBases(shown, projectedShown)
+                    if (batchAlignedToShown &&
+                        marker != null && marker.parametersHash == approvalFingerprint(projectedShown)
+                    ) {
+                        val mapped = mutableListOf<PendingToolRef>()
+                        var valid = true
+                        for ((projIdx, projPart) in projectedShown.parts.withIndex()) {
+                            if (projPart !is UIMessagePart.Tool || !projPart.isPending) continue
+                            val origSlot = slotMap.modelToOriginal(projIdx)
+                            val batchPart = origSlot?.let { batch.parts.getOrNull(it) } as? UIMessagePart.Tool
+                            if (origSlot == null || batchPart == null || !batchPart.isPending ||
+                                batchPart.toolCallId != projPart.toolCallId ||
+                                batchPart.toolName != projPart.toolName ||
+                                batchPart.input != projPart.input
+                            ) {
+                                valid = false
+                                break
+                            }
+                            mapped += PendingToolRef(shown.id, origSlot, batchPart)
+                        }
+                        if (valid && mapped.isNotEmpty() &&
+                            mapped.size == batch.parts.count { it is UIMessagePart.Tool && it.isPending }
+                        ) {
+                            matchedRefs = mapped
+                            break
+                        }
+                    } else if (batch.parts.size == projectedShown.parts.size &&
+                        (marker == null ||
+                            marker.parametersHash == key(id) ||
+                            marker.parametersHash == approvalFingerprint(batch) ||
+                            marker.parametersHash == approvalFingerprint(projectedShown))
+                    ) {
+                        val aligned = batch.parts.indices.all { i ->
+                            val a = batch.parts[i]
+                            val b = projectedShown.parts[i]
+                            if (a is UIMessagePart.Tool) {
+                                b is UIMessagePart.Tool &&
+                                    a.toolCallId == b.toolCallId &&
+                                    a.toolName == b.toolName &&
+                                    a.input == b.input
+                            } else {
+                                b !is UIMessagePart.Tool
+                            }
+                        }
+                        if (!aligned) continue
+                        val mapped = mutableListOf<PendingToolRef>()
+                        var valid = true
+                        for ((projIdx, batchPart) in batch.parts.withIndex()) {
+                            if (batchPart !is UIMessagePart.Tool || !batchPart.isPending) continue
+                            val origSlot = slotMap.modelToOriginal(projIdx)
+                            if (origSlot == null) {
+                                valid = false
+                                break
+                            }
+                            mapped += PendingToolRef(shown.id, origSlot, batchPart)
+                        }
+                        if (valid && mapped.isNotEmpty()) {
+                            matchedRefs = mapped
+                            break
+                        }
+                    }
+                }
+                matchedRefs ?: continue
             }
             if (required.isEmpty() || required.any { ref ->
-                    val actual = shown.parts[ref.partIndex]
+                    val actual = shown.parts.getOrNull(ref.partIndex)
                     actual !is UIMessagePart.Tool || actual.toolCallId != ref.tool.toolCallId ||
                         actual.toolName != ref.tool.toolName || actual.input != ref.tool.input
                 }) continue
@@ -1175,6 +1582,7 @@ class WorkLedger(private val db: AppDatabase) {
 
     suspend fun park(task: WorkTask): Boolean = db.withTransaction {
         val active = running(task) ?: return@withTransaction false
+        returnClaimedUnsentInTransaction(active)
         if (!settleInbox(active)) return@withTransaction false
         rest(active)
         true
@@ -1228,16 +1636,27 @@ class WorkLedger(private val db: AppDatabase) {
     private suspend fun finishSegment(task: WorkTask, staged: WorkVersion?): Boolean {
         return db.withTransaction {
             val active = running(task)
-            if (active == null || !settleInbox(active)) {
+            if (active == null) {
                 staged?.let { archive.discard(it) }
                 return@withTransaction false
             }
-            if (active.waitIds.isNotEmpty() || active.questionId != null || dao.pending(active.id).any { it.wake }) {
+            val returnedUnsent = returnClaimedUnsentInTransaction(active)
+            val unconsumedReview = hasUnconsumedReviewInTransaction(active)
+            if (!settleInbox(active)) {
+                staged?.let { archive.discard(it) }
+                return@withTransaction false
+            }
+            if (active.waitIds.isNotEmpty() || active.questionId != null || dao.pending(active.id).any { it.wake } ||
+                returnedUnsent || unconsumedReview
+            ) {
                 val waiting = if (staged == null) active else {
                     active.draftId?.let { dao.version(it) }?.let { archive.discard(it) }
                     active.copy(draftId = archive.publish(staged, "DRAFT").id)
                 }
-                rest(waiting)
+                val next = if ((returnedUnsent || unconsumedReview) &&
+                    waiting.waitIds.isEmpty() && waiting.questionId == null
+                ) waiting.copy(pauseRequested = true) else waiting
+                rest(next)
                 return@withTransaction true
             }
             val result = staged?.let { archive.publish(it, "DOCUMENT") }

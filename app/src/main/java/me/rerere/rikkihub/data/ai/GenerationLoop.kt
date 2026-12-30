@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.projects.PROJECT_BOARD
 import me.rerere.rikkihub.data.projects.ProjectDelivery
@@ -11,6 +12,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
 import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.service.StepSlotMap
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.cli.CliPrompts
@@ -24,6 +26,7 @@ import me.rerere.rikkihub.data.cli.cliRequestModel
 import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.withAgyFacts
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -76,6 +79,7 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.defaultTextSessionId
 import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
 import me.rerere.ai.provider.providers.openai.CodexExplicitFailureKind
 import me.rerere.ai.provider.providers.openai.IMAGE_GENERATION_FAILED_FINISH_REASON as AI_IMAGE_GENERATION_FAILED_FINISH_REASON
@@ -142,10 +146,19 @@ import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.WorkspaceToolMode
+import me.rerere.rikkihub.data.ai.tools.EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID
+import me.rerere.rikkihub.data.ai.tools.FREEHAND_BASH_IMPLEMENTATION_ID
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_BINDING_ID
 import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_LABEL
+import me.rerere.rikkihub.data.ai.tools.WorkspaceRouteResolution
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceBindingId
 import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceLabel
 import me.rerere.rikkihub.data.ai.tools.specialistReadIds
+import me.rerere.rikkihub.data.ai.tools.workspaceRoutingErrorParts
 import me.rerere.rikkihub.service.closedPendingToolOutput
+import me.rerere.rikkihub.service.isMidTurnAfterToolExecution
 import me.rerere.rikkihub.service.isRetiredWorkspaceCall
 import me.rerere.rikkihub.service.retiredWorkspaceToolNames
 import me.rerere.ai.ui.TOOL_STEP_START_KEY
@@ -317,8 +330,8 @@ private val collaborationKey: SecretKey by lazy {
 
 // Null means an ordinary tool, an empty string marks an unprovable collaboration call.
 private fun ChatToolSnapshot.collaborationIdentity(tool: UIMessagePart.Tool): String? {
+    val args = tool.inputAsJson()
     collaborationIdentities[tool.toolName]?.let { identify ->
-        val args = tool.inputAsJson()
         if (bindings[tool.toolName]?.workspaceIdentity?.stableId == BuiltinToolIds.CODEMODE) {
             val code = (args as? JsonObject)?.subagentString("code") ?: return null
             val stable = BuiltinToolIds.SUBAGENT
@@ -328,12 +341,13 @@ private fun ChatToolSnapshot.collaborationIdentity(tool: UIMessagePart.Tool): St
         }
         return identify(args).orEmpty()
     }
-    val local = bindings[tool.toolName]?.workspaceIdentity ?: return null
-    if (local.mode == WorkspaceToolMode.FREEHAND) return "freehand:${JsonInstant.encodeToString(local)}"
+    val resolved = (resolveWorkspaceTool(tool.toolName, args) as? WorkspaceRouteResolution.Resolved)
+    val local = resolved?.tool?.workspaceIdentity ?: bindings[tool.toolName]?.workspaceIdentity ?: return null
+    if (local.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID) return "freehand:${JsonInstant.encodeToString(local)}"
     if (local.stableId != BuiltinToolIds.SUBAGENT) return null
-    val agent = (tool.inputAsJson() as? JsonObject)?.subagentString("agent") ?: return null
+    val agent = (args as? JsonObject)?.subagentString("agent") ?: return null
     if (agent == WorkspaceSubagentPresets.DEFAULT_AGENT) return null
-    return listOf("workspace", local.workspaceId, local.mode, local.viewFingerprint, local.implementationId, agent)
+    return listOf("workspace", local.workspaceId, local.mode, local.viewFingerprint, local.implementationId, agent, resolved?.label)
         .joinToString("") { value -> value?.let { "${it.length}:$it" } ?: "-" }
 }
 
@@ -377,7 +391,21 @@ internal fun interface ProviderRequestObserver {
 sealed interface GenerationChunk {
     data class Messages(
         val messages: List<UIMessage>
-    ) : GenerationChunk
+    ) : GenerationChunk {
+        internal var stepMap: StepSlotMap? = null
+            private set
+        internal var attemptId: Uuid? = null
+            private set
+
+        internal constructor(
+            messages: List<UIMessage>,
+            stepMap: StepSlotMap?,
+            attemptId: Uuid? = stepMap?.messageId,
+        ) : this(messages) {
+            this.stepMap = stepMap
+            this.attemptId = attemptId
+        }
+    }
 
     /**
      * 一次成功的 provider 生成步恰好发射一次 (网络层自动重试不重复计步,
@@ -409,11 +437,24 @@ sealed interface GenerationChunk {
     ) : GenerationChunk
 
     /**
+     * 主对话一轮内整批工具执行完成并已发出完整 [Messages] 后的同步决策边界。
+     * 仅在调用方显式启用 [enableMidTurnBatchBoundary] 时发送；消费端处理完毕后通过
+     * [decision] 返回替换后的新消息列表（已完成中途压缩），或 null 表示沿原列表继续。
+     */
+    data class ToolBatchCompleted(
+        val tailMessageId: Uuid,
+        val stepIndex: Int,
+        val decision: CompletableDeferred<List<UIMessage>?>,
+        val regularBatchBoundary: Boolean = true,
+    ) : GenerationChunk
+
+    /**
      * 生成循环每次正常退出恰好发射一次, 表示真实终态 (与是否产出文件/目标是否达成无关)。
      * 异常与取消仍然走 throw, 不发射本事件。
      */
     data class GenerationEnd(
         val reason: Reason,
+        val approvalMessageId: Uuid? = null,
     ) : GenerationChunk {
         enum class Reason {
             /** 最后一步以纯文本结束, 无未执行工具调用 */
@@ -427,6 +468,18 @@ sealed interface GenerationChunk {
         }
     }
 }
+
+internal data class ToolCheckpoint(
+    val messages: List<UIMessage>,
+    val stepMap: StepSlotMap?,
+    val targetMessageId: Uuid? = null,
+    val targetOriginalSlot: Int? = null,
+)
+
+internal data class CancelledRetainedReply(
+    val messages: List<UIMessage>,
+    val stepMap: StepSlotMap?,
+)
 
 /**
  * 一次成功 provider 生成的观测结果, 由 [GenerationLoop] 内部采集并转成
@@ -533,9 +586,13 @@ class GenerationLoop(
         }
 
         @Synchronized
+        internal fun recordedMessageIds(): Set<Uuid> = completed.keys.mapTo(HashSet()) { it.first }
+
+        @Synchronized
         fun merge(
             frozen: UIMessage,
             originalPartIndexes: List<Int>? = frozen.partSourceIndexes,
+            slotIndexResolver: ((Int) -> Int?)? = null,
         ): UIMessage {
             val mappedIndexes = originalPartIndexes?.takeIf { it.size == frozen.parts.size }
             if (completed.isEmpty()) {
@@ -544,7 +601,11 @@ class GenerationLoop(
             return frozen.copy(
                 parts = frozen.parts.mapIndexed { index, part ->
                     if (part !is UIMessagePart.Tool || part.isExecuted || part.isPending) return@mapIndexed part
-                    val originalIndex = mappedIndexes?.get(index) ?: index
+                    val originalIndex = if (slotIndexResolver != null) {
+                        slotIndexResolver(index) ?: return@mapIndexed part
+                    } else {
+                        mappedIndexes?.get(index) ?: index
+                    }
                     val result = completed[frozen.id to originalIndex] ?: return@mapIndexed part
                     if (part.toolCallId != result.toolCallId ||
                         part.toolName != result.toolName ||
@@ -770,6 +831,16 @@ class GenerationLoop(
         completedTools: CompletedTools? = null,
         refineLocal: (suspend (UIMessage, Int, suspend () -> Unit) -> UIMessage)? = null,
         onCancelledRetainedReply: ((List<UIMessage>) -> Unit)? = null,
+        enableMidTurnBatchBoundary: Boolean = false,
+        onStepInput: ((List<UIMessage>, TextContinuation?) -> Unit)? = null,
+        approvedNoticeRecoveryMessageId: Uuid? = null,
+        isPersistenceAborted: (() -> Boolean)? = null,
+        onContinuationDraft: ((UIMessage) -> Unit)? = null,
+        onAttemptReplaced: ((Uuid, Uuid, Boolean) -> Unit)? = null,
+        isStopped: (() -> Boolean)? = null,
+        publicAssistantBase: ((Uuid) -> UIMessage?)? = null,
+        persistStepToolCheckpoint: (suspend (ToolCheckpoint) -> Unit)? = null,
+        onCancelledRetainedStepReply: ((CancelledRetainedReply) -> Unit)? = null,
     ): Flow<GenerationChunk> = channelFlowDeliveringFailure {
         // channelFlow 而非 flow{}：工具执行经 gate 会切到带 WorkspaceOpElement 的
         // SupervisorJob 上下文，flow{} 的 SafeCollector 对外来 emit 做严格 context
@@ -783,11 +854,38 @@ class GenerationLoop(
         )
         currentCoroutineContext()[CodexTask]?.job = currentCoroutineContext()[Job]
         val freehand = currentCoroutineContext()[FreehandBashExecutor]
-        suspend fun saveFreehandCheckpoint(history: List<UIMessage>) {
-            if (persistToolCheckpoint != null) persistToolCheckpoint(history)
-            else {
+        var activeStepMap: StepSlotMap? = null
+        val hasToolCheckpointSink = persistStepToolCheckpoint != null || persistToolCheckpoint != null
+        suspend fun invokeToolCheckpoint(
+            checkpointMessages: List<UIMessage>,
+            targetMessageId: Uuid? = null,
+            targetOriginalSlot: Int? = null,
+        ) {
+            val checkpointStepMap = activeStepMap
+            if (persistStepToolCheckpoint != null) {
+                persistStepToolCheckpoint(
+                    ToolCheckpoint(
+                        messages = checkpointMessages,
+                        stepMap = checkpointStepMap,
+                        targetMessageId = targetMessageId,
+                        targetOriginalSlot = targetOriginalSlot,
+                    )
+                )
+            } else {
+                persistToolCheckpoint?.invoke(checkpointMessages)
+            }
+        }
+        suspend fun saveFreehandCheckpoint(
+            history: List<UIMessage>,
+            targetMessageId: Uuid? = null,
+            targetOriginalSlot: Int? = null,
+        ) {
+            if (hasToolCheckpointSink) {
+                invokeToolCheckpoint(history, targetMessageId, targetOriginalSlot)
+            } else {
                 val owner = checkNotNull(currentCoroutineContext()[WorkRun]) { "未能保存当前任务进度。" }
-                check(owner.ledger.storeHistory(owner.task, JsonInstant.encodeToString(history)))
+                val ledgerView = owner.historyForLedger(history)
+                check(owner.ledger.storeHistory(owner.task, JsonInstant.encodeToString(ledgerView)))
             }
         }
         val contextRun = currentCoroutineContext()[ContextRun]?.takeUnless { usageTag?.source == UsageSource.MEMORY }
@@ -815,12 +913,37 @@ class GenerationLoop(
 
         fun nowMillis(): Long = System.nanoTime() / 1_000_000
 
+        fun bindExistingAssistantStepMap(
+            tail: UIMessage,
+            previous: StepSlotMap?,
+            replacedByBatch: Boolean,
+        ): StepSlotMap {
+            val samePrevious = previous?.takeIf { !replacedByBatch && (it.messageId == tail.id || it.rootMessageId == tail.id) }
+            if (work != null && work.task.role == "main") {
+                val workMap = work.currentStepMap(tail.id)
+                if (workMap != null) {
+                    if (workMap.modelBase == tail && workMap.messageId == tail.id) return workMap
+                    return advanceStepSlotMap(samePrevious ?: workMap, tail, work.currentVerifiedPublicSlots())
+                }
+                if (samePrevious != null) {
+                    return advanceStepSlotMap(samePrevious, tail, work.currentVerifiedPublicSlots())
+                }
+                return publicAssistantBase?.invoke(tail.id)?.let { StepSlotMap.fromBases(it, tail) }
+                    ?: fallbackStepSlotMap(tail)
+            }
+            if (samePrevious != null) {
+                return advanceStepSlotMap(samePrevious, tail, emptyMap())
+            }
+            return publicAssistantBase?.invoke(tail.id)?.let { StepSlotMap.fromBases(it, tail) }
+                ?: fallbackStepSlotMap(tail)
+        }
+
         suspend fun publishProgress(update: (List<UIMessage>) -> List<UIMessage>) {
             messagesLock.withLock {
                 messages = update(messages)
                 val now = nowMillis()
                 if (runningTools.get() <= 1 || now - lastProgressSentAt >= TOOL_PROGRESS_COALESCE_MS) {
-                    send(GenerationChunk.Messages(messages))
+                    send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                     lastProgressSentAt = now
                     progressDirty = false
                 } else {
@@ -831,7 +954,7 @@ class GenerationLoop(
                             delay(wait.coerceAtLeast(0))
                             messagesLock.withLock {
                                 if (progressDirty) {
-                                    send(GenerationChunk.Messages(messages))
+                                    send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                                     lastProgressSentAt = nowMillis()
                                     progressDirty = false
                                 }
@@ -844,15 +967,18 @@ class GenerationLoop(
 
         // 单个调用完成即回写并发送：先完成的先出结果；停止生成时已完成的调用保留真实结果。
         suspend fun publishToolResult(executed: ToolPartRef) {
-            completedTools?.record(messages[executed.messageIndex].id, executed.partIndex, executed.tool)
-            contextRun?.recordTool(messages[executed.messageIndex], executed.partIndex, executed.tool, includeInput = false)
+            val ownerId = messages[executed.messageIndex].id
+            val origSlot = tryResolveOriginalSlot(activeStepMap, ownerId, executed.partIndex) ?: executed.partIndex
+            completedTools?.record(ownerId, origSlot, executed.tool)
+            contextRun?.recordTool(messages[executed.messageIndex], origSlot, executed.tool, includeInput = false)
             messagesLock.withLock {
                 messages = applyToolResultAt(messages, executed)
-                if (freehand != null) saveFreehandCheckpoint(messages)
+                if (freehand != null) saveFreehandCheckpoint(messages, ownerId, origSlot)
                 if (checkpointBatch && work != null) {
-                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+                    val ledgerView = work.historyForLedger(messages)
+                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
                 }
-                send(GenerationChunk.Messages(messages))
+                send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                 lastProgressSentAt = nowMillis()
                 progressDirty = false
             }
@@ -896,28 +1022,65 @@ class GenerationLoop(
             }
         }
 
-        suspend fun stillAuthorized(ref: ToolPartRef, snapshot: ChatToolSnapshot?): Boolean {
-            val current = snapshot?.bindings?.get(ref.tool.toolName)?.workspaceIdentity
+        suspend fun stillAuthorized(ref: ToolPartRef, snapshot: ChatToolSnapshot): Boolean {
+            val ownerId = messages[ref.messageIndex].id
+            val origSlot = tryResolveOriginalSlot(activeStepMap, ownerId, ref.partIndex) ?: return false
+            val parsedArgs = ref.tool.inputAsJson()
+            val resolution = snapshot.resolveWorkspaceTool(ref.tool.toolName, parsedArgs)
+            if (resolution is WorkspaceRouteResolution.Rejected) {
+                // 新发出的 Auto 多区工具若参数缺失/错误，交给执行期显性返回可选值列表；已签发/待审/单区过期标签一律拦截。
+                val isFreshMultiRouteError = ref.tool.approvalState is ToolApprovalState.Auto &&
+                    WORKSPACE_TOOL_IDENTITY !in ref.tool.metadata.orEmpty() &&
+                    WORKSPACE_TOOL_LABEL !in ref.tool.metadata.orEmpty() &&
+                    (snapshot.routedWorkspaceTools.containsKey(ref.tool.toolName) ||
+                        (snapshot.isMultiWorkspace && snapshot.bindings[ref.tool.toolName]?.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT))
+                if (!isFreshMultiRouteError) return false
+            }
+            val resolved = resolution as? WorkspaceRouteResolution.Resolved
+            val current = resolved?.tool?.workspaceIdentity ?: snapshot.bindings[ref.tool.toolName]?.workspaceIdentity
             if (current != null && ref.tool.isRetiredWorkspaceCall(retiredNames, current.stableId)) return false
-            if (WORKSPACE_TOOL_IDENTITY in ref.tool.metadata.orEmpty() || current?.mode == WorkspaceToolMode.FREEHAND) {
+            if (WORKSPACE_TOOL_BINDING_ID in ref.tool.metadata.orEmpty()) {
+                val issuedBinding = ref.tool.issuedWorkspaceBindingId
+                if (snapshot.workspaceBindingId != null && issuedBinding != snapshot.workspaceBindingId) return false
+            }
+            if (WORKSPACE_TOOL_LABEL in ref.tool.metadata.orEmpty()) {
+                if (resolved == null || ref.tool.issuedWorkspaceLabel != resolved.label) return false
+            }
+            if (snapshot.isMultiWorkspace && current != null &&
+                WORKSPACE_TOOL_IDENTITY !in ref.tool.metadata.orEmpty() &&
+                ref.tool.approvalState !is ToolApprovalState.Auto
+            ) {
+                return false
+            }
+            val isPrimaryFreehand = current?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID
+            if (WORKSPACE_TOOL_IDENTITY in ref.tool.metadata.orEmpty() || isPrimaryFreehand) {
                 val issued = ref.tool.issuedWorkspaceIdentity ?: return false
                 if (current == null || !issued.matches(current)) return false
-                if (current.mode == WorkspaceToolMode.FREEHAND && (issued != current || ref.tool.startedAt != null)) return false
+                if (isPrimaryFreehand && (issued != current || ref.tool.startedAt != null)) return false
             }
             val signed = ref.tool.metadata?.get(COLLABORATION_GRANT)
-            val identity = snapshot?.collaborationIdentity(ref.tool) ?: return signed == null
-            val expected = grant(messages[ref.messageIndex].id, ref.partIndex, ref.tool, identity)
+            val identity = snapshot.collaborationIdentity(ref.tool) ?: return signed == null
+            val expected = grant(ownerId, origSlot, ref.tool, identity)
             return expected.isNotEmpty() && signed == JsonPrimitive(expected)
         }
 
-        fun ToolPartRef.unavailable(snapshot: ChatToolSnapshot?) = copy(tool = tool.copy(
+        fun ToolPartRef.unavailable(snapshot: ChatToolSnapshot) = copy(tool = tool.copy(
             output = if (WORKSPACE_TOOL_IDENTITY in tool.metadata.orEmpty() ||
-                snapshot?.bindings?.get(tool.toolName)?.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND
+                WORKSPACE_TOOL_LABEL in tool.metadata.orEmpty() ||
+                snapshot.bindings[tool.toolName]?.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND
             ) {
                 closedPendingToolOutput(tool, "WORKSPACE_BINDING_INVALID")
             } else unavailableToolParts(
                 json, "协作目标或权限已变更，或缺少有效授权。请按当前工具目录重新发起调用。", tool.toolName, fixedSnapshot.texts,
             ),
+        ))
+
+        fun ToolPartRef.snapshotRefreshFailed() = copy(tool = tool.copy(
+            output = if (tool.startedAt != null) {
+                closedPendingToolOutput(tool, "SNAPSHOT_REFRESH_FAILED")
+            } else {
+                unavailableToolParts(json, "SNAPSHOT_REFRESH_FAILED", tool.toolName, fixedSnapshot.texts)
+            },
         ))
         // provider 请求构建用的快照源（不含执行侧回落：拿不到最新快照不应发出请求）。
         val requestSnapshotProvider: suspend () -> ChatToolSnapshot =
@@ -937,11 +1100,16 @@ class GenerationLoop(
             run.ledger.attempts(run.task.id).filter { it.attempt < run.task.attempt }.sumOf { it.steps }
         } ?: 0
         var endReason: GenerationChunk.GenerationEnd.Reason? = null
+        var approvalMessageId: Uuid? = null
+        var batchReplacedThisStep = false
         var titleStillNeeded = requestConversationTitle
         var continuation: TextContinuation? = null
+        var pendingApprovedRecoveryId: Uuid? = approvedNoticeRecoveryMessageId
         val autoContinue = freehand == null && (work?.config?.autoContinue ?: (assistant.collaboration?.autoContinue == true))
         for (stepIndex in consumedSteps until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
+            val replacedByBatch = batchReplacedThisStep
+            batchReplacedThisStep = false
 
             // 末尾助手消息里还没执行的调用（审批之后继续）。按下标选取（而不是按
             // toolCallId 存取）：空 id / 重复 id / 同 id 跨轮复用时每个未执行 part 仍是
@@ -979,66 +1147,82 @@ class GenerationLoop(
                     val implementation = providerManager.getProviderByType(cli)
                     if (implementation is AntigravityCliProvider) implementation.runtime.requireCurrent(cli)
                 }
-                val approvalSnapshotFailure = runCatching { currentExecutionSnapshot() }
-                    .onFailure { if (it is CancellationException) throw it }
-                val approvalSnapshot = approvalSnapshotFailure.getOrNull()
+                val approvalSnapshot = runCatching { currentExecutionSnapshot() }
+                    .onFailure { failure ->
+                        if (failure is CancellationException) throw failure
+                        Log.w(TAG, "generateText: tool snapshot refresh failed before approval gating", failure)
+                    }
+                    .getOrNull()
                 schedulingSnapshot = approvalSnapshot
                 var hasPendingApproval = false
                 val gated = refs.map { ref ->
                     val tool = ref.tool
-                    when {
-                        !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable(approvalSnapshot)
-                        // 仍在等审批（同一批里还有没处理的）→ 继续等
-                        tool.approvalState is ToolApprovalState.Pending -> {
-                            hasPendingApproval = true
-                            ref
-                        }
-                        // 已批准：复核目标是否在等待期间变化；变化则刷新差异与新的 decisionId 并退回待审批
-                        tool.approvalState is ToolApprovalState.Approved -> {
-                            val previous = tool.review
-                            val inspect = approvalSnapshot?.bindings?.get(tool.toolName)?.prepareApprovalMetadata
-                            if (previous != null && inspect != null) {
-                                val latest = inspect(tool.inputAsJson())?.obj(TOOL_REVIEW)
-                                if (previous.matchesApprovalTarget(latest)) {
-                                    ref
-                                } else if (latest != null) {
-                                    hasPendingApproval = true
-                                    val mergedMeta = replaceToolProgressMetadata(
-                                        tool.metadata,
-                                        JsonObject(mapOf(TOOL_REVIEW to latest.refreshedReview())),
-                                    )
-                                    ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
-                                } else {
-                                    ref.unavailable(approvalSnapshot)
-                                }
-                            } else {
+                    when (tool.approvalState) {
+                        // 已拒绝/已回答：用户已结算，不执行工具，交由执行阶段按原态写入真实结果
+                        is ToolApprovalState.Denied,
+                        is ToolApprovalState.Answered -> ref
+                        // 仍在等审批（同一批里还有没处理的）：快照瞬时失败时保留待决态不误杀；
+                        // 快照可用时仍做绑定与权限复核，防止已失效调用长期卡在待审。
+                        ToolApprovalState.Pending -> when {
+                            approvalSnapshot == null -> {
+                                hasPendingApproval = true
+                                ref
+                            }
+                            !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable(approvalSnapshot)
+                            else -> {
+                                hasPendingApproval = true
                                 ref
                             }
                         }
-                        // 已拒绝/已回答：结果由执行阶段写入
-                        tool.approvalState !is ToolApprovalState.Auto -> ref
-                        // 本次快照取不到：明确受限，不回落旧表复活已关能力
-                        approvalSnapshotFailure.isFailure -> ref.copy(
-                            tool = tool.copy(
-                                output = unavailableToolParts(json, "SNAPSHOT_REFRESH_FAILED", tool.toolName, fixedSnapshot.texts)
-                            )
-                        )
-                        else -> {
-                            val toolDef = approvalSnapshot?.bindings?.get(tool.toolName)
-                            // 当前表里没有定义（模型幻觉/工具已关）→ 放行到执行阶段写
-                            // "Tool not found" 错误 JSON 回灌，不置 Pending、不做近似匹配。
-                            val parsedArgs = tool.inputAsJson()
-                            if (toolDef != null && toolDef.needsApproval(parsedArgs)) {
-                                hasPendingApproval = true
-                                val approvalMeta = toolDef.prepareApprovalMetadata?.invoke(parsedArgs)
-                                val mergedMeta = if (approvalMeta != null) {
-                                    replaceToolProgressMetadata(tool.metadata, approvalMeta)
+                        // 已批准：快照取不到则明确受限（不回落旧表、不误判为绑定失效）；
+                        // 快照可用时复核绑定/权限及审批目标是否变化，变化则刷新差异与新的 decisionId 并退回待审批。
+                        ToolApprovalState.Approved -> when {
+                            approvalSnapshot == null -> ref.snapshotRefreshFailed()
+                            !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable(approvalSnapshot)
+                            else -> {
+                                val previous = tool.review
+                                val inspect = approvalSnapshot.bindings[tool.toolName]?.prepareApprovalMetadata
+                                if (previous != null && inspect != null) {
+                                    val latest = inspect(tool.inputAsJson())?.obj(TOOL_REVIEW)
+                                    if (previous.matchesApprovalTarget(latest)) {
+                                        ref
+                                    } else if (latest != null) {
+                                        hasPendingApproval = true
+                                        val mergedMeta = replaceToolProgressMetadata(
+                                            tool.metadata,
+                                            JsonObject(mapOf(TOOL_REVIEW to latest.refreshedReview())),
+                                        )
+                                        ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
+                                    } else {
+                                        ref.unavailable(approvalSnapshot)
+                                    }
                                 } else {
-                                    tool.metadata
+                                    ref
                                 }
-                                ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
-                            } else {
-                                ref
+                            }
+                        }
+                        // 免审批新调用：快照取不到则明确受限（不回落旧表复活已关能力，也不误判为绑定失效）；
+                        // 快照可用时先校验绑定/权限，再按最新策略决定是否置 Pending。
+                        ToolApprovalState.Auto -> when {
+                            approvalSnapshot == null -> ref.snapshotRefreshFailed()
+                            !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable(approvalSnapshot)
+                            else -> {
+                                val toolDef = approvalSnapshot.bindings[tool.toolName]
+                                // 当前表里没有定义（模型幻觉/工具已关）→ 放行到执行阶段写
+                                // "Tool not found" 错误 JSON 回灌，不置 Pending、不做近似匹配。
+                                val parsedArgs = tool.inputAsJson()
+                                if (toolDef != null && toolDef.needsApproval(parsedArgs)) {
+                                    hasPendingApproval = true
+                                    val approvalMeta = toolDef.prepareApprovalMetadata?.invoke(parsedArgs)
+                                    val mergedMeta = if (approvalMeta != null) {
+                                        replaceToolProgressMetadata(tool.metadata, approvalMeta)
+                                    } else {
+                                        tool.metadata
+                                    }
+                                    ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
+                                } else {
+                                    ref
+                                }
                             }
                         }
                     }
@@ -1055,34 +1239,80 @@ class GenerationLoop(
                     }
                     messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
                 }
-                if (hasPendingApproval && work != null) {
-                    checkpointBatch = true
-                    // A pending card may be saved by the chat as soon as the first
-                    // independent read returns. Bind the batch before either becomes visible.
-                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages), messages.last()))
+                if (hasPendingApproval) {
+                    val targetAssistant = messages.last()
+                    if (work != null) {
+                        checkpointBatch = true
+                        val pendingIndices = gated
+                            .filter { it.tool.isPending }
+                            .map { it.partIndex }
+                        val prepared = work.prepareApprovalHistory(
+                            modelMessages = messages,
+                            targetAssistantId = targetAssistant.id,
+                            pendingModelIndices = pendingIndices,
+                            stepMap = activeStepMap?.takeIf {
+                                it.messageId == targetAssistant.id || it.rootMessageId == targetAssistant.id
+                            },
+                        )
+                        // A pending card may be saved by the chat as soon as the first
+                        // independent read returns. Bind the batch before either becomes visible.
+                        check(
+                            work.ledger.storeHistory(
+                                work.task,
+                                JsonInstant.encodeToString(prepared.ledgerMessages),
+                                prepared.approvalMessage,
+                            )
+                        )
+                        approvalMessageId = prepared.approvalMessage.id
+                    } else {
+                        approvalMessageId = targetAssistant.id
+                    }
+                } else {
+                    approvalMessageId = null
                 }
-                if (changed) send(GenerationChunk.Messages(messages))
+                if (changed) send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                 if (contextRun != null) {
                     val calls = if (hasPendingApproval) gated else refs
-                    calls.forEach { contextRun.recordTool(messages[it.messageIndex], it.partIndex, it.tool) }
+                    calls.forEach {
+                        val origSlot = tryResolveOriginalSlot(activeStepMap, messages[it.messageIndex].id, it.partIndex)
+                            ?: it.partIndex
+                        contextRun.recordTool(messages[it.messageIndex], origSlot, it.tool)
+                    }
                 }
                 return gated
             }
 
             // 没有待处理的调用才请求模型
+            val resumedFromPendingTools = pendingTools.isNotEmpty()
             if (pendingTools.isEmpty()) {
+                if (isPersistenceAborted?.invoke() == true) {
+                    throw CancellationException("Persistence aborted")
+                }
+                work?.applyDeferredDeliveryIfNeeded(messages)?.let { updated ->
+                    if (updated !== messages) messages = updated
+                }
                 // 本轮助手消息已有的 part 来自之前的步骤（或续写前的内容），不再转换
-                val newPartsFrom = messages.lastOrNull()
-                    ?.takeIf { it.role == MessageRole.ASSISTANT }?.parts?.size ?: 0
+                val stepTail = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                val newPartsFrom = stepTail?.parts?.size ?: 0
+                val plannedAnswerId = if (stepTail == null) {
+                    currentCoroutineContext()[ReplyAttempt]?.takeIf {
+                        it.conversationId == conversationId && (usageTag == null || usageTag.source == UsageSource.CHAT) &&
+                            stepIndex == consumedSteps
+                    }?.answerId ?: Uuid.random()
+                } else null
+                activeStepMap = if (stepTail != null) {
+                    bindExistingAssistantStepMap(stepTail, activeStepMap, replacedByBatch)
+                } else {
+                    StepSlotMap.forNewAssistant(checkNotNull(plannedAnswerId))
+                }
                 var lastShownReply: UIMessage? = null
                 val continuing = continuation
                 continuation = null
+                onStepInput?.invoke(messages, continuing)
                 val received = generateInternal(
                     continuation = continuing,
-                    answerId = currentCoroutineContext()[ReplyAttempt]?.takeIf {
-                        it.conversationId == conversationId && (usageTag == null || usageTag.source == UsageSource.CHAT) &&
-                            stepIndex == consumedSteps && messages.lastOrNull()?.role != MessageRole.ASSISTANT
-                    }?.answerId,
+                    answerId = plannedAnswerId,
+                    currentStepMap = { activeStepMap },
                     agy = if (provider is ProviderSetting.AntigravityCli) {
                         AgyProviderAttempt(
                             dispatch = agyDispatch,
@@ -1122,7 +1352,7 @@ class GenerationLoop(
                         if (pass != VisualPass.SETTLED_PREVIEW || reply != lastShownReply) {
                             lastShownReply = reply
                             if (reply != null) currentCoroutineContext()[TavernGeneration]?.stream(reply)
-                            send(GenerationChunk.Messages(transformed))
+                            send(GenerationChunk.Messages(transformed, activeStepMap, activeStepMap?.messageId))
                         }
                     },
                     transformers = inputTransformers,
@@ -1145,7 +1375,7 @@ class GenerationLoop(
                     onFreehandRollback = { updated ->
                         messages = updated
                         saveFreehandCheckpoint(updated)
-                        send(GenerationChunk.Messages(updated))
+                        send(GenerationChunk.Messages(updated, activeStepMap, activeStepMap?.messageId))
                     },
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
                         if (continuing != null) return@generateInternal false
@@ -1177,8 +1407,17 @@ class GenerationLoop(
                             )
                         )
                         messages = finalized
-                        send(GenerationChunk.Messages(finalized))
+                        send(GenerationChunk.Messages(finalized, activeStepMap, activeStepMap?.messageId))
                         true
+                    },
+                    onAttemptReplaced = { oldId, newId, hasStepBase ->
+                        work?.registerAttemptReplacement(oldId, newId, hasStepBase)
+                        activeStepMap = if (hasStepBase) {
+                            activeStepMap?.forAttemptReplacement(newId) ?: StepSlotMap.forNewAssistant(newId)
+                        } else {
+                            StepSlotMap.forNewAssistant(newId)
+                        }
+                        onAttemptReplaced?.invoke(oldId, newId, hasStepBase)
                     },
                     onCancelledRetainedAttempt = { retained, attemptSnapshot ->
                         if (continuing != null) return@generateInternal
@@ -1198,13 +1437,17 @@ class GenerationLoop(
                             )
                         }.let { list -> list.replaceLast(list.last().withoutTemporaryImagePreviews(trackPartIndexes = true)) }
                         messages = transformed
+                        val retainedStepMap = activeStepMap
+                        onCancelledRetainedStepReply?.invoke(CancelledRetainedReply(transformed, retainedStepMap))
                         onCancelledRetainedReply?.invoke(transformed)
-                        notifyObserver(eventsObserver, GenerationChunk.Messages(transformed))
+                        val retainedChunk = GenerationChunk.Messages(transformed, retainedStepMap, retainedStepMap?.messageId)
+                        notifyObserver(eventsObserver, retainedChunk)
                         if (!isClosedForSend) {
-                            runCatching { send(GenerationChunk.Messages(transformed)) }
+                            runCatching { send(retainedChunk) }
                         }
                     },
                 )
+                var acceptedContinuationSuffix: String? = null
                 val stepOutcome = if (continuing == null) received else {
                     val prior = messages.last()
                     val candidate = received.messages.last()
@@ -1214,6 +1457,7 @@ class GenerationLoop(
                             parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }, received.finishReason,
                         )
                     } else null
+                    acceptedContinuationSuffix = suffix
                     if (suffix == null) {
                         contextRun?.add("status", "续写衔接待核实", "保留原稿，未合并本次输出。", "continuation", failed = true)
                     }
@@ -1305,26 +1549,34 @@ class GenerationLoop(
                 // request, after splitting so even empty or duplicate call ids stay distinct.
                 val reply = messages.last()
                 val issuedParts = reply.parts.mapIndexed { index, part ->
+                    val origSlot = tryResolveOriginalSlot(activeStepMap, reply.id, index)
                     if (index >= newPartsFrom && (part is UIMessagePart.ServerTool || part is UIMessagePart.Tool && part.isExecuted)) {
-                        contextRun?.recordTool(reply, index, part)
+                        contextRun?.recordTool(reply, origSlot ?: index, part)
                     }
                     if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) return@mapIndexed part
                     val identity = issuedSnapshot.collaborationIdentity(part)
-                    // Older implementations may share a wire name with a current tool.
-                    val binding = issuedSnapshot.bindings[part.toolName]?.workspaceIdentity?.takeIf {
-                        it.stableId == BuiltinToolIds.BASH || part.toolName in retiredNames
-                    }
+                    val resolvedRoute = issuedSnapshot.resolveWorkspaceTool(part.toolName, part.inputAsJson()) as? WorkspaceRouteResolution.Resolved
+                    val binding = resolvedRoute?.tool?.workspaceIdentity
+                    val bindingId = if (binding != null) issuedSnapshot.workspaceBindingId else null
+                    val workspaceLabel = resolvedRoute?.label
                     val cliSource = (provider as? ProviderSetting.AntigravityCli)?.sourceRevision
                     if (cliSource == null && CLI_SOURCE !in part.metadata.orEmpty() &&
-                        identity == null && binding == null && COLLABORATION_GRANT !in part.metadata.orEmpty() &&
-                        WORKSPACE_TOOL_IDENTITY !in part.metadata.orEmpty()
+                        identity == null && binding == null && bindingId == null && workspaceLabel == null &&
+                        COLLABORATION_GRANT !in part.metadata.orEmpty() &&
+                        WORKSPACE_TOOL_IDENTITY !in part.metadata.orEmpty() &&
+                        WORKSPACE_TOOL_BINDING_ID !in part.metadata.orEmpty() &&
+                        WORKSPACE_TOOL_LABEL !in part.metadata.orEmpty()
                     ) return@mapIndexed part
                     val meta = part.metadata.orEmpty().toMutableMap()
                     if (cliSource == null) meta.remove(CLI_SOURCE) else meta[CLI_SOURCE] = JsonPrimitive(cliSource)
                     if (binding == null) meta.remove(WORKSPACE_TOOL_IDENTITY)
                     else meta[WORKSPACE_TOOL_IDENTITY] = JsonInstant.encodeToJsonElement(binding)
+                    if (bindingId == null) meta.remove(WORKSPACE_TOOL_BINDING_ID)
+                    else meta[WORKSPACE_TOOL_BINDING_ID] = JsonPrimitive(bindingId)
+                    if (workspaceLabel == null) meta.remove(WORKSPACE_TOOL_LABEL)
+                    else meta[WORKSPACE_TOOL_LABEL] = JsonPrimitive(workspaceLabel)
                     if (identity == null) meta.remove(COLLABORATION_GRANT)
-                    else meta[COLLABORATION_GRANT] = JsonPrimitive(grant(reply.id, index, part, identity))
+                    else meta[COLLABORATION_GRANT] = JsonPrimitive(grant(reply.id, resolveOriginalSlot(activeStepMap, reply.id, index), part, identity))
                     part.copy(metadata = meta.takeIf { it.isNotEmpty() }?.let(::JsonObject))
                 }
                 messages = messages.replaceLast(reply.copy(parts = issuedParts))
@@ -1336,15 +1588,15 @@ class GenerationLoop(
                     }) {
                     val local = messages
                     val refined = refineLocal(local.last(), newPartsFrom) {
-                        send(GenerationChunk.Messages(local))
-                        persistToolCheckpoint?.invoke(local)
+                        send(GenerationChunk.Messages(local, activeStepMap, activeStepMap?.messageId))
+                        invokeToolCheckpoint(local)
                     }
                     if (refined != messages.last()) {
                         messages = messages.replaceLast(refined)
-                        send(GenerationChunk.Messages(messages))
+                        send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                     }
                 } else {
-                    send(GenerationChunk.Messages(messages))
+                    send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                 }
 
                 // 本轮新产生的未执行工具调用, 带各自 part 下标。已执行 part (含同 id
@@ -1359,6 +1611,21 @@ class GenerationLoop(
                             ToolPartRef(messages.lastIndex, index, part)
                         } else null
                     }
+                }
+                val plannedContinuation: TextContinuation? = if (
+                    toolCallRefs.isEmpty() && !settled.retry && !isImagePartialFailure &&
+                    autoContinue && stepIndex + 1 < maxSteps && work?.waiting != true &&
+                    assistant.customBodies.isEmpty() && model.customBodies.isEmpty() &&
+                    messages.last().parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
+                ) {
+                    (messages.last().parts.lastOrNull() as? UIMessagePart.Text)?.text?.let { draft ->
+                        TextContinuation.plan(
+                            draft, stepOutcome.finishReason, stepOutcome.usage, assistant.maxTokens, model.contextLength.toLong(),
+                        )
+                    }
+                } else null
+                if (plannedContinuation != null || (continuing != null && acceptedContinuationSuffix != null)) {
+                    onContinuationDraft?.invoke(messages.last())
                 }
                 if (!stepOutcome.conversationTitle.isNullOrBlank()) {
                     titleStillNeeded = false
@@ -1386,21 +1653,14 @@ class GenerationLoop(
                 if (toolCallRefs.isEmpty()) {
                     // 伪工具读写给模型回了提示或报错：让它看到后再答一次
                     if (settled.retry) continue
-                    if (!isImagePartialFailure && autoContinue && stepIndex + 1 < maxSteps && work?.waiting != true &&
-                        assistant.customBodies.isEmpty() && model.customBodies.isEmpty() &&
-                        messages.last().parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
-                    ) {
+                    if (plannedContinuation != null && work?.mayContinueText() != false) {
                         val draft = (messages.last().parts.lastOrNull() as? UIMessagePart.Text)?.text
                         if (draft != null) {
-                            continuation = TextContinuation.plan(
-                                draft, stepOutcome.finishReason, stepOutcome.usage, assistant.maxTokens, model.contextLength.toLong(),
-                            )
-                            if (continuation != null && work?.mayContinueText() != false) {
-                                currentCoroutineContext().ensureActive()
-                                work?.checkpoint(draft)
-                                contextRun?.add("status", "已确认输出长度截断", "仅续接本次正文。", "continuation")
-                                continue
-                            }
+                            continuation = plannedContinuation
+                            currentCoroutineContext().ensureActive()
+                            work?.checkpoint(draft)
+                            contextRun?.add("status", "已确认输出长度截断", "仅续接本次正文。", "continuation")
+                            continue
                         }
                     }
                     endReason = GenerationChunk.GenerationEnd.Reason.COMPLETED
@@ -1410,6 +1670,7 @@ class GenerationLoop(
                 batch = gateApprovals(toolCallRefs)
             } else {
                 Log.i(TAG, "generateText: resuming with ${pendingTools.size} unexecuted tools")
+                activeStepMap = bindExistingAssistantStepMap(messages.last(), activeStepMap, replacedByBatch)
                 batch = gateApprovals(pendingTools)
             }
 
@@ -1504,16 +1765,7 @@ class GenerationLoop(
                                         "execution (callId=${tool.toolCallId})",
                                     failure,
                                 )
-                                executedTools += ref.copy(
-                                    tool = tool.copy(
-                                        output = unavailableToolParts(
-                                            json,
-                                            "SNAPSHOT_REFRESH_FAILED",
-                                            tool.toolName,
-                                            fixedSnapshot.texts,
-                                        )
-                                    )
-                                )
+                                executedTools += ref.snapshotRefreshFailed()
                                 return
                             }
                         if (!stillAuthorized(ref, executionSnapshot)) {
@@ -1573,6 +1825,24 @@ class GenerationLoop(
                             )
                             return
                         }
+                        // 多区工具先精确解析目标切片与原 Tool，缺失/非法/过期标签零副作用直接返回。
+                        val routeResolution = executionSnapshot.resolveWorkspaceTool(tool.toolName, args)
+                        if (routeResolution is WorkspaceRouteResolution.Rejected) {
+                            executedTools += ref.copy(
+                                tool = tool.copy(
+                                    output = workspaceRoutingErrorParts(
+                                        routeResolution.reason,
+                                        routeResolution.message,
+                                        routeResolution.allowedLabels,
+                                    )
+                                )
+                            )
+                            return
+                        }
+                        val resolvedRoute = routeResolution as? WorkspaceRouteResolution.Resolved
+                        val resolvedIdentity = resolvedRoute?.tool?.workspaceIdentity ?: toolDef.workspaceIdentity
+                        val targetCapabilities = resolvedRoute?.capabilities ?: executionSnapshot.workspaceCapabilities
+
                         // 不记录 args 正文（避免泄露敏感参数/撑爆日志）；只留调用
                         // 标识。注意这是「请求执行」而非「已开始 body」——守卫准入
                         // 在 execute 包装内先行，日志不误称已执行。
@@ -1580,7 +1850,8 @@ class GenerationLoop(
                             TAG,
                             "generateText: dispatching tool ${toolDef.name} " +
                                 "(callId=${tool.toolCallId}, partIndex=${ref.partIndex}, " +
-                                "stableId=${toolDef.workspaceIdentity?.stableId ?: "-"})",
+                                "stableId=${resolvedIdentity?.stableId ?: "-"}, " +
+                                "workspaceId=${resolvedIdentity?.workspaceId ?: "-"})",
                         )
                         // 实时 metadata 发布通道（如 subagent 进度）。回调在调用方
                         //（工具所在）协程内挂起执行：gate 会把工具体放进独立
@@ -1610,6 +1881,7 @@ class GenerationLoop(
                             return
                         }
                         val ownerMessageId = messages[ref.messageIndex].id
+                        val origSlot = resolveOriginalSlot(activeStepMap, ownerMessageId, ref.partIndex)
                         val toolExecutionContext = ToolExecutionContext(
                             toolCallId = tool.toolCallId,
                             publishMetadataCallback = { metadata ->
@@ -1624,6 +1896,7 @@ class GenerationLoop(
                                 }
                             },
                             persistCheckpointCallback = { mutator ->
+                                var mutatedPart: UIMessagePart.Tool? = null
                                 val candidateMessages = messagesLock.withLock {
                                     progressFlushJob?.cancel()
                                     progressFlushJob = null
@@ -1636,6 +1909,7 @@ class GenerationLoop(
                                                 currentPart.metadata, next.metadata ?: JsonObject(emptyMap()),
                                             ),
                                         )
+                                        mutatedPart = mutated
                                         val updatedParts = msg.parts.toMutableList().apply { set(ref.partIndex, mutated) }
                                         messages.toMutableList().apply { set(ref.messageIndex, msg.copy(parts = updatedParts)) }
                                     } else {
@@ -1644,21 +1918,37 @@ class GenerationLoop(
                                     }
                                 }
                                 // 同步落盘：失败直接上抛阻断进入 QuickJS，绝不吞错也不污染内存 messages！
-                                if (freehand != null) saveFreehandCheckpoint(candidateMessages)
-                                else persistToolCheckpoint?.invoke(candidateMessages)
+                                if (freehand != null) saveFreehandCheckpoint(candidateMessages, ownerMessageId, origSlot)
+                                else invokeToolCheckpoint(candidateMessages, ownerMessageId, origSlot)
                                 messagesLock.withLock {
-                                    messages = candidateMessages
-                                    send(GenerationChunk.Messages(candidateMessages))
+                                    val toApply = mutatedPart
+                                    if (toApply != null) {
+                                        val msg = messages.getOrNull(ref.messageIndex)
+                                        val currentPart = msg?.parts?.getOrNull(ref.partIndex) as? UIMessagePart.Tool
+                                        if (msg != null && currentPart != null && currentPart.toolCallId == ref.tool.toolCallId && !currentPart.isExecuted) {
+                                            val merged = toApply.copy(
+                                                metadata = replaceToolProgressMetadata(
+                                                    currentPart.metadata, toApply.metadata ?: JsonObject(emptyMap()),
+                                                ),
+                                            )
+                                            val updatedParts = msg.parts.toMutableList().apply { set(ref.partIndex, merged) }
+                                            messages = messages.toMutableList().apply { set(ref.messageIndex, msg.copy(parts = updatedParts)) }
+                                        }
+                                    }
+                                    send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
                                     lastProgressSentAt = nowMillis()
                                     progressDirty = false
                                 }
                             },
                             messageId = ownerMessageId.toString(),
-                            partIndex = ref.partIndex,
+                            partIndex = origSlot,
                         )
+                        if (isPersistenceAborted?.invoke() == true) {
+                            throw CancellationException("Persistence aborted")
+                        }
                         // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
                         val startedAt = Clock.System.now()
-                        val command = toolDef.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND
+                        val command = resolvedIdentity?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID
                         if (!command) publishProgress { current ->
                             markToolStartedAt(
                                 messages = current,
@@ -1668,14 +1958,24 @@ class GenerationLoop(
                                 startedAt = startedAt,
                             )
                         }
-                        if (!command && provider is ProviderSetting.Codex && persistToolCheckpoint != null) {
-                            messagesLock.withLock { persistToolCheckpoint(messages) }
-                            completedTools?.markToolExecutionStarted()
+                        val needsPreExecCheckpoint = !command && hasToolCheckpointSink && (
+                            provider is ProviderSetting.Codex ||
+                                tool.approvalState is ToolApprovalState.Approved ||
+                                resumedFromPendingTools ||
+                                waiting.isNotEmpty() ||
+                                batch.any { it.tool.approvalState is ToolApprovalState.Approved }
+                            )
+                        if (needsPreExecCheckpoint) {
+                            val checkpointSnapshot = messagesLock.withLock { messages }
+                            invokeToolCheckpoint(checkpointSnapshot, ownerMessageId, origSlot)
+                            if (provider is ProviderSetting.Codex) {
+                                completedTools?.markToolExecutionStarted()
+                            }
                         }
                         if (provider is ProviderSetting.Codex) {
                             currentCoroutineContext()[CodexTask]?.executedTool = true
                         }
-                        val stable = toolDef.workspaceIdentity?.stableId ?:
+                        val stable = resolvedIdentity?.stableId ?:
                             executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)
                         val approvedReview = when {
                             tool.approvalState is ToolApprovalState.Approved -> tool.review
@@ -1685,13 +1985,12 @@ class GenerationLoop(
                             else -> null
                         }
                         val ownerJob = currentCoroutineContext().job
-                        val workspaceIdentity = toolDef.workspaceIdentity
+                        val workspaceIdentity = resolvedIdentity
                         val reviewExecution = if (approvedReview != null && workspaceIdentity != null) {
-                            val capabilities = executionSnapshot.workspaceCapabilities
                             ToolReview.Execution(approvedReview, verify = { target ->
                                 if (conversationId == null) null else toolChanges?.verify(
                                     conversationId, ownerMessageId, tool.toolCallId,
-                                    capabilities?.workspaceId ?: workspaceIdentity.workspaceId, capabilities?.filesScope, target,
+                                    targetCapabilities?.workspaceId ?: workspaceIdentity.workspaceId, targetCapabilities?.filesScope, target,
                                 )
                             }) {
                                 ownerJob.isActive && executionSnapshot.isCurrent()
@@ -1705,7 +2004,7 @@ class GenerationLoop(
                                         ?: toolDef.execute(args)
                                 }
                                 if (work == null || args !is JsonObject) execute() else {
-                                    val operation = "${work.task.attempt}:$ownerMessageId:${ref.partIndex}:${tool.toolCallId}"
+                                    val operation = "${work.task.attempt}:$ownerMessageId:$origSlot:${tool.toolCallId}"
                                     work.operation(operation, tool.toolName, args, stable) {
                                         if (stable == BuiltinToolIds.SUBAGENT && work.task.role == "main") {
                                             val identity = checkNotNull(executionSnapshot.collaborationIdentity(tool))
@@ -1806,8 +2105,8 @@ class GenerationLoop(
                                 metadata = updatedMeta,
                             )
                             val recorded = toolChanges?.results?.freehandOutput(
-                                conversationId, ownerMessageId, ref.partIndex, finished,
-                                executionSnapshot.workspaceCapabilities,
+                                conversationId, ownerMessageId, origSlot, finished,
+                                targetCapabilities,
                             )
                             executedTools += ref.copy(tool = recorded ?: finished)
                             return
@@ -1826,6 +2125,8 @@ class GenerationLoop(
                         val outputSnapshot = runCatching { currentExecutionSnapshot() }
                             .onFailure { if (it is CancellationException) throw it }
                             .getOrNull() ?: executionSnapshot
+                        val outputTargetCapabilities = (outputSnapshot.resolveWorkspaceTool(tool.toolName, args) as? WorkspaceRouteResolution.Resolved)
+                            ?.capabilities ?: targetCapabilities
                         val fallbackCanSave = outputSnapshot.tools.any {
                             it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL ||
                                 it.name == BuiltinToolIds.WORKSPACE_SHELL ||
@@ -1839,20 +2140,22 @@ class GenerationLoop(
                                     exempt = tool.isProjectPart() || isToolOutputTruncationExempt(
                                         toolName = tool.toolName,
                                         overrides = settings.toolOverrides,
-                                        stableId = toolDef.workspaceIdentity?.stableId,
+                                        stableId = resolvedIdentity?.stableId,
                                     ),
                                     output = executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)?.let { toolId ->
                                         localizeToolOutput(json, executionSnapshot.textsFor(toolId), toolArgumentsAsVars(json, tool.input), result, toolId)
                                     } ?: result,
-                                    capabilities = outputSnapshot.workspaceCapabilities,
+                                    capabilities = outputTargetCapabilities,
                                     fallbackCanSave = fallbackCanSave,
                                     saved = { name, text, partial ->
-                                        if (stable == BuiltinToolIds.WORKSPACE_SHELL && conversationId != null &&
+                                        if ((stable == BuiltinToolIds.WORKSPACE_SHELL ||
+                                                resolvedIdentity?.implementationId == EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID) &&
+                                            conversationId != null &&
                                             outputSnapshot.isCurrent() && executionSnapshot.isCurrent()
                                         ) {
                                             toolChanges?.results?.apiOutput(
-                                                conversationId, ownerMessageId, ref.partIndex, tool,
-                                                outputSnapshot.workspaceCapabilities, name, text, partial,
+                                                conversationId, ownerMessageId, origSlot, tool,
+                                                outputTargetCapabilities, name, text, partial,
                                             )
                                         } else null
                                     },
@@ -1866,8 +2169,10 @@ class GenerationLoop(
             // 保序分段：连续的可并行调用合成一段同时执行（最多 toolLimit 个），独占调用
             // 单独成段并作为分隔点；段与段按原顺序进行。关闭并行/上限 1 = 逐个执行。
             val commandParts = if (freehand == null) emptyList() else toolsToProcess.filter { ref ->
-                !ref.tool.isExecuted && ref.tool.approvalState !is ToolApprovalState.Denied &&
-                    scheduling?.bindings?.get(ref.tool.toolName)?.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND
+                if (ref.tool.isExecuted || ref.tool.approvalState is ToolApprovalState.Denied) return@filter false
+                val resolvedId = (scheduling?.resolveWorkspaceTool(ref.tool.toolName, ref.tool.inputAsJson()) as? WorkspaceRouteResolution.Resolved)
+                    ?.tool?.workspaceIdentity
+                resolvedId?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID
             }
             if (commandParts.isNotEmpty()) checkNotNull(freehand).beginBatch(messages, commandParts.first().tool.toolName)
             val toolLimit = if (freehand != null) 1 else settings.toolExecution.effectiveLimit()
@@ -1919,6 +2224,9 @@ class GenerationLoop(
                 }
             }
             try {
+                if (isPersistenceAborted?.invoke() == true) {
+                    throw CancellationException("Persistence aborted")
+                }
                 val early = mutableSetOf<Int>()
                 for ((index, group) in segments.withIndex()) {
                     val segment = group.filterNot { it.partIndex in early }
@@ -1932,7 +2240,8 @@ class GenerationLoop(
                     val approval = WorkRun.ApprovalBatch {
                         messagesLock.withLock {
                             checkpointBatch = true
-                            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+                            val ledgerView = work.historyForLedger(messages)
+                            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
                         }
                     }
                     coroutineScope {
@@ -1984,7 +2293,7 @@ class GenerationLoop(
                 messages = messages.withDroppedFreehandEdit(dropped)
                 saveFreehandCheckpoint(messages)
             }
-            send(GenerationChunk.Messages(messages))
+            send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
             if (waiting.isNotEmpty()) {
                 endReason = GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL
                 break
@@ -1992,19 +2301,94 @@ class GenerationLoop(
             if (work != null) {
                 val pause = work.pauseAtBoundary()
                 if (pause || work.task.attempt > 1) {
-                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+                    val ledgerView = work.historyForLedger(messages)
+                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
                 }
                 if (pause) return@channelFlowDeliveringFailure
+            }
+            val batchTail = messages.lastOrNull()
+            val regularBatchBoundary = enableMidTurnBatchBoundary &&
+                batchTail?.isMidTurnAfterToolExecution() == true
+            val approvedRecoveryBoundary = pendingApprovedRecoveryId != null &&
+                batchTail != null &&
+                batchTail.id == pendingApprovedRecoveryId &&
+                batchTail.getTools().all { it.isExecuted }
+            val needsMandatoryToolSaveSync = onStepInput != null &&
+                !regularBatchBoundary &&
+                !approvedRecoveryBoundary &&
+                batchTail != null &&
+                batchTail.getTools().any { it.isExecuted }
+            if (batchTail != null &&
+                (regularBatchBoundary || approvedRecoveryBoundary || needsMandatoryToolSaveSync) &&
+                freehand == null &&
+                stepIndex + 1 < maxSteps &&
+                !PseudoIo.awaitsUser(batchTail)
+            ) {
+                val decision = CompletableDeferred<List<UIMessage>?>()
+                send(
+                    GenerationChunk.ToolBatchCompleted(
+                        tailMessageId = batchTail.id,
+                        stepIndex = stepIndex,
+                        decision = decision,
+                        regularBatchBoundary = regularBatchBoundary,
+                    )
+                )
+                val replacement = decision.await()
+                currentCoroutineContext().ensureActive()
+                if (isStopped?.invoke() == true) {
+                    throw CancellationException("Generation stopped")
+                }
+                if (isPersistenceAborted?.invoke() == true) {
+                    throw CancellationException("Persistence aborted")
+                }
+                if (approvedRecoveryBoundary) {
+                    pendingApprovedRecoveryId = null
+                }
+                val beforeReplace = messages
+                if (work != null) {
+                    messages = work.restoreStashedSuffixIfSettled(messages, publicReplacement = replacement)
+                    if (replacement != null || messages !== beforeReplace || work.hasPendingUnprojectedBatchChange()) {
+                        val ledgerView = work.historyForLedger(messages)
+                        check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
+                        work.confirmLedgerHistory(ledgerView)
+                    }
+                    if (replacement != null || messages !== beforeReplace) {
+                        batchReplacedThisStep = true
+                    }
+                } else if (replacement != null) {
+                    messages = replacement
+                    batchReplacedThisStep = true
+                }
+            } else if (work != null && batchTail != null && batchTail.getTools().all { it.isExecuted }) {
+                val beforeRestore = messages
+                messages = work.restoreStashedSuffixIfSettled(messages)
+                if (messages !== beforeRestore || work.hasPendingUnprojectedBatchChange()) {
+                    val ledgerView = work.historyForLedger(messages)
+                    check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
+                    work.confirmLedgerHistory(ledgerView)
+                }
+                if (messages !== beforeRestore) {
+                    batchReplacedThisStep = true
+                }
             }
         }
 
         // 每次正常循环退出恰一次终态事件; maxSteps 耗尽时仍有待执行工具才算 STEP_LIMIT,
         // 其余正常退出路径在循环内已显式标注原因。异常/取消在到达这里之前抛出。
+        val finalReason = endReason ?: GenerationChunk.GenerationEnd.Reason.STEP_LIMIT
         val endEvent = GenerationChunk.GenerationEnd(
-            endReason ?: GenerationChunk.GenerationEnd.Reason.STEP_LIMIT
+            reason = finalReason,
+            approvalMessageId = if (finalReason == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
+                approvalMessageId
+            } else null,
         )
         if (endEvent.reason == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL && work != null) {
-            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(messages)))
+            val ledgerView = work.historyForLedger(messages)
+            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(ledgerView)))
+        } else if (endEvent.reason == GenerationChunk.GenerationEnd.Reason.COMPLETED &&
+            work != null && work.task.role == "main"
+        ) {
+            work.stageFinalHistory(messages)
         }
         notifyObserver(eventsObserver, endEvent)
         send(endEvent)
@@ -2290,6 +2674,7 @@ class GenerationLoop(
     private suspend fun generateInternal(
         continuation: TextContinuation?,
         answerId: Uuid?,
+        currentStepMap: () -> StepSlotMap? = { null },
         agy: AgyProviderAttempt?,
         cliChat: CliChatOptions?,
         cliBackground: Boolean,
@@ -2315,6 +2700,7 @@ class GenerationLoop(
         requestObserver: ProviderRequestObserver? = null,
         onFreehandRollback: suspend (List<UIMessage>) -> Unit = {},
         onPreserveInterruptedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Boolean = { _, _ -> false },
+        onAttemptReplaced: ((Uuid, Uuid, Boolean) -> Unit)? = null,
         onCancelledRetainedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Unit = { _, _ -> },
     ): GenerationStepOutcome {
 
@@ -2461,7 +2847,10 @@ class GenerationLoop(
                         },
                         hasCompleteUsage = hasCompleteUsage,
                         stepFinished = requestMillis != null,
-                    ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(model).withCliInput()
+                    ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(
+                        model,
+                        model.findProvider(settings.providers, checkOverwrite = false)?.avatar,
+                    ).withCliInput()
                 )
                 var retryCount = 0
                 var rateLimitRetries = 0
@@ -2667,6 +3056,7 @@ class GenerationLoop(
                                 assistantMessageId = baseMessage.id,
                                 attemptIndex = retryCount,
                                 baseMessage = baseMessage,
+                                stepMap = currentStepMap(),
                             )
                         }
                         if (isCallbackError) {
@@ -2723,13 +3113,16 @@ class GenerationLoop(
                         currentCoroutineContext().ensureActive()
                         val preserved = interrupted != null && onPreserveInterruptedAttempt(interrupted, attemptSnapshot)
                         if (preserved) {
+                            val oldId = stepBase?.id ?: responseBase.id
                             val freshId = Uuid.random()
+                            val hasStepBase = stepBase != null
                             stepBase?.let { currentBase ->
                                 val freshBase = currentBase.copy(id = freshId)
                                 stepBase = freshBase
                                 messages = messages.replaceLast(freshBase)
                             }
                             responseBase = responseBase.copy(id = freshId)
+                            onAttemptReplaced?.invoke(oldId, freshId, hasStepBase)
                         }
                     }
                 }
@@ -2821,7 +3214,10 @@ class GenerationLoop(
                         stepFinished = true,
                     )
                     .withRequestTiming(stepBase, codexMillis)
-                    .withModelSnapshot(model)
+                    .withModelSnapshot(
+                        model,
+                        model.findProvider(settings.providers, checkOverwrite = false)?.avatar,
+                    )
                     .withCliInput()
                 stepSnapshot?.let { onUpdateMessages(messages, it, VisualPass.PREVIEW) }
                 stepUsage = result.usage
@@ -2873,7 +3269,7 @@ class GenerationLoop(
             val protectedFields = when (provider) {
                 is ProviderSetting.OpenAI -> if (provider.useResponseApi) setOf("input", "instructions", "previous_response_id") else setOf("messages")
                 is ProviderSetting.Codex, is ProviderSetting.Siwc -> setOf("input", "instructions", "previous_response_id")
-                is ProviderSetting.Google -> if (provider.useInteractionsApi) setOf("input", "system_instruction", "previous_interaction_id")
+                is ProviderSetting.Google -> if (provider.usesInteractionsApi()) setOf("input", "system_instruction", "previous_interaction_id")
                     else setOf("contents", "systemInstruction", "system_instruction")
                 is ProviderSetting.Claude -> setOf("messages", "system")
                 is ProviderSetting.Antigravity -> setOf("contents", "systemInstruction", "system_instruction")
@@ -2884,9 +3280,12 @@ class GenerationLoop(
             }
             check(conflict == null) { "Freehand 请求不能覆盖 ${conflict?.key}。" }
         }
-        val ownSection = if (freehand != null) "\n" + freehand.prompt(wireName, snapshot.tools, snapshot.texts) else
+        val ownSection = if (freehand != null) {
+            "\n" + freehand.prompt(wireName, snapshot.tools, snapshot.texts, snapshot.workspaceCapabilities?.boundWorkspaces.orEmpty())
+        } else {
             requestPromptSection(assistant, memories, settings, snapshot, model, history) +
-            boardDelivery?.let { "\n${it.text}" }.orEmpty()
+                boardDelivery?.let { "\n${it.text}" }.orEmpty()
+        }
         suspend fun List<UIMessage>.runTransformers(which: List<MessageTransformer>) = transforms(
             transformers = which,
             context = context,
@@ -3559,10 +3958,17 @@ internal fun UIMessage.compressionSummaryOrNull(): String? {
         .trim()
 }
 
-/** 由本轮模型生成的消息记下模型名称，模型以后被删掉也能显示是谁生成的。 */
-internal fun UIMessage.withModelSnapshot(model: Model): UIMessage =
+/** 由本轮模型生成的消息记下模型名称与头像快照，模型以后被删掉也能显示是谁生成的。 */
+internal fun UIMessage.withModelSnapshot(model: Model, providerAvatar: AIAvatar? = null): UIMessage =
     if (modelId == model.id && modelSnapshot == null) {
-        copy(modelSnapshot = ModelSnapshot(modelId = model.modelId, displayName = model.displayName))
+        copy(
+            modelSnapshot = ModelSnapshot(
+                modelId = model.modelId,
+                displayName = model.displayName,
+                avatar = model.avatar,
+                providerAvatar = providerAvatar,
+            )
+        )
     } else {
         this
     }
@@ -3659,10 +4065,80 @@ private val PROVIDER_TOOL_METADATA_KEYS = setOf(
     "codemode_approval_grant",
     COLLABORATION_GRANT,
     WORKSPACE_TOOL_IDENTITY,
+    WORKSPACE_TOOL_BINDING_ID,
+    WORKSPACE_TOOL_LABEL,
 )
 
 /** Progress replaces its own UI metadata, but never erases provider provenance or forges it. */
 internal fun replaceToolProgressMetadata(current: JsonObject?, progress: JsonObject): JsonObject {
     val preserved = current.orEmpty().filterKeys { it in PROVIDER_TOOL_METADATA_KEYS }
     return JsonObject(progress.filterKeys { it !in PROVIDER_TOOL_METADATA_KEYS } + preserved)
+}
+
+private fun tryResolveOriginalSlot(
+    stepMap: StepSlotMap?,
+    messageId: Uuid,
+    modelPartIndex: Int,
+): Int? {
+    val active = stepMap?.takeIf { it.messageId == messageId || it.rootMessageId == messageId }
+        ?: return modelPartIndex
+    return active.modelToOriginal(modelPartIndex)
+}
+
+private fun resolveOriginalSlot(
+    stepMap: StepSlotMap?,
+    messageId: Uuid,
+    modelPartIndex: Int,
+): Int = checkNotNull(tryResolveOriginalSlot(stepMap, messageId, modelPartIndex)) {
+    "工具槽位置 $modelPartIndex 指向合成前缀，无法映射到原槽。"
+}
+
+private fun fallbackStepSlotMap(tail: UIMessage): StepSlotMap {
+    val slots = tail.sourceSlots
+    return if (slots == null) {
+        StepSlotMap.fromBases(tail, tail)
+    } else {
+        val inferredOrigSize = (slots.filterNotNull().maxOrNull() ?: -1) + 1
+        StepSlotMap(
+            messageId = tail.id,
+            rootMessageId = tail.id,
+            publicBase = null,
+            modelBase = tail,
+            originalPrefixSize = inferredOrigSize,
+            projectedPrefixSlots = slots.toList(),
+        )
+    }
+}
+
+private fun advanceStepSlotMap(
+    previous: StepSlotMap,
+    currentModelTail: UIMessage,
+    verifiedPublicSlots: Map<Pair<Uuid, Int>, List<UIMessagePart>>,
+): StepSlotMap {
+    if (previous.modelBase == currentModelTail && previous.messageId == currentModelTail.id) {
+        return previous
+    }
+    val advancedPublic = WorkRun.projectAssistantForPublic(
+        incoming = currentModelTail,
+        stepMap = previous,
+        verifiedPublicSlots = verifiedPublicSlots,
+        isStepBaseReplacement = false,
+        framePartSourceIndexes = null,
+    ) ?: previous.publicBase ?: currentModelTail.copy(sourceSlots = null, partSourceIndexes = null)
+    val isIdentity = previous.projectedPrefixSlots == null &&
+        previous.originalPrefixSize == previous.projectedPrefixSize &&
+        advancedPublic.parts.size == currentModelTail.parts.size
+    val extendedSlots = if (isIdentity) {
+        null
+    } else {
+        List(currentModelTail.parts.size) { idx -> previous.modelToOriginal(idx) }
+    }
+    return StepSlotMap(
+        messageId = currentModelTail.id,
+        rootMessageId = previous.rootMessageId,
+        publicBase = advancedPublic,
+        modelBase = currentModelTail,
+        originalPrefixSize = advancedPublic.parts.size,
+        projectedPrefixSlots = extendedSlots,
+    )
 }

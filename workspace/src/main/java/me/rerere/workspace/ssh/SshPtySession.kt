@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -40,11 +41,14 @@ internal class SshPtySession(
     private val closed = AtomicBoolean(false)
     private val handleReleased = AtomicBoolean(false)
     private val exitSignal = CompletableDeferred<Int>()
-    @Volatile
-    private var bridgeSocket: ParcelFileDescriptor? = null
+    private val bridgeSocket = AtomicReference<ParcelFileDescriptor?>(null)
 
     @Volatile
     override var exitCode: Int? = null
+        private set
+
+    @Volatile
+    override var connectionLost: Boolean = false
         private set
 
     init {
@@ -94,6 +98,8 @@ internal class SshPtySession(
             } finally {
                 val code = channel.exitStatus
                 exitCode = code
+                connectionLost = !closed.get() && code < 0 &&
+                    !runCatching { channel.session.isConnected }.getOrDefault(false)
                 exitSignal.complete(code)
                 closeBridgeSocket()
                 releaseOnce()
@@ -155,7 +161,7 @@ internal class SshPtySession(
         runCatching { Os.close(fd0) }
         val localSocket = ParcelFileDescriptor.dup(fd1)
         runCatching { Os.close(fd1) }
-        bridgeSocket = localSocket
+        bridgeSocket.set(localSocket)
 
         val socketIn = FileInputStream(localSocket.fileDescriptor)
         val socketOut = FileOutputStream(localSocket.fileDescriptor)
@@ -204,8 +210,8 @@ internal class SshPtySession(
     }
 
     private fun closeBridgeSocket() {
-        val pfd = bridgeSocket ?: return
-        bridgeSocket = null
+        val pfd = bridgeSocket.getAndSet(null) ?: return
+        runCatching { Os.shutdown(pfd.fileDescriptor, OsConstants.SHUT_RDWR) }
         runCatching { pfd.close() }
     }
 

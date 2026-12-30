@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -15,14 +18,30 @@ import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import me.rerere.workspace.WorkspaceExitBarrier
+import me.rerere.workspace.WorkspacePty
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.io.FileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * App terminal tab. The bash process is started by [me.rerere.workspace.WorkspaceInteractiveShell]
@@ -413,6 +432,269 @@ internal class WorkspaceTerminalViewClient(
 
 // 关闭路径等待 libtermux 回调回填退出的上限；超时按失败上报，不宣称已退出
 internal const val TERMINAL_CLOSE_AWAIT_MS = 5_000L
+
+private const val PRE_START_INPUT_BUFFER_LIMIT = 4096
+
+/**
+ * 远程 SSH 终端异步建连包装：立即返回可挂载的 socketpair FD 并向屏内输出
+ * `Connecting to user@host:port...`，后台建连期间缓冲最多 4096B 用户输入不阻塞主线程，
+ * 断线时在屏内区分 `Connection lost` 与 `Session closed`。
+ */
+internal class AsyncSshTerminalPty(
+    private val address: String,
+    private val scope: CoroutineScope,
+    private val openShell: suspend (rows: Int, cols: Int) -> WorkspacePty,
+) : WorkspacePty {
+    private val closed = AtomicBoolean(false)
+    private val exitSignal = CompletableDeferred<Int>()
+    private val stateLock = Any()
+    private val preStartBuffer = ByteArrayOutputStream()
+    private val inputQueue = Channel<ByteArray>(Channel.UNLIMITED)
+    private val bridgeSocket = AtomicReference<ParcelFileDescriptor?>(null)
+    private var delegateReady = false
+    private var lifecycleStarted = false
+
+    @Volatile
+    private var delegate: WorkspacePty? = null
+
+    @Volatile
+    private var connectJob: Job? = null
+
+    @Volatile
+    private var desiredRows: Int = 24
+
+    @Volatile
+    private var desiredCols: Int = 80
+
+    @Volatile
+    override var exitCode: Int? = null
+        private set
+
+    @Volatile
+    override var connectionLost: Boolean = false
+        private set
+
+    override suspend fun write(bytes: ByteArray) {
+        if (closed.get() || bytes.isEmpty()) return
+        enqueueInput(bytes.copyOf())
+    }
+
+    override fun available(): Int = delegate?.available() ?: 0
+
+    override fun read(buffer: ByteArray): Int = delegate?.read(buffer) ?: -1
+
+    override fun resize(rows: Int, columns: Int) {
+        if (closed.get() || rows <= 0 || columns <= 0) return
+        desiredRows = rows
+        desiredCols = columns
+        delegate?.resize(rows, columns)
+    }
+
+    override suspend fun awaitExit(): Int = exitSignal.await()
+
+    override suspend fun awaitClosed(timeoutMillis: Long): Boolean =
+        withTimeoutOrNull(timeoutMillis) { exitSignal.await() } != null
+
+    override fun attachTerminalFd(): ParcelFileDescriptor {
+        val fd0 = FileDescriptor()
+        val fd1 = FileDescriptor()
+        Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_STREAM, 0, fd0, fd1)
+        val termuxFd = ParcelFileDescriptor.dup(fd0)
+        runCatching { Os.close(fd0) }
+        val localSocket = ParcelFileDescriptor.dup(fd1)
+        runCatching { Os.close(fd1) }
+        bridgeSocket.set(localSocket)
+
+        val socketIn = FileInputStream(localSocket.fileDescriptor)
+        val socketOut = FileOutputStream(localSocket.fileDescriptor)
+        writeStatusLine(socketOut, "Connecting to $address...\r\n")
+
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            var opened: WorkspacePty? = null
+            var writerJob: Job? = null
+            var finalCode = -1
+            var finalLost = false
+            try {
+                val startRows = desiredRows
+                val startCols = desiredCols
+                val realPty = openShell(startRows, startCols)
+                opened = realPty
+                val buffered = synchronized(stateLock) {
+                    if (closed.get()) {
+                        null
+                    } else {
+                        delegate = realPty
+                        delegateReady = true
+                        preStartBuffer.toByteArray().also { preStartBuffer.reset() }
+                    }
+                }
+                if (buffered == null) {
+                    return@launch
+                }
+                writerJob = launch(Dispatchers.IO) {
+                    if (buffered.isNotEmpty()) {
+                        try {
+                            realPty.write(buffered)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w("WorkspaceTerminal", "SSH pre-start input flush failed", error)
+                        }
+                    }
+                    for (chunk in inputQueue) {
+                        if (closed.get()) break
+                        try {
+                            realPty.write(chunk)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w("WorkspaceTerminal", "SSH terminal write failed", error)
+                            if (closed.get() || realPty.exitCode != null) break
+                        }
+                    }
+                }
+                val latestRows = desiredRows
+                val latestCols = desiredCols
+                if (latestRows != startRows || latestCols != startCols) {
+                    runCatching { realPty.resize(latestRows, latestCols) }
+                }
+
+                val buf = ByteArray(4096)
+                while (!closed.get()) {
+                    val count = realPty.read(buf)
+                    if (count < 0) break
+                    if (count > 0) {
+                        socketOut.write(buf, 0, count)
+                        socketOut.flush()
+                    }
+                }
+                val code = runCatching { realPty.awaitExit() }.getOrDefault(-1)
+                val lost = realPty.connectionLost
+                finalCode = code
+                finalLost = lost
+                if (!closed.get()) {
+                    when {
+                        lost -> writeStatusLine(socketOut, "\r\nConnection lost\r\n")
+                        code < 0 -> writeStatusLine(socketOut, "\r\nSession closed\r\n")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                val message = error.message?.takeIf { it.isNotBlank() } ?: "Connection failed"
+                if (!closed.get()) {
+                    writeStatusLine(socketOut, "\r\n$message\r\n")
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    inputQueue.close()
+                    writerJob?.cancel()
+                    opened?.let { pty ->
+                        runCatching { pty.close() }
+                        runCatching { pty.awaitClosed(TERMINAL_CLOSE_AWAIT_MS) }
+                    }
+                    writerJob?.join()
+                    finish(finalCode, lost = finalLost)
+                }
+            }
+        }
+        job.invokeOnCompletion {
+            if (!exitSignal.isCompleted) {
+                finish(-1, lost = false)
+            }
+        }
+
+        val shouldStart = synchronized(stateLock) {
+            if (closed.get()) {
+                false
+            } else {
+                lifecycleStarted = true
+                connectJob = job
+                true
+            }
+        }
+        if (!shouldStart) {
+            job.cancel()
+            inputQueue.close()
+            closeBridgeSocket()
+            finish(-1, lost = false)
+            return termuxFd
+        }
+
+        thread(name = "ssh-async-pty-up", isDaemon = true) {
+            val buf = ByteArray(4096)
+            try {
+                while (!closed.get()) {
+                    val count = socketIn.read(buf)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    enqueueInput(buf.copyOf(count))
+                }
+            } catch (_: Exception) {
+            }
+        }
+        job.start()
+
+        return termuxFd
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val (job, currentDelegate, started) = synchronized(stateLock) {
+            Triple(connectJob, delegate, lifecycleStarted)
+        }
+        inputQueue.close()
+        job?.cancel()
+        runCatching { currentDelegate?.close() }
+        closeBridgeSocket()
+        if (!started) {
+            finish(-1, lost = false)
+        }
+    }
+
+    private fun enqueueInput(bytes: ByteArray) {
+        if (closed.get() || bytes.isEmpty()) return
+        val readyQueue = synchronized(stateLock) {
+            if (closed.get()) return
+            if (!delegateReady) {
+                appendPreStartLocked(bytes, 0, bytes.size)
+                null
+            } else {
+                inputQueue
+            }
+        }
+        readyQueue?.trySend(bytes)
+    }
+
+    private fun appendPreStartLocked(bytes: ByteArray, offset: Int, length: Int) {
+        val remaining = PRE_START_INPUT_BUFFER_LIMIT - preStartBuffer.size()
+        if (remaining <= 0) return
+        val keep = minOf(length, remaining)
+        if (keep > 0) {
+            preStartBuffer.write(bytes, offset, keep)
+        }
+    }
+
+    private fun writeStatusLine(out: OutputStream, text: String) {
+        runCatching {
+            out.write(text.toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+        }
+    }
+
+    private fun finish(code: Int, lost: Boolean) {
+        if (exitCode == null) exitCode = code
+        if (lost) connectionLost = true
+        closeBridgeSocket()
+        exitSignal.complete(code)
+    }
+
+    private fun closeBridgeSocket() {
+        val pfd = bridgeSocket.getAndSet(null) ?: return
+        runCatching { Os.shutdown(pfd.fileDescriptor, OsConstants.SHUT_RDWR) }
+        runCatching { pfd.close() }
+    }
+}
 
 // 一个 URL 最多还原跨越的软换行行数(向上/向下各算), 足够覆盖任意真实 URL
 private const val URL_MAX_WRAP_ROWS = 50

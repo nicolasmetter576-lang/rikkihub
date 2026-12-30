@@ -58,12 +58,14 @@ import me.rerere.ai.provider.VertexServiceAccount
 import me.rerere.ai.provider.displayLabel
 import me.rerere.ai.provider.effectiveApiKeyEntries
 import me.rerere.ai.provider.effectiveServiceAccounts
+import me.rerere.ai.provider.isVertexInteractionsLocation
 import me.rerere.ai.provider.maskApiKeyPreview
 import me.rerere.ai.provider.parseVertexServiceAccountJsons
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.provider.resolvedLocation
 import me.rerere.ai.provider.rotationStrategyOrDefault
 import me.rerere.ai.provider.splitLegacyApiKeys
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.ai.util.CredentialHealthStatus
 import me.rerere.ai.util.CredentialRuntimeSnapshot
 import me.rerere.hugeicons.HugeIcons
@@ -754,9 +756,11 @@ internal fun VertexServiceAccountPoolSection(
                 )
             }
         } else {
+            val interactionsActive = provider.usesInteractionsApi()
             accounts.forEachIndexed { index, account ->
                 val snapshot = snapshots[account.id]
                 val effectiveLocation = account.resolvedLocation(provider.location)
+                val skippedByInteractions = interactionsActive && account.enabled && !isVertexInteractionsLocation(effectiveLocation)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CustomColors.cardColorsOnSurfaceContainer,
@@ -785,8 +789,13 @@ internal fun VertexServiceAccountPoolSection(
                                     )
                                     CredentialStatusBadge(enabled = account.enabled, snapshot = snapshot)
                                 }
+                                val skippedSuffix = if (skippedByInteractions) {
+                                    " · ${stringResource(R.string.setting_provider_page_interactions_sa_skipped_badge)}"
+                                } else {
+                                    ""
+                                }
                                 Text(
-                                    text = "${account.projectId.ifBlank { "-" }} · $effectiveLocation",
+                                    text = "${account.projectId.ifBlank { "-" }} · $effectiveLocation$skippedSuffix",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = JetbrainsMono,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

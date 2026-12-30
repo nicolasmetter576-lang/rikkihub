@@ -34,6 +34,9 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.VertexServiceAccount
+import me.rerere.ai.provider.isVertexInteractionsLocation
+import me.rerere.ai.provider.resolvedLocation
 import me.rerere.ai.provider.rotationStrategyOrDefault
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
@@ -54,7 +57,9 @@ import me.rerere.ai.util.CredentialLogTag
 import me.rerere.ai.util.CredentialPool
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.PooledCredential
+import me.rerere.ai.util.ServiceAccountAuthException
 import me.rerere.ai.util.apiKeyCandidates
+import me.rerere.ai.util.vertexServiceAccountCandidates
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.ImageLimits
@@ -86,8 +91,37 @@ import okhttp3.sse.EventSources
 
 private val logger = LoggerFactory.getLogger("InteractionsAPI")
 
+private fun isValidVertexProjectId(projectId: String): Boolean {
+    if (projectId.isEmpty() || projectId == "." || projectId == "..") return false
+    return projectId.none { ch ->
+        ch.isWhitespace() || ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch == '@' || ch == '%' ||
+            ch.code < 0x20 || ch.code == 0x7F
+    }
+}
+
 /**
- * Gemini Interactions API (`POST /v1beta/interactions`)。
+ * Vertex Interactions URL：global 走 `aiplatform.googleapis.com`，us/eu 多区域走对应 `rep` 域名；
+ * 非支持区域或无效 projectId 显性抛错，避免静默拼出无效路径或主机。
+ */
+internal fun vertexInteractionsUrl(projectId: String, location: String): String {
+    val normalizedLocation = location.trim().lowercase()
+    require(isVertexInteractionsLocation(normalizedLocation)) {
+        "Vertex AI Interactions API only supports global, us, and eu locations (got: $location)"
+    }
+    val normalizedProjectId = projectId.trim()
+    require(isValidVertexProjectId(normalizedProjectId)) {
+        "Vertex AI Interactions API requires a valid projectId"
+    }
+    val host = if (normalizedLocation == "global") {
+        "aiplatform.googleapis.com"
+    } else {
+        "aiplatform.$normalizedLocation.rep.googleapis.com"
+    }
+    return "https://$host/v1/projects/$normalizedProjectId/locations/$normalizedLocation/interactions"
+}
+
+/**
+ * Gemini Interactions API (`POST /v1beta/interactions`)，也用于 Vertex AI 服务账号。
  *
  * 对话历史由客户端管理（分支、编辑、重新生成），因此始终使用无状态模式：`store=false`，
  * 每次请求在 `input` 中回传完整的 step 列表，而不是依赖 `previous_interaction_id`。
@@ -95,7 +129,42 @@ private val logger = LoggerFactory.getLogger("InteractionsAPI")
 internal class InteractionsAPI(
     private val client: Call.Factory,
     private val credentialPool: CredentialPool = CredentialPool(),
+    private val fetchServiceAccountToken: suspend (VertexServiceAccount) -> String = {
+        error("Vertex service account token provider is not configured")
+    },
 ) {
+    private sealed interface InteractionsCredential {
+        data class ApiKey(val key: String) : InteractionsCredential
+        data class ServiceAccount(val account: VertexServiceAccount) : InteractionsCredential
+    }
+
+    private fun credentialCandidates(
+        providerSetting: ProviderSetting.Google,
+    ): List<PooledCredential<InteractionsCredential>> =
+        if (providerSetting.vertexAI && providerSetting.useServiceAccount) {
+            val supported = providerSetting.vertexServiceAccountCandidates().filter { cred ->
+                isVertexInteractionsLocation(cred.value.resolvedLocation(providerSetting.location))
+            }
+            require(supported.isNotEmpty()) {
+                "Vertex AI Interactions API requires at least one enabled service account in global, us, or eu"
+            }
+            supported.map { cred ->
+                PooledCredential(
+                    id = cred.id,
+                    displayLabel = cred.displayLabel,
+                    value = InteractionsCredential.ServiceAccount(cred.value),
+                )
+            }
+        } else {
+            providerSetting.apiKeyCandidates().map { cred ->
+                PooledCredential(
+                    id = cred.id,
+                    displayLabel = cred.displayLabel,
+                    value = InteractionsCredential.ApiKey(cred.value),
+                )
+            }
+        }
+
     suspend fun generateText(
         providerSetting: ProviderSetting.Google,
         messages: List<UIMessage>,
@@ -104,7 +173,7 @@ internal class InteractionsAPI(
         val builtJson = buildRequestBody(messages, params, stream = false)
         val knownToolNames = interactionsClientToolNames(builtJson)
         val requestBody = json.streamingJsonObjectBody(builtJson)
-        val candidates = providerSetting.apiKeyCandidates()
+        val candidates = credentialCandidates(providerSetting)
 
         credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -117,8 +186,14 @@ internal class InteractionsAPI(
             // await() waits for the response headers; reading the body can still block.
             client.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
+                    val message = if (providerSetting.vertexAI) {
+                        // Do not read error bodies on Vertex: upstream errors may echo credentials.
+                        "Vertex Interactions HTTP ${response.code}"
+                    } else {
+                        "Failed to get response: ${response.code} ${response.body.string()}"
+                    }
                     throw HttpException(
-                        "Failed to get response: ${response.code} ${response.body.string()}",
+                        message,
                         statusCode = response.code,
                         retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
                     )
@@ -137,25 +212,24 @@ internal class InteractionsAPI(
         val builtJson = buildRequestBody(messages, params, stream = true)
         val knownToolNames = interactionsClientToolNames(builtJson)
         val requestBody = json.streamingJsonObjectBody(builtJson)
-        val candidates = providerSetting.apiKeyCandidates()
+        val candidates = credentialCandidates(providerSetting)
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
             modelId = params.model.modelId,
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            streamSingleRequest(providerSetting, params, requestBody, knownToolNames, cred)
+            val request = buildRequest(providerSetting, params, requestBody, cred)
+            streamSingleRequest(params, request, knownToolNames, vertexAI = providerSetting.vertexAI)
         }.releaseOnFirstChunk(requestBody)
     }
 
     private fun streamSingleRequest(
-        providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
-        requestBody: RequestBody,
+        request: Request,
         knownToolNames: Set<String>,
-        credential: PooledCredential<String>,
+        vertexAI: Boolean,
     ): Flow<StreamChunk> = callbackFlow {
-        val request = buildRequest(providerSetting, params, requestBody, credential)
 
         val decoder = InteractionsStreamDecoder(fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
 
@@ -200,7 +274,7 @@ internal class InteractionsAPI(
 
                 var bodyRaw: String? = null
                 try {
-                    bodyRaw = response?.body?.stringSafe()
+                    bodyRaw = if (vertexAI) null else response?.body?.stringSafe()
                     if (!bodyRaw.isNullOrBlank()) {
                         exception = json.parseToJsonElement(bodyRaw).parseErrorDetail()
                     } else if (t == null && response != null) {
@@ -241,15 +315,27 @@ internal class InteractionsAPI(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
         requestBody: RequestBody,
-        credential: PooledCredential<String>,
+        credential: PooledCredential<InteractionsCredential>,
     ): Request {
-        val url = "${providerSetting.baseUrl}/interactions"
-        return Request.Builder()
+        val url = when (val cred = credential.value) {
+            is InteractionsCredential.ServiceAccount -> try {
+                vertexInteractionsUrl(
+                    projectId = cred.account.projectId,
+                    location = cred.account.resolvedLocation(providerSetting.location),
+                )
+            } catch (e: IllegalArgumentException) {
+                throw ServiceAccountAuthException(
+                    e.message ?: "Invalid Vertex service account configuration",
+                    cause = e,
+                )
+            }
+            is InteractionsCredential.ApiKey -> "${providerSetting.baseUrl}/interactions"
+        }
+        val builder = Request.Builder()
             .url(url)
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .configureSessionHeaders(url, params.resolvedSessionId(providerSetting))
             .post(requestBody)
-            .addHeader("x-goog-api-key", credential.value)
             .apply {
                 if (credential.displayLabel.isNotBlank()) {
                     tag(CredentialLogTag::class.java, CredentialLogTag(credential.displayLabel))
@@ -257,9 +343,20 @@ internal class InteractionsAPI(
             }
             .tagSensitiveIf(params.sensitiveContent)
             .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
-            .captureTextRequest(params.requestCapture, "Gemini Interactions")
+            .captureTextRequest(
+                params.requestCapture,
+                if (providerSetting.vertexAI) "Vertex Interactions" else "Gemini Interactions",
+            )
             .configureReferHeaders(providerSetting.baseUrl)
-            .build()
+        return when (val cred = credential.value) {
+            is InteractionsCredential.ServiceAccount -> {
+                val accessToken = fetchServiceAccountToken(cred.account)
+                builder.addHeader("Authorization", "Bearer $accessToken").build()
+            }
+            is InteractionsCredential.ApiKey -> {
+                builder.addHeader("x-goog-api-key", cred.key).build()
+            }
+        }
     }
 
     internal fun buildRequestBody(
@@ -350,7 +447,8 @@ internal class InteractionsAPI(
         }
         ReasoningLevel.LOW -> "low"
         ReasoningLevel.MEDIUM -> "medium"
-        else -> "high" // HIGH, XHIGH, MAX
+        ReasoningLevel.HIGH -> "high"
+        ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "xhigh"
     }
 
     internal fun buildInput(messages: List<UIMessage>): JsonArray = buildJsonArray {

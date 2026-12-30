@@ -423,6 +423,7 @@ class Batch4Group5Test {
         override fun workspaceDao(): WorkspaceDAO = unusedProxy()
         override fun workspaceDeviceMountDao(): WorkspaceDeviceMountDAO = unusedProxy()
         override fun workspaceRemoteConfigDao(): WorkspaceRemoteConfigDAO = unusedProxy()
+        override fun workspaceSandboxConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceSandboxConfigDAO = unusedProxy()
         override fun subagentPresetLibraryDao(): SubagentPresetLibraryDAO = unusedProxy()
         override fun folderDao(): FolderDAO = unusedProxy()
         override fun operationReceiptDao(): OperationReceiptDAO = unusedProxy()

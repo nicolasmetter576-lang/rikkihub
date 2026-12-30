@@ -19,6 +19,7 @@ import me.rerere.workspace.ssh.SshEndpointConfig
 import me.rerere.workspace.ssh.SshProbeResult
 import me.rerere.workspace.ssh.SshSecret
 import me.rerere.workspace.ssh.SshTarget
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 /**
  * Safe non-secret projection of a workspace's remote SSH configuration.
@@ -56,7 +57,7 @@ class WorkspaceRemoteTargetResolver(
 
     suspend fun resolveByRoot(root: String): SshTarget? {
         val workspace = workspaceDao.getAll().firstOrNull { it.root == root } ?: return null
-        if (!workspace.remoteEnabled) return null
+        if (!workspace.isSsh) return null
         val config = remoteDao.getByWorkspaceId(workspace.id) ?: return null
         val secret = secretStore.loadSecret(workspace.id) ?: return null
         return SshTarget(config.toEndpointConfig(), secret)
@@ -137,7 +138,7 @@ class WorkspaceRemoteService(
         val workspace = repository.create(
             name = name,
             mode = mode,
-            remoteEnabled = true,
+            backendKind = WorkspaceBackendKind.SSH_DIRECT,
             codemodeMode = codemodeMode,
             codemodeApproval = codemodeApproval,
         )
@@ -156,9 +157,9 @@ class WorkspaceRemoteService(
         secretInput: SshSecret?,
     ) = withContext(Dispatchers.IO) {
         validateDraft(draft)
-        if (repository.getById(workspaceId) == null) {
-            throw NoSuchElementException("Workspace not found: $workspaceId")
-        }
+        val existing = repository.getById(workspaceId)
+            ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        require(!existing.isSandbox) { "Cloud sandbox workspaces cannot be configured as SSH remote workspaces" }
         val published = repository.publishRemoteConfigChange(workspaceId, enabled = true) { ws ->
             val resolvedSecret = resolveSecret(workspaceId, draft.authType, secretInput)
             saveConfigAndSecret(workspaceId, draft, resolvedSecret)
@@ -171,6 +172,8 @@ class WorkspaceRemoteService(
         workspaceId: String,
         clearCredentials: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
+        val existing = repository.getById(workspaceId) ?: return@withContext false
+        require(!existing.isSandbox) { "Cloud sandbox workspaces cannot disable SSH remote" }
         repository.publishRemoteConfigChange(workspaceId, enabled = false) { ws ->
             pool.evict(ws.root)
             if (clearCredentials) {
@@ -186,6 +189,7 @@ class WorkspaceRemoteService(
         keyType: String?,
     ) = withContext(Dispatchers.IO) {
         val workspace = repository.getById(workspaceId) ?: return@withContext
+        require(!workspace.isSandbox) { "Cloud sandbox workspaces do not use SSH host keys" }
         remoteDao.updateTrustedHostKey(
             workspaceId = workspaceId,
             fingerprint = fingerprint,

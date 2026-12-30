@@ -42,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +87,14 @@ internal fun resolveSearchMatchText(result: MessageSearchResult, fallbackQuery: 
 
 @Composable
 fun SearchPage(vm: SearchVM = koinViewModel()) {
+    val navController = LocalNavController.current
+    var appliedImDefaultScope by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!appliedImDefaultScope && navController.isImMode) {
+            appliedImDefaultScope = true
+            vm.onScopeChange(MessageSearchScope.ALL_ASSISTANTS)
+        }
+    }
     Scaffold(
         topBar = {
             AppTopBar(

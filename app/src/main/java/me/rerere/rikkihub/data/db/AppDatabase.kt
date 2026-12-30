@@ -37,6 +37,7 @@ import me.rerere.rikkihub.data.db.dao.WorkDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
+import me.rerere.rikkihub.data.db.dao.WorkspaceSandboxConfigDAO
 import me.rerere.rikkihub.data.db.entity.CharacterEntity
 import me.rerere.rikkihub.data.db.entity.ChatSendInputEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
@@ -78,6 +79,8 @@ import me.rerere.rikkihub.data.db.entity.QuotaSnapshotEntity
 import me.rerere.rikkihub.data.db.entity.UsageRecordEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 import me.rerere.rikkihub.data.db.fts.FtsRebuildRuntime
 import me.rerere.rikkihub.data.db.migrations.Migration_16_17
 import me.rerere.rikkihub.data.db.migrations.Migration_22_23
@@ -112,7 +115,7 @@ import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.data.distill.DistillWorkEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 69
+internal const val APP_DATABASE_VERSION = 71
 
 @Database(
     entities = [
@@ -131,6 +134,7 @@ internal const val APP_DATABASE_VERSION = 69
         WorkspaceEntity::class,
         WorkspaceDeviceMountEntity::class,
         WorkspaceRemoteConfigEntity::class,
+        WorkspaceSandboxConfigEntity::class,
         SubagentPresetLibraryEntity::class,
         FolderEntity::class,
         OperationReceiptEntity::class,
@@ -255,9 +259,11 @@ internal const val APP_DATABASE_VERSION = 69
         AutoMigration(from = 66, to = 67),
         AutoMigration(from = 67, to = 68),
         AutoMigration(from = 68, to = 69),
+        AutoMigration(from = 69, to = 70),
+        AutoMigration(from = 70, to = 71),
     ]
 )
-@TypeConverters(TokenUsageConverter::class)
+@TypeConverters(TokenUsageConverter::class, WorkspaceBackendKindConverter::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao
 
@@ -284,6 +290,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun workspaceDeviceMountDao(): WorkspaceDeviceMountDAO
 
     abstract fun workspaceRemoteConfigDao(): WorkspaceRemoteConfigDAO
+
+    abstract fun workspaceSandboxConfigDao(): WorkspaceSandboxConfigDAO
 
     abstract fun subagentPresetLibraryDao(): SubagentPresetLibraryDAO
 
@@ -328,4 +336,12 @@ object TokenUsageConverter {
     fun toTokenUsage(usage: String): TokenUsage? {
         return JsonInstant.decodeFromString(usage)
     }
+}
+
+object WorkspaceBackendKindConverter {
+    @TypeConverter
+    fun fromBackendKind(kind: WorkspaceBackendKind): Int = kind.dbCode
+
+    @TypeConverter
+    fun toBackendKind(code: Int): WorkspaceBackendKind = WorkspaceBackendKind.fromDbCode(code)
 }

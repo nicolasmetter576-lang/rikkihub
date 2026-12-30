@@ -1,3 +1,4 @@
+import { ApiError } from "~/services/api";
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
 import { useEditorDialogViewport, useWorkspaceEditorSession, WorkspaceEditorDialogFooter } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
@@ -84,6 +85,10 @@ export function splitWorkspaceDisplayPath(path: string): { prefix: string; leaf:
 export function WorkspaceFileBrowser({
   workspaceId,
   remoteEnabled = false,
+  isSandbox = false,
+  sandboxWakeAllowed = false,
+  onRequestSandboxWake,
+  onOpenSandboxSettings,
   topologyKey,
   linuxTopologyKey,
   shellReady = true,
@@ -95,6 +100,14 @@ export function WorkspaceFileBrowser({
   workspaceId: string;
   /** 远程直连模式下不显示本机 Linux rootfs 区域 */
   remoteEnabled?: boolean;
+  /** 是否为云沙箱工作区（默认不自动唤醒暂停态实例） */
+  isSandbox?: boolean;
+  /** 用户是否已显式确认唤醒暂停态云沙箱 */
+  sandboxWakeAllowed?: boolean;
+  /** 遇 409 SANDBOX_PAUSED 时用户点击「唤醒并浏览文件」回调 */
+  onRequestSandboxWake?: () => void;
+  /** 遇 SANDBOX_LOST / SANDBOX_CONFIG_MISSING 时跳转设置页回调 */
+  onOpenSandboxSettings?: () => void;
   /** FILES 区域拓扑指纹；变化时自动重置目录并重拉列表，同时保护未保存草稿 */
   topologyKey?: string;
   /** 仅 LINUX 区域的运行环境拓扑指纹；切换共享/独立或装卸 Linux 时只重置 LINUX 区，绝不打断 FILES 编辑 */
@@ -159,13 +172,20 @@ export function WorkspaceFileBrowser({
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
   const [batchBusy, setBatchBusy] = React.useState(false);
 
+  const [localWakeAllowed, setLocalWakeAllowed] = React.useState(false);
+  React.useEffect(() => {
+    setLocalWakeAllowed(false);
+  }, [workspaceId, topologyKey]);
+  const effectiveWakeAllowed = sandboxWakeAllowed || localWakeAllowed;
   const isLinuxNotReady = area === "LINUX" && !shellReady;
 
   const { directoryKey, entries: sortedEntries, selection, reload: load, loading, error: directoryError } =
     useWorkspaceDirectory(workspaceId, area, path, {
       enabled: !isLinuxNotReady,
       topology: area === "LINUX" ? linuxTopologyKey : topologyKey,
+      noWake: isSandbox ? !effectiveWakeAllowed : true,
     });
+  const directoryErrorCode = directoryError instanceof ApiError ? directoryError.errorCode : undefined;
 
   React.useEffect(() => {
     if (linuxTopologyKey === undefined || linuxTopologyKey === prevLinuxTopologyKeyRef.current) return;
@@ -544,7 +564,24 @@ export function WorkspaceFileBrowser({
         ) : directoryError ? (
           <div className="space-y-2 p-4 text-center text-sm" role="alert">
             <p>{t(workspaceEditorErrorKey(directoryError, "files.load_failed"))}</p>
-            <Button variant="outline" size="sm" onClick={() => void load()}>{t("chat_panel.retry")}</Button>
+            {directoryErrorCode === "SANDBOX_PAUSED" ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setLocalWakeAllowed(true);
+                  onRequestSandboxWake?.();
+                }}
+              >
+                {t("sandbox.paused_wake_action")}
+              </Button>
+            ) : (directoryErrorCode === "SANDBOX_LOST" || directoryErrorCode === "SANDBOX_CONFIG_MISSING") && onOpenSandboxSettings ? (
+              <Button type="button" variant="outline" size="sm" onClick={onOpenSandboxSettings}>
+                {t("detail.settings")}
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => void load()}>{t("chat_panel.retry")}</Button>
+            )}
           </div>
         ) : sortedEntries.length === 0 ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">{t("files.empty")}</p>

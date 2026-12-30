@@ -7,8 +7,8 @@ import { cn } from "~/lib/utils";
 import {
   canPreviewCodeLanguage,
   markdownRehypePlugins,
+  markdownRemarkPlugins,
   markdownUrlTransform,
-  REMARK_PLUGINS,
   safeMarkdownUrlTransform,
 } from "~/lib/markdown-pipeline";
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
@@ -138,7 +138,12 @@ export default function Markdown({
   const workbench = useOptionalWorkbench();
   const previewMessage = React.useContext(PreviewMessageContext);
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
-  const processedContent = React.useMemo(() => preProcess(content), [content]);
+  // 关闭 LaTeX 渲染时跳过 \( \)/\[ \] 改写与 remark-math/rehype-katex，保留原始 $ 金额与源码
+  const enableLatex = displaySetting?.enableLatexRendering ?? true;
+  const processedContent = React.useMemo(
+    () => (enableLatex ? preProcess(content) : content),
+    [content, enableLatex],
+  );
   const workspaceImages = useWorkspaceImages();
   const urlTransform = React.useMemo<StreamdownProps["urlTransform"]>(() => {
     if (resolveUrl && !allowRawHtml) {
@@ -333,8 +338,9 @@ export default function Markdown({
   return (
     <div className={cn("markdown", className)}>
       <Streamdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={markdownRehypePlugins(allowRawHtml)}
+        key={`${allowRawHtml ? "raw" : "safe"}-${enableLatex ? "latex" : "plain"}`}
+        remarkPlugins={markdownRemarkPlugins(enableLatex)}
+        rehypePlugins={markdownRehypePlugins(allowRawHtml, enableLatex)}
         urlTransform={urlTransform}
         plugins={STREAMDOWN_PLUGINS}
         animated={STREAMDOWN_ANIMATED}

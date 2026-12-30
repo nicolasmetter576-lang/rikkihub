@@ -119,7 +119,7 @@ object DiceRecord {
 
     /** 系统提示词顶部 / 末尾的块：只看最后一条真实用户消息（不算合成消息、压缩检查点）的结果。 */
     fun systemBlock(messages: List<UIMessage>, position: DicePosition): String? {
-        val last = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint } ?: return null
+        val last = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint && !it.isNoticeOnly() } ?: return null
         return of(last)?.let { block(it, position) }
     }
 

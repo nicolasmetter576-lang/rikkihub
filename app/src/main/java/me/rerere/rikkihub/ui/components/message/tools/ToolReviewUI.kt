@@ -62,6 +62,7 @@ internal data class ToolReviewInfo(
     val refreshed: Boolean,
     val verified: Boolean,
     val changeId: String?,
+    val runInBackground: Boolean = false,
 ) {
     val writing: Boolean get() = operation in setOf("write", "create", "edit", "append")
     val isCommand: Boolean get() = operation == "command"
@@ -83,6 +84,7 @@ internal fun UIMessagePart.Tool.reviewInfo(): ToolReviewInfo? {
         refreshed = (obj["refreshed"] as? JsonPrimitive)?.booleanOrNull == true,
         verified = (obj["verified"] as? JsonPrimitive)?.booleanOrNull == true,
         changeId = obj.str("changeId")?.takeIf { it.isNotBlank() },
+        runInBackground = (obj["runInBackground"] as? JsonPrimitive)?.booleanOrNull == true,
     )
 }
 
@@ -194,6 +196,19 @@ internal fun ToolReviewMetaBlock(
                     text = stringResource(R.string.agy_approval_target_changed),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (review.runInBackground) {
+                Text(
+                    text = stringResource(R.string.background_tasks_approval_badge),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            } else if (review.operation == "stop_background") {
+                Text(
+                    text = stringResource(R.string.background_tasks_approval_stop),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
             review.recipient?.let { recipient ->

@@ -79,6 +79,9 @@ data class ConversationEntity(
     val deletedAt: Long? = null,
     @ColumnInfo("reply_epoch", defaultValue = "0")
     val replyEpoch: Long = 0,
+    /** 会话级工作区锁（JSON：null=未操作开锁，`{"changeId":...,"ids":null}`=显式解锁，`{"changeId":...,"ids":[...]}`=闭锁）。 */
+    @ColumnInfo("workspace_selection")
+    val workspaceSelection: String? = null,
 ) {
     @Ignore
     var hasReplyTails: Boolean = false

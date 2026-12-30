@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Switch } from "~/components/ui/switch";
+import { AIIcon } from "~/components/ui/ai-icon";
 import { Input } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -117,9 +118,10 @@ export default function SettingsProvidersPage() {
             const name = getDisplayName(provider.name, t("common.unnamed"));
             return (
               <div key={provider.id} className="flex items-center gap-2 pr-3 data-[disabled=true]:bg-muted/40 data-[disabled=true]:text-muted-foreground" data-disabled={!provider.enabled}>
-                <Link to={`/settings/providers/${provider.id}`} className="min-w-0 flex-1 hover:bg-accent/40 aria-[current=true]:bg-accent/60"
+                <Link to={`/settings/providers/${provider.id}`} className="flex min-w-0 flex-1 items-center gap-2.5 pl-3 hover:bg-accent/40 aria-[current=true]:bg-accent/60"
                   aria-current={selection === provider.id || undefined}
                   onClick={() => setSelection(provider.id)}>
+                  <AIIcon name={provider.name} avatar={provider.avatar} mode="provider" size={28} />
                   <SettingsListCard
                     title={name}
                     description={provider.type === "antigravity_cli" ? t("cli:local") :

@@ -7,14 +7,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.defaultRootfsUrl
+import me.rerere.rikkihub.withTestCleanup
 import me.rerere.workspace.WorkspaceBackend
 import me.rerere.workspace.WorkspaceMountSelection
 import me.rerere.workspace.WorkspacePtySession
 import me.rerere.workspace.WorkspaceShellRequest
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceSubprocessRequest
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -26,10 +30,13 @@ import org.junit.runners.MethodSorters
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * The workspace runtime as production wires it (Koin [WorkspaceBackend] = LocalWorkspaceBackend):
- * files live in the app's own storage, PRoot shells run in the app process tree.
+ * The workspace runtime as production wires it (Koin [WorkspaceBackend] = RoutingWorkspaceBackend
+ * routing registered local workspaces to LocalWorkspaceBackend): files live in the app's own
+ * storage, PRoot shells run in the app process tree.
  *
  * The rootfs test downloads the official Ubuntu base image for the device ABI; it is
  * skipped when `-e rootfs false` is passed.
@@ -40,29 +47,43 @@ class WorkspaceRuntimeInstrumentedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val args get() = InstrumentationRegistry.getArguments()
     private val backend get() = GlobalContext.get().get<WorkspaceBackend>()
+    private val repo get() = GlobalContext.get().get<WorkspaceRepository>()
+
+    private suspend fun ensureShellRoot(): String {
+        shellWorkspace.get()?.let { return it.root }
+        val created = repo.create("itest-shell-${UUID.randomUUID()}", linuxRuntimeIdOverride = null)
+        if (!shellWorkspace.compareAndSet(null, created)) {
+            repo.delete(created.id)
+            return checkNotNull(shellWorkspace.get()).root
+        }
+        return created.root
+    }
 
     @Test(timeout = 60_000)
-    fun a_fileOperationsLiveInAppStorage() {
-        val root = "itest-files"
-        backend.deleteWorkspace(root)
-        assertFalse(backend.workspaceExists(root))
-        backend.ensureWorkspace(root)
-        backend.createFile(root, "hello.txt", "hi there")
-        assertEquals("hi there", backend.readText(root, "hello.txt"))
-        backend.copyFile(root, "hello.txt", "copy.txt")
-        assertEquals("hi there", backend.readText(root, "copy.txt"))
-        assertEquals("hi there",
-            File(context.filesDir.canonicalFile, "workspaces/$root/files/hello.txt").readText())
-        val out = ByteArrayOutputStream()
-        backend.exportFile(root, "hello.txt", WorkspaceStorageArea.FILES, out)
-        assertEquals("hi there", out.toString())
-        assertTrue(backend.deleteWorkspace(root))
+    fun a_fileOperationsLiveInAppStorage() = runBlocking<Unit> {
+        val workspace = repo.create("itest-files-${UUID.randomUUID()}", linuxRuntimeIdOverride = null)
+        withTestCleanup({ repo.delete(workspace.id) }) {
+            val root = workspace.root
+            backend.deleteWorkspace(root)
+            assertFalse(backend.workspaceExists(root))
+            backend.ensureWorkspace(root)
+            backend.createFile(root, "hello.txt", "hi there")
+            assertEquals("hi there", backend.readText(root, "hello.txt"))
+            backend.copyFile(root, "hello.txt", "copy.txt")
+            assertEquals("hi there", backend.readText(root, "copy.txt"))
+            assertEquals("hi there",
+                File(context.filesDir.canonicalFile, "workspaces/$root/files/hello.txt").readText())
+            val out = ByteArrayOutputStream()
+            backend.exportFile(root, "hello.txt", WorkspaceStorageArea.FILES, out)
+            assertEquals("hi there", out.toString())
+            assertTrue(backend.deleteWorkspace(root))
+        }
     }
 
     @Test(timeout = 15 * 60_000)
-    fun b_rootfsCommandsMountsAndPty() = runBlocking {
+    fun b_rootfsCommandsMountsAndPty() = runBlocking<Unit> {
         assumeTrue(args.getString("rootfs") != "false")
-        val root = "itest-shell"
+        val root = ensureShellRoot()
         backend.ensureWorkspace(root)
         if (!backend.hasRootfs(root)) {
             backend.installRootfs(root, defaultRootfsUrl())
@@ -80,11 +101,14 @@ class WorkspaceRuntimeInstrumentedTest {
         // /skills is a direct bind of the app's skills tree: shell edits are visible to the app.
         val marker = File(context.filesDir.canonicalFile, "${FileFolders.SKILLS}/itest-bind.txt")
         marker.delete()
-        val write = backend.executeCommand(root, "echo bound > /skills/itest-bind.txt",
-            timeoutMillis = 30_000, mounts = WorkspaceMountSelection(exposedTargets = setOf("/skills")))
-        assertEquals(write.stderr, 0, write.exitCode)
-        assertEquals("bound\n", marker.readText())
-        marker.delete()
+        try {
+            val write = backend.executeCommand(root, "echo bound > /skills/itest-bind.txt",
+                timeoutMillis = 30_000, mounts = WorkspaceMountSelection(exposedTargets = setOf("/skills")))
+            assertEquals(write.stderr, 0, write.exitCode)
+            assertEquals("bound\n", marker.readText())
+        } finally {
+            marker.delete()
+        }
 
         val pty = backend.openShell(root, WorkspaceShellRequest(rows = 24, columns = 80))
         try {
@@ -108,10 +132,11 @@ class WorkspaceRuntimeInstrumentedTest {
     }
 
     @Test(timeout = 5 * 60_000)
-    fun c_unavailableDeviceDirectoryIsANoteFileThatRejectsWrites() = runBlocking {
+    fun c_unavailableDeviceDirectoryIsANoteFileThatRejectsWrites() = runBlocking<Unit> {
         assumeTrue(args.getString("rootfs") != "false")
-        val root = "itest-shell" // rootfs installed by b_
-        assumeTrue(backend.hasRootfs(root))
+        val existingRoot = shellWorkspace.get()?.root // rootfs installed by b_
+        assumeTrue(existingRoot != null && backend.hasRootfs(existingRoot))
+        val root = checkNotNull(existingRoot)
         val mounts = WorkspaceMountSelection(exposedTargets = emptySet(), unavailableDeviceAliases = listOf("gone"))
 
         // The shell still starts; the alias exists and explains itself instead of failing the whole workspace.
@@ -139,10 +164,11 @@ class WorkspaceRuntimeInstrumentedTest {
     }
 
     @Test(timeout = 5 * 60_000)
-    fun d_subprocessStdoutStaysCleanAndStdinEofEndsIt() = runBlocking {
+    fun d_subprocessStdoutStaysCleanAndStdinEofEndsIt() = runBlocking<Unit> {
         assumeTrue(args.getString("rootfs") != "false")
-        val root = "itest-shell" // rootfs installed by b_
-        assumeTrue(backend.hasRootfs(root))
+        val existingRoot = shellWorkspace.get()?.root // rootfs installed by b_
+        assumeTrue(existingRoot != null && backend.hasRootfs(existingRoot))
+        val root = checkNotNull(existingRoot)
         // A chatty login profile and a stand-in ACP agent on ~/.local/bin (not on the base PATH).
         val agent = "#!/bin/sh\necho stderr-noise >&2\n" +
             "while IFS= read -r line; do printf '{\"echo\":\"%s\",\"pwd\":\"%s\"}\\n' \"\$line\" \"\$PWD\"; done\n"
@@ -173,6 +199,19 @@ class WorkspaceRuntimeInstrumentedTest {
             backend.executeCommand(root,
                 "if [ -f /root/.profile.itest ]; then mv /root/.profile.itest /root/.profile; else rm -f /root/.profile; fi; " +
                     "rm -f /root/.local/bin/itest-agent", timeoutMillis = 30_000)
+        }
+    }
+
+    companion object {
+        private val shellWorkspace = AtomicReference<WorkspaceEntity?>(null)
+
+        @JvmStatic
+        @AfterClass
+        fun cleanUpShellWorkspace() {
+            val workspace = shellWorkspace.getAndSet(null) ?: return
+            runBlocking {
+                GlobalContext.get().get<WorkspaceRepository>().delete(workspace.id)
+            }
         }
     }
 }

@@ -83,7 +83,8 @@ internal class VaultTransfer(private val vault: WorkVault) {
     }
 
     private suspend fun identity(workspace: WorkspaceEntity): String {
-        val endpoint = if (workspace.remoteEnabled) checkNotNull(ws.remoteSubagentTarget(workspace.id)) else null
+        require(!workspace.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
+        val endpoint = if (workspace.isSsh) checkNotNull(ws.remoteSubagentTarget(workspace.id)) else null
         return digest(listOf(
             workspace.id, workspace.root, workspace.createdAt,
             workspace.previousMode?.takeIf { workspace.mode == WorkspaceMode.NORMAL && it in setOf("BOOK", "HARNESS_MINIMAL") } ?: workspace.mode,
@@ -99,6 +100,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
             waitIfSealed = false,
         ) {
             val w = requireNotNull(ws.getById(id))
+            require(!w.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
             require(w.filesReady)
             block(w)
         }
@@ -109,9 +111,10 @@ internal class VaultTransfer(private val vault: WorkVault) {
     }
 
     private suspend fun contents(workspace: WorkspaceEntity, path: String): VaultVersion {
+        require(!workspace.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
         validate(path)
         return vault.blocks.capture("workspace/${workspace.id}/$path", ::progress) {
-            if (workspace.remoteEnabled) ssh.readLinkedFile(workspace.root, path, it)
+            if (workspace.isSsh) ssh.readLinkedFile(workspace.root, path, it)
             else ws.withFilesRoot(workspace.id) { root ->
                 val file = File(root.canonicalFile, path)
                 require(file == file.canonicalFile && file.isFile)
@@ -122,7 +125,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
 
     suspend fun listing(id: String, path: String) = access(id) { w ->
         if (path.isNotBlank()) validate(path)
-        val files = if (w.remoteEnabled) ssh.listLinkedFolder(w.root, path) else ws.withFilesRoot(id) { root ->
+        val files = if (w.isSsh) ssh.listLinkedFolder(w.root, path) else ws.withFilesRoot(id) { root ->
             val dir = File(root.canonicalFile, path)
             require(dir.canonicalFile == dir)
             local.list(root, path).filterNot { Files.isSymbolicLink(File(dir, it.name).toPath()) }
@@ -133,7 +136,8 @@ internal class VaultTransfer(private val vault: WorkVault) {
     private suspend fun stat(id: String, path: String): WorkspaceFileEntry? {
         validate(path)
         val workspace = checkNotNull(ws.getById(id))
-        if (workspace.remoteEnabled) return ssh.linkedEntry(workspace.root, path)
+        require(!workspace.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
+        if (workspace.isSsh) return ssh.linkedEntry(workspace.root, path)
         return ws.withFilesRoot(id) { root ->
             val file = File(root.canonicalFile, path)
             require(file.canonicalFile == file && !Files.isSymbolicLink(file.toPath()))
@@ -142,8 +146,9 @@ internal class VaultTransfer(private val vault: WorkVault) {
     }
 
     private suspend fun delete(w: WorkspaceEntity, path: String, hash: String) {
+        require(!w.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
         validate(path)
-        if (!w.remoteEnabled) {
+        if (w.isLocal) {
             ws.withFilesRoot(w.id) { root -> local.deleteMatchingFile(root, path, hash) }
         } else ssh.deleteMatchingFile(w.root, path, hash)
     }
@@ -151,6 +156,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
     private suspend fun publish(
         w: WorkspaceEntity, path: String, version: VaultVersion, expected: String?, resumeId: String? = null,
     ) {
+        require(!w.isSandbox) { "Vault sync is not supported for cloud sandbox workspaces" }
         validate(path)
         val job = currentCoroutineContext().job
         val input = object : FilterInputStream(vault.blocks.open(version)) {
@@ -166,7 +172,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
             }
         }
         input.use {
-            if (!w.remoteEnabled) {
+            if (w.isLocal) {
                 ws.withFilesRoot(w.id) { root ->
                     local.publishFile(root, path, input, expected, version.hash)
                 }

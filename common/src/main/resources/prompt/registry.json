@@ -117,6 +117,16 @@
   ]
  },
  {
+  "key": "tool.workspace_shell_output.description",
+  "group": "02-工作区工具",
+  "title": "workspace_shell_output · 说明"
+ },
+ {
+  "key": "tool.workspace_shell_kill.description",
+  "group": "02-工作区工具",
+  "title": "workspace_shell_kill · 说明"
+ },
+ {
   "key": "tool.bash.description",
   "group": "02-工作区工具",
   "title": "bash · 说明（Freehand 工作区）"

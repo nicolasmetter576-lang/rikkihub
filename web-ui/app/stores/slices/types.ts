@@ -18,7 +18,7 @@ export interface Draft {
     anchor?: { anchorId: string; offset: number };
   };
   webAttempt?: {
-    key: string; operation: string; conversation: string; text: string; parts: UIMessagePart[];
+    key: string; operation: string; messageId?: string; conversation: string; text: string; parts: UIMessagePart[];
     replaced?: boolean; cleared?: boolean; handled?: boolean; position?: { start: number; end: number; offset: number };
   };
   recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" | "paste" | "queueEdit" | "handoff" };

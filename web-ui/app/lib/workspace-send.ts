@@ -58,10 +58,13 @@ function receiptPath(attempt: Attempt) {
   return `conversations/${attempt.conversation}/send-receipt/${attempt.operation}`;
 }
 
-export async function checkPendingSend(id: string) {
+export async function checkPendingSend(
+  id: string,
+  onAccepted?: (messageId?: string, queueRunId?: string, phase?: string) => void,
+) {
   const draft = useChatInputStore.getState().drafts[id];
   if (!draft?.pendingBindingSend) return;
-  const result = await api.get<{ accepted: boolean; phase?: string }>(receiptPath(draft.webAttempt!),
+  const result = await api.get<{ accepted: boolean; phase?: string; messageId?: string }>(receiptPath(draft.webAttempt!),
     { cache: "no-store", retry: 0 }).catch(() => undefined);
   if (useChatInputStore.getState().drafts[id]?.pendingBindingSend?.phase !== draft.pendingBindingSend.phase) return;
   if (result?.phase === "CANCELLED") {
@@ -76,6 +79,7 @@ export async function checkPendingSend(id: string) {
   }
   if (result?.accepted) {
     useChatInputStore.getState().clearDraft(id);
+    onAccepted?.(result.messageId, undefined, result.phase);
     toast.info(i18n.t(cancelling ? "input:workspace.cancel_unconfirmed" : "tavern:scripts.alreadyReceived"));
     return "accepted";
   }
@@ -120,7 +124,8 @@ export function submitWorkspaceSend(
   target: WorkspaceTarget,
   binding: Binding,
   answer: boolean,
-  post: (target: WorkspaceTarget) => Promise<{ status: string }>,
+  post: (target: WorkspaceTarget) => Promise<{ status: string; messageId?: string; queueRunId?: string }>,
+  onAccepted?: (messageId?: string, queueRunId?: string, phase?: string) => void,
 ) {
   const attempt = submitted.webAttempt!;
   const id = "pending:" + attempt.operation;
@@ -158,19 +163,24 @@ export function submitWorkspaceSend(
       if (!await draftWrite(id)) throw new Error(i18n.t("page:companion.storageFailed"));
       if (pending()?.phase !== "submitting") return false;
       if (session !== webLoginGeneration) throw new Error(i18n.t("input:workspace.changed"));
+      let acceptedMessageId: string | undefined;
+      let acceptedQueueRunId: string | undefined;
       try {
         const receipt = await post(destination);
         if (receipt.status === "cancelled") {
           restore(id);
           return false;
         }
+        acceptedMessageId = receipt.messageId;
+        acceptedQueueRunId = receipt.queueRunId;
       } catch (error) {
         if (pending()?.phase !== "submitting") return false;
         if (error instanceof ApiError && error.code > 0 && error.code < 500) throw error;
-        return await checkPendingSend(id) === "accepted";
+        return await checkPendingSend(id, onAccepted) === "accepted";
       }
       if (pending()?.phase !== "submitting") return false;
       useChatInputStore.getState().finishDraftSubmission(id, id, useChatInputStore.getState().drafts[id]);
+      onAccepted?.(acceptedMessageId, acceptedQueueRunId);
       return true;
     } catch (error) {
       if (!pending()) return false;

@@ -30,6 +30,10 @@ import type {
   WorkspaceRemoteProbeResponse,
   WorkspaceRemoteStatusResponse,
   WorkspaceRemoteUpsertPayload,
+  WorkspaceBackendKind,
+  WorkspaceSandboxDto,
+  WorkspaceSandboxTestResponse,
+  WorkspaceSandboxUpsertPayload,
   ConversionPreflight,
   PushbackAction,
   PushbackItem,
@@ -44,6 +48,34 @@ import type {
 } from "@overlay/types/workspace";
 
 export const WORKSPACE_SHARED_RUNTIME_ID = "shared";
+
+export function workspaceBackendKind(
+  workspace: Pick<Workspace, "backendKind" | "remoteEnabled" | "sandbox">,
+): WorkspaceBackendKind {
+  if (workspace.backendKind === "sandbox" || workspace.backendKind === "ssh" || workspace.backendKind === "local") {
+    return workspace.backendKind;
+  }
+  if (workspace.sandbox != null) return "sandbox";
+  return workspace.remoteEnabled ? "ssh" : "local";
+}
+
+export function isWorkspaceSandbox(
+  workspace: Pick<Workspace, "backendKind" | "remoteEnabled" | "sandbox">,
+): boolean {
+  return workspaceBackendKind(workspace) === "sandbox";
+}
+
+export function isWorkspaceSsh(
+  workspace: Pick<Workspace, "backendKind" | "remoteEnabled" | "sandbox">,
+): boolean {
+  return workspaceBackendKind(workspace) === "ssh";
+}
+
+export function isWorkspaceTerminalSupported(
+  workspace: Pick<Workspace, "backendKind" | "remoteEnabled" | "sandbox" | "shellReady" | "shellStatus">,
+): boolean {
+  return !isWorkspaceSandbox(workspace) && isWorkspaceShellReady(workspace);
+}
 
 export function isWorkspaceFilesReady(
   workspace: Pick<Workspace, "filesReady" | "remoteEnabled" | "shellStatus">,
@@ -246,24 +278,49 @@ export function parseRemoteHostKeyConflict(error: unknown): WorkspaceRemoteHostK
   };
 }
 
-/** 列表/选择器的 SSH 徽标文案。 */
-export function remoteHostBadgeText(workspace: Pick<Workspace, "remoteEnabled" | "remote">): string | null {
-  if (!workspace.remoteEnabled) return null;
+/** 列表/选择器的 SSH 徽标文案（仅 SSH 后端，不含云沙箱）。 */
+export function remoteHostBadgeText(
+  workspace: Pick<Workspace, "backendKind" | "remoteEnabled" | "remote" | "sandbox">,
+): string | null {
+  if (!isWorkspaceSsh(workspace)) return null;
   const host = workspace.remote?.host?.trim();
   return host ? `SSH · ${host}` : "SSH";
 }
 
+/** 列表/选择器的云沙箱预设标签（供 i18n 拼接）。 */
+export function sandboxPresetKey(
+  workspace: Pick<Workspace, "sandbox">,
+): "e2b" | "qwen" | "custom" {
+  const svc = workspace.sandbox?.service?.toLowerCase();
+  if (svc === "qwen") return "qwen";
+  if (svc === "custom") return "custom";
+  return "e2b";
+}
+
 /**
- * 工作区文件浏览器拓扑指纹：在切换远程直连或远端连接端点时变化，
+ * 工作区文件浏览器拓扑指纹：在切换后端或远端/云沙箱端点时变化，
  * 供浏览器重置路径并重拉列表；修改名称、工具审批等无关设置时保持稳定。
  */
 export function workspaceFileBrowserKey(
-  workspace: Pick<Workspace, "id" | "remoteEnabled" | "remote">,
+  workspace: Pick<Workspace, "id" | "backendKind" | "remoteEnabled" | "remote" | "sandbox">,
 ): string {
-  const remote = workspace.remoteEnabled ? workspace.remote : null;
+  const kind = workspaceBackendKind(workspace);
+  if (kind === "sandbox") {
+    const sb = workspace.sandbox;
+    return [
+      workspace.id,
+      "sandbox",
+      sb?.service ?? "",
+      sb?.apiUrl ?? "",
+      sb?.workspaceDir ?? "",
+      sb?.sandboxId ?? "",
+      sb?.updatedAt ?? "",
+    ].join("|");
+  }
+  const remote = kind === "ssh" ? workspace.remote : null;
   return [
     workspace.id,
-    workspace.remoteEnabled ? "remote" : "local",
+    kind === "ssh" ? "remote" : "local",
     "plain",
     remote?.host?.trim() ?? "",
     remote?.port ?? "",
@@ -313,11 +370,50 @@ export function invalidateSharedRuntimeQueriesEvent(
 /** React Query `invalidateQueries` 的最小结构接口，便于纯函数测试/复用。 */
 export interface WorkspaceQueryInvalidator {
   invalidateQueries(options: { queryKey: readonly string[] }): unknown;
+  getQueryState?(
+    queryKey: readonly string[],
+  ): { data: unknown; fetchStatus: string } | undefined;
+  cancelQueries?(options: {
+    queryKey: readonly string[];
+    exact?: boolean;
+  }): Promise<void>;
+}
+
+/**
+ * 失效指定工作区详情查询。
+ * 针对 TanStack Query v5 首载 Promise 合并窗口：当 `data === undefined && fetchStatus === "fetching"` 时，
+ * 先精确 `cancelQueries({ queryKey, exact: true })` 再 `invalidateQueries`，避免旧首载响应覆盖后到的变更。
+ * 已有缓存时保持同步 `invalidateQueries`（沿用默认 `cancelRefetch` 且兼容同步单测断言）。
+ */
+export function invalidateWorkspaceDetail(
+  queryClient: WorkspaceQueryInvalidator,
+  id: string,
+): Promise<void> {
+  const detailKey = workspaceQueryKeys.detail(id);
+  const state = queryClient.getQueryState?.(detailKey);
+  if (
+    state &&
+    state.data === undefined &&
+    state.fetchStatus === "fetching" &&
+    queryClient.cancelQueries
+  ) {
+    return queryClient
+      .cancelQueries({ queryKey: detailKey, exact: true })
+      .catch(() => undefined)
+      .then(() =>
+        Promise.resolve(queryClient.invalidateQueries({ queryKey: detailKey })).then(
+          () => undefined,
+        ),
+      );
+  }
+  return Promise.resolve(queryClient.invalidateQueries({ queryKey: detailKey })).then(
+    () => undefined,
+  );
 }
 
 /**
  * `/api/events` 的 `workspace_update` 事件 → React Query 失效（纯逻辑，hook 委托它）：
- *  - workspaceIds 中的字符串 id -> 精确失效对应 detail key；
+ *  - workspaceIds 中的字符串 id -> 精确失效对应 detail key（首载在途时先取消再失效）；
  *  - 列表总是失效（新增/删除/改名只影响列表）；
  *  - malformed / 空 ids：跳过 detail，仍失效列表，绝不抛错。
  */
@@ -329,9 +425,7 @@ export function invalidateWorkspaceQueriesEvent(
   if (Array.isArray(ids)) {
     for (const id of ids) {
       if (typeof id === "string" && id.length > 0) {
-        void queryClient.invalidateQueries({
-          queryKey: workspaceQueryKeys.detail(id),
-        });
+        void invalidateWorkspaceDetail(queryClient, id);
       }
     }
   }
@@ -775,25 +869,63 @@ export const workspaceApi = {
   list() {
     return api.get<Workspace[]>("workspaces");
   },
-  get(id: string) {
-    return api.get<Workspace>(`workspaces/${id}`);
+  get(id: string, signal?: AbortSignal) {
+    return api.get<Workspace>(`workspaces/${id}`, signal ? { signal } : undefined);
   },
   create(
     name?: string,
     mode: WorkspaceMode = "normal",
     remote?: WorkspaceRemoteUpsertPayload,
     codemodeMode?: CodemodeMode,
-    options?: { setupSharedEnv?: boolean; mirror?: string },
+    options?: {
+      setupSharedEnv?: boolean;
+      mirror?: string;
+      sandbox?: WorkspaceSandboxUpsertPayload;
+    },
   ) {
+    const isSandbox = Boolean(options?.sandbox);
+    const effectiveMode: WorkspaceMode = isSandbox ? "normal" : mode;
     return api.post<Workspace>("workspaces", {
       name,
-      mode: workspaceApiMode(mode),
-      ...(mode === "freehand" ? { freehand: true } : {}),
+      mode: workspaceApiMode(effectiveMode),
+      ...(effectiveMode === "freehand" ? { freehand: true } : {}),
       ...(remote ? { remote } : {}),
-      ...(mode !== "freehand" && codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
+      ...(options?.sandbox ? { sandbox: options.sandbox } : {}),
+      ...(effectiveMode !== "freehand" && codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
       ...(options?.setupSharedEnv ? { setupSharedEnv: true } : {}),
       ...(options?.mirror ? { mirror: options.mirror } : {}),
     });
+  },
+  testSandbox(payload: WorkspaceSandboxUpsertPayload, signal?: AbortSignal) {
+    return api.post<WorkspaceSandboxTestResponse>("workspaces/sandbox/test", payload, {
+      retry: 0,
+      ...(signal ? { signal } : {}),
+    });
+  },
+  testWorkspaceSandbox(id: string, payload: WorkspaceSandboxUpsertPayload, signal?: AbortSignal) {
+    return api.post<WorkspaceSandboxTestResponse>(`workspaces/${id}/sandbox/test`, payload, {
+      retry: 0,
+      ...(signal ? { signal } : {}),
+    });
+  },
+  getWorkspaceSandbox(id: string, refresh = false) {
+    return api.get<WorkspaceSandboxDto>(`workspaces/${id}/sandbox${refresh ? "?refresh=true" : ""}`);
+  },
+  saveWorkspaceSandbox(id: string, payload: WorkspaceSandboxUpsertPayload) {
+    return api.put<Workspace>(`workspaces/${id}/sandbox`, payload, { retry: 0 });
+  },
+  pauseWorkspaceSandbox(id: string) {
+    return api.post<WorkspaceSandboxDto>(`workspaces/${id}/sandbox/pause`, undefined, { retry: 0 });
+  },
+  resetWorkspaceSandbox(id: string, options?: { forceClearLocalWithoutKill?: boolean }) {
+    return api.post<WorkspaceSandboxDto>(
+      `workspaces/${id}/sandbox/reset`,
+      options?.forceClearLocalWithoutKill ? { forceClearLocalWithoutKill: true } : undefined,
+      { retry: 0 },
+    );
+  },
+  clearWorkspaceSandboxUncertain(id: string) {
+    return api.post<WorkspaceSandboxDto>(`workspaces/${id}/sandbox/clear-uncertain`, undefined, { retry: 0 });
   },
   modeChangePreflight(id: string, payload: WorkspaceModeChangePreflightRequest) {
     return api.post<WorkspaceModeChangePreflightResponse>(
@@ -896,11 +1028,13 @@ export const workspaceApi = {
   ) {
     return api.put<Workspace>(`workspaces/${id}`, patch);
   },
-  delete(id: string) {
-    return api.delete(`workspaces/${id}`);
+  delete(id: string, options?: { skipRemoteKill?: boolean }) {
+    const query = options?.skipRemoteKill ? "?skipRemoteKill=true" : "";
+    return api.delete(`workspaces/${id}${query}`);
   },
-  listFiles(id: string, area: WorkspaceStorageArea, path: string) {
+  listFiles(id: string, area: WorkspaceStorageArea, path: string, options?: { noWake?: boolean }) {
     const params = new URLSearchParams({ area, path });
+    if (options?.noWake) params.set("noWake", "true");
     return api.get<WorkspaceFileListResponse>(`workspaces/${id}/files?${params.toString()}`);
   },
   mkdir(id: string, area: WorkspaceStorageArea, path: string) {

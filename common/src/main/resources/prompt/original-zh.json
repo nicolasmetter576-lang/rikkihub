@@ -21,6 +21,8 @@
   "tool.workspace_write_file.description": "在当前工作区里写入一个 UTF-8 文本文件。请使用绝对路径，例如 /workspace/notes.md。",
   "tool.workspace_edit_file.description": "编辑工作区里的一个 UTF-8 文本文件。请使用绝对路径，例如 /workspace/notes.md。需要提供 old_text 和 new_text。默认要求 old_text 只出现一次，设置 replace_all=true 可以替换全部匹配处。找不到完全一致的内容时，会自动尝试忽略空白差异的按行匹配。",
   "tool.workspace_shell.description": "在当前工作区的 Rootfs 里执行 shell 命令。工作区文件区域挂载在 /workspace。cwd 使用相对工作区文件根目录的路径。{{cwd_clause}}每条命令在新的进程中运行，命令结束时，它启动的后台进程也会结束。耗时较长的命令请调大 timeout，最多 600 秒。",
+  "tool.workspace_shell_output.description": "读取由 workspace_shell 以 run_in_background=true 启动的本地后台命令的增量标准输出和错误输出。后台命令结束时会自动通知你，仅在需要提前查看输出时调用（例如确认服务已启动）。",
+  "tool.workspace_shell_kill.description": "停止由 workspace_shell 以 run_in_background=true 启动的本地后台命令及其子进程。",
   "tool.bash.description": "执行 Bash 命令，返回标准输出、错误输出、退出状态和耗时。长输出只显示首尾。完整结果可回读时会附上文件路径。每条命令在新的进程中运行，命令结束时，它启动的后台进程也会结束。耗时较长的命令请调大 timeout_s。",
   "tool.subagent.description": "用 prompt 交代完整任务，可用 description 写简短标题。权限允许时通过 context 提供必要摘录。明确希望收到的成果和核实方式，执行者使用本次任务可用的工具。",
   "tool.subagent.system_prompt": "说明任务、工作范围及应返回的证据。需要时附上允许提供的摘录。仅使用本次任务实际允许的委托方式。",

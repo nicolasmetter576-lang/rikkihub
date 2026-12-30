@@ -89,7 +89,7 @@ export function WorkspaceMoveDialog({
     let cancelled = false;
     setListing(true);
     workspaceApi
-      .listFiles(targetWorkspaceId, "FILES", browsePath)
+      .listFiles(targetWorkspaceId, "FILES", browsePath, { noWake: true })
       .then((result) => {
         if (cancelled) return;
         // 本工作区里，被选中的文件夹本身不能作为落点，也不让进入

@@ -259,6 +259,8 @@ export function WorkspaceCwdDialog({
   const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState(false);
+  const [sandboxPaused, setSandboxPaused] = React.useState(false);
+  const [wakeSandbox, setWakeSandbox] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   // A later snapshot must not redirect a folder already being browsed.
   const [opened] = React.useState({ workspaceId, currentCwd, onSave });
@@ -268,16 +270,21 @@ export function WorkspaceCwdDialog({
     let mounted = true;
     setLoading(true);
     setLoadError(false);
+    setSandboxPaused(false);
     workspaceApi
-      .listFiles(opened.workspaceId, "FILES", browsePath)
+      .listFiles(opened.workspaceId, "FILES", browsePath, wakeSandbox ? undefined : { noWake: true })
       .then((result) => {
         if (!mounted) return;
         setEntries(result.entries.filter((entry) => entry.isDirectory));
       })
-      .catch(() => {
+      .catch((caught: unknown) => {
         if (!mounted) return;
         setEntries([]);
-        setLoadError(true);
+        if (caught instanceof ApiError && caught.errorCode === "SANDBOX_PAUSED") {
+          setSandboxPaused(true);
+        } else {
+          setLoadError(true);
+        }
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -285,7 +292,7 @@ export function WorkspaceCwdDialog({
     return () => {
       mounted = false;
     };
-  }, [browsePath, open, opened]);
+  }, [browsePath, open, opened, wakeSandbox]);
 
   const submit = React.useCallback(
     async (cwd: string | null) => {
@@ -335,6 +342,13 @@ export function WorkspaceCwdDialog({
           {loading ? (
             <div className="flex h-32 items-center justify-center">
               <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+            </div>
+          ) : sandboxPaused ? (
+            <div className="flex h-32 flex-col items-center justify-center gap-2 px-4 text-center text-sm text-muted-foreground">
+              <span>{t("workspace:sandbox.paused_files_notice")}</span>
+              <Button type="button" size="sm" variant="outline" onClick={() => setWakeSandbox(true)}>
+                {t("workspace:sandbox.paused_wake_action")}
+              </Button>
             </div>
           ) : loadError ? (
             <div className="flex h-32 items-center justify-center px-4 text-center text-sm text-muted-foreground">
@@ -429,7 +443,7 @@ export function ConversationSettingsMenu({
 
   const allowSystemPrompt = assistant?.allowConversationSystemPrompt === true;
   const hasWorkspace = Boolean(workspaceId);
-  const binding = useWorkspaceBinding(assistant?.id);
+  const binding = useWorkspaceBinding(assistant?.id, conversation.id, conversation.workspaceTarget?.locked);
   const expectedWorkspace = React.useMemo(() => workspaceTarget(assistant, conversation), [assistant, conversation]);
   const cwd = expectedWorkspace ? expectedWorkspace.workspaceCwd : conversation.workspaceCwd;
   const scoped = expectedWorkspace?.workspaceCwdScoped ?? conversation.workspaceCwdScoped !== false;

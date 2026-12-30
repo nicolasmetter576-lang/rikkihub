@@ -37,6 +37,7 @@ object ToolConcurrencyDefaults {
         BuiltinToolIds.WORKSPACE_READ_FILE,
         BuiltinToolIds.WORKSPACE_LIST_FILES,
         BuiltinToolIds.WORKSPACE_SEARCH,
+        BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
         BuiltinToolIds.SUBAGENT,
         BuiltinToolIds.INVOKE_SPECIALIST,
         BuiltinToolIds.DISPATCH_SPECIALIST,

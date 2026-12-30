@@ -37,15 +37,17 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - トークンとコンテキスト統計を表示 [switch]
   - 思考内容を表示 [switch]
   - 思考を自動折りたたむ [switch]
+  - 思考とツールステップのスタイル
   - 長いユーザーメッセージを折りたたむ [switch]
   - 折りたたむ文字数
 - 一般
+  - IM モード
   - 起動時に新しいチャット
   - アシスタント切替時に新しいチャット
   - Enterキーで送信 [switch]
   - メッセージナビゲーションボタン [switch]
   - メッセージジャンパーの位置 [switch]
-  - 自動スクロール [switch]
+  - 送信後のスクロール
   - アプリアイコン風の読み込みインジケーターを使用 [switch]
   - ぼかし効果を有効にする [switch]
   - メッセージ生成時の触覚効果 [switch]
@@ -130,6 +132,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 自動再試行 [switch]
   - モデル接続のハートビート [switch]
   - レート制限時に再試行 [switch]
+  - HTTP/1.1 を強制
   - プロキシ
   - 接続テスト
 - MCP

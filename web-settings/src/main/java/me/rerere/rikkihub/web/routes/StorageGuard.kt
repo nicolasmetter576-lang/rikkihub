@@ -380,6 +380,13 @@ fun collectSettingsFileRefs(settings: Settings): Set<String> = buildSet {
     settings.assistants.forEach { assistant ->
         collectAssistantFileRefs(assistant, this)
     }
+    settings.providers.forEach { provider ->
+        provider.avatar?.imagePathOrNull?.let(::add)
+        provider.models.forEach { model ->
+            model.avatar?.imagePathOrNull?.let(::add)
+            model.providerOverwrite?.avatar?.imagePathOrNull?.let(::add)
+        }
+    }
     (settings.displaySetting.userAvatar as? Avatar.Image)?.url
         ?.takeIf(::isLocalFileRef)
         ?.let { add(it) }

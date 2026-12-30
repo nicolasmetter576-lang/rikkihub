@@ -35,9 +35,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
@@ -69,6 +72,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromUri
 import me.rerere.rikkihub.service.MissingAgyFile
 import me.rerere.rikkihub.data.ai.tools.decisionId
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Avatar
@@ -76,6 +80,13 @@ import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.NodeFavoriteTarget
+import me.rerere.rikkihub.data.model.ReplyPoint
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
+import me.rerere.rikkihub.data.model.isWorkspaceLocked
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.ai.tavern.ActiveCharacter
 import me.rerere.rikkihub.data.repository.CharacterRepository
@@ -88,7 +99,9 @@ import me.rerere.rikkihub.service.HistoryChoice
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.service.HistoryRef
+import me.rerere.rikkihub.service.MessageQueue
 import me.rerere.rikkihub.service.QueuedMessage
+import me.rerere.rikkihub.service.TurnOutcome
 import me.rerere.rikkihub.service.WorkspaceTarget
 import me.rerere.rikkihub.ui.pages.chat.ChatDraft.PendingSend.Unconfirmed
 import me.rerere.rikkihub.service.workspaceTarget
@@ -96,6 +109,7 @@ import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 import me.rerere.rikkihub.web.routes.sendPhase
 import me.rerere.rikkihub.service.affectedByEdit
+import me.rerere.rikkihub.service.agyQuestion
 import me.rerere.rikkihub.service.agyRevisionText
 import me.rerere.rikkihub.service.agyEditableTextSlots
 import me.rerere.rikkihub.service.agyFileUrl
@@ -131,6 +145,8 @@ class ChatVM internal constructor(
     internal val drafts: ChatDraftStore,
     /** 新会话要聊的角色；会话已经存在时不起作用。 */
     private val characterId: Uuid? = null,
+    /** 新会话指定的助手（路由透传，仅新建及进程恢复兜底用）。 */
+    private val routeAssistantId: Uuid? = null,
     private val context: Application,
     private val settingsStore: SettingsStore,
     private val conversationRepo: ConversationRepository,
@@ -157,6 +173,250 @@ class ChatVM internal constructor(
 
     private val _promptPolishErrors = MutableSharedFlow<Throwable>(extraBufferCapacity = 4)
     val promptPolishErrors: SharedFlow<Throwable> = _promptPolishErrors.asSharedFlow()
+
+    internal sealed interface LocalScrollIntent {
+        val visitToken: Long
+        val seq: Int
+        val conversationId: Uuid
+        val assistantId: Uuid
+        val generation: Long
+        val operationId: Uuid
+
+        data class Send(
+            override val visitToken: Long,
+            override val seq: Int,
+            override val conversationId: Uuid,
+            override val assistantId: Uuid,
+            override val generation: Long,
+            override val operationId: Uuid,
+            val replyPathKey: String,
+            val replyEpoch: Long,
+            val selectedBranch: String,
+            val admitted: Boolean = false,
+            val expectedMessageId: Uuid? = null,
+            val expectedQueueRunId: Uuid? = null,
+        ) : LocalScrollIntent
+
+        data class Regenerate(
+            override val visitToken: Long,
+            override val seq: Int,
+            override val conversationId: Uuid,
+            override val assistantId: Uuid,
+            override val generation: Long,
+            override val operationId: Uuid,
+            val userNodeId: Uuid,
+            val originalUserMessageId: Uuid,
+            val originalAnswerNodeId: Uuid?,
+            val isTailTurnAtInitiation: Boolean,
+            val allowUserReplacement: Boolean = false,
+            val prefixNodeIds: List<Uuid> = emptyList(),
+        ) : LocalScrollIntent
+    }
+
+    internal data class ActiveRegenHandover(
+        val intent: LocalScrollIntent.Regenerate,
+        val userMessageId: Uuid = intent.originalUserMessageId,
+        val answerMessageId: Uuid? = null,
+        val sourceMainAnchor: String? = null,
+        val originalAnswerMessageId: Uuid? = null,
+        val originalAnswerMessageIds: Set<Uuid> = emptySet(),
+        val directAnchor: Boolean = false,
+        val userTakenOver: Boolean = false,
+    )
+
+    private var nextPageVisitToken = 0L
+    @Volatile
+    private var activePageVisitToken = 0L
+    private val _activeVisitToken = MutableStateFlow(0L)
+    private var nextLocalScrollSeq = 0
+    private val _localScrollIntent = MutableStateFlow<LocalScrollIntent?>(null)
+    internal val localScrollIntent: StateFlow<LocalScrollIntent?> = _localScrollIntent.asStateFlow()
+    internal val turnOutcomes: StateFlow<Map<Uuid, TurnOutcome>> = chatService.getTurnOutcomesFlow(_conversationId)
+    internal var activeRegenHandover by mutableStateOf<ActiveRegenHandover?>(null)
+        private set
+
+    internal fun beginPageVisit(): Long {
+        val token = ++nextPageVisitToken
+        activePageVisitToken = token
+        _activeVisitToken.value = token
+        _localScrollIntent.value = null
+        activeRegenHandover = null
+        return token
+    }
+
+    internal fun currentPageVisitToken(): Long = activePageVisitToken
+
+    internal fun endPageVisit(token: Long) {
+        if (activePageVisitToken == token) {
+            activePageVisitToken = 0L
+            _activeVisitToken.value = 0L
+        }
+        val current = _localScrollIntent.value
+        if (current != null && current.visitToken == token) {
+            _localScrollIntent.value = null
+        }
+        if (activeRegenHandover?.intent?.visitToken == token) {
+            activeRegenHandover = null
+        }
+    }
+
+    internal fun beginDirectRegenerateHandover(
+        intent: LocalScrollIntent.Regenerate,
+        sourceMainAnchor: String,
+        originalAnswerMessageId: Uuid,
+        originalAnswerMessageIds: Set<Uuid>,
+    ): Boolean {
+        if (intent.visitToken == 0L || intent.visitToken != activePageVisitToken) return false
+        val currentIntent = _localScrollIntent.value
+        if (currentIntent != null && currentIntent.visitToken == intent.visitToken && currentIntent.seq > intent.seq) {
+            return false
+        }
+        val currentHandover = activeRegenHandover
+        if (currentHandover != null && currentHandover.intent.visitToken == intent.visitToken &&
+            currentHandover.intent.seq > intent.seq
+        ) {
+            return false
+        }
+        _localScrollIntent.value = null
+        activeRegenHandover = ActiveRegenHandover(
+            intent = intent,
+            userMessageId = intent.originalUserMessageId,
+            answerMessageId = null,
+            sourceMainAnchor = sourceMainAnchor,
+            originalAnswerMessageId = originalAnswerMessageId,
+            originalAnswerMessageIds = originalAnswerMessageIds,
+            directAnchor = true,
+            userTakenOver = false,
+        )
+        return true
+    }
+
+    internal fun recordConsumedRegenerate(
+        intent: LocalScrollIntent.Regenerate,
+        published: TurnOutcome.Published,
+        sourceMainAnchor: String? = null,
+    ) {
+        if (intent.visitToken == 0L || intent.visitToken != activePageVisitToken) return
+        activeRegenHandover = ActiveRegenHandover(
+            intent = intent,
+            userMessageId = published.userMessageId,
+            answerMessageId = published.answerMessageId,
+            sourceMainAnchor = sourceMainAnchor,
+            directAnchor = false,
+            userTakenOver = false,
+        )
+    }
+
+    internal fun markRegenerateHandoverTakenOver(visitToken: Long) {
+        val current = activeRegenHandover ?: return
+        if (current.intent.visitToken == visitToken && !current.userTakenOver) {
+            activeRegenHandover = current.copy(userTakenOver = true)
+        }
+    }
+
+    internal fun clearRegenerateHandover(operationId: Uuid? = null) {
+        val current = activeRegenHandover ?: return
+        if (operationId != null && current.intent.operationId != operationId) return
+        activeRegenHandover = null
+    }
+
+    internal suspend fun lookupReplyPoint(operationId: Uuid): ReplyPoint? =
+        conversationRepo.replyPoint(_conversationId, operationId)
+
+    internal fun invalidateLocalScrollIntent(
+        visitToken: Long? = null,
+        seq: Int? = null,
+        operationId: Uuid? = null,
+    ) {
+        val current = _localScrollIntent.value ?: return
+        if (visitToken != null && current.visitToken != visitToken) return
+        if (seq != null && current.seq != seq) return
+        if (operationId != null && current.operationId != operationId) return
+        _localScrollIntent.value = null
+    }
+
+    private fun registerLocalScrollIntent(intent: LocalScrollIntent): Boolean {
+        if (intent.visitToken == 0L || intent.visitToken != activePageVisitToken) return false
+        val current = _localScrollIntent.value
+        if (current != null && current.visitToken == intent.visitToken && current.seq > intent.seq) {
+            return false
+        }
+        val currentHandover = activeRegenHandover
+        if (currentHandover != null && currentHandover.intent.visitToken == intent.visitToken &&
+            currentHandover.intent.seq > intent.seq
+        ) {
+            return false
+        }
+        _localScrollIntent.value = intent
+        if (currentHandover != null && currentHandover.intent.visitToken == intent.visitToken) {
+            activeRegenHandover = null
+        }
+        return true
+    }
+
+    private fun markSendIntentAdmitted(
+        visitToken: Long,
+        seq: Int,
+        operationId: Uuid,
+        messageId: Uuid?,
+        queueRunId: Uuid?,
+    ) {
+        val current = _localScrollIntent.value as? LocalScrollIntent.Send ?: return
+        if (current.visitToken != visitToken || current.seq != seq || current.operationId != operationId) return
+        _localScrollIntent.value = current.copy(
+            admitted = true,
+            expectedMessageId = messageId ?: current.expectedMessageId,
+            expectedQueueRunId = queueRunId ?: current.expectedQueueRunId,
+        )
+    }
+
+    private fun updateSendIntentQueueRunId(operationId: Uuid, newQueueRunId: Uuid) {
+        val current = _localScrollIntent.value as? LocalScrollIntent.Send ?: return
+        if (current.operationId != operationId) return
+        if (current.visitToken != activePageVisitToken) return
+        _localScrollIntent.value = current.copy(expectedQueueRunId = newQueueRunId)
+    }
+
+    private fun buildRegenerateIntent(
+        source: Conversation,
+        message: UIMessage,
+        operationId: Uuid,
+        visitToken: Long,
+        allowUserReplacement: Boolean,
+    ): LocalScrollIntent.Regenerate? {
+        if (visitToken == 0L || visitToken != activePageVisitToken) return null
+        val visible = source.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
+        val userNode = if (source.cliSession?.agentId == CliAgent.AGY) {
+            source.agyQuestion(message)?.let { question ->
+                visible.firstOrNull { it.currentMessage.id == question.id }
+            }
+        } else {
+            findTurnUserNode(visible, message.id)
+        } ?: return null
+        val userIdx = visible.indexOfFirst { it.id == userNode.id }
+        if (userIdx < 0) return null
+        val directReply = visible.drop(userIdx + 1).firstOrNull { node ->
+            source.cliSession?.agentId != CliAgent.AGY || !source.isAgyLocalCommand(node.currentMessage.id)
+        }?.takeIf { it.role == MessageRole.ASSISTANT && !it.currentMessage.isContextCheckpoint }
+        val hasFollowingUser = visible.drop(userIdx + 1).any { node ->
+            node.isAnchorableUserNode() &&
+                (source.cliSession?.agentId != CliAgent.AGY || !source.isAgyLocalCommand(node.currentMessage.id))
+        }
+        return LocalScrollIntent.Regenerate(
+            visitToken = visitToken,
+            seq = ++nextLocalScrollSeq,
+            conversationId = source.id,
+            assistantId = source.assistantId,
+            generation = source.generation,
+            operationId = operationId,
+            userNodeId = userNode.id,
+            originalUserMessageId = userNode.currentMessage.id,
+            originalAnswerNodeId = directReply?.id,
+            isTailTurnAtInitiation = !hasFollowingUser,
+            allowUserReplacement = allowUserReplacement,
+            prefixNodeIds = visible.take(userIdx + 1).map { it.id },
+        )
+    }
 
     /** 输入框润色：用设置里的润色模型改写输入框文字（只是文字部分），可撤销。 */
     lateinit var promptPolisher: ChatInputPolisher
@@ -200,7 +460,7 @@ class ChatVM internal constructor(
     val voiceSession = VoiceSessionController(viewModelScope, context::getString) { text ->
         val target = checkNotNull(this) { context.getString(R.string.workspace_send_changed) }
         try {
-            if (WorkspaceSelection.pendingFor(target.assistantId) != null) throw MutationConflictException("WORKSPACE_CHANGED")
+            if (WorkspaceSelection.pendingFor(target, _conversationId) != null) throw MutationConflictException("WORKSPACE_CHANGED")
             chatService.enqueueVoiceMessage(_conversationId, text, expectedWorkspace = target)
         } catch (e: MutationConflictException) {
             val original = ChatInputState.Draft(text, text.length, text.length, false, emptyList(), emptyMap())
@@ -262,11 +522,12 @@ class ChatVM internal constructor(
         viewModelScope.launch {
             val requested = drafts.requestedAssistant?.takeIf { it.first == _conversationId }
             if (requested != null) drafts.requestedAssistant = null
+            val preferredAssistant = requested?.second ?: routeAssistantId
             val unsent = drafts.prepare(_conversationId)?.takeIf { saved ->
                 (requested == null || requested.second == saved.assistantId) &&
                     settingsStore.settingsSnapshot().getAssistantById(saved.assistantId) != null
             }
-            chatService.prepareChat(_conversationId, characterId, requested?.second, unsent)
+            chatService.prepareChat(_conversationId, characterId, preferredAssistant, unsent)
             conversation.map { it.draftOwner }.distinctUntilChanged().collectLatest {
                 val prior = currentDraft
                 val editing = prior?.activeInput
@@ -308,7 +569,9 @@ class ChatVM internal constructor(
         context.writeStringPreference("lastConversationId", _conversationId.toString())
         if (settingsStore.settingsFlow.value.assistantId != target) {
             settingsStore.tryUpdate { current ->
-                if (activation.isActive && conversation.value.assistantId == target && current.getAssistantById(target) != null) {
+                if (activation.isActive && conversation.value.assistantId == target &&
+                    current.getAssistantById(target)?.enabled == true
+                ) {
                     current.copy(assistantId = target)
                 } else current
             }
@@ -363,7 +626,7 @@ class ChatVM internal constructor(
     fun skipRefine() { chatService.skipActiveQubaguRefine(_conversationId) }
 
     private fun retryTargetCurrent(target: WorkspaceTarget): Boolean {
-        if (WorkspaceSelection.pendingFor(target.assistantId) != null) {
+        if (WorkspaceSelection.pendingFor(target, _conversationId) != null) {
             reportWorkspaceFailure(IllegalStateException(context.getString(R.string.workspace_binding_busy)))
             return false
         }
@@ -380,7 +643,7 @@ class ChatVM internal constructor(
         if (!retryTargetCurrent(target)) return
         if (recovery.pureTextWithoutTools) chatService.setPureTextWithoutTools(_conversationId, currentChatModel.value?.id)
         val anchor = conversation.value.currentMessages.lastOrNull {
-            it.role == MessageRole.USER && !it.isContextCheckpoint &&
+            it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isNoticeOnly() &&
                 (error.retryAnchor == null || it.id == error.retryAnchor)
         }
         val pendingAttached = anchor?.let { msg ->
@@ -435,7 +698,7 @@ class ChatVM internal constructor(
     internal fun continueAttachedSend(
         state: AttachedSendState, target: WorkspaceTarget, recovery: ChatRequestRecovery? = null,
     ) {
-        if (state.targetChanged || state.holdReason != null || WorkspaceSelection.pendingFor(target.assistantId) != null) {
+        if (state.targetChanged || state.holdReason != null || WorkspaceSelection.pendingFor(target, _conversationId) != null) {
             review = WorkspaceReview.Attached(state, recovery)
             return
         }
@@ -482,11 +745,14 @@ class ChatVM internal constructor(
                     throw MutationConflictException("WORKSPACE_CHANGED")
                 }
             }
-            is WorkspaceReview.Queued -> chatService.continueQueuedSend(
-                conversationId = _conversationId, messageId = item.message.id,
-                expectedRunId = item.message.queueRunId, expectedWorkspace = target, historyChoice = choice,
-                siwcPermit = chatService.chatPlanPermit(currentChatModel.value),
-            )
+            is WorkspaceReview.Queued -> {
+                val newRunId = chatService.continueQueuedSend(
+                    conversationId = _conversationId, messageId = item.message.id,
+                    expectedRunId = item.message.queueRunId, expectedWorkspace = target, historyChoice = choice,
+                    siwcPermit = chatService.chatPlanPermit(currentChatModel.value),
+                )
+                updateSendIntentQueueRunId(item.message.operation, newRunId)
+            }
             is WorkspaceReview.Attached -> chatService.continueAttachedSend(
                 conversationId = _conversationId, messageId = item.state.messageId, confirmChanged = true,
                 siwcPermit = chatService.chatPlanPermit(currentChatModel.value), recovery = item.recovery,
@@ -521,6 +787,7 @@ class ChatVM internal constructor(
         )
         val target = message.workspace ?: chat.workspaceTarget(settings.value) ?: return
         val backup = ChatDraft.PendingSend(message.webOperation ?: message.id, original, message.answer, target, null, target.workspaceId, chat.replyPathKey)
+        invalidateLocalScrollIntent(operationId = message.operation)
         current.pending.firstOrNull { it.id == backup.id }?.let {
             if (!it.cancelling) cancelPending(it, message.queueRunId)
             return
@@ -532,16 +799,39 @@ class ChatVM internal constructor(
             var removed = false
             try {
                 if (drafts.save(chat, current)?.await() != true) return@launch
-                removed = chatService.removeQueuedMessage(
+                val withdraw = chatService.withdrawQueuedMessage(
                     _conversationId, message.id, recover = true, expectedRunId = message.queueRunId,
-                ) != null
-                if (!removed) throw MutationConflictException("ATTACHED_SEND_STALE")
-                chatService.awaitQueueWrite(_conversationId)
-                val phase = conversationRepo.sendPhase(_conversationId, backup.id)
-                if (phase == "CANCELLED" || phase == null && message.webOperation == null) {
-                    current.withdrawn[message.id] = original
-                } else {
-                    backup.unconfirmed = Unconfirmed.CANCELLATION
+                )
+                when (withdraw.status) {
+                    ChatService.QueuedWithdrawStatus.WITHDRAWN -> {
+                        removed = true
+                        chatService.awaitQueueWrite(_conversationId)
+                        val phase = conversationRepo.sendPhase(_conversationId, backup.id)
+                        if (phase == "CANCELLED" || phase == null && message.webOperation == null) {
+                            current.withdrawn[message.id] = original
+                        } else {
+                            backup.unconfirmed = Unconfirmed.CANCELLATION
+                        }
+                    }
+                    ChatService.QueuedWithdrawStatus.PENDING_VERIFY_CONFLICT -> {
+                        backup.unconfirmed = Unconfirmed.CANCELLATION
+                        reportWorkspaceFailure(IllegalStateException(context.getString(R.string.cli_history_status_uncertain)))
+                    }
+                    ChatService.QueuedWithdrawStatus.ALREADY_COMMITTED -> {
+                        reportWorkspaceFailure(IllegalStateException(context.getString(R.string.workspace_send_check)))
+                    }
+                    ChatService.QueuedWithdrawStatus.STALE_RUN_ID -> {
+                        throw MutationConflictException("ATTACHED_SEND_STALE")
+                    }
+                    ChatService.QueuedWithdrawStatus.NOT_FOUND -> {
+                        chatService.awaitQueueWrite(_conversationId)
+                        val phase = conversationRepo.sendPhase(_conversationId, backup.id)
+                        if (phase == "CANCELLED") {
+                            current.withdrawn[message.id] = original
+                        } else {
+                            throw MutationConflictException("ATTACHED_SEND_STALE")
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -557,8 +847,15 @@ class ChatVM internal constructor(
 
     fun beginEditQueuedMessage(id: Uuid) = chatService.beginEditQueuedMessage(_conversationId, id)
 
-    fun finishEditQueuedMessage(id: Uuid, parts: List<UIMessagePart>?) =
-        chatService.finishEditQueuedMessage(_conversationId, id, parts, chatService.chatPlanPermit(currentChatModel.value))
+    fun finishEditQueuedMessage(id: Uuid, parts: List<UIMessagePart>?) {
+        val opId = messageQueue.value.messages.firstOrNull { it.id == id }?.operation ?: id
+        val result = chatService.finishEditQueuedMessageChecked(
+            _conversationId, id, parts, chatService.chatPlanPermit(currentChatModel.value),
+        )
+        if (result is MessageQueue.FinishEditResult.Applied && result.updatedQueueRunId != null) {
+            updateSendIntentQueueRunId(opId, result.updatedQueueRunId)
+        }
+    }
 
     fun resumeMessageQueue() = chatService.resumeMessageQueue(_conversationId, personalChat = true)
 
@@ -603,8 +900,8 @@ class ChatVM internal constructor(
     }
 
     // 新会话开始前归入抽屉里选中的文件夹
-    suspend fun updateDraftFolder(folderId: Uuid?) {
-        chatService.updateDraftConversationFolder(_conversationId, folderId)
+    suspend fun updateDraftFolder(folderId: Uuid?, preserveExisting: Boolean = false) {
+        chatService.updateDraftConversationFolder(_conversationId, folderId, preserveExisting)
     }
 
     // 设置聊天模型
@@ -636,9 +933,10 @@ class ChatVM internal constructor(
         answer: Boolean = true,
         fromBoard: Boolean = false,
         expectedWorkspace: WorkspaceTarget?,
-        binding: WorkspaceSelection? = expectedWorkspace?.let { WorkspaceSelection.pendingFor(it.assistantId) },
+        binding: WorkspaceSelection? = expectedWorkspace?.let { WorkspaceSelection.pendingFor(it, _conversationId) },
         skip: AttachedSendState? = null,
         previewToken: String? = null,
+        visitToken: Long = currentPageVisitToken(),
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
         val current = currentDraft ?: return false
@@ -667,6 +965,22 @@ class ChatVM internal constructor(
         )
         val permit = if (fromBoard) null else chatService.chatPlanPermit(currentChatModel.value)
         analytics.logEvent("ai_send_message", null)
+        val intentSeq = ++nextLocalScrollSeq
+        val registeredIntent = registerLocalScrollIntent(
+            LocalScrollIntent.Send(
+                visitToken = visitToken,
+                seq = intentSeq,
+                conversationId = chat.id,
+                assistantId = chat.assistantId,
+                generation = chat.generation,
+                operationId = send.id,
+                replyPathKey = chat.replyPathKey,
+                replyEpoch = chat.replyEpoch,
+                selectedBranch = chat.selectedBranch,
+                admitted = false,
+                expectedMessageId = if (previewToken == null) send.id else null,
+            ),
+        )
         fun submit(to: WorkspaceTarget, choice: HistoryChoice?) = chatService.sendMessage(
             _conversationId, content, answer, permit, containsQuote = input.quoted,
             expectedBranch = to.branch, expectedCliAgentId = to.cliAgentId, expectedFreehand = to.freehand,
@@ -679,13 +993,16 @@ class ChatVM internal constructor(
             try {
                 submit(target, history?.second).also { send.submitting = true }
             } catch (e: ChatService.AttachedSendBlockingException) {
+                if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                 if (fromBoard) reportMessageChangeFailure(e)
                 else pendingAttachedSendChoice = BlockedSend(e.messageId, content, answer, target, attachedSend.value?.runId)
                 return false
             } catch (e: CancellationException) {
+                if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                 throw e
             } catch (e: Exception) {
                 if (e.message != "HISTORY_CHOICE") {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                     if (e.message == "WORKSPACE_CHANGED") current.targetChanged = true
                     else reportWorkspaceFailure(e)
                     return false
@@ -695,7 +1012,18 @@ class ChatVM internal constructor(
             }
         } else null
         if (history != null) current.nextHistory = null
-        if (direct && admission == null && send.historyDecision == null) return true
+        if (direct && admission == null && send.historyDecision == null) {
+            if (registeredIntent) {
+                markSendIntentAdmitted(
+                    visitToken = visitToken,
+                    seq = intentSeq,
+                    operationId = send.id,
+                    messageId = send.id,
+                    queueRunId = chatService.resolvedWebSendQueueRunId(_conversationId, send.id),
+                )
+            }
+            return true
+        }
 
         current.pending += send
         chatService.addConversationReference(_conversationId)
@@ -704,6 +1032,7 @@ class ChatVM internal constructor(
                 // The composer has handed off this snapshot and is already available for the next draft.
                 val saved = drafts.save(chat, current)
                 if (!direct && saved?.await() != true) {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                     if (current.pending.remove(send)) {
                         current.recover(send)
                         if (history != null && current.nextHistory == null && send.id !in current.withdrawn) current.nextHistory = history
@@ -711,20 +1040,32 @@ class ChatVM internal constructor(
                     return@launch
                 }
                 prior?.join()
-                if (send !in current.pending || current.deleted) return@launch
+                if (send !in current.pending || current.deleted) {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                    return@launch
+                }
                 val destination = binding?.resolve(target) ?: target
                 send.resolved = destination
-                if (send !in current.pending || current.deleted) return@launch
+                if (send !in current.pending || current.deleted) {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                    return@launch
+                }
                 var choice = history?.second
                 var usePreview = previewToken
                 var skipOriginal = skip
                 var receipt = admission
                 while (true) {
                     send.historyDecision?.let { decision ->
-                        choice = decision.await() ?: return@launch
+                        choice = decision.await() ?: run {
+                            if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                            return@launch
+                        }
                         send.historyDecision = null
                     }
-                    if (send !in current.pending || current.deleted) return@launch
+                    if (send !in current.pending || current.deleted) {
+                        if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                        return@launch
+                    }
                     send.submitting = true
                     try {
                         val token = usePreview
@@ -756,24 +1097,69 @@ class ChatVM internal constructor(
                         if (attachedSend.value == null) skipOriginal = null
                     }
                 }
-                if (!send.cancelling && send.unconfirmed == null) current.pending.remove(send)
+                if (!send.cancelling && send.unconfirmed == null) {
+                    current.pending.remove(send)
+                    val resolvedId = if (previewToken != null) {
+                        chatService.resolvedWebSendMessageId(_conversationId, send.id)
+                    } else {
+                        chatService.resolvedWebSendMessageId(_conversationId, send.id) ?: send.id
+                    }
+                    if (registeredIntent) {
+                        markSendIntentAdmitted(
+                            visitToken = visitToken,
+                            seq = intentSeq,
+                            operationId = send.id,
+                            messageId = resolvedId,
+                            queueRunId = chatService.resolvedWebSendQueueRunId(_conversationId, send.id),
+                        )
+                    }
+                } else if (registeredIntent) {
+                    invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                }
             } catch (e: Exception) {
-                if (e is CancellationException && !currentCoroutineContext().isActive) throw e
-                if (send.cancelling || send.unconfirmed != null || send !in current.pending) return@launch
+                if (e is CancellationException && !currentCoroutineContext().isActive) {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                    throw e
+                }
+                if (send.cancelling || send.unconfirmed != null || send !in current.pending) {
+                    if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                    return@launch
+                }
                 if (send.submitting) {
                     val phase = try {
                         conversationRepo.sendPhase(chat.id, send.id)
                     } catch (cancel: CancellationException) {
+                        if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                         throw cancel
                     } catch (_: Exception) {
+                        if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                         if (!send.cancelling) send.unconfirmed = Unconfirmed.SUBMISSION
                         return@launch
                     }
                     if (phase != null && phase != "CANCELLED") {
-                        if (!send.cancelling && send.unconfirmed == null) current.pending.remove(send)
+                        if (!send.cancelling && send.unconfirmed == null) {
+                            current.pending.remove(send)
+                            if (phase != "HELD" && registeredIntent) {
+                                val resolvedId = if (previewToken != null) {
+                                    chatService.resolvedWebSendMessageId(_conversationId, send.id)
+                                } else {
+                                    chatService.resolvedWebSendMessageId(_conversationId, send.id) ?: send.id
+                                }
+                                markSendIntentAdmitted(
+                                    visitToken = visitToken,
+                                    seq = intentSeq,
+                                    operationId = send.id,
+                                    messageId = resolvedId,
+                                    queueRunId = chatService.resolvedWebSendQueueRunId(_conversationId, send.id),
+                                )
+                            } else if (registeredIntent) {
+                                invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
+                            }
+                        }
                         return@launch
                     }
                 }
+                if (registeredIntent) invalidateLocalScrollIntent(visitToken, intentSeq, send.id)
                 if (!send.cancelling && send.unconfirmed == null && current.pending.remove(send)) {
                     current.recover(send)
                     if (history != null && current.owner == chat.draftOwner && send.id !in current.withdrawn && current.nextHistory == null) {
@@ -839,6 +1225,7 @@ class ChatVM internal constructor(
     internal fun cancelWait(wait: ChatService.Wait) {
         val operation = wait.operationId ?: return
         val run = wait.runId ?: return
+        invalidateLocalScrollIntent(operationId = operation)
         val queued = messageQueue.value.messages.firstOrNull { it.operation == operation && it.queueRunId == run }
         if (queued != null) return removeQueuedMessage(queued)
         val attached = attachedSend.value?.takeIf { it.operationId == operation && it.runId == run }
@@ -864,10 +1251,12 @@ class ChatVM internal constructor(
             send.historyDecision?.complete(null)
             current.recover(send)
             drafts.save(conversation.value, current)
+            invalidateLocalScrollIntent(operationId = send.id)
             return
         }
         val run = expectedRunId ?: waitState.value?.takeIf { it.operationId == send.id }?.runId
         send.cancelling = true
+        invalidateLocalScrollIntent(operationId = send.id)
         drafts.save(conversation.value, current)
         drafts.appScope.launch {
             try {
@@ -1095,6 +1484,9 @@ class ChatVM internal constructor(
                             onReviewCheckpoints(affected.map { it.currentMessage.id })
                             return@launch
                         }
+                    }
+                    if (activeRegenHandover != null) {
+                        activeRegenHandover = null
                     }
                     localSelection = updated.currentMessage.id
                     chatService.selectMessageNode(
@@ -1479,24 +1871,44 @@ class ChatVM internal constructor(
         attachmentRequest = null
         if (uri == null) return
         viewModelScope.launch {
+            var intent: LocalScrollIntent.Regenerate? = null
             try {
                 val file = filesManager.saveUploadFromUri(uri)
+                // OpenDocument 回调发生在 ON_START（早于 ON_RESUME），等待页面恢复活跃访问后再取新 visitToken
+                val visitToken = currentPageVisitToken().takeIf { it != 0L }
+                    ?: withTimeoutOrNull(1_500L) { _activeVisitToken.first { it != 0L } }
+                    ?: 0L
+                intent = buildRegenerateIntent(
+                    source = request.source,
+                    message = request.message,
+                    operationId = request.operation,
+                    visitToken = visitToken,
+                    allowUserReplacement = true,
+                )
+                if (intent != null) registerLocalScrollIntent(intent)
                 submitAgy(request.source, request.message, request.includeOnce, request.reroll, request.operation,
                     request.files + (request.missing.index to file.id), request.target)
+                if (attachmentRequest != null && intent != null) {
+                    invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+                }
             } catch (cancel: CancellationException) {
+                intent?.let { invalidateLocalScrollIntent(it.visitToken, it.seq, it.operationId) }
                 throw cancel
             } catch (error: Exception) {
+                intent?.let { invalidateLocalScrollIntent(it.visitToken, it.seq, it.operationId) }
                 chatService.addError(error, request.source.id, title = context.getString(R.string.error_title_operation))
             }
         }
     }
 
-    fun regenerateAtMessage(
+    internal fun regenerateAtMessage(
         message: UIMessage,
         target: WorkspaceTarget,
         regenerateAssistantMsg: Boolean = true,
         includeOnce: Boolean = false,
         source: Conversation = conversation.value,
+        directPinEligible: Boolean = false,
+        onDirectPinAdmitted: ((LocalScrollIntent.Regenerate, String, Uuid, Set<Uuid>) -> Unit)? = null,
     ) {
         if (!retryTargetCurrent(target)) return
         analytics.logEvent("ai_regenerate_at_message", null)
@@ -1507,30 +1919,84 @@ class ChatVM internal constructor(
             continueAttachedSend(pendingAttached, target)
             return
         }
+        val visitToken = currentPageVisitToken()
+        val opId = Uuid.random()
         if (regenerateAssistantMsg) rememberReply(source, message)
         if (source.cliSession?.agentId == CliAgent.AGY && regenerateAssistantMsg) {
             val original = chatService.regenerationSource(source.id) ?: source
+            val intent = buildRegenerateIntent(
+                source = original,
+                message = message,
+                operationId = opId,
+                visitToken = visitToken,
+                allowUserReplacement = false,
+            )
+            if (intent != null) registerLocalScrollIntent(intent)
             viewModelScope.launch {
                 try {
-                    submitAgy(original, message, includeOnce, reroll = false, target = target)
+                    submitAgy(original, message, includeOnce, reroll = false, operation = opId, target = target)
+                    if (attachmentRequest != null && intent != null) {
+                        invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+                    }
                 } catch (cancel: CancellationException) {
+                    if (intent != null) invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
                     throw cancel
                 } catch (error: Exception) {
+                    if (intent != null) invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
                     chatService.addError(error, original.id, title = context.getString(R.string.error_title_regenerate_message))
                 }
             }
             return
         }
+        val intent = if (regenerateAssistantMsg) {
+            buildRegenerateIntent(
+                source = source,
+                message = message,
+                operationId = opId,
+                visitToken = visitToken,
+                allowUserReplacement = false,
+            )
+        } else null
+        val directAnswerNode = intent?.originalAnswerNodeId?.let { answerNodeId ->
+            source.messageNodes.firstOrNull { it.id == answerNodeId }
+        }
+        val useDirectPin = directPinEligible &&
+            onDirectPinAdmitted != null &&
+            source.cliSession == null &&
+            regenerateAssistantMsg &&
+            intent != null &&
+            !intent.allowUserReplacement &&
+            directAnswerNode != null
+        if (!useDirectPin && intent != null) registerLocalScrollIntent(intent)
+        var submitted = false
         try {
             runUnlessCompressing {
                 chatService.regenerateAtMessage(
                     source.id, message, regenerateAssistantMsg, chatService.chatPlanPermit(currentChatModel.value),
-                    includeOnce = includeOnce, operationId = Uuid.random(), expectedFollowing = source.following(message),
+                    includeOnce = includeOnce, operationId = opId, expectedFollowing = source.following(message),
                     expectedReplyEpoch = source.replyEpoch, expectedPathStamp = source.replyPathStamp,
                 )
+                submitted = true
+                if (useDirectPin &&
+                    intent != null &&
+                    directAnswerNode != null &&
+                    onDirectPinAdmitted != null &&
+                    turnOutcomes.value[opId] !is TurnOutcome.Ended
+                ) {
+                    onDirectPinAdmitted(
+                        intent,
+                        "main/${source.replyPathKey}",
+                        directAnswerNode.currentMessage.id,
+                        directAnswerNode.messages.mapTo(hashSetOf()) { it.id },
+                    )
+                }
             }
         } catch (conflict: MutationConflictException) {
             reportMessageChangeFailure(conflict)
+        } finally {
+            if (!submitted && !useDirectPin && intent != null) {
+                invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+            }
         }
     }
 
@@ -1538,20 +2004,38 @@ class ChatVM internal constructor(
     fun rerollDice(messageId: Uuid, target: WorkspaceTarget) {
         if (!retryTargetCurrent(target)) return
         val source = conversation.value
+        val visitToken = currentPageVisitToken()
+        val opId = Uuid.random()
         viewModelScope.launch {
+            val selected = source.getMessageNodeByMessageId(messageId)?.currentMessage ?: return@launch
+            rememberReply(source, selected)
+            val intent = buildRegenerateIntent(
+                source = source,
+                message = selected,
+                operationId = opId,
+                visitToken = visitToken,
+                allowUserReplacement = true,
+            )
+            if (intent != null) registerLocalScrollIntent(intent)
             try {
-                val selected = source.getMessageNodeByMessageId(messageId)?.currentMessage ?: return@launch
-                rememberReply(source, selected)
                 if (source.cliSession?.agentId == CliAgent.AGY) {
-                    submitAgy(source, selected, includeOnce = false, reroll = true, target = target)
-                } else chatService.rerollDice(
-                    source.id, messageId, chatService.chatPlanPermit(currentChatModel.value),
-                    expectedFollowing = source.following(selected), expectedReplyEpoch = source.replyEpoch,
-                    expectedPathStamp = source.replyPathStamp,
-                )
+                    submitAgy(source, selected, includeOnce = false, reroll = true, operation = opId, target = target)
+                    if (attachmentRequest != null && intent != null) {
+                        invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
+                    }
+                } else {
+                    chatService.rerollDice(
+                        source.id, messageId, chatService.chatPlanPermit(currentChatModel.value),
+                        operationId = opId,
+                        expectedFollowing = source.following(selected), expectedReplyEpoch = source.replyEpoch,
+                        expectedPathStamp = source.replyPathStamp,
+                    )
+                }
             } catch (e: CancellationException) {
+                if (intent != null) invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
                 throw e
             } catch (e: Exception) {
+                if (intent != null) invalidateLocalScrollIntent(intent.visitToken, intent.seq, intent.operationId)
                 chatService.addError(e, conversationId = _conversationId, title = context.getString(R.string.error_title_operation))
             }
         }
@@ -1664,7 +2148,18 @@ class ChatVM internal constructor(
         val current = conversation.value
         val currentSettings = settings.value
         val assistant = currentSettings.assistants.firstOrNull { it.id == current.assistantId }
-        if (freehand && assistant?.workspaceId == null) {
+        val effectivePrimaryId = current.effectivePrimaryWorkspaceId(currentSettings)
+        val isLockedEmpty = current.isLockedToEmptyWorkspace
+        if (agentId != null && isLockedEmpty) {
+            chatService.addError(
+                IllegalStateException(context.getString(R.string.cli_error_workspace_locked_empty)),
+                _conversationId,
+                title = context.getString(R.string.error_title_cli),
+                affectsReply = false,
+            )
+            return null
+        }
+        if (freehand && effectivePrimaryId == null) {
             chatService.addError(IllegalStateException(context.getString(R.string.freehand_bind_phone)), _conversationId,
                 title = context.getString(R.string.error_title_cli), affectsReply = false)
             return null
@@ -1675,7 +2170,7 @@ class ChatVM internal constructor(
                     chatService.setConversationCli(
                         _conversationId, agentId, freehand = freehand,
                         expected = current.takeIf { freehand || it.cliSession?.isFreehandAgy == true },
-                        expectedWorkspaceId = assistant?.workspaceId?.toString().takeIf { freehand },
+                        expectedWorkspaceId = effectivePrimaryId?.toString().takeIf { freehand },
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -1694,7 +2189,7 @@ class ChatVM internal constructor(
         }
         val newId = Uuid.random()
         drafts.requestedAssistant = newId to current.assistantId
-        val usesShared = assistant?.workspaceId == null
+        val usesShared = !isLockedEmpty && effectivePrimaryId == null
         chatService.prepareNewCliConversation(newId, agentId?.let {
             me.rerere.rikkihub.data.cli.CliAgent.initialSession(
                 agentId = it,
@@ -1703,7 +2198,7 @@ class ChatVM internal constructor(
                 currentPermissionMode = current.cliSession?.permissionMode,
                 agentDefaults = currentSettings.cliAgentDefaults,
                 usesSharedWorkspace = usesShared,
-                freehandWorkspaceId = if (freehand) requireNotNull(assistant?.workspaceId).toString() else null,
+                freehandWorkspaceId = if (freehand) requireNotNull(effectivePrimaryId).toString() else null,
             )
         })
         return newId
@@ -1772,7 +2267,7 @@ class ChatVM internal constructor(
     fun cliStderrTail(): String? = chatService.cliStderrTail(_conversationId)
 
     fun runCliShellCommand(command: String, target: WorkspaceTarget, onAccepted: () -> Unit): Job {
-        val binding = WorkspaceSelection.pendingFor(target.assistantId)
+        val binding = WorkspaceSelection.pendingFor(target, _conversationId)
         return viewModelScope.launch {
             try {
                 chatService.runCliShellCommand(
@@ -1903,8 +2398,110 @@ class ChatVM internal constructor(
         chatService.launchQubaguRefine(_conversationId, messageId)
     }
 
-    internal fun changeWorkspace(seen: Assistant, bindingId: String, workspaceId: Uuid?) {
-        WorkspaceSelection.select(settingsStore, drafts.appScope, seen, bindingId, workspaceId)
+    internal fun changeWorkspaces(
+        chat: Conversation,
+        setting: Settings,
+        workspaceIds: List<Uuid>,
+        workspaces: List<WorkspaceEntity>,
+    ) {
+        val pendingConv = WorkspaceSelection.pendingForConversation(chat.id)
+        val effectiveLocked = pendingConv?.locked ?: chat.isWorkspaceLocked
+        if (effectiveLocked) {
+            val target = chat.workspaceTarget(setting) ?: return
+            WorkspaceSelection.changeConversation(
+                chatService = chatService,
+                scope = drafts.appScope,
+                conversationId = chat.id,
+                expected = target,
+                locked = true,
+                ids = workspaceIds,
+                displayIds = workspaceIds,
+                workspaces = workspaces,
+                folderId = chat.folderId,
+                initialTitle = chat.title.takeIf { it.isNotBlank() },
+                formatError = { error ->
+                    workspaceErrorResource(error.message)?.let { context.getString(it) }
+                        ?: error.message?.takeIf { it.isNotBlank() }
+                        ?: context.getString(R.string.workspace_lock_save_failed)
+                },
+                onError = { error, message ->
+                    chatService.addError(
+                        IllegalStateException(message, error),
+                        chat.id,
+                        title = context.getString(R.string.workspace_lock_save_failed),
+                        affectsReply = false,
+                    )
+                },
+                onRetry = {
+                    val latestChat = chatService.getConversationFlow(chat.id).value
+                    val latestSettings = settingsStore.settingsFlow.value
+                    changeWorkspaces(latestChat, latestSettings, workspaceIds, workspaces)
+                },
+            )
+        } else {
+            val assistant = setting.getAssistantById(chat.assistantId) ?: return
+            WorkspaceSelection.select(
+                store = settingsStore,
+                scope = drafts.appScope,
+                assistant = assistant,
+                bindingId = setting.workspaceBinding(assistant.id),
+                workspaceIds = workspaceIds,
+                workspaces = workspaces,
+            )
+        }
+    }
+
+    internal fun toggleWorkspaceLock(
+        chat: Conversation,
+        setting: Settings,
+        workspaces: List<WorkspaceEntity>,
+    ) {
+        val target = chat.workspaceTarget(setting) ?: return
+        val assistant = setting.getAssistantById(chat.assistantId)
+        val pendingConv = WorkspaceSelection.pendingForConversation(chat.id)
+        val currentlyLocked = pendingConv?.locked ?: chat.isWorkspaceLocked
+        val nextLocked = !currentlyLocked
+        val displayIds = if (nextLocked) {
+            when {
+                pendingConv != null -> pendingConv.workspaceIds
+                chat.isWorkspaceSelectionCorrupted -> emptyList()
+                else -> WorkspaceSelection.pendingFor(chat.assistantId)?.workspaceIds
+                    ?: chat.effectiveWorkspaceIds(setting)
+            }
+        } else {
+            WorkspaceSelection.pendingFor(chat.assistantId)?.workspaceIds
+                ?: assistant?.workspaceIds.orEmpty()
+        }
+        WorkspaceSelection.changeConversation(
+            chatService = chatService,
+            scope = drafts.appScope,
+            conversationId = chat.id,
+            expected = target,
+            locked = nextLocked,
+            ids = null,
+            displayIds = displayIds,
+            workspaces = workspaces,
+            folderId = chat.folderId,
+            initialTitle = chat.title.takeIf { it.isNotBlank() },
+            formatError = { error ->
+                workspaceErrorResource(error.message)?.let { context.getString(it) }
+                    ?: error.message?.takeIf { it.isNotBlank() }
+                    ?: context.getString(R.string.workspace_lock_save_failed)
+            },
+            onError = { error, message ->
+                chatService.addError(
+                    IllegalStateException(message, error),
+                    chat.id,
+                    title = context.getString(R.string.workspace_lock_save_failed),
+                    affectsReply = false,
+                )
+            },
+            onRetry = {
+                val latestChat = chatService.getConversationFlow(chat.id).value
+                val latestSettings = settingsStore.settingsFlow.value
+                toggleWorkspaceLock(latestChat, latestSettings, workspaces)
+            },
+        )
     }
 
     internal fun changeDirectory(target: WorkspaceTarget, patch: ConversationMetadataPatch) {

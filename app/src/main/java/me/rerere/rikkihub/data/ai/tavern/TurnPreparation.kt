@@ -539,7 +539,7 @@ class PreparedTurn internal constructor(
         val real = messages.indices.filter { !messages[it].isSynthetic }
         val depthOf = real.withIndex().associate { (position, index) -> index to real.size - 1 - position }
         return messages.mapIndexed { index, message ->
-            if (message.isContextCheckpoint || message.literalInput) return@mapIndexed message
+            if (message.isContextCheckpoint || message.literalInput || message.isNoticeOnly()) return@mapIndexed message
             val depth = depthOf[index] ?: return@mapIndexed message
             val placement = when (message.role) {
                 MessageRole.USER -> RegexPlacement.USER_INPUT

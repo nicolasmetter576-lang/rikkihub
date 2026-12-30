@@ -25,6 +25,8 @@ import me.rerere.rikkihub.data.ai.restoreProtocolFailedAttempt
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.assistive.AssistivePostAction
+import me.rerere.rikkihub.data.board.StewardLetters
+import me.rerere.rikkihub.data.model.ChatWorkspaceSelection
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
@@ -35,6 +37,7 @@ import me.rerere.rikkihub.data.siwc.SiwcPermit
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import me.rerere.rikkihub.data.cli.AgyDispatch
+import me.rerere.rikkihub.data.cli.CliPrompts
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -44,6 +47,63 @@ private const val IDLE_TIMEOUT_MS = 5_000L
 
 internal class ReplyAttempt(val conversationId: Uuid, val answerId: Uuid) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ReplyAttempt>
+}
+
+internal enum class TurnOutcomeKind { SEND, REGENERATE }
+
+internal sealed interface TurnOutcome {
+    val kind: TurnOutcomeKind
+    val operationId: Uuid
+    val assistantId: Uuid
+    val generation: Long
+
+    data class Published(
+        override val kind: TurnOutcomeKind,
+        override val operationId: Uuid,
+        override val assistantId: Uuid,
+        override val generation: Long,
+        val userNodeId: Uuid,
+        val userMessageId: Uuid,
+        val queueRunId: Uuid? = null,
+        val answerMessageId: Uuid? = null,
+        val answerAnchorNodeId: Uuid? = null,
+    ) : TurnOutcome
+
+    data class Ended(
+        override val kind: TurnOutcomeKind,
+        override val operationId: Uuid,
+        override val assistantId: Uuid,
+        override val generation: Long,
+    ) : TurnOutcome
+}
+
+internal data class BoundRegenerateTurn(
+    val operationId: Uuid,
+    val job: Job,
+    val assistantId: Uuid,
+    val generation: Long,
+    val userNodeId: Uuid,
+    val originalUserMessageId: Uuid,
+    val originalAnswerNodeId: Uuid?,
+    val originalAnswerMessageIds: Set<Uuid>,
+    val nextUserNodeId: Uuid? = null,
+    val allowUserReplacement: Boolean = false,
+    @Volatile var expectedUserMessageId: Uuid = originalUserMessageId,
+)
+
+private const val MAX_TURN_OUTCOMES = 32
+
+private fun UIMessage.hasDisplayableReplyContent(): Boolean {
+    if (role != MessageRole.ASSISTANT || isContextCheckpoint || isSynthetic) return false
+    val cleaned = withoutTemporaryImagePreviews()
+    return cleaned.parts.any { part ->
+        when (part) {
+            is UIMessagePart.Text -> part.text.isNotEmpty()
+            is UIMessagePart.Reasoning -> part.reasoning.isNotEmpty()
+            is UIMessagePart.Notice -> false
+            else -> true
+        }
+    }
 }
 
 data class AttachedSendState(
@@ -76,11 +136,17 @@ class ConversationSession(
     @Volatile internal var replyPlan: ReplyPlan? = null
     @Volatile internal var savingReply: Uuid? = null
     @Volatile internal var appliedWorkspaceBinding: String? = null
+    @Volatile internal var appliedPrimaryWorkspaceId: Uuid? = null
     internal var tavernChat: TavernChat? = null
     internal var tavernContinuation: Job? = null
     internal var webResults: Pair<String, me.rerere.rikkihub.data.ai.tavern.TavernScriptEdits>? = null
     internal val leftScriptVisits = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
     internal val acceptedWebSends = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+    internal val webSendMessageIds = java.util.concurrent.ConcurrentHashMap<Uuid, Uuid>()
+    internal val webSendInitialRunIds = java.util.concurrent.ConcurrentHashMap<Uuid, Uuid>()
+    private val mutableTurnOutcomes = MutableStateFlow<Map<Uuid, TurnOutcome>>(emptyMap())
+    internal val turnOutcomes: StateFlow<Map<Uuid, TurnOutcome>> = mutableTurnOutcomes.asStateFlow()
+    private var activeRegenerateTurn: BoundRegenerateTurn? = null
     internal val commandWait = MutableStateFlow<Pair<Job, ChatService.Wait>?>(null)
     @Volatile internal var commandAction: Job? = null
     internal val dispatch = MutableStateFlow<AgyDispatch?>(null)
@@ -180,6 +246,7 @@ class ConversationSession(
             customSystemPrompt = current.customSystemPrompt,
             workspaceCwd = current.workspaceCwd,
             workspaceCwdScoped = current.workspaceCwdScoped,
+            workspaceSelection = current.workspaceSelection,
             modeInjectionIds = current.modeInjectionIds,
             lorebookIds = current.lorebookIds,
             diceIds = current.diceIds,
@@ -238,7 +305,8 @@ class ConversationSession(
         val current = state.value
         if (current.generation != expected.generation || current.assistantId != expected.assistantId ||
             current.collaborationOverride != expected.collaborationOverride || current.subagents != expected.subagents ||
-            current.workspaceCwd != expected.workspaceCwd || current.workspaceCwdScoped != expected.workspaceCwdScoped
+            current.workspaceCwd != expected.workspaceCwd || current.workspaceCwdScoped != expected.workspaceCwdScoped ||
+            current.workspaceSelection != expected.workspaceSelection
         ) throw MutationConflictException("Conversation changed while updating collaboration")
         withContext(NonCancellable) {
             val revision = persist(current.copy(subagents = policy), config)
@@ -251,11 +319,13 @@ class ConversationSession(
     /** Await final persistence even after cancellation, before the generation slot is released. */
     internal suspend fun finishGeneration(
         failedAttempt: Boolean = false,
+        reconcile: ((Conversation) -> Conversation)? = null,
         save: suspend (Conversation) -> Unit,
     ): Conversation =
         withContext(NonCancellable) {
             withPersistence {
-                val finished = updateState { current ->
+                val finished = updateState { raw ->
+                    val current = reconcile?.invoke(raw) ?: raw
                     val transientId = replyMessageId.value
                     val preferredSelectId = replyPlan?.takeIf { transientId != null && transientId in it.attempts }
                         ?.let { plan ->
@@ -386,6 +456,133 @@ class ConversationSession(
     private var stoppedReply: UIMessage? = null
 
     @Synchronized
+    internal fun publishTurnOutcome(outcome: TurnOutcome.Published) {
+        val current = mutableTurnOutcomes.value
+        val existing = current[outcome.operationId]
+        if (existing is TurnOutcome.Ended) return
+        if (existing is TurnOutcome.Published) {
+            if (existing.kind == TurnOutcomeKind.SEND) return
+            if (existing == outcome) return
+        }
+        val next = LinkedHashMap<Uuid, TurnOutcome>(current.size + 1)
+        for ((k, v) in current) {
+            if (k != outcome.operationId) next[k] = v
+        }
+        next[outcome.operationId] = outcome
+        while (next.size > MAX_TURN_OUTCOMES) {
+            next.remove(next.keys.first())
+        }
+        mutableTurnOutcomes.value = next
+    }
+
+    @Synchronized
+    internal fun endTurnOutcome(
+        kind: TurnOutcomeKind,
+        operationId: Uuid,
+        assistantId: Uuid = state.value.assistantId,
+        generation: Long = state.value.generation,
+    ) {
+        val current = mutableTurnOutcomes.value
+        if (operationId in current) return
+        val next = LinkedHashMap<Uuid, TurnOutcome>(current.size + 1)
+        next.putAll(current)
+        next[operationId] = TurnOutcome.Ended(kind, operationId, assistantId, generation)
+        while (next.size > MAX_TURN_OUTCOMES) {
+            next.remove(next.keys.first())
+        }
+        mutableTurnOutcomes.value = next
+    }
+
+    @Synchronized
+    internal fun bindRegenerateTurn(turn: BoundRegenerateTurn) {
+        activeRegenerateTurn = turn
+    }
+
+    @Synchronized
+    internal fun updateBoundRegenerateUserMessage(job: Job?, userNodeId: Uuid, newUserMessageId: Uuid) {
+        val bound = activeRegenerateTurn ?: return
+        if (bound.job === job && bound.userNodeId == userNodeId && bound.allowUserReplacement) {
+            bound.expectedUserMessageId = newUserMessageId
+        }
+    }
+
+    @Synchronized
+    internal fun clearBoundRegenerateTurn(job: Job?, markEndedIfUnpublished: Boolean) {
+        val bound = activeRegenerateTurn ?: return
+        if (bound.job !== job) return
+        activeRegenerateTurn = null
+        if (markEndedIfUnpublished) {
+            endTurnOutcome(TurnOutcomeKind.REGENERATE, bound.operationId, bound.assistantId, bound.generation)
+        }
+    }
+
+    @Synchronized
+    internal fun publishRegenerateIfFinal(job: Job?) {
+        val replyId = replyMessageId.value ?: return
+        val reply = state.value.getMessageNodeByMessageId(replyId)?.currentMessage?.takeIf { it.id == replyId } ?: return
+        maybePublishRegenerateTurnLocked(job, reply)
+    }
+
+    private fun maybePublishRegenerateTurnLocked(job: Job?, message: UIMessage) {
+        if (!message.hasDisplayableReplyContent()) return
+        val conv = state.value
+        val bound = activeRegenerateTurn
+        if (bound != null && bound.job === job) {
+            if (conv.assistantId != bound.assistantId || conv.generation != bound.generation) return
+            if (message.id in bound.originalAnswerMessageIds) return
+            val existing = mutableTurnOutcomes.value[bound.operationId] as? TurnOutcome.Published
+            if (existing != null && existing.answerMessageId == message.id &&
+                existing.userMessageId == bound.expectedUserMessageId
+            ) return
+            val nodes = conv.messageNodes
+            val userIdx = nodes.indexOfFirst { it.id == bound.userNodeId }
+            if (userIdx < 0) return
+            val userNode = nodes[userIdx]
+            val userMsgId = userNode.currentMessage.id
+            if (userMsgId != bound.expectedUserMessageId) return
+            val answerIdx = nodes.indexOfFirst { it.currentMessage.id == message.id }
+            if (answerIdx <= userIdx) return
+            val answerNode = nodes[answerIdx]
+            val plan = replyPlan
+            val isCli = conv.cliSession != null
+            if (plan != null && plan.operation == bound.operationId) {
+                if (!isCli && message.id !in plan.attempts) return
+                if (!isCli && answerNode.id != plan.point.anchor) return
+            } else {
+                if (!isCli && bound.originalAnswerNodeId != null && answerNode.id != bound.originalAnswerNodeId) return
+                val nextUserNodeId = bound.nextUserNodeId
+                if (nextUserNodeId != null) {
+                    val nextUserIdx = nodes.indexOfFirst { it.id == nextUserNodeId }
+                    if (nextUserIdx >= 0 && answerIdx >= nextUserIdx) return
+                }
+            }
+            publishTurnOutcome(
+                TurnOutcome.Published(
+                    kind = TurnOutcomeKind.REGENERATE,
+                    operationId = bound.operationId,
+                    assistantId = bound.assistantId,
+                    generation = bound.generation,
+                    userNodeId = userNode.id,
+                    userMessageId = userMsgId,
+                    answerMessageId = message.id,
+                    answerAnchorNodeId = bound.originalAnswerNodeId ?: answerNode.id,
+                ),
+            )
+            return
+        }
+        // Successor job (e.g. after tool approval) on an already-published ReplyPlan may switch attempt ID.
+        val plan = replyPlan ?: return
+        val planOp = plan.operation ?: return
+        val existing = mutableTurnOutcomes.value[planOp] as? TurnOutcome.Published ?: return
+        if (existing.kind != TurnOutcomeKind.REGENERATE || existing.answerMessageId == message.id) return
+        if (conv.assistantId != existing.assistantId || conv.generation != existing.generation) return
+        if (message.id !in plan.attempts) return
+        val answerNode = conv.messageNodes.firstOrNull { it.currentMessage.id == message.id } ?: return
+        if (conv.cliSession == null && answerNode.id != plan.point.anchor) return
+        publishTurnOutcome(existing.copy(answerMessageId = message.id))
+    }
+
+    @Synchronized
     internal fun noteReply(job: Job?, message: UIMessage) {
         val plan = replyPlan
         if (plan != null && plan.current.cliSession == null && message.id !in plan.attempts &&
@@ -397,6 +594,16 @@ class ConversationSession(
         }
         publishedBy = job
         replyMessageId.value = message.id
+        maybePublishRegenerateTurnLocked(job, message)
+    }
+
+    @Synchronized
+    internal fun clearReplyForCheckpoint(job: Job?) {
+        replyMessageId.value = null
+        if (publishedBy === job) publishedBy = null
+        if (stoppedJob === job) {
+            stoppedReply = null
+        }
     }
 
     @Synchronized
@@ -406,9 +613,13 @@ class ConversationSession(
         if (expectedReply != null && visible != expectedReply) return false
         if (stoppedJob === owner) return true
         stoppedJob = owner
+        val currentNodes = state.value.messageNodes
+        val lastCheckpointIndex = currentNodes.indexOfLast { it.currentMessage.activeCheckpoint }
         val raw = visible?.let { id ->
-            state.value.getMessageNodeByMessageId(id)?.currentMessage
-                ?.takeIf { it.id == id && it.role == MessageRole.ASSISTANT }
+            val nodeIndex = currentNodes.indexOfLast { node -> node.currentMessage.id == id }
+            if (nodeIndex < 0 || nodeIndex < lastCheckpointIndex) null
+            else currentNodes[nodeIndex].currentMessage
+                .takeIf { it.id == id && it.role == MessageRole.ASSISTANT }
         }
         if (raw == null) {
             stoppedReply = null
@@ -507,6 +718,7 @@ class ConversationSession(
     val isInUse: Boolean
         get() = refCount.get() > 0 || _generationJob.value != null || commandAction != null || savingReply != null ||
                 messageQueue.state.value.messages.isNotEmpty() || queueWrite?.isActive == true ||
+                pendingSendWrite != null || pendingSendReconcileJob != null ||
                 cacheWarmer?.isActive == true || isCompressing ||
                 hasPendingToolApprovals()
 
@@ -536,6 +748,16 @@ class ConversationSession(
     internal var autoOverflowAnchorId: Uuid? = null
     internal var autoOverflowHistoryUsed = false
     internal var autoOverflowInTurnUsed = false
+    // Guarded by the session monitor. Internal recovery facts attached to ChatError.id.
+    internal val errorRecoveryMetadata = mutableMapOf<Uuid, ErrorRecoveryEvidence>()
+    internal var pendingRestoredHistoricalError: PendingRestoredHistoricalError? = null
+    internal var pendingApprovalRange: PendingApprovalRange? = null
+    @Volatile internal var pendingSendWrite: PendingSendWrite? = null
+    @Volatile internal var pendingSendReconcileJob: Job? = null
+    internal val activeTranslations: MutableMap<Uuid, ActiveTranslation> = mutableMapOf()
+    internal val translatingMessageIds: Set<Uuid> get() = activeTranslations.keys
+    // Guarded by persistenceMutex.
+    internal var generationSave: Pair<Job, suspend (Conversation, Uuid?) -> Conversation?>? = null
 
     internal fun resetOverflowRetry() {
         lastOverflowFailure = null
@@ -558,6 +780,22 @@ class ConversationSession(
             OverflowRetryStage.IN_TURN_CONTINUATION -> autoOverflowInTurnUsed = true
         }
     }
+
+    internal data class MidTurnCompressionTurnKey(
+        val generation: Long,
+        val replyPathKey: String,
+        val anchorUserMessageId: Uuid,
+    )
+
+    internal class MidTurnCompressionTracker {
+        var turnKey: MidTurnCompressionTurnKey? = null
+        var attemptsInTurn: Int = 0
+        var suppressedForTurn: Boolean = false
+        val attemptedReplyIds: MutableSet<Uuid> = mutableSetOf()
+    }
+
+    // Guarded by the session monitor.
+    internal val midTurnCompression = MidTurnCompressionTracker()
 
     /** 「先看再采用」时等用户决定：采用（可能改过的摘要）或丢弃（null）。只在压缩任务内读写。 */
     @Volatile
@@ -616,6 +854,7 @@ class ConversationSession(
                 if (publishedBy === job) publishedBy = null
                 if (completedJob === job) completedJob = null
                 if (tavernContinuation === job) tavernContinuation = null
+                clearBoundRegenerateTurn(job, markEndedIfUnpublished = true)
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
@@ -693,6 +932,18 @@ class ConversationSession(
         commandAction?.cancel()
         cleanedUp = true
         pendingCodexRegenerate = null
+        activeRegenerateTurn?.let { bound ->
+            activeRegenerateTurn = null
+            endTurnOutcome(TurnOutcomeKind.REGENERATE, bound.operationId, bound.assistantId, bound.generation)
+        }
+        errorRecoveryMetadata.clear()
+        pendingRestoredHistoricalError = null
+        pendingApprovalRange = null
+        pendingSendReconcileJob?.cancel()
+        pendingSendReconcileJob = null
+        pendingSendWrite = null
+        activeTranslations.values.forEach { it.job.cancel() }
+        activeTranslations.clear()
         tavernChat?.close()
         tavernChat = null
         if (lastPendingApproval) {
@@ -707,6 +958,39 @@ class ConversationSession(
         cacheWarmer?.close()
     }
 }
+
+internal data class ActiveTranslation(
+    val job: Job,
+    val nodeId: Uuid?,
+    val sourceText: String,
+    var baselineTranslation: String?,
+    var confirmedTranslation: String? = baselineTranslation,
+    var lastPreview: String?,
+)
+
+internal data class PendingSendWrite(
+    val queued: QueuedMessage,
+    val isNewConversation: Boolean,
+    val writeBase: Conversation?,
+    val liveBeforeClean: Conversation?,
+    val expectedCandidate: Conversation,
+    val preparedUserNode: MessageNode,
+    val deliveredNoticeNode: MessageNode?,
+    val deliveredNoticeMessage: UIMessage?,
+    val noticeDelivery: Pair<BackgroundShellManager, PendingBackgroundNoticeBatch>?,
+    val admittedTarget: ChatSendStore.Target?,
+    val candidateAttachedTarget: ChatSendStore.Target?,
+    val capturedSaving: Deferred<ChatSendStore.Target?>?,
+    val letters: StewardLetters?,
+    val targetIdentity: Pair<Uuid, Long>,
+    val preparedAttachmentUrls: Set<String>,
+    val expectedWorkspaceSelection: ChatWorkspaceSelection? = null,
+    val expectedWorkspaceIds: List<Uuid>? = null,
+    val expectedWorkspaceBindingId: String? = null,
+    val expectedWorkspaceCwd: String? = null,
+    val expectedWorkspaceCwdScoped: Boolean? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+)
 
 internal data class PendingCodexRegenerate(
     val message: UIMessage,
@@ -733,6 +1017,51 @@ internal data class PendingCodexRegenerate(
     }
 }
 
+internal data class PendingApprovalSlot(
+    val partIndex: Int,
+    val toolCallId: String,
+    val toolName: String,
+    val input: String,
+)
+
+internal data class PendingApprovalRange(
+    val target: HistoricalCandidateTarget,
+    val slots: List<PendingApprovalSlot>,
+)
+
+internal data class HistoricalCandidateTarget(
+    val originalRangeEndNodeId: Uuid,
+    val originalRangeEndMessageId: Uuid,
+    val targetNodeId: Uuid,
+    val targetMessageId: Uuid,
+    val targetSelectIndex: Int,
+    val targetParts: List<UIMessagePart>,
+    val nextBoundaryNodeId: Uuid? = null,
+    val nextBoundarySelectedMessageId: Uuid? = null,
+    val originalSelectedMessageId: Uuid? = null,
+    val replyPlanOperation: Uuid? = null,
+    val parkedNonSelected: Boolean = false,
+    val effectiveSuffixEndNodeId: Uuid? = null,
+    val effectiveSuffixEndMessageId: Uuid? = null,
+    val protectedInput: List<MessageNode> = emptyList(),
+    val excludedReplyNode: MessageNode? = null,
+)
+
+internal data class PendingRestoredHistoricalError(
+    val errorId: Uuid,
+    val planOperation: Uuid,
+    val target: HistoricalCandidateTarget,
+    val ownerJob: Job? = null,
+)
+
+internal data class ErrorRecoveryEvidence(
+    val historicalCandidate: HistoricalCandidateTarget? = null,
+    val effectiveBoundaryNodeId: Uuid? = null,
+    val effectiveBoundaryMessageId: Uuid? = null,
+    val effectiveBoundaryParts: List<UIMessagePart>? = null,
+    val knownStaleMismatch: Boolean = false,
+)
+
 internal data class OverflowFailureContext(
     val anchorUserMessageId: Uuid,
     val requestEndNodeId: Uuid,
@@ -742,26 +1071,134 @@ internal data class OverflowFailureContext(
     val frozenTurn: PreparedTurn?,
     val historicalTail: Pair<Uuid, Uuid>? = null,
     val canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null,
+    val inputEndNodeId: Uuid? = null,
+    val inputEndMessageId: Uuid? = null,
+    val failedReplyId: Uuid? = null,
+    val tailSelectedNodeId: Uuid? = null,
+    val tailSelectedMessageId: Uuid? = null,
+    val branchPathStamp: String? = null,
+    val continuedDraftId: Uuid? = null,
+    val historicalCandidate: HistoricalCandidateTarget? = null,
+    val inputEndParts: List<UIMessagePart>? = null,
+    val tailParts: List<UIMessagePart>? = null,
+    val effectiveBoundaryNodeId: Uuid? = null,
+    val effectiveBoundaryMessageId: Uuid? = null,
+    val effectiveBoundaryParts: List<UIMessagePart>? = null,
 ) {
     fun matches(nodes: List<MessageNode>): Boolean {
         val tail = nodes.lastOrNull() ?: return false
         val actualTail = tail.id to tail.currentMessage.id
         if (!isHistoricalRegenerate || historicalTail == null) {
-            return actualTail == (requestEndNodeId to requestEndMessageId)
+            if (actualTail != (requestEndNodeId to requestEndMessageId)) return false
+        } else {
+            if (actualTail != historicalTail) return false
+            if (nodes.none { it.id == requestEndNodeId && it.currentMessage.id == requestEndMessageId }) return false
         }
-        return actualTail == historicalTail && nodes.any {
-            it.id == requestEndNodeId && it.currentMessage.id == requestEndMessageId
+        if (inputEndNodeId != null && inputEndMessageId != null) {
+            val inputNode = nodes.lastOrNull { it.id == inputEndNodeId && it.currentMessage.id == inputEndMessageId }
+                ?: return false
+            if (inputEndParts != null && inputNode.currentMessage.parts != inputEndParts) return false
         }
+        if (tailSelectedNodeId != null && tailSelectedMessageId != null) {
+            if (actualTail != (tailSelectedNodeId to tailSelectedMessageId)) return false
+        }
+        if (tailParts != null && tail.currentMessage.parts != tailParts) return false
+        if (effectiveBoundaryNodeId != null && effectiveBoundaryMessageId != null) {
+            val boundaryNode = nodes.lastOrNull {
+                it.id == effectiveBoundaryNodeId && it.currentMessage.id == effectiveBoundaryMessageId
+            } ?: return false
+            if (effectiveBoundaryParts != null && boundaryNode.currentMessage.parts != effectiveBoundaryParts) {
+                return false
+            }
+        }
+        if (historicalCandidate != null) {
+            val origEnd = nodes.lastOrNull {
+                it.id == historicalCandidate.originalRangeEndNodeId &&
+                    it.currentMessage.id == historicalCandidate.originalRangeEndMessageId
+            } ?: return false
+            val targetNode = nodes.firstOrNull { it.id == historicalCandidate.targetNodeId } ?: return false
+            val targetMsg = targetNode.messages.firstOrNull { it.id == historicalCandidate.targetMessageId }
+                ?: return false
+            if (targetMsg.parts != historicalCandidate.targetParts) return false
+            if (!historicalCandidate.parkedNonSelected) {
+                if (targetNode.currentMessage.id != historicalCandidate.targetMessageId) return false
+            } else if (historicalCandidate.originalSelectedMessageId != null &&
+                targetNode.currentMessage.id != historicalCandidate.originalSelectedMessageId
+            ) {
+                return false
+            }
+            val origEndIdx = nodes.indexOf(origEnd)
+            val targetIdx = nodes.indexOf(targetNode)
+            if (targetIdx <= origEndIdx) return false
+            if (historicalCandidate.protectedInput.isNotEmpty()) {
+                val endNodeId = historicalCandidate.effectiveSuffixEndNodeId ?: historicalCandidate.targetNodeId
+                val endMsgId = historicalCandidate.effectiveSuffixEndMessageId ?: historicalCandidate.targetMessageId
+                val scopeEndIdx = nodes.indexOfLast { it.id == endNodeId && it.currentMessage.id == endMsgId }
+                if (scopeEndIdx < targetIdx) return false
+                var searchFrom = 0
+                for (expected in historicalCandidate.protectedInput) {
+                    val found = (searchFrom..scopeEndIdx).firstOrNull { idx ->
+                        nodes[idx].id == expected.id &&
+                            nodes[idx].currentMessage.id == expected.currentMessage.id &&
+                            nodes[idx].currentMessage.parts == expected.currentMessage.parts
+                    } ?: return false
+                    searchFrom = found + 1
+                }
+            }
+            if (historicalCandidate.excludedReplyNode != null) {
+                val endNodeId = historicalCandidate.effectiveSuffixEndNodeId ?: historicalCandidate.targetNodeId
+                val endMsgId = historicalCandidate.effectiveSuffixEndMessageId ?: historicalCandidate.targetMessageId
+                val scopeEndIdx = nodes.indexOfLast { it.id == endNodeId && it.currentMessage.id == endMsgId }
+                val excl = nodes.getOrNull(scopeEndIdx + 1) ?: return false
+                val expectedExcl = historicalCandidate.excludedReplyNode
+                if (excl.id != expectedExcl.id ||
+                    excl.selectIndex != expectedExcl.selectIndex ||
+                    excl.currentMessage.id != expectedExcl.currentMessage.id ||
+                    excl.currentMessage.parts != expectedExcl.currentMessage.parts
+                ) return false
+                if (historicalCandidate.nextBoundaryNodeId != null) {
+                    val nextNode = nodes.getOrNull(scopeEndIdx + 2) ?: return false
+                    if (nextNode.id != historicalCandidate.nextBoundaryNodeId) return false
+                    if (historicalCandidate.nextBoundarySelectedMessageId != null &&
+                        nextNode.currentMessage.id != historicalCandidate.nextBoundarySelectedMessageId
+                    ) return false
+                } else if (scopeEndIdx + 1 < nodes.lastIndex) {
+                    return false
+                }
+            }
+        }
+        if (branchPathStamp != null) {
+            val actualStamp = CliPrompts.hash(nodes.joinToString(";") { "${it.id}/${it.currentMessage.id}" })
+            if (actualStamp != branchPathStamp) return false
+        }
+        return true
+    }
+
+    fun matchesIgnoringInsertedCheckpoint(
+        nodes: List<MessageNode>,
+        insertedCheckpointNodeId: Uuid,
+        insertedCheckpointMessageId: Uuid,
+    ): Boolean {
+        val idx = nodes.indexOfFirst {
+            it.id == insertedCheckpointNodeId && it.currentMessage.id == insertedCheckpointMessageId
+        }
+        if (idx < 0) return false
+        val withoutInserted = ArrayList<MessageNode>(nodes.size - 1)
+        for (i in nodes.indices) {
+            if (i != idx) withoutInserted.add(nodes[i])
+        }
+        return matches(withoutInserted)
     }
 }
 
 /** Keep the original stream failure, and leave invalid protocol snapshots to authoritative rollback. */
 internal suspend fun ConversationSession.finishGenerationAfterStream(
     cause: Throwable?,
+    reconcile: ((Conversation) -> Conversation)? = null,
     save: suspend (Conversation) -> Unit,
     onSaveFailure: (Exception) -> Unit,
 ): Conversation = try {
-    finishGeneration(failedAttempt = cause != null) { finished ->
+    finishGeneration(failedAttempt = cause != null, reconcile = reconcile) { finished ->
         if (cause !is GenerationAttemptProtocolException) save(finished)
     }
 } catch (saveError: Exception) {
@@ -790,11 +1227,12 @@ internal suspend fun ConversationSession.finishGenerationAfterStream(
  */
 internal fun ConversationSession.rollbackProtocolFailedAttempt(
     failure: GenerationAttemptProtocolException,
+    targetNodeId: Uuid? = null,
 ): Boolean {
     if (failure.conversationId != null && failure.conversationId != id) return false
     synchronized(this) {
         val current = state.value
-        val restored = current.restoreProtocolFailedAttempt(failure)
+        val restored = current.restoreProtocolFailedAttempt(failure, targetNodeId = targetNodeId)
         if (restored === current) return false
         updateState { restored }
         return true
@@ -808,9 +1246,10 @@ internal fun ConversationSession.rollbackProtocolFailedAttempt(
  */
 internal suspend fun ConversationSession.recoverProtocolFailedAttempt(
     failure: GenerationAttemptProtocolException,
+    targetNodeId: Uuid? = null,
     persist: suspend (Conversation) -> Unit,
 ) {
-    rollbackProtocolFailedAttempt(failure)
+    rollbackProtocolFailedAttempt(failure, targetNodeId = targetNodeId)
     persist(state.value)
 }
 

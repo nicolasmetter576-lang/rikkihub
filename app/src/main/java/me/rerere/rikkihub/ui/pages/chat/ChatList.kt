@@ -1,7 +1,11 @@
 package me.rerere.rikkihub.ui.pages.chat
 
 
+import me.rerere.rikkihub.service.TurnOutcome
+import me.rerere.rikkihub.service.TurnOutcomeKind
 import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.ui.context.LocalHomeTwoPaneDetail
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.components.richtext.LocalMessageTextLayout
 import me.rerere.rikkihub.ui.components.richtext.MessageTextLayout
@@ -17,6 +21,8 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ArrowDownDouble
 import me.rerere.hugeicons.stroke.ArrowUpDouble
+import me.rerere.hugeicons.stroke.Clean
+import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Cancel01
 import androidx.activity.compose.BackHandler
@@ -53,6 +59,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -91,16 +98,21 @@ import me.rerere.rikkihub.ui.context.MaterialPage
 import me.rerere.rikkihub.ui.context.rememberSafeUriHandler
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
@@ -117,10 +129,12 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
+import me.rerere.rikkihub.data.datastore.ChatScrollMode
 import me.rerere.rikkihub.ui.components.richtext.MarkdownParseResult
 import me.rerere.rikkihub.ui.components.richtext.SettledMarkdownAstCache
 import me.rerere.rikkihub.ui.components.richtext.normalizeLatexDelimiters
@@ -146,6 +160,7 @@ import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.utils.plus
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import androidx.compose.runtime.CompositionLocalProvider
@@ -191,11 +206,61 @@ internal class SearchLocateRequest(
     val matchOffset: Int,
 )
 
+private val AnchorPeekHeight = 120.dp
+
+internal fun MessageNode.isAnchorableUserNode(): Boolean {
+    val message = currentMessage
+    if (role != MessageRole.USER || message.isContextCheckpoint || message.isSynthetic || message.isNoticeOnly()) {
+        return false
+    }
+    return message.parts.any { part ->
+        when (part) {
+            is UIMessagePart.Text -> part.text.isNotBlank()
+            is UIMessagePart.Notice -> false
+            else -> true
+        }
+    }
+}
+
+internal fun findTurnUserNode(nodes: List<MessageNode>, clickedMessageId: Uuid): MessageNode? {
+    val index = nodes.indexOfFirst { node -> node.currentMessage.id == clickedMessageId }
+    if (index < 0) return null
+    for (i in index downTo 0) {
+        val current = nodes[i]
+        if (current.isAnchorableUserNode()) return current
+        val msg = current.currentMessage
+        if (msg.isClearContextCheckpoint ||
+            (msg.isContextCheckpoint && msg.checkpointMeta?.inTurnContinuation != true)
+        ) {
+            return null
+        }
+    }
+    return null
+}
+
+internal class ChatProgrammaticScrollCounter {
+    private var depth by mutableIntStateOf(0)
+
+    val active: Boolean
+        get() = depth > 0
+
+    fun enter() {
+        depth++
+    }
+
+    fun exit() {
+        depth = (depth - 1).coerceAtLeast(0)
+    }
+}
+
 internal class ChatReadingPosition(
     private val state: LazyListState,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val programmaticScrollCounter: ChatProgrammaticScrollCounter = ChatProgrammaticScrollCounter(),
 ) {
     internal fun nowMs(): Long = clockMs()
+
+    internal var onUserTakeover: (() -> Unit)? = null
 
     var pinnedToBottom by mutableStateOf(false)
         private set
@@ -219,7 +284,363 @@ internal class ChatReadingPosition(
     var hasTextSelection by mutableStateOf(false)
         private set
 
+    // 置顶我的消息（PIN_MESSAGE）状态：pinActive 与补白（pinLastNodeMinHeight）分离释放
+    var pinAnchorNodeId by mutableStateOf<Uuid?>(null)
+        private set
+
+    var pinAnchorMessageId by mutableStateOf<Uuid?>(null)
+        private set
+
+    var pinActive by mutableStateOf(false)
+        private set
+
+    var pinScrollPending by mutableStateOf(false)
+        private set
+
+    internal var pinSelfScrolling by mutableStateOf(false)
+
+    internal var pinRestoringPadding by mutableStateOf(false)
+        private set
+
+    internal var pinHandoverPending by mutableStateOf(false)
+        private set
+
+    private var pendingHandoverSourceWasActive = false
+
+    internal var carriedRegenOperationId: Uuid? = null
+        private set
+
+    internal var preservedDirectRegenSourceAnchor: String? = null
+        private set
+
+    internal fun clearPreservedDirectRegenSourceAnchor() {
+        preservedDirectRegenSourceAnchor = null
+    }
+
+    internal val isProgrammaticScrolling: Boolean
+        get() = pinSelfScrolling || pinRestoringPadding || programmaticScrollCounter.active
+
+    internal fun beginProgrammaticScroll() {
+        programmaticScrollCounter.enter()
+        pinSelfScrolling = true
+    }
+
+    internal fun endProgrammaticScroll() {
+        pinSelfScrolling = false
+        programmaticScrollCounter.exit()
+    }
+
+    var pinAnchorMessageHeight by mutableIntStateOf(0)
+        private set
+
+    internal var pinImeShiftPx by mutableIntStateOf(0)
+        private set
+
+    val pinLastNodeMinHeight = mutableIntStateOf(0)
+
+    internal var pinLastNodeRealKey by mutableStateOf<Any?>(null)
+        private set
+
+    internal var pinLastNodeRealHeight by mutableIntStateOf(0)
+        private set
+
+    internal fun updatePinLastNodeRealHeight(nodeKey: Any, height: Int) {
+        if (pinLastNodeRealKey != nodeKey || pinLastNodeRealHeight != height) {
+            pinLastNodeRealKey = nodeKey
+            pinLastNodeRealHeight = height
+        }
+    }
+
+    internal var pinScrollRequest by mutableIntStateOf(0)
+        private set
+
+    internal data class PaddingRestoreTarget(val token: Int, val index: Int, val offset: Int)
+    private var paddingRestoreSeq = 0
+    internal var pendingPaddingRestore by mutableStateOf<PaddingRestoreTarget?>(null)
+        private set
+
+    val hasActiveMessagePin: Boolean
+        get() = pinActive || pinScrollPending
+
+    val hasPinPadding: Boolean
+        get() = pinAnchorNodeId != null && (
+            pinRestoringPadding ||
+                pinHandoverPending ||
+                (pinLastNodeMinHeight.intValue > 0 &&
+                    (pinLastNodeRealHeight == 0 || pinLastNodeMinHeight.intValue > pinLastNodeRealHeight))
+            )
+
+    val hasPinOrPadding: Boolean
+        get() = hasActiveMessagePin || hasPinPadding
+
+    fun persistedPinAnchorNodeId(): Uuid? = pinAnchorNodeId?.takeIf { hasPinOrPadding }
+
+    fun persistedPinAnchorMessageId(): Uuid? = pinAnchorMessageId?.takeIf { hasPinOrPadding }
+
+    fun isEffectivelyAtBottom(listState: LazyListState = state): Boolean {
+        if (hasPinOrPadding) return false
+        val visibleEmpty = listState.layoutInfo.visibleItemsInfo.isEmpty()
+        return listState.isAtChatBottom() || settlingToBottom || (visibleEmpty && pinnedToBottom)
+    }
+
+    fun allowsImeScroll(delta: Int): Boolean =
+        !pinScrollPending && !isProgrammaticScrolling && !(hasActiveMessagePin && delta < 0)
+
+    internal fun computeImeScrollDelta(delta: Int, lastNodeIndex: Int): Int {
+        if (delta == 0 || pinScrollPending || isProgrammaticScrolling) return 0
+        if (!hasActiveMessagePin) return delta
+        if (delta < 0) return 0
+        // 置顶态弹起键盘时，仅当当前末回复底端确实会被缩小后的视口遮挡，才让位被遮挡的最小像素
+        val info = state.layoutInfo
+        val lastItem = info.visibleItemsInfo.firstOrNull { it.index == lastNodeIndex } ?: return 0
+        val realHeight = if (pinLastNodeRealHeight > 0) pinLastNodeRealHeight else lastItem.size
+        val realBottom = lastItem.offset + realHeight
+        val viewportBottom = info.viewportSize.height - info.afterContentPadding
+        val occluded = (realBottom - (viewportBottom - delta)).coerceIn(0, delta)
+        if (occluded > 0) {
+            pinImeShiftPx += occluded
+        }
+        return occluded
+    }
+
+    internal fun onImeHeightChanged(height: Int) {
+        if (height <= 0 && pinImeShiftPx != 0) {
+            pinImeShiftPx = 0
+        }
+    }
+
+    fun releaseActiveMessagePin() {
+        pendingPaddingRestore = null
+        pinRestoringPadding = false
+        pinHandoverPending = false
+        pendingHandoverSourceWasActive = false
+        pinActive = false
+        pinScrollPending = false
+        pinImeShiftPx = 0
+    }
+
+    fun clearPinPadding() {
+        pinAnchorNodeId = null
+        pinAnchorMessageId = null
+        pinAnchorMessageHeight = 0
+        pinLastNodeMinHeight.intValue = 0
+        pinLastNodeRealKey = null
+        pinLastNodeRealHeight = 0
+        pinRestoringPadding = false
+        pinHandoverPending = false
+        pendingHandoverSourceWasActive = false
+        pendingPaddingRestore = null
+        pinImeShiftPx = 0
+    }
+
+    fun releaseScrollLocks(
+        clearPin: Boolean = true,
+        suppressCurrentLayout: Boolean = false,
+        userInitiated: Boolean = true,
+    ) {
+        cancel()
+        releaseBottomPin(suppressCurrentLayout = suppressCurrentLayout)
+        if (clearPin) {
+            if (userInitiated) {
+                onUserTakeover?.invoke()
+            }
+            releaseActiveMessagePin()
+        }
+    }
+
+    fun restorePinPadding(anchorNodeId: Uuid, index: Int, offset: Int, anchorMessageId: Uuid? = null) {
+        releaseBottomPin(suppressCurrentLayout = true)
+        releaseActiveMessagePin()
+        if (pinAnchorNodeId != anchorNodeId || (anchorMessageId != null && pinAnchorMessageId != anchorMessageId)) {
+            pinAnchorMessageHeight = 0
+        }
+        pinAnchorNodeId = anchorNodeId
+        pinAnchorMessageId = anchorMessageId
+        pinRestoringPadding = true
+        pendingPaddingRestore = PaddingRestoreTarget(++paddingRestoreSeq, index, offset)
+    }
+
+    internal fun finishPaddingRestore(token: Int) {
+        if (pendingPaddingRestore?.token == token) {
+            pendingPaddingRestore = null
+            pinRestoringPadding = false
+        }
+    }
+
+    internal fun preparePendingRegenHandover(
+        previous: ChatReadingPosition?,
+        anchorNodeId: Uuid,
+        anchorMessageId: Uuid?,
+        keepActivePin: Boolean = true,
+    ) {
+        if (!keepActivePin) {
+            pinActive = false
+            pinScrollPending = false
+            pinRestoringPadding = false
+            pendingPaddingRestore = null
+            pendingHandoverSourceWasActive = false
+            if (previous != null && previous.pinAnchorNodeId != null) {
+                pinAnchorNodeId = previous.pinAnchorNodeId
+                pinAnchorMessageId = previous.pinAnchorMessageId
+                pinAnchorMessageHeight = previous.pinAnchorMessageHeight
+                pinLastNodeMinHeight.intValue = previous.pinLastNodeMinHeight.intValue
+                pinLastNodeRealKey = previous.pinLastNodeRealKey
+                pinLastNodeRealHeight = previous.pinLastNodeRealHeight
+                pinImeShiftPx = previous.pinImeShiftPx
+                pinHandoverPending = true
+            } else {
+                pinHandoverPending = false
+            }
+            return
+        }
+        val sameAnchor = previous != null &&
+            previous.pinAnchorNodeId == anchorNodeId &&
+            (anchorMessageId == null || previous.pinAnchorMessageId == null || previous.pinAnchorMessageId == anchorMessageId)
+        pinAnchorNodeId = anchorNodeId
+        pinAnchorMessageId = anchorMessageId
+        if (sameAnchor) {
+            pinAnchorMessageHeight = previous.pinAnchorMessageHeight
+            pinLastNodeMinHeight.intValue = previous.pinLastNodeMinHeight.intValue
+            pinLastNodeRealKey = previous.pinLastNodeRealKey
+            pinLastNodeRealHeight = previous.pinLastNodeRealHeight
+            pinImeShiftPx = previous.pinImeShiftPx
+            pendingHandoverSourceWasActive = previous.pinActive && !previous.pinScrollPending
+        } else {
+            pinAnchorMessageHeight = 0
+            pinLastNodeMinHeight.intValue = 0
+            pinLastNodeRealKey = null
+            pinLastNodeRealHeight = 0
+            pinImeShiftPx = 0
+            pendingHandoverSourceWasActive = false
+        }
+        pinActive = false
+        pinScrollPending = false
+        pinRestoringPadding = false
+        pendingPaddingRestore = null
+        pinHandoverPending = true
+    }
+
+    internal fun clearPendingRegenHandover() {
+        if (!pinHandoverPending) return
+        pinHandoverPending = false
+        pendingHandoverSourceWasActive = false
+        if (!hasActiveMessagePin && !pinRestoringPadding) {
+            clearPinPadding()
+        }
+    }
+
+    internal fun carryOverFrom(
+        previous: ChatReadingPosition?,
+        operationId: Uuid,
+        anchorNodeId: Uuid,
+        anchorMessageId: Uuid?,
+        keepActivePin: Boolean,
+    ) {
+        if (carriedRegenOperationId == operationId) return
+        carriedRegenOperationId = operationId
+        val samePreviousAnchor = previous != null &&
+            previous.pinAnchorNodeId == anchorNodeId &&
+            (anchorMessageId == null || previous.pinAnchorMessageId == null || previous.pinAnchorMessageId == anchorMessageId)
+        val sameSelfAnchor = previous == null &&
+            pinAnchorNodeId == anchorNodeId &&
+            (anchorMessageId == null || pinAnchorMessageId == null || pinAnchorMessageId == anchorMessageId)
+        val sourceWasActive = when {
+            previous != null -> samePreviousAnchor && previous.pinActive && !previous.pinScrollPending
+            else -> sameSelfAnchor && pendingHandoverSourceWasActive
+        }
+        pinHandoverPending = false
+        pendingHandoverSourceWasActive = false
+        pinRestoringPadding = false
+        pendingPaddingRestore = null
+
+        if (!keepActivePin) {
+            if (previous != null && previous.pinAnchorNodeId != null) {
+                pinAnchorNodeId = previous.pinAnchorNodeId
+                pinAnchorMessageId = previous.pinAnchorMessageId
+                pinAnchorMessageHeight = previous.pinAnchorMessageHeight
+                pinLastNodeMinHeight.intValue = previous.pinLastNodeMinHeight.intValue
+                pinLastNodeRealKey = previous.pinLastNodeRealKey
+                pinLastNodeRealHeight = previous.pinLastNodeRealHeight
+                pinImeShiftPx = previous.pinImeShiftPx
+            }
+            pinActive = false
+            pinScrollPending = false
+            return
+        }
+
+        cancel()
+        releaseBottomPin(suppressCurrentLayout = true)
+        if (samePreviousAnchor) {
+            pinAnchorMessageHeight = previous.pinAnchorMessageHeight
+            pinLastNodeMinHeight.intValue = previous.pinLastNodeMinHeight.intValue
+            pinLastNodeRealKey = previous.pinLastNodeRealKey
+            pinLastNodeRealHeight = previous.pinLastNodeRealHeight
+            pinImeShiftPx = previous.pinImeShiftPx
+        } else if (!sameSelfAnchor) {
+            pinAnchorMessageHeight = 0
+            pinImeShiftPx = 0
+        }
+        pinAnchorNodeId = anchorNodeId
+        pinAnchorMessageId = anchorMessageId
+
+        val visibleAnchor = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == anchorNodeId }
+        if (sourceWasActive && visibleAnchor != null) {
+            pinActive = true
+            pinScrollPending = false
+        } else {
+            pinActive = false
+            pinScrollPending = true
+            pinScrollRequest++
+        }
+    }
+
+    internal fun activatePinAnchor(
+        nodeId: Uuid,
+        messageId: Uuid? = null,
+        operationId: Uuid? = null,
+        preservedSourceAnchor: String? = null,
+    ) {
+        cancel()
+        releaseBottomPin(suppressCurrentLayout = true)
+        pendingPaddingRestore = null
+        pinRestoringPadding = false
+        pinHandoverPending = false
+        pendingHandoverSourceWasActive = false
+        pinImeShiftPx = 0
+        if (pinAnchorNodeId != nodeId || (messageId != null && pinAnchorMessageId != messageId)) {
+            pinAnchorMessageHeight = 0
+        }
+        pinAnchorNodeId = nodeId
+        pinAnchorMessageId = messageId
+        if (operationId != null) {
+            carriedRegenOperationId = operationId
+        }
+        preservedDirectRegenSourceAnchor = preservedSourceAnchor
+        pinActive = false
+        pinScrollPending = true
+        pinScrollRequest++
+    }
+
+    internal fun markPinScrollSettled(active: Boolean) {
+        if (active && pinScrollPending && pinAnchorNodeId != null) {
+            pinActive = true
+        }
+        pinScrollPending = false
+    }
+
+    internal fun updatePinAnchorMessageHeight(nodeId: Uuid, messageId: Uuid, height: Int) {
+        if (pinAnchorNodeId == nodeId &&
+            (pinAnchorMessageId == null || pinAnchorMessageId == messageId) &&
+            height >= 0 &&
+            pinAnchorMessageHeight != height
+        ) {
+            pinAnchorMessageHeight = height
+        }
+    }
+
     fun requestScrollToBottom(targetIndex: Int, minItems: Int = 0) {
+        releaseActiveMessagePin()
+        clearPinPadding()
         cancel()
         pinnedToBottom = true
         settlingToBottom = true
@@ -271,7 +692,7 @@ internal class ChatReadingPosition(
         if (active) {
             activeSelectionTokens.add(token)
             hasTextSelection = true
-            releaseBottomPin(suppressCurrentLayout = false)
+            releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
         } else {
             activeSelectionTokens.remove(token)
             hasTextSelection = activeSelectionTokens.isNotEmpty()
@@ -313,9 +734,15 @@ internal class ChatReadingPosition(
         val target = pending ?: last ?: return position
         val saved = target.position
         if (position.node != saved.node || position.message != saved.message || state.isScrollInProgress) return position
+        val pin = if (hasPinOrPadding) (position.pinAnchorNodeId ?: saved.pinAnchorNodeId) else null
+        val pinMsg = if (hasPinOrPadding) (position.pinAnchorMessageId ?: saved.pinAnchorMessageId) else null
         // A temporary Markdown layout can clamp the restored offset before the real paragraph is measured.
-        if (target === pending && position.atBottom && position.offset <= target.offset) return saved
-        return if (!position.atBottom && position.offset == target.offset) saved else position
+        if (target === pending && position.atBottom && position.offset <= target.offset) {
+            return saved.copy(pinAnchorNodeId = pin, pinAnchorMessageId = pinMsg)
+        }
+        return if (!position.atBottom && position.offset == target.offset) {
+            saved.copy(pinAnchorNodeId = pin, pinAnchorMessageId = pinMsg)
+        } else position
     }
 
     suspend fun observe(epoch: Long, density: () -> Density, nodes: () -> List<MessageNode>) {
@@ -323,12 +750,18 @@ internal class ChatReadingPosition(
         if (timeline != null && timeline != current) cancel()
         timeline = current
         snapshotFlow {
-            if (state.isScrollInProgress) null else {
+            if (state.isScrollInProgress || isProgrammaticScrolling || pendingPaddingRestore != null) null else {
                 val row = nodes().getOrNull(state.firstVisibleItemIndex)?.id?.let { rows[it] }
                 Triple(state.layoutInfo, row?.revision, pending)
             }
         }.collect { frame ->
-            if (frame == null || state.isScrollInProgress) cancel() else update(nodes(), density())
+            if (frame == null) {
+                if (state.isScrollInProgress && !isProgrammaticScrolling && pendingPaddingRestore == null) {
+                    cancel()
+                }
+            } else if (!state.isScrollInProgress) {
+                update(nodes(), density())
+            }
         }
     }
 
@@ -343,7 +776,7 @@ internal class ChatReadingPosition(
         val previous = pending ?: last
         if (previous != null && restoreAfterReflow(previous, nodes, density, first)) return
         cancel()
-        if (settlingToBottom || state.isAtChatBottom()) return
+        if (settlingToBottom || isEffectivelyAtBottom(state)) return
         val node = nodes.getOrNull(index) ?: return
         val row = rows[node.id] ?: return
         if (node.id != first.key || node.currentMessage.id != row.message) return
@@ -364,7 +797,18 @@ internal class ChatReadingPosition(
                 start, fraction.coerceIn(0f, 1f), width, input.constraints.maxWidth, layout.size.height,
                 input.density.fontScale, input.density.density,
             )
-            last = Target(index, ChatDraft.Position(node.id, row.message, offset, false, text))
+            last = Target(
+                index,
+                ChatDraft.Position(
+                    node.id,
+                    row.message,
+                    offset,
+                    false,
+                    text,
+                    persistedPinAnchorNodeId(),
+                    persistedPinAnchorMessageId(),
+                ),
+            )
             break
         }
     }
@@ -450,8 +894,7 @@ internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid
         val listener: (Boolean) -> Boolean = { up ->
             if (display.enableVolumeKeyScroll && (window == null ||
                     window.chatVisible && !window.rightBack && window.activeChatId == id)) {
-                reading?.releaseBottomPin(suppressCurrentLayout = false)
-                reading?.cancel()
+                reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
                 val distance = state.layoutInfo.viewportSize.height * display.volumeKeyScrollRatio
                 scope.launch { state.scrollBy(if (up) -distance else distance) }
                 true
@@ -511,14 +954,14 @@ internal fun FollowChatTail(
     val density = LocalDensity.current
     var userDragging by remember(state) { mutableStateOf(false) }
 
-    // 触摸拖拽在首帧即释放贴底与落稳（仅订阅 LazyListState.interactionSource，不碰 PointerEventPass）
+    // 触摸拖拽在首帧即释放贴底、落稳与置顶纠偏（短轮补白保留至安全释放）
     LaunchedEffect(state, reading) {
         userDragging = false
         state.interactionSource.interactions.collect { interaction ->
             when (interaction) {
                 is DragInteraction.Start -> {
                     userDragging = true
-                    reading?.releaseBottomPin(suppressCurrentLayout = false)
+                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
                 }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
                     userDragging = false
@@ -598,13 +1041,18 @@ internal fun FollowChatTail(
             if (snap.scrolling) {
                 val imeAdjusting = !userDragging &&
                     (imeChanged || (lastImeChangeMs != Long.MIN_VALUE && nowMs - lastImeChangeMs <= IME_SCROLL_GUARD_MS))
+                val programmatic = !userDragging && r?.isProgrammaticScrolling == true
                 prevReleaseToken = snap.releaseToken
-                if (!imeAdjusting) {
+                if (!imeAdjusting && !programmatic) {
                     pinned = false
                     pendingRemountCatchUp = false
                     lastRequestedLayout = null
                     suppressedAtBottomLayout = null
                     r?.releaseBottomPin(suppressCurrentLayout = false)
+                    if (r != null) {
+                        r.onUserTakeover?.invoke()
+                        r.releaseActiveMessagePin()
+                    }
                 }
                 if (snap.viewportWidth > 0 && snap.viewportHeight > 0) {
                     prevWidth = snap.viewportWidth
@@ -667,7 +1115,7 @@ internal fun FollowChatTail(
                 }
             }
 
-            val viewportFollowActive = viewportResized && (!loading || streamFollow)
+            val viewportFollowActive = viewportResized && streamFollow
             if (viewportFollowActive && pinned && r != null && !effectiveSettling) {
                 r.armBottomSettle()
                 effectiveSettling = true
@@ -689,13 +1137,15 @@ internal fun FollowChatTail(
                 if (snap.atBottom) {
                     lastRequestedLayout = null
                 }
-                val allowRepin = suppressedAtBottomLayout == null
+                val allowRepin = suppressedAtBottomLayout == null && streamFollow
                 pinned = (snap.atBottom && allowRepin) || effectiveSettling
                 r?.syncPinned(pinned)
                 if (effectiveSettling && snap.hasItems && snap.totalItems >= snap.settleMinItems &&
                     !snap.canScrollForward && loading && !streamFollow
                 ) {
                     r?.finishBottomSettle()
+                    pinned = false
+                    r?.syncPinned(false)
                 }
             }
         }
@@ -703,7 +1153,7 @@ internal fun FollowChatTail(
 }
 
 @Composable
-fun ChatList(
+internal fun ChatList(
     innerPadding: PaddingValues,
     conversation: Conversation,
     assistant: Assistant?,
@@ -744,9 +1194,19 @@ fun ChatList(
     onCancelAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
     onReconnectHistory: (() -> Unit)? = null,
     workspaceConnectedReply: Uuid? = null,
+    visibleNodes: List<MessageNode>? = null,
+    scrollActive: Boolean = true,
+    localScrollIntent: ChatVM.LocalScrollIntent? = null,
+    turnOutcomes: Map<Uuid, TurnOutcome> = emptyMap(),
+    activeVisitToken: Long = 0L,
+    onIntentConsumed: (ChatVM.LocalScrollIntent, TurnOutcome.Published) -> Unit = { _, _ -> },
+    onIntentInvalidated: (ChatVM.LocalScrollIntent) -> Unit = {},
 ) {
-    // 消息里写成工作区路径的图片（/workspace/out.png）要到这个会话的工作区里去读
-    val workspaceId = assistant?.workspaceId?.toString()
+    // 消息里写成工作区路径的图片（/workspace/out.png）要到这个会话的有效工作区里去读
+    val effectiveWorkspaceIds = remember(conversation.workspaceSelection, conversation.assistantId, settings.assistants) {
+        conversation.effectiveWorkspaceIds(settings).map { it.toString() }
+    }
+    val workspaceId = effectiveWorkspaceIds.firstOrNull()
     val workspaceImages = remember(workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped) {
         workspaceImageContext(workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped)
     }
@@ -841,7 +1301,10 @@ fun ChatList(
                                 .indexOfFirst { it.nodeIndex == index }.coerceAtLeast(0)
                             findScrollToken++
                         }
-                        onJumpToMessage(index)
+                        val visibleIndex = conversation.messageNodes
+                            .take(index + 1)
+                            .count { !it.currentMessage.isNoticeOnly() } - 1
+                        onJumpToMessage(visibleIndex.coerceAtLeast(0))
                     },
                     animatedVisibilityScope = this@AnimatedContent,
                 )
@@ -886,6 +1349,13 @@ fun ChatList(
                     onCancelAttachedSend = onCancelAttachedSend,
                     onReconnectHistory = onReconnectHistory,
                     workspaceConnectedReply = workspaceConnectedReply,
+                    providedVisibleNodes = visibleNodes,
+                    scrollActive = scrollActive && !previewMode,
+                    localScrollIntent = localScrollIntent,
+                    turnOutcomes = turnOutcomes,
+                    activeVisitToken = activeVisitToken,
+                    onIntentConsumed = onIntentConsumed,
+                    onIntentInvalidated = onIntentInvalidated,
                     findQuery = findQuery,
                     findHits = findHits,
                     findIndex = findIndex.coerceIn(0, (findHits.size - 1).coerceAtLeast(0)),
@@ -1206,6 +1676,13 @@ private fun ChatListNormal(
     onCancelAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
     onReconnectHistory: (() -> Unit)? = null,
     workspaceConnectedReply: Uuid? = null,
+    providedVisibleNodes: List<MessageNode>? = null,
+    scrollActive: Boolean = true,
+    localScrollIntent: ChatVM.LocalScrollIntent? = null,
+    turnOutcomes: Map<Uuid, TurnOutcome> = emptyMap(),
+    activeVisitToken: Long = 0L,
+    onIntentConsumed: (ChatVM.LocalScrollIntent, TurnOutcome.Published) -> Unit = { _, _ -> },
+    onIntentInvalidated: (ChatVM.LocalScrollIntent) -> Unit = {},
     findQuery: String? = null,
     findHits: List<FindHit> = emptyList(),
     findIndex: Int = 0,
@@ -1223,10 +1700,23 @@ private fun ChatListNormal(
     LaunchedEffect(captureProgress) {
         if (captureProgress) reading?.releaseBottomPin(suppressCurrentLayout = false)
     }
+    val visibleNodes = providedVisibleNodes ?: remember(conversation.messageNodes) {
+        conversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
+    }
+    val visibleIndexByOriginalIndex = remember(conversation.messageNodes) {
+        buildMap<Int, Int> {
+            var visibleIdx = 0
+            conversation.messageNodes.forEachIndexed { originalIdx, node ->
+                if (!node.currentMessage.isNoticeOnly()) {
+                    put(originalIdx, visibleIdx++)
+                }
+            }
+        }
+    }
     val trackReading = !loading && refiningId == null && findQuery == null
-    val nodes by rememberUpdatedState(conversation.messageNodes)
+    val nodes by rememberUpdatedState(visibleNodes)
     val density by rememberUpdatedState(LocalDensity.current)
-    LaunchedEffect(reading, trackReading, conversation.replyEpoch, conversation.messageNodes.size) {
+    LaunchedEffect(reading, trackReading, conversation.replyEpoch, visibleNodes.size) {
         if (trackReading) reading?.observe(conversation.replyEpoch, { density }) { nodes } else reading?.cancel()
     }
     DisposableEffect(state, refiningId) {
@@ -1238,17 +1728,21 @@ private fun ChatListNormal(
     }
     val replyMessageIdState by rememberUpdatedState(replyMessageId)
     val findQueryState by rememberUpdatedState(findQuery)
-    val findNodes = remember(findHits) { findHits.mapTo(HashSet()) { it.nodeIndex } }
+    val findNodeIds = remember(findHits, conversation.messageNodes) {
+        findHits.mapNotNullTo(HashSet()) { conversation.messageNodes.getOrNull(it.nodeIndex)?.id }
+    }
     val activeFindHit = findHits.getOrNull(findIndex)
+    val activeFindNodeId = activeFindHit?.let { conversation.messageNodes.getOrNull(it.nodeIndex)?.id }
     // 跳到当前命中：先滚到那条消息，优先用 MessageTextLayout 实测段落坐标定位；一次消费完不再抢后续滚动
     LaunchedEffect(conversation.id, state, findScrollToken) {
         if (findScrollToken == 0) return@LaunchedEffect
         val query = findQuery ?: return@LaunchedEffect
         val hit = activeFindHit ?: return@LaunchedEffect
         val node = conversation.messageNodes.getOrNull(hit.nodeIndex) ?: return@LaunchedEffect
-        reading?.releaseBottomPin(suppressCurrentLayout = true)
-        reading?.cancel()
-        state.scrollToItem(hit.nodeIndex)
+        val targetIndex = visibleIndexByOriginalIndex[hit.nodeIndex] ?: return@LaunchedEffect
+        reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
+        reading?.clearPinPadding()
+        state.scrollToItem(targetIndex)
         val anchorIndex = state.firstVisibleItemIndex
         val anchorOffset = state.firstVisibleItemScrollOffset
         withFrameNanos { }
@@ -1262,7 +1756,7 @@ private fun ChatListNormal(
                 reading = reading,
                 nodeId = node.id,
                 messageId = node.currentMessage.id,
-                nodeIndex = hit.nodeIndex,
+                nodeIndex = targetIndex,
                 partIndex = hit.partIndex,
                 partText = partText,
                 localOffset = hit.localOffset,
@@ -1274,7 +1768,7 @@ private fun ChatListNormal(
             LocateResult.Aborted -> return@LaunchedEffect
             is LocateResult.Found -> {
                 if (!state.isScrollInProgress && result.offset > 0) {
-                    state.scrollToItem(hit.nodeIndex, result.offset)
+                    state.scrollToItem(targetIndex, result.offset)
                 }
                 return@LaunchedEffect
             }
@@ -1283,13 +1777,12 @@ private fun ChatListNormal(
             }
         }
 
-        val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == hit.nodeIndex } ?: return@LaunchedEffect
+        val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIndex } ?: return@LaunchedEffect
         val viewport = state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset
         val offset = (hit.fraction * info.size - viewport / 3f).toInt()
-        if (offset > 0) state.scrollToItem(hit.nodeIndex, offset)
+        if (offset > 0) state.scrollToItem(targetIndex, offset)
     }
     var isRecentScroll by remember { mutableStateOf(false) }
-    val conversationUpdated by rememberUpdatedState(conversation)
     ChatVolumePaging(state, settings, conversation.id)
 
     // 聊天选择
@@ -1334,10 +1827,14 @@ private fun ChatListNormal(
         }
     }
     val isCliSession = conversation.cliSession != null
+    val effectiveWorkspaceIds = remember(conversation.workspaceSelection, conversation.assistantId, settings.assistants) {
+        conversation.effectiveWorkspaceIds(settings).map { it.toString() }
+    }
+    val workspaceId = effectiveWorkspaceIds.firstOrNull()
     val workspaceCwd = conversation.workspaceCwd
     val workspaceCwdScoped = conversation.workspaceCwdScoped
     val conversationIdStr = conversation.id.toString()
-    val lastMessageIndex = conversation.messageNodes.lastIndex
+    val lastMessageIndex = visibleNodes.lastIndex
     val latestOnRegenerate by rememberUpdatedState(onRegenerate)
     val latestOnEdit by rememberUpdatedState(onEdit)
     val latestOnDelete by rememberUpdatedState(onDelete)
@@ -1346,6 +1843,25 @@ private fun ChatListNormal(
     val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
     val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
 
+    val scrollMode = settings.displaySetting.resolvedChatScrollMode()
+    val scrollActiveState by rememberUpdatedState(scrollActive)
+    val loadingState by rememberUpdatedState(loading)
+    if (reading != null && scrollActive) {
+        ChatMessagePinEffect(
+            reading = reading,
+            state = state,
+            conversation = conversation,
+            visibleNodes = visibleNodes,
+            scrollMode = scrollMode,
+            bottomKey = ScrollBottomKey,
+            localScrollIntent = localScrollIntent,
+            turnOutcomes = turnOutcomes,
+            activeVisitToken = activeVisitToken,
+            onIntentConsumed = onIntentConsumed,
+            onIntentInvalidated = onIntentInvalidated,
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize(),
@@ -1353,14 +1869,20 @@ private fun ChatListNormal(
         FollowChatTail(
             state = state,
             streaming = loading && progress?.active != true,
-            autoScrollStreaming = settings.displaySetting.enableAutoScroll,
+            autoScrollStreaming = scrollMode == ChatScrollMode.FOLLOW_REPLY,
             reading = reading,
         ) {
             val reply = replyMessageIdState
-            !captureProgress &&
+            val streamingHistoricalReply = loadingState &&
+                reply != null &&
+                nodes.lastOrNull()?.currentMessage?.id != reply &&
+                nodes.any { it.currentMessage.id == reply }
+            scrollActiveState &&
+                !captureProgress &&
                 !selecting &&
                 findQueryState == null &&
-                (reply == null || conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == reply)
+                reading?.hasPinOrPadding != true &&
+                !streamingHistoricalReply
         }
 
         // 判断最近是否滚动
@@ -1393,7 +1915,7 @@ private fun ChatListNormal(
                     .chatViewport(innerPadding),
             ) {
             itemsIndexed(
-                items = conversation.messageNodes,
+                items = visibleNodes,
                 key = { _, item -> item.id },
                 contentType = { _, _ -> "message" },
             ) { index, node ->
@@ -1427,14 +1949,14 @@ private fun ChatListNormal(
                 val currentWorkspaceImages = LocalWorkspaceImages.current
                 val nodeUriHandler = rememberSafeUriHandler(
                     workspaceContext = currentWorkspaceImages,
-                    onOpenWorkspaceLink = currentWorkspaceImages?.let {
+                    onOpenWorkspaceLink = currentWorkspaceImages?.let { wsCtx ->
                         { ref ->
-                            if (tablet?.enabled == true && assistant?.workspaceId != null) {
+                            if (tablet?.enabled == true && assistant != null) {
                                 tablet.open(
                                     MaterialPage.Preview(
                                         chat = conversation.id.toString(),
                                         assistant = assistant.id.toString(),
-                                        workspace = assistant.workspaceId.toString(),
+                                        workspace = wsCtx.workspaceId,
                                         path = ref.guestPath,
                                         cwd = workspaceCwd,
                                         scoped = workspaceCwdScoped,
@@ -1461,8 +1983,23 @@ private fun ChatListNormal(
                     },
                 )
                 CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
-                val itemModifier = if (tablet?.permanentList == true && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
-                Column(if (layout == null) itemModifier else itemModifier.onPlaced { layout.item = it }) {
+                val homeTwoPane = LocalHomeTwoPaneDetail.current
+                val itemModifier = if ((tablet?.permanentList == true || homeTwoPane) && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
+                val isLastNode = index == lastMessageIndex
+                val isPinAnchor = reading != null && reading.pinAnchorNodeId == nodeId
+                val outerModifier = itemModifier
+                    .then(if (layout != null) Modifier.onPlaced { layout.item = it } else Modifier)
+                    .then(if (isLastNode && reading != null) Modifier.chatAnchorMinHeight(reading, nodeId) else Modifier)
+                Column(outerModifier) {
+                    Box(
+                        modifier = if (isPinAnchor) {
+                            Modifier.onPlaced {
+                                reading.updatePinAnchorMessageHeight(nodeId, node.currentMessage.id, it.size.height)
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ) {
                     ListSelectableItem(
                         key = nodeId,
                         onSelectChange = handleSelectChange,
@@ -1479,6 +2016,7 @@ private fun ChatListNormal(
                         val handleItemDelete = remember(node) { { latestOnDelete(node.currentMessage) } }
                         val handleItemShare = remember(conversation.id, nodeId) {
                             {
+                                reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
                                 selecting = true
                                 selectedItems.clear()
                                 shareAnchor = nodeId
@@ -1490,8 +2028,8 @@ private fun ChatListNormal(
                             LocalMessageTextLayout provides layout,
                             LocalMessageDepthFromEnd provides (lastMessageIndex - index),
                             LocalIsCliSession provides isCliSession,
-                            LocalFindHighlight provides findQuery?.takeIf { index in findNodes }?.let {
-                                FindHighlight(it, current = findHits.getOrNull(findIndex)?.nodeIndex == index)
+                            LocalFindHighlight provides findQuery?.takeIf { nodeId in findNodeIds }?.let {
+                                FindHighlight(it, current = activeFindNodeId == nodeId)
                             },
                         ) {
                             ChatMessage(
@@ -1520,14 +2058,36 @@ private fun ChatListNormal(
                                 onClearTranslation = onClearTranslation,
                                 onToolApproval = onToolApproval,
                                 onToolAnswer = onToolAnswer,
-                                onPreviewWorkspaceFile = if (tablet?.enabled == true && assistant?.workspaceId != null) {
+                                onPreviewWorkspaceFile = if (tablet?.enabled == true && workspaceId != null && assistant != null) {
                                     { path -> tablet.open(MaterialPage.Preview(
-                                        conversation.id.toString(), assistant.id.toString(), assistant.workspaceId.toString(),
+                                        conversation.id.toString(), assistant.id.toString(), workspaceId,
                                         path, workspaceCwd, workspaceCwdScoped, node.currentMessage.id.toString(),
                                     )) }
                                 } else if (onPreviewWorkspaceRequest != null) {
                                     { path -> onPreviewWorkspaceRequest(WorkspacePreviewRequest(path = path)) }
                                 } else onPreviewWorkspaceFile,
+                                onPreviewWorkspaceRequest = if (tablet?.enabled == true && assistant != null) {
+                                    { req ->
+                                        val targetWs = req.workspaceId?.takeIf { it in effectiveWorkspaceIds } ?: workspaceId
+                                        if (targetWs != null) {
+                                            val isPrimaryTarget = targetWs == workspaceId
+                                            tablet.open(MaterialPage.Preview(
+                                                conversation.id.toString(),
+                                                assistant.id.toString(),
+                                                targetWs,
+                                                req.path,
+                                                if (isPrimaryTarget) workspaceCwd else null,
+                                                isPrimaryTarget && workspaceCwdScoped,
+                                                node.currentMessage.id.toString(),
+                                                fallbackPath = req.fallbackPath,
+                                                startLine = req.startLine,
+                                                endLine = req.endLine,
+                                            ))
+                                        }
+                                    }
+                                } else onPreviewWorkspaceRequest,
+                                workspaceId = workspaceId,
+                                boundWorkspaceIds = effectiveWorkspaceIds,
                                 onOpenContextBreakdown = onOpenContextBreakdown?.let { open -> { open(node.currentMessage.id) } },
                                 workspaceCwd = workspaceCwd,
                                 workspaceCwdScoped = workspaceCwdScoped,
@@ -1542,6 +2102,7 @@ private fun ChatListNormal(
                                 },
                             )
                         }
+                    }
                     }
                     if (!selecting && node.currentMessage.role == me.rerere.ai.core.MessageRole.ASSISTANT) {
                         if (configuration.isNotEmpty()) {
@@ -1646,8 +2207,14 @@ private fun ChatListNormal(
                     targetOffsetY = { it * 2 },
                 ),
             ) {
-                Surface(shape = MaterialTheme.shapes.medium, tonalElevation = 6.dp, shadowElevation = 4.dp) {
-                    val nodes = conversation.messageNodes
+                val selectionPaneTitle = stringResource(R.string.chat_page_select_messages_to_export)
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.semantics { paneTitle = selectionPaneTitle },
+                ) {
+                    val nodes = visibleNodes
                     val anchor = nodes.indexOfFirst { it.id == shareAnchor }
                     val selected = selectedItems.toHashSet()
                     val messages = nodes.filter { it.id in selected }.map { it.currentMessage }
@@ -1817,17 +2384,24 @@ private fun ChatListPreview(
             .collect { value = it }
     }
 
-    // 过滤消息，同时保留原始 index 避免后续 O(n) indexOf 查找
-    val filteredMessages = remember(conversation.messageNodes, debouncedQuery) {
-        if (debouncedQuery.isBlank()) {
-            conversation.messageNodes.mapIndexed { index, node -> index to node }
+    val trimmedQuery = debouncedQuery.trim()
+    val findHits = remember(conversation.messageNodes, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) emptyList()
+        else conversationFindHits(conversation.messageNodes, trimmedQuery)
+    }
+
+    // 过滤消息，同时保留原始 index 避免后续 O(n) indexOf 查找；
+    // 搜索仅以 conversationFindHits 的正文/标题命中为唯一事实来源，不把检查点装饰标题计为正文。
+    val filteredMessages = remember(conversation.messageNodes, trimmedQuery, findHits) {
+        if (trimmedQuery.isEmpty()) {
+            conversation.messageNodes.mapIndexedNotNull { index, node ->
+                if (node.currentMessage.isNoticeOnly()) null else index to node
+            }
         } else {
-            conversation.messageNodes.mapIndexed { index, node -> index to node }
-                .filter { (_, node) ->
-                    val message = node.currentMessage
-                    message.title?.contains(debouncedQuery, ignoreCase = true) == true ||
-                        message.toText().contains(debouncedQuery, ignoreCase = true)
-                }
+            val matchedIndices = findHits.mapTo(HashSet()) { it.nodeIndex }
+            conversation.messageNodes.mapIndexedNotNull { index, node ->
+                if (index in matchedIndices && !node.currentMessage.isNoticeOnly()) index to node else null
+            }
         }
     }
 
@@ -1874,12 +2448,9 @@ private fun ChatListPreview(
             maxLines = 1,
         )
 
-        if (debouncedQuery.isNotBlank()) {
-            val total = remember(conversation.messageNodes, debouncedQuery) {
-                conversationFindHits(conversation.messageNodes, debouncedQuery.trim()).size
-            }
+        if (trimmedQuery.isNotEmpty()) {
             Text(
-                text = stringResource(R.string.chat_find_match_count, total),
+                text = stringResource(R.string.chat_find_match_count, findHits.size),
                 style = MaterialTheme.typography.labelMedium,
                 color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 24.dp),
@@ -1897,10 +2468,100 @@ private fun ChatListPreview(
         ) {
             itemsIndexed(
                 items = filteredMessages,
-                key = { index, item -> item.second.id },
-                contentType = { _, _ -> "preview_message" },
+                key = { _, item -> item.second.id },
+                contentType = { _, (_, node) ->
+                    if (node.currentMessage.isContextCheckpoint) "preview_checkpoint" else "preview_message"
+                },
             ) { _, (originalIndex, node) ->
                 val message = node.currentMessage
+                val paper = LocalReadingColors.current
+                if (message.isContextCheckpoint) {
+                    val isStale = message.cliHistoryStatus == "stale"
+                    val isClear = !isStale && message.isClearContextCheckpoint
+                    val checkpointTitleRes = when {
+                        isStale -> R.string.chat_preview_context_stale
+                        isClear -> R.string.chat_preview_context_cleared
+                        else -> R.string.chat_preview_context_compressed
+                    }
+                    val checkpointIcon = if (isClear) HugeIcons.Clean else HugeIcons.Package01
+                    ReadingTheme(paper) {
+                        val colors = MaterialTheme.colorScheme
+                        val containerColor = when {
+                            isStale || isClear -> colors.surfaceContainerHigh
+                            paper != null -> colors.surfaceContainerHighest
+                            else -> colors.tertiaryContainer.copy(alpha = 0.55f)
+                        }
+                        val headerColor = if (isStale || isClear) {
+                            colors.onSurfaceVariant
+                        } else {
+                            colors.onSurface
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = containerColor,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onJumpToMessage(originalIndex, trimmedQuery)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = checkpointIcon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = headerColor,
+                                    )
+                                    Text(
+                                        text = stringResource(checkpointTitleRes),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = headerColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (!isClear) {
+                                    val summaryBody = message.toText().trim()
+                                    if (summaryBody.isNotEmpty()) {
+                                        val highlightColor = colors.tertiaryContainer
+                                        val highlightInk = paper?.selectedInk ?: Color.Black
+                                        val highlightedSummary = remember(trimmedQuery, summaryBody, highlightColor, highlightInk) {
+                                            val snippet = if (trimmedQuery.isEmpty()) {
+                                                summaryBody.take(PREVIEW_CHARS * 2)
+                                            } else {
+                                                extractMatchingSnippet(text = summaryBody, query = trimmedQuery)
+                                            }
+                                            buildHighlightedText(
+                                                text = snippet,
+                                                query = trimmedQuery,
+                                                highlightColor = highlightColor,
+                                                highlightInk = highlightInk,
+                                            )
+                                        }
+                                        Text(
+                                            text = highlightedSummary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return@itemsIndexed
+                }
+
                 val isUser = message.role == me.rerere.ai.core.MessageRole.USER
                 Column(
                     modifier = Modifier
@@ -1910,7 +2571,6 @@ private fun ChatListPreview(
                         ),
                     horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
                 ) {
-                    val paper = LocalReadingColors.current
                     ReadingTheme(paper) {
                         val colors = MaterialTheme.colorScheme
                         Surface(
@@ -1924,7 +2584,7 @@ private fun ChatListPreview(
                             Row(
                                 modifier = Modifier
                                     .clickable {
-                                        onJumpToMessage(originalIndex, debouncedQuery.trim())
+                                        onJumpToMessage(originalIndex, trimmedQuery)
                                     }
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1932,21 +2592,21 @@ private fun ChatListPreview(
                             ) {
                                 val highlightColor = colors.tertiaryContainer
                                 val highlightInk = paper?.selectedInk ?: Color.Black
-                                val highlightedText = remember(debouncedQuery, message, highlightColor, highlightInk) {
+                                val highlightedText = remember(trimmedQuery, message, highlightColor, highlightInk) {
                                     val fullText = message.toText().trim().ifBlank { "[...]" }
                                     val title = message.title
                                     // 有每轮标题就显示标题；只有正文命中时才显示正文里命中的那段
-                                    val messageText = if (title != null && (debouncedQuery.isBlank() ||
-                                            title.contains(debouncedQuery, ignoreCase = true) ||
-                                            !fullText.contains(debouncedQuery, ignoreCase = true))
+                                    val messageText = if (title != null && (trimmedQuery.isEmpty() ||
+                                            title.contains(trimmedQuery, ignoreCase = true) ||
+                                            !fullText.contains(trimmedQuery, ignoreCase = true))
                                     ) {
                                         title.take(PREVIEW_CHARS)
                                     } else {
-                                        extractMatchingSnippet(text = fullText, query = debouncedQuery)
+                                        extractMatchingSnippet(text = fullText, query = trimmedQuery)
                                     }
                                     buildHighlightedText(
                                         text = messageText,
-                                        query = debouncedQuery,
+                                        query = trimmedQuery,
                                         highlightColor = highlightColor,
                                         highlightInk = highlightInk,
                                     )
@@ -2077,8 +2737,8 @@ private fun BoxScope.MessageJumper(
         ) {
             Surface(
                 onClick = {
-                    reading?.releaseBottomPin(suppressCurrentLayout = true)
-                    reading?.cancel()
+                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
+                    reading?.clearPinPadding()
                     scope.launch {
                         state.scrollToItem(0)
                     }
@@ -2097,8 +2757,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    reading?.releaseBottomPin(suppressCurrentLayout = true)
-                    reading?.cancel()
+                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
                     scope.launch {
                         state.animateScrollToItem(
                             (state.firstVisibleItemIndex - 1).fastCoerceAtLeast(
@@ -2121,8 +2780,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    reading?.releaseBottomPin(suppressCurrentLayout = true)
-                    reading?.cancel()
+                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
                     scope.launch {
                         state.animateScrollToItem(state.firstVisibleItemIndex + 1)
                     }
@@ -2142,7 +2800,19 @@ private fun BoxScope.MessageJumper(
                 onClick = {
                     val lastIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
                     if (reading != null) {
-                        reading.requestScrollToBottom(lastIndex)
+                        val hadPadding = reading.hasPinPadding
+                        reading.onUserTakeover?.invoke()
+                        reading.releaseActiveMessagePin()
+                        reading.clearPinPadding()
+                        if (hadPadding) {
+                            scope.launch {
+                                withFrameNanos {}
+                                val target = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                reading.requestScrollToBottom(target)
+                            }
+                        } else {
+                            reading.requestScrollToBottom(lastIndex)
+                        }
                     } else {
                         scope.launch {
                             state.scrollToItem(lastIndex)
@@ -2173,4 +2843,424 @@ private fun ShareAction(label: Int, enabled: Boolean = true, onClick: () -> Unit
         modifier = Modifier.clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 13.dp),
     )
+}
+
+internal fun Modifier.chatAnchorMinHeight(reading: ChatReadingPosition, nodeKey: Any): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    reading.updatePinLastNodeRealHeight(nodeKey, placeable.height)
+    val height = maxOf(placeable.height, reading.pinLastNodeMinHeight.intValue)
+        .coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(placeable.width, height) { placeable.place(0, 0) }
+}
+
+internal fun calculatePinLastNodeMinHeight(
+    info: LazyListLayoutInfo,
+    anchorIndex: Int,
+    lastNodeIndex: Int,
+    bottomKey: Any,
+    anchorOffset: Int,
+    canPrePad: Boolean,
+    restoreIndex: Int = -1,
+    restoreOffset: Int = 0,
+    fallbackTailHeight: Int = 0,
+): Int? {
+    val items = info.visibleItemsInfo
+    val viewportHeight = (info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding).coerceAtLeast(0)
+    val fromIndex = if (restoreIndex in 0..lastNodeIndex) restoreIndex else anchorIndex
+    val effectiveOffset = if (restoreIndex in 0..lastNodeIndex && restoreIndex != anchorIndex) {
+        restoreOffset.coerceAtLeast(0)
+    } else {
+        maxOf(anchorOffset, restoreOffset.coerceAtLeast(0))
+    }
+    val neededHeight = (viewportHeight + effectiveOffset).coerceAtLeast(0)
+    if (items.isEmpty()) return if (canPrePad) neededHeight else null
+    if (fromIndex > items.last().index) return if (canPrePad) neededHeight else null
+    val fromItem = items.firstOrNull { it.index == fromIndex } ?: return null
+    val lastItem = items.firstOrNull { it.index == lastNodeIndex }
+    if (lastItem == null) {
+        return if (lastNodeIndex > items.last().index) 0 else null
+    }
+    val bottomItem = items.lastOrNull { it.key == bottomKey }
+    val distanceBeforeLast = (lastItem.offset - fromItem.offset).coerceAtLeast(0)
+    val tailHeight = if (bottomItem != null) {
+        (bottomItem.offset + bottomItem.size - (lastItem.offset + lastItem.size)).coerceAtLeast(0)
+    } else {
+        fallbackTailHeight.coerceAtLeast(0)
+    }
+    return (neededHeight - distanceBeforeLast - tailHeight).coerceAtLeast(0)
+}
+
+private data class PinAnchorLayoutSnapshot(
+    val info: LazyListLayoutInfo,
+    val anchorIndex: Int,
+    val anchorNodeId: Uuid?,
+    val lastNodeIndex: Int,
+    val lastNodeId: Uuid?,
+    val anchorOffset: Int,
+    val restoreIndex: Int,
+    val restoreOffset: Int,
+    val pinActive: Boolean,
+    val pinScrollPending: Boolean,
+    val pinRestoringPadding: Boolean,
+    val pinHandoverPending: Boolean,
+    val pinScrollRequest: Int,
+    val isScrolling: Boolean,
+    val lastNodeRealHeight: Int,
+    val imeShiftPx: Int,
+)
+
+private data class PinCorrectionKey(
+    val req: Int,
+    val anchorIndex: Int,
+    val anchorOffset: Int,
+    val currentOffset: Int,
+    val lastNodeIndex: Int,
+    val viewportHeight: Int,
+    val lastNodeRealHeight: Int,
+)
+
+@Composable
+private fun ChatMessagePinEffect(
+    reading: ChatReadingPosition,
+    state: LazyListState,
+    conversation: Conversation,
+    visibleNodes: List<MessageNode>,
+    scrollMode: ChatScrollMode,
+    bottomKey: Any,
+    localScrollIntent: ChatVM.LocalScrollIntent?,
+    turnOutcomes: Map<Uuid, TurnOutcome>,
+    activeVisitToken: Long,
+    onIntentConsumed: (ChatVM.LocalScrollIntent, TurnOutcome.Published) -> Unit,
+    onIntentInvalidated: (ChatVM.LocalScrollIntent) -> Unit,
+) {
+    val currentNodes by rememberUpdatedState(visibleNodes)
+    val currentConversation by rememberUpdatedState(conversation)
+    val currentScrollMode by rememberUpdatedState(scrollMode)
+    val currentIntent by rememberUpdatedState(localScrollIntent)
+    val currentOutcomes by rememberUpdatedState(turnOutcomes)
+    val currentVisitToken by rememberUpdatedState(activeVisitToken)
+    val latestOnIntentConsumed by rememberUpdatedState(onIntentConsumed)
+    val latestOnIntentInvalidated by rememberUpdatedState(onIntentInvalidated)
+    val density = LocalDensity.current
+    val peekPx = with(density) { AnchorPeekHeight.roundToPx() }
+    val defaultTailPx = with(density) { 17.dp.roundToPx() }
+    val currentPeekPx by rememberUpdatedState(peekPx)
+    fun anchorOffset(): Int = (reading.pinAnchorMessageHeight - currentPeekPx).coerceAtLeast(0)
+
+    val anchorIndex by remember(reading) {
+        derivedStateOf {
+            reading.pinAnchorNodeId?.let { id -> currentNodes.indexOfFirst { it.id == id } } ?: -1
+        }
+    }
+    val lastNodeIndex by remember(reading) {
+        derivedStateOf { currentNodes.lastIndex }
+    }
+
+    // 换档本身不滚；撤销旧档尚未执行的目标，切离置顶模式时停止主动纠偏，补白按安全规则自然回收
+    var previousScrollMode by remember(reading) { mutableStateOf(scrollMode) }
+    LaunchedEffect(reading, scrollMode) {
+        if (scrollMode != previousScrollMode) {
+            previousScrollMode = scrollMode
+            currentIntent?.let { latestOnIntentInvalidated(it) }
+        }
+        if (scrollMode != ChatScrollMode.PIN_MESSAGE && reading.hasActiveMessagePin) {
+            reading.releaseActiveMessagePin()
+        }
+    }
+
+    // 单一匹配协程：仅按服务已确证的 TurnOutcome 与当前可见选中树关联，避免每 token 重启
+    LaunchedEffect(reading, state) {
+        snapshotFlow {
+            val intent = currentIntent
+            val outcomes = currentOutcomes
+            val conv = currentConversation
+            val nodes = currentNodes
+            val mode = currentScrollMode
+            val visit = currentVisitToken
+            val outcome = intent?.let { outcomes[it.operationId] }
+            arrayOf<Any?>(intent, outcome, conv.id, conv.assistantId, conv.generation, conv.replyPathKey, conv.selectedBranch, nodes, mode, visit)
+        }.collect {
+            val intent = currentIntent ?: return@collect
+            val visit = currentVisitToken
+            val conv = currentConversation
+            if (visit == 0L || intent.visitToken != visit ||
+                intent.conversationId != conv.id ||
+                intent.assistantId != conv.assistantId ||
+                intent.generation != conv.generation
+            ) {
+                latestOnIntentInvalidated(intent)
+                return@collect
+            }
+            val outcome = currentOutcomes[intent.operationId]
+            if (outcome is TurnOutcome.Ended) {
+                latestOnIntentInvalidated(intent)
+                return@collect
+            }
+            val nodes = currentNodes
+            val mode = currentScrollMode
+            when (intent) {
+                is ChatVM.LocalScrollIntent.Send -> {
+                    if (!intent.admitted) return@collect
+                    val published = outcome as? TurnOutcome.Published ?: return@collect
+                    if (published.kind != TurnOutcomeKind.SEND) return@collect
+                    if (published.assistantId != intent.assistantId || published.generation != intent.generation) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    if (intent.expectedQueueRunId != null && published.queueRunId != null &&
+                        intent.expectedQueueRunId != published.queueRunId
+                    ) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    if (intent.expectedMessageId != null && published.userMessageId != intent.expectedMessageId) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    if (conv.replyPathKey != intent.replyPathKey && conv.selectedBranch != intent.selectedBranch) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    val targetNode = nodes.firstOrNull {
+                        it.id == published.userNodeId && it.currentMessage.id == published.userMessageId
+                    } ?: return@collect
+                    latestOnIntentConsumed(intent, published)
+                    if (mode == ChatScrollMode.PIN_MESSAGE && targetNode.isAnchorableUserNode()) {
+                        reading.activatePinAnchor(targetNode.id, targetNode.currentMessage.id)
+                    } else {
+                        reading.requestScrollToBottom(
+                            nodes.size + 5,
+                            minItems = nodes.size + 1,
+                        )
+                    }
+                }
+
+                is ChatVM.LocalScrollIntent.Regenerate -> {
+                    val published = outcome as? TurnOutcome.Published ?: return@collect
+                    if (published.kind != TurnOutcomeKind.REGENERATE) return@collect
+                    if (published.assistantId != intent.assistantId || published.generation != intent.generation) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    if (published.userNodeId != intent.userNodeId) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    if (!intent.allowUserReplacement && published.userMessageId != intent.originalUserMessageId) {
+                        latestOnIntentInvalidated(intent)
+                        return@collect
+                    }
+                    val answerId = published.answerMessageId ?: return@collect
+                    val targetUserNode = nodes.firstOrNull {
+                        it.id == published.userNodeId &&
+                            it.currentMessage.id == published.userMessageId &&
+                            it.isAnchorableUserNode()
+                    } ?: return@collect
+                    val hasSelectedAnswer = nodes.any { it.currentMessage.id == answerId }
+                    if (!hasSelectedAnswer) return@collect
+                    latestOnIntentConsumed(intent, published)
+                    if (mode == ChatScrollMode.PIN_MESSAGE) {
+                        reading.activatePinAnchor(
+                            targetUserNode.id,
+                            targetUserNode.currentMessage.id,
+                            operationId = intent.operationId,
+                        )
+                    } else if (mode == ChatScrollMode.FOLLOW_REPLY && intent.isTailTurnAtInitiation) {
+                        reading.requestScrollToBottom(
+                            nodes.size + 5,
+                            minItems = nodes.size + 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 置顶滚动执行：离屏目标先滚入测量，确认目标 key 与实测高度、误差 <= 1px 后才消费完成
+    LaunchedEffect(reading, reading.pinScrollRequest) {
+        val req = reading.pinScrollRequest
+        if (req == 0) return@LaunchedEffect
+        var completed = false
+        try {
+            withFrameNanos {}
+            if (!reading.pinScrollPending || reading.pinScrollRequest != req) return@LaunchedEffect
+            val targetNodeId = reading.pinAnchorNodeId ?: return@LaunchedEffect
+            reading.beginProgrammaticScroll()
+            try {
+                for (attempt in 0 until 8) {
+                    if (!reading.pinScrollPending || reading.pinScrollRequest != req) return@LaunchedEffect
+                    val idx = currentNodes.indexOfFirst { it.id == targetNodeId }
+                    if (idx < 0) return@LaunchedEffect
+                    val targetOffset = anchorOffset()
+                    val info = state.layoutInfo
+                    val anchorItem = info.visibleItemsInfo.firstOrNull { it.key == targetNodeId }
+                    if (anchorItem == null) {
+                        state.scrollToItem(idx, targetOffset)
+                        withFrameNanos {}
+                        continue
+                    }
+                    val error = abs(anchorItem.offset + targetOffset)
+                    if (error <= 1 && reading.pinAnchorMessageHeight > 0 && attempt > 0) {
+                        completed = true
+                        break
+                    }
+                    if (attempt == 0) {
+                        state.animateScrollToItem(idx, targetOffset)
+                    } else {
+                        state.scrollToItem(idx, targetOffset)
+                    }
+                    withFrameNanos {}
+                    val afterItem = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetNodeId }
+                    val afterOffset = anchorOffset()
+                    if (afterItem != null && abs(afterItem.offset + afterOffset) <= 1 && reading.pinAnchorMessageHeight > 0) {
+                        completed = true
+                        break
+                    }
+                }
+                val finalItem = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetNodeId }
+                completed = completed || (
+                    reading.pinScrollPending &&
+                        reading.pinScrollRequest == req &&
+                        finalItem != null &&
+                        abs(finalItem.offset + anchorOffset()) <= 1
+                    )
+            } finally {
+                reading.endProgrammaticScroll()
+            }
+        } finally {
+            if (reading.pinScrollRequest == req) {
+                reading.markPinScrollSettled(active = completed)
+            }
+        }
+    }
+
+    // 非底冷恢复 / 平板恢复：先套补白并等实测完成再恢复原偏移，不重新钉顶也不重放发送
+    LaunchedEffect(reading, reading.pendingPaddingRestore) {
+        val restore = reading.pendingPaddingRestore ?: return@LaunchedEffect
+        try {
+            withFrameNanos {}
+            withFrameNanos {}
+            if (reading.pendingPaddingRestore?.token != restore.token) return@LaunchedEffect
+            reading.beginProgrammaticScroll()
+            try {
+                for (attempt in 0 until 4) {
+                    if (reading.pendingPaddingRestore?.token != restore.token) return@LaunchedEffect
+                    state.scrollToItem(restore.index, restore.offset)
+                    withFrameNanos {}
+                    val first = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == restore.index }
+                    if (first != null && abs(first.offset + restore.offset) <= 1) {
+                        break
+                    }
+                }
+            } finally {
+                reading.endProgrammaticScroll()
+            }
+        } finally {
+            reading.finishPaddingRestore(restore.token)
+        }
+    }
+
+    // 动态计算末项最小高度、维持置顶纠偏（不要求底标可见），并按真实内容底端安全释放残留补白
+    LaunchedEffect(reading, state) {
+        var lastCorrection: PinCorrectionKey? = null
+        var measuredTailHeight = defaultTailPx
+        snapshotFlow {
+            val nodes = currentNodes
+            val lastIdx = nodes.lastIndex
+            PinAnchorLayoutSnapshot(
+                info = state.layoutInfo,
+                anchorIndex = anchorIndex,
+                anchorNodeId = reading.pinAnchorNodeId,
+                lastNodeIndex = lastIdx,
+                lastNodeId = nodes.getOrNull(lastIdx)?.id,
+                anchorOffset = anchorOffset(),
+                restoreIndex = reading.pendingPaddingRestore?.index ?: -1,
+                restoreOffset = reading.pendingPaddingRestore?.offset ?: 0,
+                pinActive = reading.pinActive,
+                pinScrollPending = reading.pinScrollPending,
+                pinRestoringPadding = reading.pinRestoringPadding,
+                pinHandoverPending = reading.pinHandoverPending,
+                pinScrollRequest = reading.pinScrollRequest,
+                isScrolling = state.isScrollInProgress,
+                lastNodeRealHeight = reading.pinLastNodeRealHeight,
+                imeShiftPx = reading.pinImeShiftPx,
+            )
+        }.collect { snap ->
+            if (snap.anchorNodeId == null) {
+                if (reading.pinLastNodeMinHeight.intValue != 0) reading.pinLastNodeMinHeight.intValue = 0
+                lastCorrection = null
+                return@collect
+            }
+            val nodes = currentNodes
+            val anchorNode = nodes.getOrNull(snap.anchorIndex)
+            val versionMismatch = anchorNode == null ||
+                anchorNode.id != snap.anchorNodeId ||
+                (reading.pinAnchorMessageId != null && anchorNode.currentMessage.id != reading.pinAnchorMessageId)
+            if (versionMismatch || snap.lastNodeIndex < snap.anchorIndex) {
+                reading.releaseActiveMessagePin()
+                reading.clearPinPadding()
+                lastCorrection = null
+                return@collect
+            }
+            val visibleItems = snap.info.visibleItemsInfo
+            val lastItem = visibleItems.firstOrNull { it.index == snap.lastNodeIndex }
+            val bottomItem = visibleItems.lastOrNull { it.key == bottomKey }
+            if (lastItem != null && bottomItem != null) {
+                val tail = (bottomItem.offset + bottomItem.size - (lastItem.offset + lastItem.size)).coerceAtLeast(0)
+                if (tail > 0) measuredTailHeight = tail
+            }
+            val holding = snap.pinActive || snap.pinScrollPending || snap.pinRestoringPadding || snap.pinHandoverPending
+            val calculated = calculatePinLastNodeMinHeight(
+                info = snap.info,
+                anchorIndex = snap.anchorIndex,
+                lastNodeIndex = snap.lastNodeIndex,
+                bottomKey = bottomKey,
+                anchorOffset = snap.anchorOffset,
+                canPrePad = holding,
+                restoreIndex = if (snap.pinRestoringPadding) snap.restoreIndex else -1,
+                restoreOffset = if (snap.pinRestoringPadding) snap.restoreOffset else 0,
+                fallbackTailHeight = measuredTailHeight,
+            )
+            if (!holding) {
+                if (visibleItems.isEmpty()) return@collect
+                val realHeight = if (reading.pinLastNodeRealKey == snap.lastNodeId) snap.lastNodeRealHeight else 0
+                val realBottomPastViewport = (lastItem == null && snap.lastNodeIndex > visibleItems.last().index) ||
+                    (lastItem != null && realHeight > 0 &&
+                        lastItem.offset + realHeight > snap.info.viewportEndOffset)
+                if (calculated == 0 || realBottomPastViewport) {
+                    reading.clearPinPadding()
+                    lastCorrection = null
+                    return@collect
+                }
+                if (calculated != null) {
+                    reading.pinLastNodeMinHeight.intValue = calculated
+                }
+                lastCorrection = null
+                return@collect
+            }
+            if (calculated != null) {
+                reading.pinLastNodeMinHeight.intValue = calculated
+            }
+            if (snap.pinActive && !snap.pinScrollPending && !snap.isScrolling && snap.imeShiftPx == 0) {
+                val anchorItem = visibleItems.firstOrNull { it.key == snap.anchorNodeId }
+                if (anchorItem != null && abs(anchorItem.offset + snap.anchorOffset) > 1) {
+                    val key = PinCorrectionKey(
+                        req = snap.pinScrollRequest,
+                        anchorIndex = snap.anchorIndex,
+                        anchorOffset = snap.anchorOffset,
+                        currentOffset = anchorItem.offset,
+                        lastNodeIndex = snap.lastNodeIndex,
+                        viewportHeight = snap.info.viewportSize.height,
+                        lastNodeRealHeight = snap.lastNodeRealHeight,
+                    )
+                    if (lastCorrection != key) {
+                        lastCorrection = key
+                        state.requestScrollToItem(snap.anchorIndex, snap.anchorOffset)
+                    }
+                } else {
+                    lastCorrection = null
+                }
+            }
+        }
+    }
 }

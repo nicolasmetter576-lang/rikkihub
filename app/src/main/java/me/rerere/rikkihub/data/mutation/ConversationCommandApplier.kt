@@ -176,9 +176,9 @@ object ConversationCommandApplier {
             if (node.id != target.id) continue
             // Edits replace every matching node. Only the first node supplies the surviving candidates.
             if (node === target && candidate != null) {
-                addLocalFileUrls(candidate.parts)
+                addLocalFileUrls(candidate)
             } else {
-                for (message in node.messages) addLocalFileUrls(message.parts)
+                for (message in node.messages) addLocalFileUrls(message)
             }
         }
     }

@@ -65,7 +65,11 @@ private data class RemoteReconnectRequest(val skipPushback: Boolean = false)
 internal fun Route.workspaceLocalTransferRoutes(workspaceRepository: WorkspaceRepository, conversion: WorkspaceLocalConversion) {
     suspend fun RoutingContext.workspace(): WorkspaceEntity {
         val id = call.parameters["id"]?.takeIf { it.isNotBlank() } ?: throw BadRequestException("Missing workspace id")
-        return workspaceRepository.getById(id) ?: throw NotFoundException("Workspace not found")
+        val ws = workspaceRepository.getById(id) ?: throw NotFoundException("Workspace not found")
+        if (ws.isSandbox) {
+            throw BadRequestException("Local transfer is not supported for cloud sandbox workspaces")
+        }
+        return ws
     }
 
     fun Route.stateEvents(kind: WorkspaceTransferState.Kind) {

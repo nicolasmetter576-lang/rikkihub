@@ -29,7 +29,7 @@ object BoardDiceBridge {
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
     ): JsonArray {
         val realUserMessages = messages.filter {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint
+            it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint && !it.isNoticeOnly()
         }
         if (realUserMessages.isEmpty()) return JsonArray(emptyList())
         val out = mutableListOf<kotlinx.serialization.json.JsonObject>()

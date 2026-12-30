@@ -35,6 +35,8 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.oauth.AesGcmCredentialCipher
 import me.rerere.rikkihub.data.oauth.awaitNetworkUnblocked
 import me.rerere.rikkihub.data.oauth.writeFileAtomically
+import me.rerere.rikkihub.di.FORCE_HTTP1_PREFERENCE
+import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import okhttp3.FormBody
 import okhttp3.Request
 import kotlin.time.Duration.Companion.minutes
@@ -108,8 +110,9 @@ internal class SiwcAccounts(
         fun create(context: Context, settings: SettingsStore): SiwcAccounts {
             val file = File(context.noBackupFilesDir, "siwc_accounts.enc")
             val cipher = AesGcmCredentialCipher("rikkihub_siwc_accounts")
+            val forceHttp1 = context.readBooleanPreference(FORCE_HTTP1_PREFERENCE, false)
             return SiwcAccounts(
-                SiwcProtocol(),
+                SiwcProtocol(client = SiwcProtocol.defaultClient(forceHttp1)),
                 read = {
                     if (file.exists()) Json.decodeFromString<SiwcState>(cipher.decrypt(file.readBytes()).decodeToString())
                     else null

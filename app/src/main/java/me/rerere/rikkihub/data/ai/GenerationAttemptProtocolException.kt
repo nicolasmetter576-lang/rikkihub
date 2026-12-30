@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.ai
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.service.StepSlotMap
 import kotlin.uuid.Uuid
 
 /**
@@ -40,6 +41,26 @@ class GenerationAttemptProtocolException(
     protocolError,
 ) {
     val protocolCode: String get() = protocolError.code
+
+    internal var stepMap: StepSlotMap? = null
+        private set
+
+    internal constructor(
+        protocolError: ToolStreamProtocolException,
+        conversationId: Uuid?,
+        assistantMessageId: Uuid,
+        attemptIndex: Int,
+        baseMessage: UIMessage,
+        stepMap: StepSlotMap?,
+    ) : this(
+        protocolError = protocolError,
+        conversationId = conversationId,
+        assistantMessageId = assistantMessageId,
+        attemptIndex = attemptIndex,
+        baseMessage = baseMessage,
+    ) {
+        this.stepMap = stepMap
+    }
 }
 
 /**
@@ -72,9 +93,11 @@ internal fun List<UIMessage>.rollbackProtocolFailedAttempt(
  */
 internal fun Conversation.restoreProtocolFailedAttempt(
     failure: GenerationAttemptProtocolException,
+    targetNodeId: Uuid? = null,
 ): Conversation {
     var changed = false
     val nodes = messageNodes.map { node ->
+        if (targetNodeId != null && node.id != targetNodeId) return@map node
         val restored = node.messages.rollbackProtocolFailedAttempt(failure)
         if (restored === node.messages) {
             node

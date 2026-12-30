@@ -33,26 +33,49 @@ import me.rerere.workspace.WorkspaceTransferItemResult
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
+import me.rerere.workspace.sandbox.SandboxWorkspaceBackend
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import kotlin.coroutines.coroutineContext
 
-enum class WorkspaceBackendKind {
-    LOCAL,
-    SSH_DIRECT,
+enum class WorkspaceBackendKind(val dbCode: Int) {
+    LOCAL(0),
+    SSH_DIRECT(1),
+    SANDBOX(2);
+
+    companion object {
+        /** DB71 显式固定码反序列化；未知值 fail-closed 抛错，绝不静默落回 LOCAL */
+        fun fromDbCode(code: Int): WorkspaceBackendKind = when (code) {
+            LOCAL.dbCode -> LOCAL
+            SSH_DIRECT.dbCode -> SSH_DIRECT
+            SANDBOX.dbCode -> SANDBOX
+            else -> throw IllegalArgumentException("Unknown workspace backend kind code: $code")
+        }
+    }
 }
 
 class RoutingWorkspaceBackend(
     private val local: LocalWorkspaceBackend,
     private val ssh: SshWorkspaceBackend,
+    private val sandbox: SandboxWorkspaceBackend?,
     private val selector: (root: String) -> WorkspaceBackendKind,
 ) : WorkspaceBackend {
+    constructor(
+        local: LocalWorkspaceBackend,
+        ssh: SshWorkspaceBackend,
+        selector: (root: String) -> WorkspaceBackendKind,
+    ) : this(local = local, ssh = ssh, sandbox = null, selector = selector)
+
     private fun backendFor(root: String): WorkspaceBackend = when (selector(root)) {
         WorkspaceBackendKind.LOCAL -> local
         WorkspaceBackendKind.SSH_DIRECT -> ssh
+        WorkspaceBackendKind.SANDBOX -> requireSandboxBackend(root)
     }
+
+    private fun requireSandboxBackend(root: String): SandboxWorkspaceBackend =
+        sandbox ?: throw IllegalStateException("Cloud sandbox backend is not configured for workspace: $root")
 
     override fun ensureWorkspace(root: String) = backendFor(root).ensureWorkspace(root)
     override fun filesDir(root: String): File = backendFor(root).filesDir(root)
@@ -61,6 +84,7 @@ class RoutingWorkspaceBackend(
     override fun workspaceExists(root: String): Boolean = backendFor(root).workspaceExists(root)
     override fun deleteWorkspace(root: String): Boolean {
         ssh.evictConnection(root)
+        sandbox?.evictSessionCache(root)
         return local.deleteWorkspace(root)
     }
     override fun cleanupAllTempDirs() = local.cleanupAllTempDirs()
@@ -101,6 +125,9 @@ class RoutingWorkspaceBackend(
     override fun createDirectory(root: String, path: String): WorkspaceFileEntry =
         backendFor(root).createDirectory(root, path)
 
+    override fun createDirectory(root: String, path: String, area: WorkspaceStorageArea): WorkspaceFileEntry =
+        backendFor(root).createDirectory(root, path, area)
+
     override fun writeText(root: String, path: String, text: String, overwrite: Boolean): WorkspaceFileEntry =
         backendFor(root).writeText(root, path, text, overwrite)
 
@@ -137,6 +164,9 @@ class RoutingWorkspaceBackend(
 
     override fun fileSize(root: String, path: String, area: WorkspaceStorageArea): Long =
         backendFor(root).fileSize(root, path, area)
+
+    override fun resolveLocalFile(root: String, path: String, area: WorkspaceStorageArea): File? =
+        backendFor(root).resolveLocalFile(root, path, area)
 
     override fun exportFile(root: String, path: String, area: WorkspaceStorageArea, outputStream: OutputStream) =
         backendFor(root).exportFile(root, path, area, outputStream)
@@ -204,9 +234,15 @@ class RoutingWorkspaceBackend(
         if (srcKind == WorkspaceBackendKind.SSH_DIRECT && dstKind == WorkspaceBackendKind.SSH_DIRECT) {
             return@withContext ssh.transferFiles(sourceRoot, paths, targetRoot, targetDir, mode, onProgress)
         }
+        if (srcKind == WorkspaceBackendKind.SANDBOX && dstKind == WorkspaceBackendKind.SANDBOX) {
+            return@withContext requireSandboxBackend(sourceRoot).transferFiles(
+                sourceRoot, paths, targetRoot, targetDir, mode, onProgress,
+            )
+        }
         val items = WorkspaceFileTransfer.dedupeSelection(paths).filter { it.isNotEmpty() }
         require(items.isNotEmpty()) { "Nothing selected" }
         val srcBackend = backendFor(sourceRoot)
+        val dstBackend = backendFor(targetRoot)
         val stageDir = Files.createTempDirectory("rikki-xbackend-").toFile()
         try {
             val downloadErrors = HashMap<Int, Throwable>()
@@ -224,17 +260,44 @@ class RoutingWorkspaceBackend(
                     }
                     staged
                 }
+                WorkspaceBackendKind.SANDBOX -> stageDir to items.mapIndexed { index, rel ->
+                    coroutineContext.ensureActive()
+                    val staged = "$index/${rel.substringAfterLast('/')}"
+                    try {
+                        requireSandboxBackend(sourceRoot).downloadToHost(sourceRoot, rel, File(stageDir, staged))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        downloadErrors[index] = t
+                    }
+                    staged
+                }
             }
-            val imported = backendFor(targetRoot)
-                .importFromHost(hostRoot, hostPaths, targetRoot, WorkspaceStorageArea.FILES, targetDir, onProgress)
-                .items
+            val readyIndices = items.indices.filter { it !in downloadErrors }
+            // 若源端全部下载失败，直接返回错误而不触碰目标后端（防止触发云沙箱无谓懒创建）
+            val importedByIndex = if (readyIndices.isEmpty()) {
+                emptyMap()
+            } else {
+                val importedItems = dstBackend
+                    .importFromHost(
+                        hostRoot,
+                        readyIndices.map { hostPaths[it] },
+                        targetRoot,
+                        WorkspaceStorageArea.FILES,
+                        targetDir,
+                        onProgress,
+                    )
+                    .items
+                readyIndices.indices.associate { pos -> readyIndices[pos] to importedItems[pos] }
+            }
             WorkspaceTransferResult(
                 items.mapIndexed { index, rel ->
                     coroutineContext.ensureActive()
                     val error = downloadErrors[index]
-                    val item = imported[index]
+                    val item = importedByIndex[index]
                     when {
                         error != null -> failedItem(rel, error)
+                        item == null -> failedItem(rel, IllegalStateException("Missing transfer result"))
                         item.target == null -> item.copy(source = rel)
                         mode == WorkspaceTransferMode.MOVE -> try {
                             srcBackend.deleteFile(sourceRoot, rel, recursive = item.isDirectory, area = WorkspaceStorageArea.FILES)

@@ -129,6 +129,7 @@ internal class ControlledWorkspaceSubagent(
     private val overrides: Map<String, ToolOverride> = emptyMap(),
     private val disabled: Set<String> = emptySet(),
     private val scriptAvailable: Boolean = true,
+    sandboxViewToken: String? = null,
 ) {
     private val gate = repository.runtimeGate
     private val runner = WorkspaceGateToolRunner(gate)
@@ -137,7 +138,7 @@ internal class ControlledWorkspaceSubagent(
 
     private val issued = tools(workspace)
     private val identity = workspaceToolIdentity(
-        workspace, checkNotNull(issued).first(), runner,
+        workspace, checkNotNull(issued).first(), runner, sandboxViewToken,
     )
     private val epochs = (issued.orEmpty() + identity.stableId).associateWith {
         gate.currentToolEpoch(workspace.id, it)
@@ -147,7 +148,14 @@ internal class ControlledWorkspaceSubagent(
         val id = identity.workspaceId
         val current = repository.getById(id)
             ?: throw WorkspaceToolUnavailableException(identity, WorkspaceToolUnavailableException.Reason.WORKSPACE_MISSING)
-        requireWorkspaceToolAdmissible(identity, current, gate.currentViewEpoch(id), WorkspaceToolCaller.SUBAGENT_CHILD)
+        val currentSandboxToken = if (current.isSandbox) repository.sandboxViewToken(id) else null
+        requireWorkspaceToolAdmissible(
+            identity = identity,
+            workspace = current,
+            viewEpoch = gate.currentViewEpoch(id),
+            caller = WorkspaceToolCaller.SUBAGENT_CHILD,
+            sandboxToken = currentSandboxToken,
+        )
         if (issued == null || tools(current) != issued ||
             epochs.any { (tool, epoch) -> gate.currentToolEpoch(id, tool) != epoch }
         ) {
@@ -246,6 +254,10 @@ internal suspend fun <T> withWorkspaceSubagentTools(
                 (grant?.allowedStableIds?.contains(id) != false)
         }
         val surface = WorkerWorkspaceTools(latest, allowed, overrides, exclusions, context != null && scriptAvailable)
+        val sandboxCfg = if (latest.isSandbox) repository.sandboxConfig(latest.id) else null
+        val sandboxPublicHost = if (latest.isSandbox) repository.sandboxEffectivePublicHost(latest.id) else null
+        val sandboxPublicAccessEnabled = if (latest.isSandbox) repository.sandboxPublicAccessEnabled(latest.id) else false
+        val sandboxViewToken = if (latest.isSandbox) repository.sandboxViewToken(latest.id) else null
         val issued = createWorkspaceToolSnapshot(
             workspace = latest,
             workspaceRepository = repository,
@@ -258,12 +270,18 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             snapshotEpochs = epochs,
             exposedTargets = if (review == null) repository.executionMountTargets(latest, filesScope) else emptySet(),
             filesScope = filesScope,
-            remotePath = if (latest.remoteEnabled) repository.remotePath(latest.id) else null,
+            remotePath = if (latest.isSsh) repository.remotePath(latest.id) else null,
             useSkillWireName = null,
             texts = texts.withToolNames { BuiltinToolCatalog[it]?.resolvedName(overrides) },
             overrides = overrides,
             childToolIds = surface.actions.keys,
             disabledTools = exclusions,
+            sandboxWorkspaceDir = sandboxCfg?.normalizedWorkspaceDir(),
+            sandboxEffectivePublicHost = sandboxPublicHost,
+            sandboxPublicAccessEnabled = sandboxPublicAccessEnabled,
+            sandboxIdleMinutes = sandboxCfg?.effectiveIdleMinutes(),
+            sandboxAutoPause = sandboxCfg?.autoPause ?: true,
+            sandboxViewToken = sandboxViewToken,
         )
         val visible = if (review == null) issued else {
             val restricted = issued.forSubagent(preset, allowed, independent = true)
@@ -279,6 +297,11 @@ internal suspend fun <T> withWorkspaceSubagentTools(
                 namespace = "workspace", description = tool.description, parameters = tool.parameters(), tool = tool,
             )
         }
+        val initialSandboxTokens = if (latest.isSandbox && sandboxViewToken != null) {
+            mapOf(latest.id to sandboxViewToken)
+        } else {
+            emptyMap()
+        }
         val code = CodemodeToolRunner(
             workspace = latest, filesScope = filesScope, policyEpoch = visible.policyEpoch,
             entries = entries, workspaceRuntimeGate = repository.runtimeGate,
@@ -287,11 +310,20 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             mcpManager = null, assistantId = null, conversationId = null,
             exposesToolOutputs = visible.capabilities.exposesToolOutputs, hasReadbackTool = visible.capabilities.hasReadbackTool,
             workerApproval = approveScript ?: { false },
+            initialSandboxViewTokens = initialSandboxTokens,
+            loadSandboxViewToken = { id -> repository.sandboxViewToken(id) },
         ).buildTool()
         val catalog = entries.joinToString("\n") { "tools.${it.jsName}: ${it.description}" }
-        val identity = workspaceToolIdentity(latest, BuiltinToolIds.CODEMODE, runner)
+        val identity = workspaceToolIdentity(latest, BuiltinToolIds.CODEMODE, runner, sandboxViewToken)
         val script = code.copy(name = scriptName, workspaceIdentity = identity, description = code.description + "\n" + catalog)
-            .withWorkspaceExecutionGuard(identity, { loadWorkspace() }, runner, WorkspaceToolCaller.SUBAGENT_CHILD)
+            .withWorkspaceExecutionGuard(
+                identity = identity,
+                loadWorkspace = { loadWorkspace() },
+                toolRunner = runner,
+                caller = WorkspaceToolCaller.SUBAGENT_CHILD,
+                workspaceRepository = repository,
+                filesScope = filesScope,
+            )
         val exposed = visible.tools.filter { it.workspaceIdentity?.stableId in surface.exposed } + script
         visible.copy(
             tools = exposed,

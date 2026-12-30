@@ -28,7 +28,7 @@ class GoogleInteractionsCacheReplayTest {
         val calls = mutableListOf<Request>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             calls += chain.request()
-            val event = if (latest.useInteractionsApi && !latest.vertexAI) {
+            val event = if (latest.usesInteractionsApi()) {
                 "event: interaction.created\ndata: {\"interaction\":{\"id\":\"warm\",\"model\":\"gemini-2.5-flash\"}}\n\n" +
                     "event: interaction.completed\ndata: {\"interaction\":{\"id\":\"warm\",\"status\":\"completed\"}}\n\n"
             } else {

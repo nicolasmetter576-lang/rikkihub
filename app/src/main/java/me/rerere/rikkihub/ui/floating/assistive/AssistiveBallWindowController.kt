@@ -5,6 +5,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.ai.supportsScreenshotVision
 import me.rerere.rikkihub.data.ai.tools.decisionId
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
 import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.cli.CliToolsUnavailableException
 import me.rerere.rikkihub.service.ChatRequestRecovery
@@ -2744,7 +2745,7 @@ internal class AssistiveBallWindowController(
                     return@send false
                 }
                 val target = state.workspaceTarget
-                if (target == null || WorkspaceSelection.pendingFor(target.assistantId) != null) {
+                if (target == null || WorkspaceSelection.pendingFor(target, id) != null) {
                     Toast.makeText(app, R.string.workspace_binding_busy, Toast.LENGTH_SHORT).show()
                     return@send false
                 }
@@ -3131,7 +3132,7 @@ internal class AssistiveBallWindowController(
     private fun observeChatState(id: Uuid): kotlinx.coroutines.flow.Flow<me.rerere.rikkihub.ui.floating.FloatingChatUiState> = with(lazyChatService.value) {
         val messageCache = me.rerere.rikkihub.ui.floating.FloatingMessageItemCache()
         val remoteFlow = combine(getConversationFlow(id), settingsStore.settingsFlow) { conversation, settings ->
-            settings.assistants.firstOrNull { it.id == conversation.assistantId }?.workspaceId
+            conversation.effectivePrimaryWorkspaceId(settings)
         }.distinctUntilChanged().flatMapLatest { wsId -> observeWorkspaceRemote(wsId) }
         val sharedCliFlow = settingsStore.settingsFlow
             .map { it.sharedCliWorkspaceId }
@@ -3175,6 +3176,7 @@ internal class AssistiveBallWindowController(
                     isRemoteWorkspace = isRemoteWorkspace,
                     remoteWorkspaceMessage = app.getString(R.string.cli_error_remote_workspace),
                     sharedCliAvailable = sharedCliAvailable,
+                    lockedEmptyWorkspaceMessage = app.getString(R.string.cli_error_workspace_locked_empty),
                 )
             }
             val resolvedModel = if (conversation.cliSession == null) {

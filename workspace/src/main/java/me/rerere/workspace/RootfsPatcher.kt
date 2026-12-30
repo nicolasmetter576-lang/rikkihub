@@ -1,10 +1,15 @@
 package me.rerere.workspace
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlin.concurrent.withLock
 
 class RootfsPatcher {
@@ -137,13 +142,11 @@ class RootfsPatcher {
     }
 
     private fun ensureTempDirs(linuxDir: File) {
-        listOf("tmp", "var/tmp", "root", WorkspaceManager.GUEST_WS_STATE_DIR.trimStart('/')).forEach { path ->
-            File(linuxDir, path).mkdirs()
+        ROOTFS_TEMP_RELATIVE_PATHS.forEach { rel ->
+            resolveVerifiedRootfsTempDir(linuxDir, rel, createIfMissing = true)?.let(::applyTempDirStickyMode)
         }
-        listOf(File(linuxDir, "tmp"), File(linuxDir, "var/tmp")).forEach { dir ->
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
+        listOf("root", WorkspaceManager.GUEST_WS_STATE_DIR.trimStart('/')).forEach { path ->
+            File(linuxDir, path).mkdirs()
         }
         File(linuxDir, "root").apply {
             setReadable(true, true)
@@ -212,3 +215,73 @@ data class RootfsPatchOptions(
     val locale: String = "C.UTF-8",
     val groupIds: List<Long> = emptyList(),
 )
+
+internal val ROOTFS_TEMP_RELATIVE_PATHS = listOf("tmp", "var/tmp")
+
+private const val STICKY_TEMP_DIR_MODE = 0b001_111_111_111
+private val tempDirPermissionLogger: Logger = Logger.getLogger("me.rerere.workspace.TempDirPermissions")
+
+internal fun resolveVerifiedRootfsTempDir(
+    rootBoundary: File,
+    relativePath: String,
+    createIfMissing: Boolean,
+): File? {
+    val boundaryPath = rootBoundary.toPath()
+    if (!Files.isDirectory(boundaryPath, LinkOption.NOFOLLOW_LINKS)) return null
+    val canonicalRoot = runCatching { rootBoundary.canonicalFile.toPath() }.getOrNull() ?: return null
+    val segments = relativePath.split('/').filter { it.isNotEmpty() }
+    if (segments.isEmpty()) return null
+
+    var current = rootBoundary
+    for (segment in segments) {
+        current = File(current, segment)
+        val currentPath = current.toPath()
+        if (Files.isSymbolicLink(currentPath)) return null
+        if (!Files.exists(currentPath, LinkOption.NOFOLLOW_LINKS)) {
+            if (!createIfMissing) return null
+            try {
+                Files.createDirectory(currentPath)
+            } catch (_: FileAlreadyExistsException) {
+                if (Files.isSymbolicLink(currentPath)) return null
+            } catch (e: IOException) {
+                tempDirPermissionLogger.log(
+                    Level.WARNING,
+                    "Failed to create temp directory $relativePath under ${rootBoundary.name}: ${e.message}",
+                    e,
+                )
+                return null
+            }
+        }
+        if (!Files.isDirectory(currentPath, LinkOption.NOFOLLOW_LINKS)) return null
+    }
+
+    val canonicalTarget = runCatching { current.canonicalFile.toPath() }.getOrNull() ?: return null
+    if (!canonicalTarget.startsWith(canonicalRoot) || canonicalTarget == canonicalRoot) return null
+    return current
+}
+
+internal fun applyTempDirStickyMode(dir: File) {
+    val path = dir.toPath()
+    if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return
+    try {
+        // Symlink rejection is enforced above; omit NOFOLLOW_LINKS to avoid ENOTSUP on fchmodat.
+        Files.setAttribute(path, "unix:mode", STICKY_TEMP_DIR_MODE)
+    } catch (e: Exception) {
+        when (e) {
+            is IOException,
+            is UnsupportedOperationException,
+            is SecurityException,
+            -> {
+                tempDirPermissionLogger.log(
+                    Level.WARNING,
+                    "Failed to set mode 01777 on ${dir.name}; falling back to 0777: ${e.message}",
+                    e,
+                )
+                dir.setReadable(true, false)
+                dir.setWritable(true, false)
+                dir.setExecutable(true, false)
+            }
+            else -> throw e
+        }
+    }
+}

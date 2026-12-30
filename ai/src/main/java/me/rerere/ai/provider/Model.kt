@@ -5,6 +5,118 @@ import kotlinx.serialization.Serializable
 import kotlin.uuid.Uuid
 
 @Serializable
+data class AIAvatar(
+    val kind: String,
+    val value: String,
+) {
+    val imagePathOrNull: String?
+        get() = value.takeIf { kind == KIND_IMAGE && isValidImagePath(it) }
+
+    val emojiOrNull: String?
+        get() = value.trim().takeIf {
+            kind == KIND_EMOJI && it.isNotEmpty() && it.length <= MAX_EMOJI_LENGTH &&
+                it.none { ch -> ch.isISOControl() }
+        }
+
+    val iconKeyOrNull: String?
+        get() = value.trim().takeIf {
+            kind == KIND_ICON && it in BUILTIN_AI_ICON_KEYS
+        }
+
+    /** 跨设备分享或导入时剥离本地图片引用，仅允许安全的 emoji 或随包内置图标 key。 */
+    fun sanitizedForShare(): AIAvatar? = when (kind) {
+        KIND_EMOJI -> emojiOrNull?.let(::emoji)
+        KIND_ICON -> iconKeyOrNull?.let(::icon)
+        else -> null
+    }
+
+    companion object {
+        const val KIND_IMAGE = "image"
+        const val KIND_EMOJI = "emoji"
+        const val KIND_ICON = "icon"
+
+        const val MAX_EMOJI_LENGTH = 32
+        const val FILE_PREFIX = "ai-avatar-"
+        const val UPLOAD_PATH_PREFIX = "upload/ai-avatar-"
+        val FILE_NAME_REGEX = Regex("^ai-avatar-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.png$")
+        val IMAGE_PATH_REGEX = Regex("^upload/ai-avatar-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.png$")
+
+        fun image(relativePath: String) = AIAvatar(KIND_IMAGE, relativePath)
+        fun emoji(emoji: String) = AIAvatar(KIND_EMOJI, emoji)
+        fun icon(iconKey: String) = AIAvatar(KIND_ICON, iconKey)
+
+        fun isValidImagePath(path: String): Boolean = IMAGE_PATH_REGEX.matches(path)
+        fun isValidFileName(fileName: String): Boolean = FILE_NAME_REGEX.matches(fileName)
+        fun isDedicatedAvatarPrefix(nameOrPath: String): Boolean {
+            val normalized = nameOrPath.removePrefix("/")
+            return normalized.startsWith(FILE_PREFIX) || normalized.startsWith(UPLOAD_PATH_PREFIX)
+        }
+    }
+}
+
+/** 随包内置的 AI/搜索图标资产白名单（与 app/src/main/assets/icons 一一对应）。 */
+val BUILTIN_AI_ICON_KEYS: Set<String> = linkedSetOf(
+    "openai.svg",
+    "claude-color.svg",
+    "anthropic.svg",
+    "gemini-color.svg",
+    "google-color.svg",
+    "gemma-color.svg",
+    "deepseek-color.svg",
+    "qwen-color.svg",
+    "alibabacloud-color.svg",
+    "doubao-color.svg",
+    "bytedance-color.svg",
+    "zhipu-color.svg",
+    "kimi-color.svg",
+    "moonshot.svg",
+    "xai.svg",
+    "grok.svg",
+    "meta-color.svg",
+    "mistral-color.svg",
+    "hunyuan-color.svg",
+    "minimax-color.svg",
+    "stepfun-color.svg",
+    "internlm-color.svg",
+    "cohere-color.svg",
+    "perplexity-color.svg",
+    "nvidia-color.svg",
+    "sensenova-color.svg",
+    "thinkingmachines.svg",
+    "ling.png",
+    "xiaomimimo.svg",
+    "longcat-color.svg",
+    "openrouter.svg",
+    "siliconflow.svg",
+    "ollama.svg",
+    "github.svg",
+    "cloudflare-color.svg",
+    "cerebras-color.svg",
+    "groq.svg",
+    "vercel.svg",
+    "ppio-color.svg",
+    "302ai.svg",
+    "tokenpony.svg",
+    "juhenext.png",
+    "codex.svg",
+    "devin.svg",
+    "rikkihub.svg",
+    "tavern.png",
+    "elevenlabs.svg",
+    "fish-audio.svg",
+    "anysearch-color.svg",
+    "bing.png",
+    "brave.svg",
+    "exa.png",
+    "firecrawl.svg",
+    "jina.svg",
+    "linkup.png",
+    "metaso.svg",
+    "searxng.svg",
+    "tavily.png",
+)
+
+@Serializable
 data class Model(
     val modelId: String = "",
     val displayName: String = "",
@@ -24,6 +136,7 @@ data class Model(
     val pricing: ModelPricing? = null,
     // 旧版只保存了数字，无法区分手动选择与目录初值。
     val codexManualContext: Boolean? = null,
+    val avatar: AIAvatar? = null,
 )
 
 /**

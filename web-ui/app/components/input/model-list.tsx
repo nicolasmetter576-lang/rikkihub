@@ -94,6 +94,16 @@ export function ModelPicker({
   const selected = choiceDetails(settings, effective, tr, need);
   const currentModel = selected.model;
   const currentModelId = effective.modelId;
+  const providerAvatarByModelId = React.useMemo(() => {
+    const map = new Map<string, import("@overlay/types/settings").AIAvatar | null>();
+    for (const provider of settings?.providers ?? []) {
+      for (const m of provider.models) {
+        map.set(m.id, provider.avatar ?? null);
+      }
+    }
+    return map;
+  }, [settings?.providers]);
+  const currentProviderAvatar = currentModel ? providerAvatarByModelId.get(currentModel.id) ?? null : null;
   const currentModelLabel = trigger || ((!choice.modelId && follow ? [follow, selected.label].filter(Boolean).join(" · ") :
     selected.label) || t("model_list.select_model"));
   const suffix = !trigger && selected.suffix ? " · " + selected.suffix : "";
@@ -251,6 +261,8 @@ export function ModelPicker({
         >
           <AIIcon
             name={currentModel?.modelId}
+            avatar={currentModel?.avatar}
+            providerAvatar={currentProviderAvatar}
             size={18}
             className="rk-model-avatar rk-model-indicator bg-transparent"
             imageClassName="size-full"
@@ -354,6 +366,8 @@ export function ModelPicker({
                         >
                           <AIIcon
                             name={section.provider.name}
+                            avatar={section.provider.avatar}
+                            mode="provider"
                             size={12}
                             className="bg-transparent"
                             imageClassName="h-full w-full"
@@ -386,7 +400,12 @@ export function ModelPicker({
                         <div className="flex items-center gap-2">
                           <button type="button" disabled={busy} aria-disabled={!!reason} className={cn("flex min-w-0 flex-1 items-center gap-2 text-left", reason && "opacity-60")}
                             onClick={() => reason ? toast.message(tr(reason)) : void select(model.id, active ? effective.cliEffort ?? null : null)}>
-                            <AIIcon name={model.modelId} size={20} />
+                            <AIIcon
+                              name={model.modelId}
+                              avatar={model.avatar}
+                              providerAvatar={providerAvatarByModelId.get(model.id) ?? null}
+                              size={20}
+                            />
                             <span className="min-w-0 flex-1 text-sm">
                               <span className="block truncate font-medium">{getModelDisplayName(model.displayName, model.modelId)}
                                 {isFavoriteSectionSelected && local && <small className="ml-1 text-muted-foreground">{tr("tag")}</small>}

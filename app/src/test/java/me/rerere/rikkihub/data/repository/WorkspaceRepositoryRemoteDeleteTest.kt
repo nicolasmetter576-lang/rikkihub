@@ -50,7 +50,7 @@ class WorkspaceRepositoryRemoteDeleteTest {
             shellStatus = WorkspaceShellStatus.DISABLED.name,
             createdAt = 1L,
             updatedAt = 1L,
-            remoteEnabled = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
         )
         val rows = ConcurrentHashMap<String, WorkspaceEntity>().apply { put(ws.id, ws) }
         val modeCache = ConcurrentHashMap<String, WorkspaceBackendKind>().apply {
@@ -87,7 +87,7 @@ class WorkspaceRepositoryRemoteDeleteTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
+            override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) = 1
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (rows.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0

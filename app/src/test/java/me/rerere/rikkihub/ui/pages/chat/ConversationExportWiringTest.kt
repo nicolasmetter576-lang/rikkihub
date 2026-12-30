@@ -16,10 +16,15 @@ class ConversationExportWiringTest {
 
     @Test fun `both export actions await the outcome guard and freeze their options`() {
         val page = source("ui/pages/chat/Export.kt")
+        val beforeSheet = page.substringBefore("if (visible)")
+        val startExport = beforeSheet.substringAfter("fun startExport(")
         assertEquals(2, Regex("performConversationExport\\(").findAll(page).count())
-        assertEquals(2, Regex("val messages = selectedMessages.toList\\(\\)").findAll(page).count())
-        assertEquals(2, Regex("val options = imageExportOptions").findAll(page).count())
-        assertFalse(page.contains("runCatching {" + "\n                                            exportToImage"))
+        assertEquals(2, Regex("ActivityResultContracts\\.CreateDocument\\(").findAll(beforeSheet).count())
+        assertTrue(startExport.contains("val messages = selectedMessages.toList()"))
+        assertTrue(startExport.contains("val options = imageExportOptions"))
+        assertTrue(page.contains("startExport(ChatExportAction.Save)"))
+        assertTrue(page.contains("startExport(ChatExportAction.Share)"))
+        assertFalse(page.contains("runCatching {" + "\n                                            writeImageExport"))
     }
 
     @Test fun `reasoning exclusion feeds image grouping before empty message check`() {
@@ -31,10 +36,10 @@ class ConversationExportWiringTest {
     }
 
     @Test fun `image exporter propagates failures and always recycles its acquired bitmap`() {
-        val page = source("ui/pages/chat/Export.kt").substringAfter("private suspend fun exportToImage(")
+        val page = source("ui/pages/chat/Export.kt").substringAfter("private suspend fun writeImageExport(")
             .substringBefore("private fun ExportedChatImage(")
         assertFalse(page.contains("catch ("))
-        assertTrue(page.contains("throwOnFailure = true"))
+        assertTrue(page.contains("preloadChatFontFamily("))
         assertTrue(page.contains("check(bitmap.compress("))
         assertTrue(page.contains("finally {\n        bitmap.recycle()"))
     }
@@ -52,7 +57,7 @@ class ConversationExportWiringTest {
 
     @Test fun `expand switch is disabled when excluding reasoning or exporting`() {
         val page = source("ui/pages/chat/Export.kt")
-        assertTrue(page.contains("enabled = imageExportOptions.includeReasoning && !exporting"))
+        assertTrue(page.contains("enabled = imageExportOptions.includeReasoning && exporting == null"))
         assertTrue(page.contains("R.string.chat_page_export_include_reasoning"))
         assertTrue(page.contains("R.string.chat_page_export_failed"))
     }

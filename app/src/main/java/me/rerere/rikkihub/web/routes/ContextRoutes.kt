@@ -31,6 +31,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -221,9 +222,14 @@ internal fun Route.contextRoutes(
             val conversation = chat.getConversationIfLoaded(id) ?: conversations.managedRow(id)
                 ?: throw NotFoundException("Conversation not found")
             val audience = chat.boardSteward?.route(conversation)
-            val local = audience?.assistant?.workspaceId?.let { workspaces?.getById(it.toString()) }
-                ?.let { WorkspaceSubagentPresets.tryParse(it.subagentPresets) }
-                .orEmpty().filter { it.libraryPresetId == null }
+            val local = audience?.let { route ->
+                conversation.effectiveWorkspaceIds(route.settings).flatMap { wsId ->
+                    workspaces?.getById(wsId.toString())
+                        ?.let { WorkspaceSubagentPresets.tryParse(it.subagentPresets) }
+                        .orEmpty()
+                        .filter { it.libraryPresetId == null }
+                }
+            }.orEmpty()
             val names = buildMap {
                 put("main", "")
                 if (audience != null) {

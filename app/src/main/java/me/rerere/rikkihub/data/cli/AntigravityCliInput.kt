@@ -69,7 +69,7 @@ internal data class AntigravityCliInput(
         private val delivery = work?.takeIf { it.hasPendingDelivery }?.deliveryMetadata
         val delivering = delivery != null
         private val questionIndex = chat.indexOfLast {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint && it.parts.none { part -> part.isDelivery }
+            it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint && !it.isNoticeOnly() && it.parts.none { part -> part.isDelivery }
         }
         val question = chat.getOrNull(questionIndex)?.id
         private val materials = buildSet {
@@ -331,6 +331,7 @@ internal data class AntigravityCliInput(
                     val encoded = buildJsonObject {
                         when (value) {
                             is UIMessagePart.Text -> put("text", value.text)
+                            is UIMessagePart.Notice -> put("text", value.text)
                             is UIMessagePart.Reasoning -> put("reasoning", value.reasoning)
                             is UIMessagePart.Image -> {
                                 imageParts += AgyPromptInput.Part(

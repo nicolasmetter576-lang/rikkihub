@@ -88,6 +88,7 @@ data class DesktopDisplaySetting(
     val showLineNumbers: Boolean = false,
     val sendOnEnter: Boolean = false,
     val enableAutoScroll: Boolean = true,
+    val chatScrollMode: String? = null,
     val fontSizeRatio: Float = 1.0f,
     val pasteLongTextAsFile: Boolean = false,
     val pasteLongTextThreshold: Int = 1000,
@@ -96,7 +97,28 @@ data class DesktopDisplaySetting(
     val renderChatMarkdown: Boolean = true,
     val enableLatexRendering: Boolean = true,
     val imageSend: ImageSendSetting = ImageSendSetting(),
-)
+) {
+    fun resolvedChatScrollMode(): String =
+        normalizeChatScrollMode(chatScrollMode)
+            ?: if (enableAutoScroll) "FOLLOW_REPLY" else "MANUAL"
+
+    fun withChatScrollMode(mode: String): DesktopDisplaySetting {
+        val normalized = requireNotNull(normalizeChatScrollMode(mode)) { "Invalid chatScrollMode: $mode" }
+        return copy(
+            chatScrollMode = normalized,
+            enableAutoScroll = normalized == "FOLLOW_REPLY",
+        )
+    }
+
+    companion object {
+        fun normalizeChatScrollMode(raw: String?): String? = when (raw?.trim()?.uppercase()) {
+            "FOLLOW_REPLY" -> "FOLLOW_REPLY"
+            "PIN_MESSAGE" -> "PIN_MESSAGE"
+            "MANUAL" -> "MANUAL"
+            else -> null
+        }
+    }
+}
 
 @Serializable
 data class DesktopNetworkSetting(

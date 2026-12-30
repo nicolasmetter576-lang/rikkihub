@@ -264,7 +264,7 @@ internal data class ConversationUndo private constructor(
             is UIMessagePart.ServerTool -> copy(input = input?.let(::remap), output = output?.let(::remap))
             is UIMessagePart.ToolCall -> copy(arguments = rewrite(arguments))
             is UIMessagePart.ToolResult -> copy(content = remap(content))
-            is UIMessagePart.Text, is UIMessagePart.Reasoning, UIMessagePart.Search -> this
+            is UIMessagePart.Text, is UIMessagePart.Notice, is UIMessagePart.Reasoning, UIMessagePart.Search -> this
         }
     }
 

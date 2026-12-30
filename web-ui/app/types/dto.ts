@@ -126,7 +126,7 @@ export interface MessageDto {
     originalId?: string | null;
     complete?: boolean;
   } | null;
-  role: string;
+  role: "SYSTEM" | "USER" | "ASSISTANT" | "TOOL";
   parts: UIMessagePart[];
   annotations?: UIMessageAnnotation[];
   createdAt: string;
@@ -179,6 +179,9 @@ export interface MessageNodeDto {
 export interface WorkspaceTarget {
   assistantId: string;
   workspaceId: string | null;
+  extraWorkspaceIds?: string[];
+  locked?: boolean;
+  corrupted?: boolean;
   bindingId: string;
   workspaceCwd: string | null;
   workspaceCwdScoped: boolean;
@@ -269,6 +272,7 @@ export interface AttachedSendDto extends SendTarget {
 export interface SendMessageRequest {
   scriptVisit?: string;
   webOperation?: string;
+  messageId?: string;
   skipAttachedMessageId?: string;
   expectedRunId?: string;
   initialTitle?: string;
@@ -313,6 +317,7 @@ export interface MessageQueueDto {
     messageId?: string | null;
     replyId?: string | null;
   } | null;
+  updatedRunId?: string | null;
 }
 
 /**
@@ -372,6 +377,21 @@ export interface ConversationErrorDto {
   solution?: string | null;
   timestamp: number;
   affectsReply?: boolean;
+}
+
+export interface ConversationTurnResultEventDto {
+  type: "turn_result";
+  conversationId: string;
+  kind: "send" | "regenerate";
+  status: "published" | "ended";
+  operationId: string;
+  assistantId: string;
+  generation: number;
+  userNodeId?: string | null;
+  userMessageId?: string | null;
+  queueRunId?: string | null;
+  answerMessageId?: string | null;
+  answerAnchorNodeId?: string | null;
 }
 
 export interface ConversationErrorsEventDto {
@@ -581,4 +601,68 @@ export interface MessageSearchResultDto {
   snippet: string;
   matchText?: string;
   matchOffset?: number;
+}
+
+export type BackgroundTaskStatus =
+  | "starting"
+  | "running"
+  | "stopping"
+  | "exited"
+  | "killed"
+  | "interrupted"
+  | "unconfirmed";
+
+export interface BackgroundTaskDto {
+  taskId: string;
+  conversationId: string;
+  workspaceId: string;
+  workspaceName: string;
+  toolCallId?: string | null;
+  cwd: string;
+  logPath: string;
+  status: BackgroundTaskStatus;
+  exitCode?: number | null;
+  terminationReason?: string | null;
+  startedAt: number;
+  finishedAt?: number | null;
+  logTruncated: boolean;
+  droppedBytes: number;
+  stillAlivePid?: number | null;
+  errorCode?: string | null;
+  liveInProcess: boolean;
+}
+
+export interface BackgroundKeepAliveDto {
+  state: "idle" | "active" | "restricted" | "timed_out";
+  runningCount: number;
+  reason?: string | null;
+}
+
+export interface BackgroundTasksResponse {
+  tasks: BackgroundTaskDto[];
+  keepAlive: BackgroundKeepAliveDto;
+}
+
+export interface BackgroundTaskLogResponse {
+  task: BackgroundTaskDto;
+  output: string;
+  nextOffset: number;
+  skippedBytes: number;
+  totalBytes: number;
+  logTruncated: boolean;
+  droppedBytes: number;
+  truncationNotice?: string | null;
+}
+
+export interface BackgroundTaskStopResponse {
+  task: BackgroundTaskDto;
+  confirmed: boolean;
+  alreadyFinished: boolean;
+}
+
+export interface BackgroundTaskSseEvent {
+  conversationId: string;
+  kind: "updated" | "removed";
+  task?: BackgroundTaskDto | null;
+  taskIds?: string[] | null;
 }

@@ -306,6 +306,7 @@ fun Route.desktopConversationRoutes(
                 buildJsonObject {
                     put("accepted", receipt.accepted)
                     receipt.phase?.let { put("phase", it) }
+                    receipt.messageId?.let { put("messageId", it.toString()) }
                 },
             )
         }
@@ -318,26 +319,34 @@ fun Route.desktopConversationRoutes(
             call.respond(HttpStatusCode.OK, mapOf("cancelled" to cancelled))
         }
 
-        // POST /api/conversations/{id}/messages -> 202 {"status":"accepted"}
+        // POST /api/conversations/{id}/messages -> 202 {"status":"accepted","messageId":"..."}
         post("/{id}/messages") {
             val id = call.parameters["id"].toDesktopUuid("conversation id")
             val request = call.receive<DesktopSendMessageRequest>()
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toDesktopUuid("folder id")
             val webOperation = request.webOperation?.takeIf { it.isNotBlank() }?.toDesktopUuid("send operation")
+            val messageId = request.messageId?.takeIf { it.isNotBlank() }?.toDesktopUuid("message id")
             val expectedAssistantId = request.expectedAssistantId?.takeIf { it.isNotBlank() }
                 ?.toDesktopUuid("assistant id")
 
-            val status = coordinator.sendMessage(
+            val result = coordinator.sendMessage(
                 conversationId = id,
                 rawParts = request.parts,
                 folderId = folderId,
                 answer = request.answer,
                 webOperation = webOperation,
+                messageId = messageId,
                 initialTitle = request.initialTitle,
                 expectedAssistantId = expectedAssistantId,
                 expectedBranch = request.expectedBranch,
             )
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+            call.respond(
+                HttpStatusCode.Accepted,
+                buildJsonObject {
+                    put("status", result.status)
+                    result.messageId?.let { put("messageId", it.toString()) }
+                },
+            )
         }
 
         // POST /api/conversations/{id}/stop
@@ -376,18 +385,26 @@ fun Route.desktopConversationRoutes(
             )
         }
 
-        // POST /api/conversations/{id}/regenerate -> 202 {"status":"accepted"}
+        // POST /api/conversations/{id}/regenerate -> 202 {"status":"accepted","replyId":...}
         post("/{id}/regenerate") {
             val id = call.parameters["id"].toDesktopUuid("conversation id")
             val request = call.receive<DesktopRegenerateRequest>()
             val messageId = request.messageId.toDesktopUuid("message id")
-            coordinator.regenerate(
+            val operationId = request.operationId?.takeIf { it.isNotBlank() }?.toDesktopUuid("operation id")
+            val replyId = coordinator.regenerate(
                 conversationId = id,
                 messageId = messageId,
                 expectedReplyEpoch = request.expectedReplyEpoch,
                 expectedPathStamp = request.expectedPathStamp,
+                operationId = operationId,
             )
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+            call.respond(
+                HttpStatusCode.Accepted,
+                buildJsonObject {
+                    put("status", "accepted")
+                    replyId?.let { put("replyId", it.toString()) }
+                },
+            )
         }
 
         // POST /api/conversations/{id}/nodes/{nodeId}/select -> 202 {"status":"accepted"}

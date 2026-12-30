@@ -971,8 +971,9 @@ function messageText(message: MessageDto): string {
       case "audio": return "🎵 " + part.type;
       case "video": return "🎬 " + part.type;
       case "image": return "🖼 " + part.type;
+      case "notice": return "";
     }
-  }).join("\n");
+  }).filter(Boolean).join("\n");
 }
 
 /** Context usage bar, turning warning colours near the window like the app's ring. */

@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceGateCleanupException
 import me.rerere.rikkihub.terminal.RemotePtyNative
@@ -75,6 +76,12 @@ class WorkspaceTerminalSessionManager internal constructor(
         launchCreateTab(root = root, onlyIfEmpty = false, shellCompatibilityMode = shellCompatibilityMode, initialCommand = initialCommand)
     }
 
+    internal fun clearError(root: String) {
+        updateState(root) { state ->
+            if (state.errorMessage == null) state else state.copy(errorMessage = null)
+        }
+    }
+
     internal fun selectTab(root: String, tabId: Long) {
         updateState(root) { state ->
             if (state.tabs.none { it.id == tabId }) state else state.copy(selectedTabId = tabId)
@@ -98,6 +105,7 @@ class WorkspaceTerminalSessionManager internal constructor(
             state.copy(
                 tabs = remainingTabs,
                 selectedTabId = selectedTabId,
+                errorMessage = if (remainingTabs.isEmpty()) null else state.errorMessage,
             )
         }
 
@@ -187,7 +195,7 @@ class WorkspaceTerminalSessionManager internal constructor(
         if (initialState.isCreating || (onlyIfEmpty && initialState.tabs.isNotEmpty())) {
             return@withContext
         }
-        updateState(root) { it.copy(isCreating = true) }
+        updateState(root) { it.copy(isCreating = true, errorMessage = null) }
 
         // Resolve the workspace row so mounts come from repository state, not a hardcoded list.
         // root==workspace id in this app (create() uses id as root), but go through the repo
@@ -203,6 +211,7 @@ class WorkspaceTerminalSessionManager internal constructor(
                 it.copy(
                     readiness = WorkspaceTerminalReadiness.Unavailable,
                     isCreating = false,
+                    errorMessage = appContext.getString(R.string.workspace_terminal_unavailable),
                 )
             }
             return@withContext
@@ -219,11 +228,31 @@ class WorkspaceTerminalSessionManager internal constructor(
         }
 
         if (workspaceRepository == null || targetHostId == null) {
-            updateState(root) { it.copy(readiness = WorkspaceTerminalReadiness.Unavailable, isCreating = false) }
+            updateState(root) {
+                it.copy(
+                    readiness = WorkspaceTerminalReadiness.Unavailable,
+                    isCreating = false,
+                    errorMessage = appContext.getString(R.string.workspace_terminal_unavailable),
+                )
+            }
             return@withContext
         }
 
-        val prepared = if (initialState.readiness == WorkspaceTerminalReadiness.Ready) {
+        if (workspace?.isSandbox == true) {
+            Log.w(TAG, "Refusing interactive PTY terminal creation for cloud sandbox workspace $root")
+            updateState(root) {
+                it.copy(
+                    readiness = WorkspaceTerminalReadiness.Unavailable,
+                    isCreating = false,
+                    errorMessage = appContext.getString(R.string.workspace_terminal_unavailable),
+                )
+            }
+            return@withContext
+        }
+
+        val isRemoteSsh = workspace?.isSsh == true
+        var rootfsCheckError: String? = null
+        val prepared = if (isRemoteSsh || initialState.readiness == WorkspaceTerminalReadiness.Ready) {
             true
         } else {
             try {
@@ -232,6 +261,7 @@ class WorkspaceTerminalSessionManager internal constructor(
                 throw error
             } catch (error: Throwable) {
                 Log.e(TAG, "Failed to check rootfs for workspace $root", error)
+                rootfsCheckError = error.message?.takeIf { it.isNotBlank() }
                 null
             }
         }
@@ -243,6 +273,9 @@ class WorkspaceTerminalSessionManager internal constructor(
                     readiness = if (prepared == null) WorkspaceTerminalReadiness.Unavailable
                         else WorkspaceTerminalReadiness.NotInstalled,
                     isCreating = false,
+                    errorMessage = if (prepared == null) {
+                        rootfsCheckError ?: appContext.getString(R.string.workspace_terminal_unavailable)
+                    } else null,
                 )
             }
             return@withContext
@@ -264,33 +297,69 @@ class WorkspaceTerminalSessionManager internal constructor(
 
         // Mounts (incl. device directories) are resolved and validated by the repository at
         // open time; any failure refuses the session instead of opening a shell that silently
-        // lost /device/<alias>.
-        val pty = try {
-            workspaceRepository.openShell(
-                targetHostId,
-                WorkspaceShellRequest(
-                    patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
-                ),
-            )
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            Log.w(TAG, "Failed to open shell for $targetHostId", error)
-            updateState(root) {
-                it.copy(readiness = WorkspaceTerminalReadiness.Unavailable, isCreating = false)
+        // lost /device/<alias>. Remote SSH workspaces connect asynchronously inside the tab
+        // so the screen shows "Connecting to user@host:port..." and buffers startup input.
+        val dnsServers = appContext.activeDnsServers()
+        val pty = if (isRemoteSsh) {
+            val endpoint = runCatching { workspaceRepository.remoteSubagentTarget(targetHostId) }.getOrNull()
+            val address = endpoint?.let { "${it.username}@${it.host}:${it.port}" }
+                ?: workspace?.name.orEmpty().ifBlank { root }
+            AsyncSshTerminalPty(
+                address = address,
+                scope = appScope,
+            ) { rows, cols ->
+                workspaceRepository.openShell(
+                    targetHostId,
+                    WorkspaceShellRequest(
+                        rows = rows,
+                        columns = cols,
+                        patchOptions = RootfsPatchOptionsSpec(nameservers = dnsServers),
+                    ),
+                )
             }
-            return@withContext
+        } else {
+            try {
+                workspaceRepository.openShell(
+                    targetHostId,
+                    WorkspaceShellRequest(
+                        patchOptions = RootfsPatchOptionsSpec(nameservers = dnsServers),
+                    ),
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                Log.w(TAG, "Failed to open shell for $targetHostId", error)
+                val reason = error.message?.takeIf { it.isNotBlank() }
+                    ?: appContext.getString(R.string.workspace_terminal_unavailable)
+                updateState(root) {
+                    it.copy(
+                        readiness = if (it.tabs.isEmpty()) WorkspaceTerminalReadiness.Unavailable else it.readiness,
+                        isCreating = false,
+                        errorMessage = reason,
+                    )
+                }
+                return@withContext
+            }
         }
 
-        val created = runCatching {
+        val createResult = runCatching {
             createWorkspaceTerminalSession(pty = pty, client = client, root = root, scope = appScope)
         }.onFailure { error ->
             Log.e(TAG, "Failed to create terminal for workspace $root", error)
-        }.getOrNull()
+        }
+        val created = createResult.getOrNull()
 
         if (created == null) {
             withContext(NonCancellable + Dispatchers.IO) { runCatching { pty.close() } }
-            updateState(root) { it.copy(isCreating = false) }
+            val reason = createResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                ?: appContext.getString(R.string.workspace_terminal_unavailable)
+            updateState(root) {
+                it.copy(
+                    readiness = if (it.tabs.isEmpty()) WorkspaceTerminalReadiness.Unavailable else it.readiness,
+                    isCreating = false,
+                    errorMessage = reason,
+                )
+            }
             return@withContext
         }
         val (session, token) = created
@@ -407,6 +476,8 @@ internal data class WorkspaceTerminalTabsState(
     val readiness: WorkspaceTerminalReadiness = WorkspaceTerminalReadiness.Loading,
     val isCreating: Boolean = false,
     val nextTabNumber: Int = 1,
+    /** 最近一次启动或挂载终端失败的具体原因 */
+    val errorMessage: String? = null,
 )
 
 internal data class WorkspaceTerminalTab(

@@ -85,8 +85,8 @@ class DesktopSettingsStore(
             "lorebookIds", "diceIds", "quickMessageIds", "enabledSkills", "customHeaders",
             "customBodies", "extra",
             // Non-persisted web routing metadata ignored when round-tripping
-            "expectedWorkspaceId", "expectedWorkspaceBindingId", "bindingOperation",
-            "workspaceBindingId", "workspaceBindingOperation", "workspaceId", "localTools",
+            "expectedWorkspaceId", "expectedExtraWorkspaceIds", "expectedWorkspaceBindingId", "bindingOperation",
+            "workspaceBindingId", "workspaceBindingOperation", "workspaceId", "extraWorkspaceIds", "localTools",
         )
 
         fun isDefaultAssistant(id: Uuid): Boolean = id == DEFAULT_DESKTOP_ASSISTANT_ID
@@ -226,6 +226,10 @@ class DesktopSettingsStore(
                         put(key, projectCustomBodies(value))
                     }
 
+                    key == "quotaQuery" && value is JsonObject -> {
+                        put(key, projectQuotaQuery(value))
+                    }
+
                     key == "proxyUrl" && value is JsonPrimitive && value.isString -> {
                         put(key, JsonPrimitive(sanitizeUrlUserinfo(value.content)))
                     }
@@ -347,12 +351,16 @@ class DesktopSettingsStore(
         )
 
         private fun projectSecretPairList(list: JsonArray, field: String): JsonArray {
-            val nameKey = if (field == "headers") "first" else "name"
-            val valueKey = if (field == "headers") "second" else "value"
             return JsonArray(
                 list.mapNotNull { element ->
                     val obj = element as? JsonObject ?: return@mapNotNull null
-                    if (!obj.containsKey(nameKey)) return@mapNotNull null
+                    val (nameKey, valueKey) = when {
+                        field == "headers" && obj.containsKey("first") -> "first" to "second"
+                        field == "headers" && obj.containsKey("name") -> "name" to "value"
+                        field == "headers" -> return@mapNotNull null
+                        obj.containsKey("name") -> "name" to "value"
+                        else -> return@mapNotNull null
+                    }
                     buildJsonObject {
                         for ((k, v) in obj) {
                             if (k == valueKey) {
@@ -369,6 +377,23 @@ class DesktopSettingsStore(
                     }
                 },
             )
+        }
+
+        private fun projectQuotaQuery(query: JsonObject): JsonObject = buildJsonObject {
+            for ((k, v) in query) {
+                when {
+                    k == "url" || k == "body" -> {
+                        put(k, JsonPrimitive(""))
+                        put(k + CONFIGURED_SUFFIX, JsonPrimitive(v.hasSecretContent()))
+                    }
+
+                    k == "headers" && v is JsonArray -> {
+                        put(k, projectSecretPairList(v, "customHeaders"))
+                    }
+
+                    else -> put(k, v)
+                }
+            }
         }
 
         private fun projectCustomBodies(list: JsonArray): JsonArray = JsonArray(
@@ -824,7 +849,7 @@ class DesktopSettingsStore(
                 throw BadRequestException("contextLength must be 1..$MAX_MODEL_CONTEXT_LENGTH")
             }
             val mergedOverwrite: ProviderSetting? = when {
-                !overwritePresent -> existing.providerOverwrite
+                !overwritePresent -> existing.providerOverwrite?.copyProvider(avatar = null)
                 overwriteEl == null || overwriteEl is JsonNull -> null
                 overwriteEl is JsonObject -> {
                     val base = existing.providerOverwrite ?: try {
@@ -835,13 +860,14 @@ class DesktopSettingsStore(
                     } catch (_: IllegalArgumentException) {
                         throw BadRequestException("Invalid providerOverwrite payload")
                     }
-                    mergeProviderUpdate(base, overwriteEl)
+                    mergeProviderUpdate(base, overwriteEl).copyProvider(avatar = null)
                 }
 
                 else -> throw BadRequestException("providerOverwrite must be an object or null")
             }
             return incoming.copy(
                 id = existing.id,
+                avatar = existing.avatar,
                 contextLength = if ("contextLength" in rawBody) incoming.contextLength else existing.contextLength,
                 codexManualContext = incoming.codexManualContext ?: existing.codexManualContext,
                 pricing = if ("pricing" in rawBody) incoming.pricing?.takeUnless { it.isEmpty } else existing.pricing,

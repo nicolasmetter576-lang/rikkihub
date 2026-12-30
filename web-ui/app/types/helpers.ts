@@ -4,6 +4,7 @@ import type { UIMessage } from "./message";
 import type {
   DocumentPart,
   ImagePart,
+  NoticePart,
   ReasoningPart,
   TextPart,
   ToolPart,
@@ -40,4 +41,12 @@ export function isToolPart(part: UIMessagePart): part is ToolPart {
 
 export function isDocumentPart(part: UIMessagePart): part is DocumentPart {
   return part.type === "document";
+}
+
+export function isNoticePart(part: UIMessagePart): part is NoticePart {
+  return part.type === "notice";
+}
+
+export function isNoticeOnly(message: { role: string; parts: readonly UIMessagePart[] }): boolean {
+  return message.role.toUpperCase() === "USER" && message.parts.length > 0 && message.parts.every(isNoticePart);
 }

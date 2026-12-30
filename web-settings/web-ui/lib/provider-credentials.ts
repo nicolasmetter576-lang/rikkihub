@@ -1,4 +1,4 @@
-import type { ApiKeyEntry, VertexServiceAccount } from "../types/settings";
+import type { ApiKeyEntry, CredentialRotationStrategy, VertexServiceAccount } from "../types/settings";
 
 export interface ApiKeyDraftItem {
   id: string;
@@ -278,4 +278,41 @@ export function mergeImportedServiceAccounts(
     merged: [...existing, ...appended],
     addedCount: appended.length,
   };
+}
+
+const VERTEX_INTERACTIONS_LOCATIONS = new Set(["global", "us", "eu"]);
+
+export function isVertexInteractionsLocation(location: string): boolean {
+  return VERTEX_INTERACTIONS_LOCATIONS.has(location.trim().toLowerCase());
+}
+
+export function resolvedVertexSaLocation(location: string, defaultLocation: string): string {
+  return location.trim() || defaultLocation.trim() || "us-central1";
+}
+
+export function vertexSaInteractionsStatus(params: {
+  enabled: boolean;
+  defaultLocation: string;
+  rotationStrategy: CredentialRotationStrategy;
+  accounts: VertexServiceAccountDraftItem[];
+}): {
+  active: boolean;
+  supportedEnabledCount: number;
+  unsupportedEnabledCount: number;
+} {
+  const enabledAccounts = params.accounts.filter((item) => item.enabled);
+  const supportedEnabledCount = enabledAccounts.filter((item) =>
+    isVertexInteractionsLocation(resolvedVertexSaLocation(item.location, params.defaultLocation)),
+  ).length;
+  const unsupportedEnabledCount = enabledAccounts.length - supportedEnabledCount;
+  if (!params.enabled) {
+    return { active: false, supportedEnabledCount, unsupportedEnabledCount };
+  }
+  const active =
+    enabledAccounts.length === 0
+      ? isVertexInteractionsLocation(params.defaultLocation || "us-central1")
+      : params.rotationStrategy === "failover"
+        ? isVertexInteractionsLocation(resolvedVertexSaLocation(enabledAccounts[0].location, params.defaultLocation))
+        : unsupportedEnabledCount === 0;
+  return { active, supportedEnabledCount, unsupportedEnabledCount };
 }

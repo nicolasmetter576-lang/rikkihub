@@ -2,6 +2,7 @@ package me.rerere.rikkihub.claudelife
 
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -23,7 +24,11 @@ internal fun cacheWarmGoogleProtocolChange(
     if (captured !is ProviderSetting.Google || latest !is ProviderSetting.Google) {
         return "Google text protocol changed"
     }
-    val capturedInteractions = captured.useInteractionsApi && !captured.vertexAI
-    val latestInteractions = latest.useInteractionsApi && !latest.vertexAI
-    return if (capturedInteractions != latestInteractions) "Google text protocol changed" else null
+    val capturedInteractions = captured.usesInteractionsApi()
+    val latestInteractions = latest.usesInteractionsApi()
+    return if (capturedInteractions != latestInteractions || (capturedInteractions && captured.vertexAI != latest.vertexAI)) {
+        "Google text protocol changed"
+    } else {
+        null
+    }
 }

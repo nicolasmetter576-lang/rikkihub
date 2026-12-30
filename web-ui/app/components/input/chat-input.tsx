@@ -158,6 +158,9 @@ export interface ChatInputProps {
   /** Opens the context-usage breakdown dialog; absent when not applicable. */
   onOpenContextBreakdown?: () => void;
   onSendDraftToPhone?: () => void;
+  onConversationCreated?: (conversation: ConversationDto) => void;
+  folderId?: string | null;
+  initialTitle?: string | null;
   /**
    * Desktop chat pane: size the toolbar by the pane's own width (container queries) instead of
    * the viewport, so a narrow resizable pane wraps the send cluster to a second row rather than
@@ -587,6 +590,9 @@ function ChatInputInner({
   onCompressConversation,
   onOpenContextBreakdown,
   onSendDraftToPhone,
+  onConversationCreated,
+  folderId = null,
+  initialTitle = null,
   adaptiveToolbar = false,
   className,
 }: ChatInputProps) {
@@ -770,8 +776,10 @@ function ChatInputInner({
   // follows it (nothing that changes widths), so the wrap point never depends on resize history.
   const [toolbarWrapped, setToolbarWrapped] = React.useState(false);
 
-  // 仅当前助手绑定 workspaceId 时启用（对齐 App WorkspaceCompletionProvider）
-  const workspaceId = currentAssistant?.workspaceId ?? null;
+  // 仅当前会话有效主工作区存在时启用（对齐 App WorkspaceCompletionProvider）
+  const workspaceId = conversation?.workspaceTarget
+    ? conversation.workspaceTarget.workspaceId
+    : (currentAssistant?.workspaceId ?? null);
   const completion = useWorkspaceFileCompletion({
     workspaceId,
     cwd: conversation?.workspaceCwd ?? null,
@@ -861,7 +869,11 @@ function ChatInputInner({
     mutationFn: async () => { await onStop?.(); },
     onError: () => toast.error(t("chat.stop_failed")),
   });
-  const binding = useWorkspaceBinding(conversation?.assistantId ?? currentAssistant?.id);
+  const binding = useWorkspaceBinding(
+    conversation?.assistantId ?? currentAssistant?.id,
+    conversation?.id,
+    conversation?.workspaceTarget?.locked,
+  );
   const waitingCommand = !!binding && !isEditing && isCliSession && (parseCliInput(value).kind !== "prompt" || compact === "");
   const actionDisabled = waitingCommand || unsupportedCompact || stop.isPending || submitting || uploading || polishing || (!canStop && !canSend);
   const secondaryDisabled = submitting || uploading || polishing || !canSend;
@@ -1916,6 +1928,9 @@ function ChatInputInner({
                     ? !ready || disabled || uploading || submitting
                     : !canSwitchModel}
                   labelClassName={adaptiveToolbar ? "@2xl/composer:inline" : undefined}
+                  onConversationCreated={onConversationCreated}
+                  folderId={folderId}
+                  initialTitle={initialTitle}
                 />
               ) : null}
             </div>
@@ -1940,7 +1955,7 @@ function ChatInputInner({
                 />
               ) : null}
               {pureText && <span className="text-xs text-muted-foreground">{t("cli:pureTag")}</span>}
-              {canWorkspaces ? <WorkspaceTerminalButton disabled={!ready || disabled} /> : null}
+              {canWorkspaces ? <WorkspaceTerminalButton disabled={!ready || disabled} conversation={conversation} /> : null}
               {canPromptPolish && ((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
                 <Button
                   type="button"

@@ -82,8 +82,8 @@ class ConversationExportContentTest {
     @Test fun `title role ordering date and separators preserve existing output`() {
         val messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("question"))),
             UIMessage(role = MessageRole.ASSISTANT, parts = listOf(text)))
-        assertEquals("# Chat\n\n*Exported on Today*\n\n**User**:\n\nquestion\n\n---\n**Assistant**:\n\nanswer\n\n---\n",
-            buildConversationMarkdown("Chat", "Today", messages))
+        assertEquals("# Chat\n\n*Exported on Today*\n\n**User** · *2026-10-04 12:00*:\n\nquestion\n\n---\n**Assistant** · *2026-10-04 12:00*:\n\nanswer\n\n---\n",
+            buildConversationMarkdown("Chat", "Today", messages, formatMessageTime = { "2026-10-04 12:00" }))
     }
 
     @Test fun `images and tool attachments preserve existing export conventions`() {

@@ -193,7 +193,7 @@ fun WorkspaceReaderPage(
     var progressVisible by rememberSaveable { mutableStateOf(false) }
     var typographyOpen by remember { mutableStateOf(false) }
     val folderChapters by produceState<List<String>>(listOf(path), id, area, folder) {
-        value = runCatching { repository.listFiles(id, area, folder) }.getOrNull()
+        value = runCatching { repository.listFilesWithoutWake(id, area, folder) }.getOrNull()
             ?.filter { !it.isDirectory && isReadableName(it.name) }
             ?.sortedWith(compareBy(naturalNameOrder) { it.name })
             ?.map { it.path }

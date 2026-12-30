@@ -11,14 +11,45 @@ import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const stopScrollByContainer = new WeakMap<Element, () => void>();
+const releaseHooksByContainer = new WeakMap<Element, Set<() => void>>();
 
 /**
- * Exit stick-to-bottom lock for the conversation viewport enclosing `target`,
- * so programmatic message jumps are not pulled back to the bottom.
+ * Register a scroll/pin release callback on the conversation viewport container so
+ * quick-jump, search-jump, and RefineAnchor clear active pin locks together with stick-to-bottom.
+ */
+export function registerConversationScrollRelease(
+  container: Element,
+  release: () => void,
+): () => void {
+  let hooks = releaseHooksByContainer.get(container);
+  if (!hooks) {
+    hooks = new Set();
+    releaseHooksByContainer.set(container, hooks);
+  }
+  hooks.add(release);
+  return () => {
+    hooks?.delete(release);
+    if (hooks && hooks.size === 0) {
+      releaseHooksByContainer.delete(container);
+    }
+  };
+}
+
+/**
+ * Exit stick-to-bottom lock and any active pin lock for the conversation viewport
+ * enclosing `target`, so programmatic message jumps are not pulled back.
  */
 export function stopConversationStickToBottom(target: Element | null): boolean {
   let node: Element | null = target;
+  let stopped = false;
   while (node) {
+    const hooks = releaseHooksByContainer.get(node);
+    if (hooks && hooks.size > 0) {
+      for (const release of Array.from(hooks)) {
+        release();
+      }
+      stopped = true;
+    }
     const stop = stopScrollByContainer.get(node);
     if (stop) {
       stop();
@@ -26,7 +57,7 @@ export function stopConversationStickToBottom(target: Element | null): boolean {
     }
     node = node.parentElement;
   }
-  return false;
+  return stopped;
 }
 
 export type ConversationProps = ComponentProps<typeof StickToBottom>;
@@ -43,7 +74,7 @@ export const Conversation = ({ className, ...props }: ConversationProps) => (
 
 export type ConversationContentProps = ComponentProps<typeof StickToBottom.Content>;
 
-export const ConversationContent = ({ className, ...props }: ConversationContentProps) => {
+export const ConversationContent = ({ className, scrollClassName, ...props }: ConversationContentProps) => {
   const { scrollRef, stopScroll } = useStickToBottomContext();
 
   useIsomorphicLayoutEffect(() => {
@@ -58,7 +89,11 @@ export const ConversationContent = ({ className, ...props }: ConversationContent
   }, [scrollRef, stopScroll]);
 
   return (
-    <StickToBottom.Content className={cn("flex flex-col gap-8 p-4", className)} {...props} />
+    <StickToBottom.Content
+      className={cn("flex flex-col gap-8 p-4", className)}
+      scrollClassName={cn("[container-type:size]", scrollClassName)}
+      {...props}
+    />
   );
 };
 
@@ -95,21 +130,34 @@ export const ConversationEmptyState = ({
   </div>
 );
 
-export type ConversationScrollButtonProps = ComponentProps<typeof Button>;
+export type ConversationScrollButtonProps = ComponentProps<typeof Button> & {
+  visible?: boolean;
+};
 
 export const ConversationScrollButton = ({
   className,
+  visible,
+  onClick,
   ...props
 }: ConversationScrollButtonProps) => {
   const { t } = useTranslation();
   const { isAtBottom, scrollToBottom } = useStickToBottomContext();
 
-  const handleScrollToBottom = useCallback(() => {
-    scrollToBottom();
-  }, [scrollToBottom]);
+  const handleScrollToBottom = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (onClick) {
+        onClick(event);
+      } else {
+        scrollToBottom();
+      }
+    },
+    [onClick, scrollToBottom],
+  );
+
+  const shown = typeof visible === "boolean" ? visible : !isAtBottom;
 
   return (
-    !isAtBottom && (
+    shown && (
       <Button
         className={cn(
           "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full dark:bg-background dark:hover:bg-muted",

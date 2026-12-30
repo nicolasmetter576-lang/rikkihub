@@ -47,6 +47,8 @@ import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.ui.pages.chat.prepareMaterial
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
@@ -332,7 +334,7 @@ internal fun Route.companionRoutes(
 
     fun SpecialistApprovals.Request.appliesTo(source: CompanionRoute): Boolean {
         if (conversationId != source.key) return false
-        if (operation.startsWith("workspace:")) return !global && source.assistant.workspaceId != null
+        if (operation.startsWith("workspace:")) return !global && source.conversation.effectiveWorkspaceIds(source.settings).isNotEmpty()
         if (operation.startsWith("mcp:")) return !global && source.assistant.mcpServers.any {
             it.toString() == operation.substringAfter(':')
         }
@@ -575,7 +577,9 @@ internal fun Route.companionRoutes(
                 it.status == CompressStatus.RUNNING || it.status == CompressStatus.AWAITING_REVIEW
             }
             val workspace = me.rerere.rikkihub.data.workspace.workspaceImageContext(
-                source.assistant.workspaceId?.toString(), source.conversation.workspaceCwd, source.conversation.workspaceCwdScoped,
+                source.conversation.effectivePrimaryWorkspaceId(source.settings)?.toString(),
+                source.conversation.workspaceCwd,
+                source.conversation.workspaceCwdScoped,
             )
             call.respond(WebCompanion(
                 workspaceId = workspace?.workspaceId, workspaceRoot = workspace?.filesScope.orEmpty(),

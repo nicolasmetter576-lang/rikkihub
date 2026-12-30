@@ -200,7 +200,8 @@ internal fun UIMessagePart.Tool.hasUnavailableOutcome(json: Json): Boolean {
     val obj = runCatching {
         json.parseToJsonElement(text).jsonObject
     }.getOrNull() ?: return false
-    return obj["status"]?.jsonPrimitive?.content == TOOL_STATUS_UNAVAILABLE
+    val status = obj["status"] as? JsonPrimitive ?: return false
+    return status.isString && status.content == TOOL_STATUS_UNAVAILABLE
 }
 
 /**

@@ -9,6 +9,10 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceDeviceMount
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceStorageArea
+import me.rerere.workspace.sandbox.SandboxConfigMissingException
+import me.rerere.workspace.sandbox.SandboxLostException
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
 import kotlin.math.max
 
 /** `@/device/<alias>/...` 查询解析结果（保留命名空间，不落回 /workspace）。 */
@@ -263,21 +267,38 @@ class WorkspaceCompletionProvider(
             seenDirs += ""
         }
         var visitedDirs = 0
+        var sandboxStopped = false
 
         while (queue.isNotEmpty() && result.size < MAX_INDEXED_ENTRIES && visitedDirs < MAX_INDEXED_DIRS) {
             val path = queue.removeFirst()
             visitedDirs++
-            val ignoreMatcher = matcherForDirectory(path, matcherCache)
             val entries = try {
-                repository.listFiles(
+                repository.listFilesWithoutWake(
                     id = workspaceId ?: return emptyList(),
                     area = WorkspaceStorageArea.FILES,
                     path = path,
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (e.isSandboxUnavailableForCompletion()) {
+                    sandboxStopped = true
+                    break
+                }
                 emptyList()
+            }
+            if (entries.isEmpty()) continue
+            val hasLocalGitignore = entries.any { !it.isDirectory && it.name == ".gitignore" }
+            val ignoreMatcher = try {
+                matcherForDirectory(path, hasLocalGitignore, matcherCache)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.isSandboxUnavailableForCompletion()) {
+                    sandboxStopped = true
+                    break
+                }
+                WorkspaceIgnoreMatcher()
             }
             entries.forEach { entry ->
                 if (result.size >= MAX_INDEXED_ENTRIES) return@forEach
@@ -291,13 +312,16 @@ class WorkspaceCompletionProvider(
             }
         }
 
-        cachedEntries = result
-        cachedAt = now
+        if (!sandboxStopped) {
+            cachedEntries = result
+            cachedAt = now
+        }
         return result
     }
 
     private suspend fun matcherForDirectory(
         directory: String,
+        hasLocalGitignore: Boolean,
         cache: MutableMap<String, WorkspaceIgnoreMatcher>,
     ): WorkspaceIgnoreMatcher {
         val normalized = directory.toWorkspaceRelativePath()
@@ -307,6 +331,10 @@ class WorkspaceCompletionProvider(
         directoryAncestors(normalized).forEach { path ->
             cache[path]?.let {
                 matcher = it
+                return@forEach
+            }
+            if (path == normalized && !hasLocalGitignore) {
+                cache[path] = matcher
                 return@forEach
             }
             val gitignore = readGitignore(path)
@@ -322,12 +350,29 @@ class WorkspaceCompletionProvider(
         val id = workspaceId ?: return null
         val path = if (directory.isBlank()) ".gitignore" else "$directory/.gitignore"
         return try {
-            repository.readText(id, path)
+            repository.readTextWithoutWake(id, path)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (e.isSandboxUnavailableForCompletion()) throw e
             null
         }
+    }
+
+    private fun Throwable.isSandboxUnavailableForCompletion(): Boolean {
+        var current: Throwable? = this
+        while (current != null) {
+            if (
+                current is SandboxPausedException ||
+                current is SandboxNotCreatedException ||
+                current is SandboxLostException ||
+                current is SandboxConfigMissingException
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     private fun directoryAncestors(path: String): List<String> {

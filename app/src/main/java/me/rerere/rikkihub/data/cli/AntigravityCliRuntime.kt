@@ -116,6 +116,7 @@ internal fun AntigravityCli.withCatalog(discovered: Map<String, Pair<String, Cli
                 modelId = id,
                 displayName = previous?.displayName ?: discovered.getValue(id).first.ifBlank { id },
                 abilities = if (info.efforts.isEmpty()) emptyList() else listOf(ModelAbility.REASONING),
+                avatar = previous?.avatar,
             ).cliRequestModel()
         },
     )

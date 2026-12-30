@@ -158,7 +158,8 @@ fun resolveBuiltinToolId(
     overrides: Map<String, ToolOverride> = emptyMap(),
 ): String {
     if (overrides.isEmpty() || BuiltinToolCatalog[name]?.resolvedName(overrides) == name) return name
-    WorkspaceToolEnablement.discoveryIds.firstOrNull { BuiltinToolCatalog.require(it).resolvedName(overrides) == name }?.let { return it }
+    val derivedIds = WorkspaceToolEnablement.discoveryIds + WorkspaceToolEnablement.backgroundShellIds
+    derivedIds.firstOrNull { BuiltinToolCatalog.require(it).resolvedName(overrides) == name }?.let { return it }
     return overrides.entries.firstOrNull { (key, value) ->
         val alias = value.name?.trim() ?: return@firstOrNull false
         (alias == name || CreatorToolNamespace.isCreatorWireName(alias)) && BuiltinToolCatalog[key]?.resolvedName(overrides) == name

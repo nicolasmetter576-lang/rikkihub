@@ -43,6 +43,7 @@ data class SendMessageRequest(
     val previewToken: String? = null,
     val scriptVisit: String? = null,
     val webOperation: String? = null,
+    val messageId: String? = null,
     val initialTitle: String? = null,
     val expectedAssistantId: String? = null,
     /** Absent for older clients, empty for ordinary chat, otherwise the selected CLI agent. */
@@ -429,6 +430,9 @@ data class MessageQueueDto(
     val messages: List<QueuedMessageDto>,
     val paused: Boolean,
     val wait: ConversationWaitDto? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val updatedRunId: String? = null,
 )
 
 @Serializable
@@ -587,6 +591,22 @@ data class ConversationErrorDto(
 )
 
 @Serializable
+data class ConversationTurnResultEvent(
+    val type: String = "turn_result",
+    val conversationId: String,
+    val kind: String,
+    val status: String,
+    val operationId: String,
+    val assistantId: String,
+    val generation: Long,
+    val userNodeId: String? = null,
+    val userMessageId: String? = null,
+    val queueRunId: String? = null,
+    val answerMessageId: String? = null,
+    val answerAnchorNodeId: String? = null,
+)
+
+@Serializable
 data class ConversationErrorsEvent(
     val type: String = "errors",
     val conversationId: String,
@@ -732,10 +752,14 @@ fun me.rerere.rikkihub.service.QueuedMessage.toDto() = QueuedMessageDto(
     holdReason = holdReason,
 )
 
-fun me.rerere.rikkihub.service.MessageQueueState.toDto(wait: ConversationWaitDto? = null) = MessageQueueDto(
+fun me.rerere.rikkihub.service.MessageQueueState.toDto(
+    wait: ConversationWaitDto? = null,
+    updatedRunId: String? = null,
+) = MessageQueueDto(
     wait = wait,
     messages = messages.map { it.toDto() },
     paused = paused,
+    updatedRunId = updatedRunId,
 )
 
 private val publicResultFields = setOf(

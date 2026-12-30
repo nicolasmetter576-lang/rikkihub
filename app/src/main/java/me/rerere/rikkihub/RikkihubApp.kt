@@ -100,6 +100,7 @@ const val ASSISTIVE_KEEP_ALIVE_NOTIFICATION_CHANNEL_ID = "assistive_keep_alive"
 const val AUTO_TRANSLATE_NOTIFICATION_CHANNEL_ID = "auto_screen_translate"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 const val WORKSPACE_TRANSFER_NOTIFICATION_CHANNEL_ID = "workspace_transfer"
+const val BACKGROUND_SHELL_NOTIFICATION_CHANNEL_ID = "background_shell"
 const val LAN_SYNC_NOTIFICATION_CHANNEL_ID = "lan_sync"
 
 class RikkihubApp : Application(), SingletonImageLoader.Factory {
@@ -123,12 +124,29 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         } catch (e: RestoreFailedException) {
             Log.e(TAG, "Backup restore rolled back", e)
         }
+        // Recover any temporary shared-rootfs clone source permission widenings before Koin or PRoot starts.
+        try {
+            val report = runBlocking(Dispatchers.IO) {
+                me.rerere.workspace.WorkspaceRootfsCloneRecovery.recoverIfNeeded(filesDir.canonicalFile)
+            }
+            if (report.hadPendingRecords) {
+                Log.i(
+                    TAG,
+                    "Clone source permission recovery: restored=${report.restoredCount}, quarantineShared=${report.quarantineShared}",
+                )
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Clone source permission recovery failed", e)
+        }
         me.rerere.rikkihub.service.ContextJournal.install(this)
         startKoin {
             androidLogger()
             androidContext(this@RikkihubApp)
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
+        }
+        get<SettingsStore>().onDedicatedAvatarsReleased = { removed ->
+            get<FilesManager>().releaseDedicatedAvatarPaths(removed, reason = "settings-avatar-change")
         }
         startManagementRecovery()
         me.rerere.rikkihub.service.ContextMaintenance.install(this, get<AppScope>())
@@ -305,19 +323,33 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
 
     private fun startWorkspaceBootstrapAndWebServer() {
         get<AppScope>().launch(Dispatchers.IO) {
+            // Cold-start background PRoot orphan recovery MUST run before any temp cleanup or integrity checks
+            // so guest-tmp/rikkihub/background mountpoints and proc checks are never raced.
             runCatching {
-                get<WorkspaceManager>().cleanupAllTempDirs()
-                get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>().cleanupSharedCliTempOnStartup()
+                get<me.rerere.rikkihub.service.BackgroundShellManager>().recoverOnStartup()
             }.onFailure {
-                Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
+                Log.e(TAG, "recoverBackgroundShellOnStartup failed", it)
             }
-            // 等着被接收的草稿要从启动起就占住附件
-            get<me.rerere.rikkihub.data.repository.DraftHandoffStore>()
-            runCatching {
+            // Recover runtime transactions & integrity BEFORE temp directory cleanup; checkIntegrity() already
+            // runs recoverTransactionsOnStartup() as step 1. Skip temp cleanup if recovery failed.
+            val integrityRecovered = runCatching {
                 get<WorkspaceRepository>().checkIntegrity()
             }.onFailure {
                 Log.e(TAG, "checkWorkspaceIntegrity failed", it)
+            }.isSuccess
+            if (integrityRecovered) {
+                val sharedQuarantined = me.rerere.workspace.WorkspaceRootfsCloneRecovery.lastStartupQuarantineShared
+                runCatching {
+                    get<WorkspaceManager>().cleanupAllTempDirs(skipShared = sharedQuarantined)
+                    if (!sharedQuarantined) {
+                        get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>().cleanupSharedCliTempOnStartup()
+                    }
+                }.onFailure {
+                    Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
+                }
             }
+            // 等着被接收的草稿要从启动起就占住附件
+            get<me.rerere.rikkihub.data.repository.DraftHandoffStore>()
             runCatching {
                 get<SettingsStore>().migrateSubagentDefaults(get<WorkspaceRepository>())
             }.onFailure { Log.e(TAG, "Could not migrate workspace delegation defaults", it) }
@@ -506,10 +538,77 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             }.onFailure { Log.w(TAG, "sweepOrphanCodemodeLogs failed", it) }
             // Released attachments whose retention window ended (references re-checked).
             runCatching {
-                get<SettingsStore>().settingsSnapshot() // settings references must be loaded first
-                attachmentRetentionSweeper().sweep()
+                val backupManager = get<BackupManager>()
+                if (!backupManager.isBusy && !backupManager.hasPendingRestore()) {
+                    get<SettingsStore>().settingsSnapshot() // settings references must be loaded first
+                    attachmentRetentionSweeper().sweep()
+                    sweepOrphanDedicatedAvatars(backupManager)
+                    get<me.rerere.rikkihub.data.workspace.WorkspaceSandboxService>().sweepOrphanSecrets {
+                        !backupManager.isBusy && !backupManager.hasPendingRestore()
+                    }
+                }
             }
                 .onFailure { Log.e(TAG, "attachment retention sweep failed", it) }
+        }
+    }
+
+    /**
+     * 崩溃遗留的未登记专用头像补扫（仅扫描 `ai-avatar-<uuid>.png` 且已过交接租约窗口的候选，
+     * 绝不触碰普通聊天上传；备份/待恢复期间跳过，删前在租约锁内复核引用与备份态）。
+     */
+    private suspend fun sweepOrphanDedicatedAvatars(backupManager: BackupManager) {
+        if (backupManager.isBusy || backupManager.hasPendingRestore()) return
+        val files = get<FilesManager>()
+        val uploadDir = files.uploadDir()
+        if (!uploadDir.isDirectory) return
+        val now = System.currentTimeMillis()
+        val cutoff = now - me.rerere.rikkihub.data.files.AttachmentLeaseRegistry.HANDOFF_MILLIS
+        val candidates = uploadDir.listFiles().orEmpty()
+            .filter { file ->
+                file.isFile &&
+                    me.rerere.ai.provider.AIAvatar.isValidFileName(file.name) &&
+                    file.lastModified() in 1L..cutoff
+            }
+            .map { "${me.rerere.rikkihub.data.files.FileFolders.UPLOAD}/${it.name}" }
+        if (candidates.isEmpty()) return
+
+        val conversations = get<ConversationRepository>()
+        val settings = get<SettingsStore>()
+        val evaluator = me.rerere.rikkihub.web.routes.StorageProtectionEvaluator(
+            dbHasReference = { url, relativePath -> conversations.hasStorageFileReference(url, relativePath) },
+            sessionRefUrls = { get<me.rerere.rikkihub.service.ChatService>().referencedFileUrlsSnapshot() },
+            settingsRefUrls = {
+                me.rerere.rikkihub.web.routes.collectSettingsFileRefs(
+                    settings.settingsFlow.value.takeUnless { it.init } ?: error("settings not loaded")
+                )
+            },
+            isRetained = { relativePath -> conversations.isRetained(relativePath) },
+            dbCollectReferencedUploadPaths = { paths -> conversations.collectReferencedUploadPaths(paths) },
+            activeRetainedPaths = { ts -> conversations.getActiveRetainedPaths(ts) },
+            restoreGeneration = { conversations.getRestoreGenerationStamp() },
+        )
+        val batch = evaluator.prepareBatch(candidates, now)
+        for (relativePath in candidates) {
+            if (backupManager.isBusy || backupManager.hasPendingRestore()) return
+            val facts = me.rerere.rikkihub.web.routes.StorageProtectionFacts(
+                relativePath = relativePath,
+                canonicalFileUrl = "file://" + File(files.filesDir(), relativePath).absolutePath,
+                leaseExpiresAt = files.attachmentLeases.leaseExpiry(relativePath),
+                nowMillis = now,
+            )
+            var reasons = batch.evaluateProtection(facts)
+            if (reasons.isEmpty() && evaluator.hasRestoreGenerationChanged(batch)) {
+                reasons = evaluator.evaluateProtection(facts)
+            }
+            if (reasons.isEmpty()) {
+                files.deleteRetainedUpload(relativePath) {
+                    !backupManager.isBusy &&
+                        !backupManager.hasPendingRestore() &&
+                        evaluator.evaluateInMemory(
+                            facts.copy(leaseExpiresAt = files.attachmentLeases.leaseExpiry(relativePath))
+                        ).isEmpty()
+                }
+            }
         }
     }
 
@@ -676,6 +775,14 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(workspaceTransferChannel)
+
+        val backgroundShellChannel = NotificationChannelCompat
+            .Builder(BACKGROUND_SHELL_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName(getString(R.string.notification_channel_background_shell))
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+        notificationManager.createNotificationChannel(backgroundShellChannel)
 
         val lanSyncChannel = NotificationChannelCompat
             .Builder(LAN_SYNC_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)

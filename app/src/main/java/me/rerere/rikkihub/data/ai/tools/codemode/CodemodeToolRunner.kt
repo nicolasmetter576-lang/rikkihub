@@ -36,9 +36,11 @@ import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkihub.data.ai.mcp.LiveMcpToolPolicy
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.data.ai.tools.BoundWorkspace
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_ROUTED_PARAM
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.allowsWorkspaceTool
@@ -48,6 +50,7 @@ import me.rerere.rikkihub.data.ai.tools.markSubagentLogInterrupted
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.subagentString
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.ai.tools.workspaceToolViewFingerprint
 import me.rerere.rikkihub.data.ai.tools.workspaceToolWritesFiles
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
@@ -152,6 +155,7 @@ object CodemodeToolClassifier {
         BuiltinToolIds.WORKSPACE_READ_FILE,
         BuiltinToolIds.WORKSPACE_LIST_FILES,
         BuiltinToolIds.WORKSPACE_SEARCH,
+        BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
         BuiltinToolIds.MEMORY_READ,
         BuiltinToolIds.MEMORY_LIST,
         BuiltinToolIds.SEARCH_WEB,
@@ -163,6 +167,7 @@ object CodemodeToolClassifier {
 
     private val SHELL_IDS = setOf(
         BuiltinToolIds.WORKSPACE_SHELL,
+        BuiltinToolIds.WORKSPACE_SHELL_KILL,
         BuiltinToolIds.BASH,
     )
 
@@ -189,7 +194,7 @@ object CodemodeToolClassifier {
     fun isHardExclusive(entry: CodemodeCallableEntry, args: JsonElement, subagentWritable: Boolean = true): Boolean {
         if (entry.mcp != null) return entry.mcp.tool.readOnlyHint != true
         if (entry.isSubagent) return subagentWritable
-        if (entry.stableId in READ_ONLY_BUILTIN_IDS) return false
+        if (entry.stableId in READ_ONLY_BUILTIN_IDS || entry.stableId == BuiltinToolIds.WORKSPACE_SHELL_KILL) return false
         return true
     }
 
@@ -231,6 +236,14 @@ class CodemodeToolRunner(
     private val hasReadbackTool: Boolean = false,
     private val isLowRamDevice: Boolean = false,
     private val workerApproval: (suspend (JsonElement) -> Boolean)? = null,
+    /** 多工作区绑定切片（主区在前；单区为空列表以完全保留既有单区逻辑）。 */
+    private val boundWorkspaces: List<BoundWorkspace> = emptyList(),
+    /** 多工作区 Codemode 嵌套路由表：stableId → (精确 workspace 标签 → (目标切片, 目标嵌套原 Tool))。 */
+    private val routedNestedTargets: Map<String, Map<String, Pair<BoundWorkspace, Tool>>> = emptyMap(),
+    /** 签发时刻各云沙箱工作区的 sandboxViewToken（零网络，用于对齐 viewFingerprint 口径）。 */
+    private val initialSandboxViewTokens: Map<String, String> = emptyMap(),
+    /** 运行期读取最新云沙箱 sandboxViewToken（与 loadWorkspace 配对）。 */
+    private val loadSandboxViewToken: (suspend (String) -> String?)? = null,
 ) {
     companion object {
         private val sharedSandbox = CodemodeQuickJsSandbox(maxConcurrentVms = 2)
@@ -288,24 +301,86 @@ class CodemodeToolRunner(
         }
     }
 
+    private val isMultiWorkspace: Boolean = boundWorkspaces.size >= 2
     private val entriesByJsName: Map<String, CodemodeCallableEntry> = entries.associateBy { it.jsName }
     private val descriptors: List<CodemodeToolDescriptor> = entries.map { entry ->
-        entry.toDescriptor(needsApproval = isEntryApprovalGated(entry, workspace))
+        entry.toDescriptor(needsApproval = isEntryApprovalGatedAcrossTargets(entry, workspace))
+    }
+
+    private fun isEntryApprovalGatedAcrossTargets(entry: CodemodeCallableEntry, primaryEntity: WorkspaceEntity): Boolean {
+        val routed = routedNestedTargets[entry.stableId]
+        if (!isMultiWorkspace || routed.isNullOrEmpty()) {
+            return isEntryApprovalGated(entry, primaryEntity)
+        }
+        return routed.values.any { (bw, _) ->
+            val targetEntity = bw.slice.workspaceEntity ?: return@any true
+            isEntryApprovalGatedForTarget(entry, targetEntity)
+        }
+    }
+
+    private fun isEntryApprovalGatedForTarget(entry: CodemodeCallableEntry, targetEntity: WorkspaceEntity): Boolean {
+        if (targetEntity.resolvedCodemodeApproval == CodemodeApprovalPolicy.ALWAYS) return true
+        return isEntryApprovalGated(entry, targetEntity)
+    }
+
+    /** 附加区审批策略不受主区 NEVER 豁免：只要该工具存在任一需批附加区目标，即返回 true。 */
+    private fun hasExtraWorkspaceRequiringApproval(entry: CodemodeCallableEntry): Boolean {
+        val routed = routedNestedTargets[entry.stableId] ?: return false
+        return routed.values.any { (bw, _) ->
+            if (bw.isPrimary) return@any false
+            val entity = bw.slice.workspaceEntity ?: return@any true
+            when (entity.resolvedCodemodeApproval) {
+                CodemodeApprovalPolicy.NEVER -> false
+                CodemodeApprovalPolicy.ALWAYS -> true
+                CodemodeApprovalPolicy.FOLLOW_TOOLS -> isEntryApprovalGated(entry, entity)
+            }
+        }
     }
 
     fun computeCapabilityDigest(
         entity: WorkspaceEntity,
         epoch: Long,
         currentEntries: List<CodemodeCallableEntry> = entries,
+        liveWorkspaces: Map<String, WorkspaceEntity> = emptyMap(),
+        liveSandboxTokens: Map<String, String> = initialSandboxViewTokens,
     ): String {
         val sb = StringBuilder()
         sb.append(entity.id).append('|').append(filesScope.orEmpty()).append('|').append(epoch).append('|')
         sb.append(entity.resolvedCodemodeApproval.id).append('|')
+        if (isMultiWorkspace) {
+            for (bw in boundWorkspaces) {
+                val targetEntity = liveWorkspaces[bw.id] ?: if (bw.id == entity.id) entity else bw.slice.workspaceEntity
+                val targetEpoch = if (bw.id == entity.id) epoch else workspaceRuntimeGate.currentEpoch(bw.id)
+                val targetSandboxToken = if (targetEntity?.isSandbox == true) {
+                    liveSandboxTokens[bw.id] ?: initialSandboxViewTokens[bw.id]
+                } else null
+                val targetView = targetEntity?.let {
+                    workspaceToolViewFingerprint(it, workspaceRuntimeGate.currentViewEpoch(bw.id), targetSandboxToken)
+                } ?: bw.slice.viewFingerprint.orEmpty()
+                sb.append("ws:").append(bw.id).append(':')
+                    .append(targetEpoch).append(':')
+                    .append(targetView).append(':')
+                    .append(targetEntity?.resolvedCodemodeMode?.id ?: "missing").append(':')
+                    .append(targetEntity?.resolvedCodemodeApproval?.id ?: "missing").append('|')
+            }
+        }
         for (e in currentEntries.sortedBy { it.stableId }) {
-            val gated = isEntryApprovalGated(e, entity)
-            if (e.textOnlySubagent) sb.append("text:")
-            e.mcp?.let { sb.append(it.serverId).append(':').append(it.authorization).append(':') }
-            sb.append(e.stableId).append('=').append(if (gated) '1' else '0').append(';')
+            val routed = routedNestedTargets[e.stableId]
+            if (isMultiWorkspace && !routed.isNullOrEmpty()) {
+                sb.append(e.stableId).append("=[")
+                for ((label, pair) in routed) {
+                    val bw = pair.first
+                    val targetEntity = liveWorkspaces[bw.id] ?: if (bw.id == entity.id) entity else bw.slice.workspaceEntity
+                    val gated = targetEntity == null || isEntryApprovalGatedForTarget(e, targetEntity)
+                    sb.append(bw.id).append('@').append(label).append('=').append(if (gated) '1' else '0').append(',')
+                }
+                sb.append("];")
+            } else {
+                val gated = isEntryApprovalGated(e, entity)
+                if (e.textOnlySubagent) sb.append("text:")
+                e.mcp?.let { sb.append(it.serverId).append(':').append(it.authorization).append(':') }
+                sb.append(e.stableId).append('=').append(if (gated) '1' else '0').append(';')
+            }
         }
         return CodemodeSourceParser.sha256Hex(sb.toString())
     }
@@ -346,8 +421,11 @@ class CodemodeToolRunner(
             nameToStable[e.stableId] = e.stableId
         }
         val gatedStableSet = entries
-            .filter { isEntryApprovalGated(it, workspace) }
+            .filter { isEntryApprovalGatedAcrossTargets(it, workspace) }
             .mapTo(LinkedHashSet()) { it.stableId }
+        val extraApprovalStableSet = if (isMultiWorkspace) {
+            entries.filter(::hasExtraWorkspaceRequiringApproval).mapTo(LinkedHashSet()) { it.stableId }
+        } else emptySet()
         val reach = CodemodeScriptReach.analyze(
             code = cleanCode,
             toolNameToStableId = nameToStable,
@@ -357,11 +435,20 @@ class CodemodeToolRunner(
         val gatedDirect = reach.matchedGatedStableIds.sorted()
         val gatedSubagent = if (reach.referencesSubagent) subagentGatedChildIds(workspace) else emptyList()
         val anyCallableGated = gatedStableSet.isNotEmpty()
+        val extraReachNeedsApproval = if (isMultiWorkspace && extraApprovalStableSet.isNotEmpty()) {
+            val extraReach = CodemodeScriptReach.analyze(
+                code = cleanCode,
+                toolNameToStableId = nameToStable,
+                gatedStableIds = extraApprovalStableSet,
+                subagentStableId = BuiltinToolIds.SUBAGENT,
+            )
+            extraReach.matchedGatedStableIds.isNotEmpty() || extraReach.hasDynamicAccess
+        } else false
         val policy = workspace.resolvedCodemodeApproval
         val needs = when (policy) {
-            // 助手要求确认派发时，脚本不能代替用户确认。动态调用保留原有摘要复核。
-            CodemodeApprovalPolicy.NEVER -> BuiltinToolIds.SUBAGENT in gatedStableSet &&
-                (reach.referencesSubagent || reach.hasDynamicAccess)
+            // 助手要求确认派发时，脚本不能代替用户确认；主区 NEVER 绝不免除附加区审批。
+            CodemodeApprovalPolicy.NEVER -> extraReachNeedsApproval ||
+                (BuiltinToolIds.SUBAGENT in gatedStableSet && (reach.referencesSubagent || reach.hasDynamicAccess))
             CodemodeApprovalPolicy.ALWAYS -> true
             CodemodeApprovalPolicy.FOLLOW_TOOLS ->
                 gatedDirect.isNotEmpty() ||
@@ -378,6 +465,8 @@ class CodemodeToolRunner(
             displayedDynamicAccess = reach.hasDynamicAccess,
             displayedCapabilityDigest = digest,
             approvalPolicy = policy.id,
+            targetWorkspaceIds = boundWorkspaces.map { it.id }.takeIf { isMultiWorkspace },
+            targetPolicyEpochs = boundWorkspaces.associate { it.id to it.slice.policyEpoch }.takeIf { isMultiWorkspace },
         )
         return CodemodeApprovalAnalysis(
             needsApproval = needs,
@@ -451,6 +540,7 @@ class CodemodeToolRunner(
                 dynamicApprovedCapabilityDigest = snap.displayedCapabilityDigest,
                 dynamicAccessApproved = snap.displayedDynamicAccess,
                 approvalPolicyAtGrant = snap.approvalPolicy,
+                targetWorkspaceIds = snap.targetWorkspaceIds,
             )
         }
         val runId = "cm_${UUID.randomUUID().toString().replace("-", "").take(16)}"
@@ -599,9 +689,91 @@ class CodemodeToolRunner(
                             code = "CODEMODE_DISABLED",
                         )
                     }
+
+                    // Multi-workspace routed tool: resolve exact target workspace before approval & execution
+                    val routedMap = routedNestedTargets[entry.stableId]
+                    val targetBound: BoundWorkspace?
+                    val effectiveEntry: CodemodeCallableEntry
+                    val effectiveArgs: JsonElement
+                    val targetLatestWs: WorkspaceEntity
+                    if (isMultiWorkspace && routedMap != null) {
+                        val obj = callArgs as? JsonObject
+                        val rawLabel = (obj?.get(WORKSPACE_ROUTED_PARAM) as? JsonPrimitive)
+                            ?.takeIf { it.isString }?.content?.trim()
+                        if (rawLabel.isNullOrEmpty()) {
+                            return@execute CodemodeToolCallResult(
+                                ok = false,
+                                error = "Missing required parameter '$WORKSPACE_ROUTED_PARAM'. Valid values: ${routedMap.keys.joinToString(", ")}",
+                                code = "WORKSPACE_REQUIRED",
+                            )
+                        }
+                        val resolvedPair = routedMap[rawLabel]
+                            ?: return@execute CodemodeToolCallResult(
+                                ok = false,
+                                error = "Workspace '$rawLabel' is not available for '${entry.jsName}'. Valid values: ${routedMap.keys.joinToString(", ")}",
+                                code = "WORKSPACE_INVALID",
+                            )
+                        targetBound = resolvedPair.first
+                        effectiveEntry = entry.copy(tool = resolvedPair.second)
+                        effectiveArgs = JsonObject(obj - WORKSPACE_ROUTED_PARAM)
+                        targetLatestWs = if (targetBound.id == latestWs.id) latestWs else {
+                            loadWorkspace(targetBound.id)
+                                ?: return@execute CodemodeToolCallResult(
+                                    ok = false,
+                                    error = "Target workspace '${targetBound.label}' no longer exists.",
+                                    code = "WORKSPACE_MISSING",
+                                )
+                        }
+                        if (!targetLatestWs.filesReady) {
+                            return@execute CodemodeToolCallResult(
+                                ok = false,
+                                error = "Target workspace '${targetBound.label}' is unavailable (status=${targetLatestWs.shellStatus}).",
+                                code = "WORKSPACE_NOT_READY",
+                            )
+                        }
+                        if (targetLatestWs.resolvedCodemodeMode == CodemodeMode.OFF) {
+                            return@execute CodemodeToolCallResult(
+                                ok = false,
+                                error = "Codemode is disabled for target workspace '${targetBound.label}'.",
+                                code = "CODEMODE_DISABLED",
+                            )
+                        }
+                    } else {
+                        targetBound = null
+                        effectiveEntry = entry
+                        effectiveArgs = callArgs
+                        targetLatestWs = latestWs
+                    }
+
+                    val liveWorkspacesMap = if (isMultiWorkspace) {
+                        buildMap {
+                            put(latestWs.id, latestWs)
+                            put(targetLatestWs.id, targetLatestWs)
+                            for (bw in boundWorkspaces) {
+                                if (bw.id !in this) {
+                                    loadWorkspace(bw.id)?.let { put(bw.id, it) }
+                                }
+                            }
+                        }
+                    } else emptyMap()
+                    val liveSandboxTokensMap = if (loadSandboxViewToken != null) {
+                        buildMap {
+                            val candidates = if (isMultiWorkspace) liveWorkspacesMap.values else listOf(latestWs, targetLatestWs)
+                            for (ws in candidates) {
+                                if (ws.isSandbox && ws.id !in this) {
+                                    loadSandboxViewToken.invoke(ws.id)?.let { put(ws.id, it) }
+                                }
+                            }
+                        }
+                    } else initialSandboxViewTokens
+
                     val approvalError = verifyRuntimeApproval(
-                        entry = entry,
-                        latestWs = latestWs,
+                        entry = effectiveEntry,
+                        primaryLatestWs = latestWs,
+                        targetLatestWs = targetLatestWs,
+                        isPrimaryTarget = targetBound?.isPrimary ?: true,
+                        liveWorkspaces = liveWorkspacesMap,
+                        liveSandboxTokens = liveSandboxTokensMap,
                         grant = approvalGrant,
                         ctx = ctx,
                         scriptSha256 = parsed.scriptSha256,
@@ -616,17 +788,17 @@ class CodemodeToolRunner(
 
                     val callId = "step_$seq"
                     val argsPreview = formatArgsPreview(callArgs)
-                    val sideEffect = CodemodeToolClassifier.isSideEffecting(entry, callArgs)
-                    val subagentWritable = entry.isSubagent && !entry.textOnlySubagent &&
-                        isSubagentPotentiallyWritable(latestWs, approvalGrant, callArgs)
-                    val hardExclusive = CodemodeToolClassifier.isHardExclusive(entry, callArgs, subagentWritable)
+                    val sideEffect = CodemodeToolClassifier.isSideEffecting(effectiveEntry, effectiveArgs)
+                    val subagentWritable = effectiveEntry.isSubagent && !effectiveEntry.textOnlySubagent &&
+                        isSubagentPotentiallyWritable(targetLatestWs, approvalGrant, effectiveArgs, liveSandboxTokensMap)
+                    val hardExclusive = CodemodeToolClassifier.isHardExclusive(effectiveEntry, effectiveArgs, subagentWritable)
 
                     val callStartNanos = System.nanoTime()
                     stateMutex.withLock {
                         totalCalls++
-                        if (CodemodeToolClassifier.isFileWrite(entry, callArgs)) hasFileWrites = true
-                        if (CodemodeToolClassifier.isShell(entry)) hasShellCalls = true
-                        if (CodemodeToolClassifier.isExternalNetwork(entry)) hasExternalNetwork = true
+                        if (CodemodeToolClassifier.isFileWrite(effectiveEntry, effectiveArgs)) hasFileWrites = true
+                        if (CodemodeToolClassifier.isShell(effectiveEntry)) hasShellCalls = true
+                        if (CodemodeToolClassifier.isExternalNetwork(effectiveEntry)) hasExternalNetwork = true
                         inlineCalls += CodemodeNestedCallSummary(
                             id = callId,
                             name = entry.jsName,
@@ -657,17 +829,19 @@ class CodemodeToolRunner(
                     }
 
                     // 2. Execute under strict acyclic lock ordering:
-                    //    CodemodeRwBarrier -> WorkspaceWriteMutex -> withOperation
+                    //    CodemodeRwBarrier -> WorkspaceWriteMutex -> withOperation (on ACTUAL target workspace!)
                     val nestedResult = executeNestedEntry(
                         callId = callId,
-                        entry = entry,
-                        callArgs = callArgs,
-                        latestWs = latestWs,
+                        parentCtx = ctx,
+                        entry = effectiveEntry,
+                        callArgs = effectiveArgs,
+                        latestWs = targetLatestWs,
                         grant = approvalGrant,
                         hardExclusive = hardExclusive,
                         subagentWritable = subagentWritable,
                         rwBarrier = rwBarrier,
                         vault = vault,
+                        liveSandboxTokens = liveSandboxTokensMap,
                         onSubagentProgress = { subMeta ->
                             stateMutex.withLock {
                                 updateCallRecordLocked(inlineCalls, fullLogCalls, callId) { summary, logEntry ->
@@ -821,6 +995,7 @@ class CodemodeToolRunner(
 
     private suspend fun executeNestedEntry(
         callId: String,
+        parentCtx: ToolExecutionContext,
         entry: CodemodeCallableEntry,
         callArgs: JsonElement,
         latestWs: WorkspaceEntity,
@@ -829,10 +1004,11 @@ class CodemodeToolRunner(
         subagentWritable: Boolean,
         rwBarrier: CodemodeRwBarrier,
         vault: CodemodeImageVault,
+        liveSandboxTokens: Map<String, String> = initialSandboxViewTokens,
         onSubagentProgress: suspend (SubagentMetadata) -> Unit,
     ): NestedCallOutcome {
         val subagentGrantElement = if (entry.isSubagent && !entry.textOnlySubagent) {
-            val allowedIds = computeSubagentAllowedStableIds(latestWs, grant)
+            val allowedIds = computeSubagentAllowedStableIds(latestWs, grant, liveSandboxTokens)
             CodemodeSubagentGrantElement(
                 workspaceId = latestWs.id,
                 allowedStableIds = allowedIds,
@@ -842,8 +1018,11 @@ class CodemodeToolRunner(
                         latestWs.resolvedCodemodeApproval == current.resolvedCodemodeApproval &&
                         latestWs.toolApprovals == current.toolApprovals &&
                         (grant?.dynamicAccessApproved != true ||
-                            computeCapabilityDigest(current, workspaceRuntimeGate.currentEpoch(current.id)) ==
-                            grant.dynamicApprovedCapabilityDigest)
+                            computeCapabilityDigest(
+                                entity = current,
+                                epoch = workspaceRuntimeGate.currentEpoch(current.id),
+                                liveSandboxTokens = liveSandboxTokens,
+                            ) == grant.dynamicApprovedCapabilityDigest)
                 },
             )
         } else {
@@ -890,7 +1069,7 @@ class CodemodeToolRunner(
             }
 
             val childCtx = ToolExecutionContext(
-                toolCallId = "${callId}_${entry.stableId}",
+                toolCallId = "${parentCtx.toolCallId}:${callId}_${entry.stableId}",
                 publishMetadataCallback = { childMeta ->
                     if (entry.isSubagent) {
                         val sub = runCatching {
@@ -899,6 +1078,8 @@ class CodemodeToolRunner(
                         if (sub != null) onSubagentProgress(sub)
                     }
                 },
+                messageId = parentCtx.messageId,
+                partIndex = parentCtx.partIndex,
             )
             val parts = try {
                 withContext(subagentGrantElement) {
@@ -1026,20 +1207,32 @@ class CodemodeToolRunner(
 
     private fun verifyRuntimeApproval(
         entry: CodemodeCallableEntry,
-        latestWs: WorkspaceEntity,
+        primaryLatestWs: WorkspaceEntity,
+        targetLatestWs: WorkspaceEntity,
+        isPrimaryTarget: Boolean,
+        liveWorkspaces: Map<String, WorkspaceEntity>,
+        liveSandboxTokens: Map<String, String> = initialSandboxViewTokens,
         grant: CodemodeApprovalGrant?,
         ctx: ToolExecutionContext,
         scriptSha256: String,
     ): String? {
-        val policy = latestWs.resolvedCodemodeApproval
-        val requiresGrant = when (policy) {
+        val targetPolicy = targetLatestWs.resolvedCodemodeApproval
+        val effectivePolicy = if (isPrimaryTarget) primaryLatestWs.resolvedCodemodeApproval else targetPolicy
+        val requiresGrant = when (effectivePolicy) {
             CodemodeApprovalPolicy.ALWAYS -> true
-            CodemodeApprovalPolicy.FOLLOW_TOOLS -> isEntryApprovalGated(entry, latestWs) ||
-                (entry.isSubagent && subagentGatedChildIds(latestWs).isNotEmpty())
-            CodemodeApprovalPolicy.NEVER -> entry.isSubagent && isEntryApprovalGated(entry, latestWs)
+            CodemodeApprovalPolicy.FOLLOW_TOOLS -> isEntryApprovalGated(entry, targetLatestWs) ||
+                (entry.isSubagent && subagentGatedChildIds(targetLatestWs).isNotEmpty())
+            CodemodeApprovalPolicy.NEVER -> entry.isSubagent && isEntryApprovalGated(entry, targetLatestWs)
         }
+        val livePrimaryEpoch = workspaceRuntimeGate.currentEpoch(primaryLatestWs.id)
+        val liveDigest = computeCapabilityDigest(
+            entity = primaryLatestWs,
+            epoch = livePrimaryEpoch,
+            liveWorkspaces = liveWorkspaces,
+            liveSandboxTokens = liveSandboxTokens,
+        )
         if (entry.mcp != null && grant != null &&
-            grant.dynamicApprovedCapabilityDigest != computeCapabilityDigest(latestWs, workspaceRuntimeGate.currentEpoch(latestWs.id))
+            grant.dynamicApprovedCapabilityDigest != liveDigest
         ) {
             return "MCP authorization changed after approval. The previous grant is no longer valid."
         }
@@ -1047,11 +1240,16 @@ class CodemodeToolRunner(
         if (grant == null) {
             return "Tool '${entry.stableId}' requires user approval before execution."
         }
-        if (grant.workspaceId != latestWs.id ||
+        if (grant.workspaceId != primaryLatestWs.id ||
             grant.filesScope != filesScope ||
             grant.scriptSha256 != scriptSha256
         ) {
             return "Codemode approval grant does not match this script or workspace scope."
+        }
+        if (isMultiWorkspace && !isPrimaryTarget &&
+            grant.targetWorkspaceIds?.contains(targetLatestWs.id) != true
+        ) {
+            return "Codemode approval grant does not cover target workspace '${targetLatestWs.id}'."
         }
         if (conversationId != null && grant.conversationId != null && grant.conversationId != conversationId.toString()) {
             return "Codemode approval grant does not match this conversation."
@@ -1062,12 +1260,12 @@ class CodemodeToolRunner(
         if (ctx.partIndex >= 0 && grant.partIndex != null && grant.partIndex != ctx.partIndex) {
             return "Codemode approval grant does not match this tool call index."
         }
-        val liveEntryGated = isEntryApprovalGated(entry, latestWs)
-        val liveSubagentGatedChildren = if (entry.isSubagent) subagentGatedChildIds(latestWs) else emptyList()
+        val liveEntryGated = isEntryApprovalGated(entry, targetLatestWs)
+        val liveSubagentGatedChildren = if (entry.isSubagent) subagentGatedChildIds(targetLatestWs) else emptyList()
         val liveGated = liveEntryGated || liveSubagentGatedChildren.isNotEmpty()
         // Under ALWAYS, once a bound grant for this exact script & location exists, ungated/read-only tools
         // are automatically covered without needing to appear in displayedGatedStableIds.
-        if (policy == CodemodeApprovalPolicy.ALWAYS && !liveGated) {
+        if (effectivePolicy == CodemodeApprovalPolicy.ALWAYS && !liveGated) {
             return null
         }
         val approvedSet = grant.approvedStableIds.orEmpty().toSet()
@@ -1082,8 +1280,6 @@ class CodemodeToolRunner(
             return null
         }
         if (grant.dynamicAccessApproved == true) {
-            val liveEpoch = workspaceRuntimeGate.currentEpoch(latestWs.id)
-            val liveDigest = computeCapabilityDigest(latestWs, liveEpoch)
             if (liveDigest == grant.dynamicApprovedCapabilityDigest) {
                 return null
             }
@@ -1095,6 +1291,7 @@ class CodemodeToolRunner(
     private fun computeSubagentAllowedStableIds(
         latestWs: WorkspaceEntity,
         grant: CodemodeApprovalGrant?,
+        liveSandboxTokens: Map<String, String> = initialSandboxViewTokens,
     ): Set<String>? {
         val policy = latestWs.resolvedCodemodeApproval
         if (policy == CodemodeApprovalPolicy.NEVER) return null
@@ -1107,7 +1304,11 @@ class CodemodeToolRunner(
             return if (policy == CodemodeApprovalPolicy.ALWAYS) emptySet() else ungated
         }
         if (grant.dynamicAccessApproved == true) {
-            val liveDigest = computeCapabilityDigest(latestWs, workspaceRuntimeGate.currentEpoch(latestWs.id))
+            val liveDigest = computeCapabilityDigest(
+                entity = latestWs,
+                epoch = workspaceRuntimeGate.currentEpoch(latestWs.id),
+                liveSandboxTokens = liveSandboxTokens,
+            )
             if (liveDigest == grant.dynamicApprovedCapabilityDigest) return enabledIds
         }
         val approved = grant.approvedStableIds.orEmpty().toSet()
@@ -1118,13 +1319,14 @@ class CodemodeToolRunner(
         latestWs: WorkspaceEntity,
         grant: CodemodeApprovalGrant?,
         args: JsonElement,
+        liveSandboxTokens: Map<String, String> = initialSandboxViewTokens,
     ): Boolean {
         val agent = (args as? JsonObject)?.subagentString("agent") ?: WorkspaceSubagentPresets.DEFAULT_AGENT
         val preset = if (agent == WorkspaceSubagentPresets.DEFAULT_AGENT) null else {
             WorkspaceSubagentPresets.tryParse(latestWs.subagentPresets)?.firstOrNull { it.enabled && it.key == agent }
                 ?: return false
         }
-        val allowed = computeSubagentAllowedStableIds(latestWs, grant)
+        val allowed = computeSubagentAllowedStableIds(latestWs, grant, liveSandboxTokens)
             ?: WorkspaceToolEnablement.actionsFor(latestWs.mode)
                 .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && latestWs.hasToolBackend(it) }
         return allowed.any { id ->

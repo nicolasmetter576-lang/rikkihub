@@ -213,8 +213,9 @@ fun WebDavTab(
                 Text(stringResource(R.string.backup_page_restore))
             }
             RemoteBackupButton(vm, { vm.settings.value.webDavConfig }) { config, password ->
-                vm.backup(config, password)
+                val missing = vm.backup(config, password)
                 vm.reloadWebDavBackups(config)
+                missing
             }
         }
     }

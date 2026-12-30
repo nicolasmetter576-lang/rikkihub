@@ -47,6 +47,8 @@ const SEARCH_SERVICE_LABELS: Record<string, string> = {
   tinyfish: "Tinyfish",
   serper: "Serper",
   deepseek: "DeepSeek",
+  kimi: "Kimi",
+  anysearch: "AnySearch",
   custom_js: "Custom JS",
 };
 

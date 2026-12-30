@@ -40,6 +40,7 @@ fun Route.installWebSettingsRoutes(
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     distillServices: WebDistillServices? = null,
+    sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
 ) {
     assistantRoutes(
         settingsStore, conversationRepo, memoryRepo, filesManager,
@@ -54,7 +55,7 @@ fun Route.installWebSettingsRoutes(
     if (chatService != null) tavernScriptRoutes(settingsStore, chatService, conversationRepo, characterRepository)
     memoryRoutes(settingsStore, memoryRepo, memoryScheduler)
     if (skillManager != null) skillRoutes(skillManager) { settingsStore.settingsFlow.value.assistants }
-    providerRoutes(settingsStore, providerManager, chatService)
+    providerRoutes(settingsStore, providerManager, chatService, filesManager)
     extensionRoutes(settingsStore)
     tavernLibraryRoutes(settingsStore)
     diceRoutes(settingsStore)
@@ -102,6 +103,7 @@ fun Route.installWebSettingsRoutes(
             remoteService = remoteService,
             envSetupService = envSetupService,
             localConversion = localConversion,
+            sandboxService = sandboxService,
         )
         if (lanSync != null) lanSyncRoutes(lanSync, workspaceRepository)
     }

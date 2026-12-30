@@ -55,8 +55,23 @@ internal fun AntigravityCliProviderConfigure(
     settings: Settings,
     provider: AntigravityCli,
     modifier: Modifier,
+    onEditProviderAvatar: () -> Unit = {},
+    onPickImage: ((android.net.Uri) -> Unit) -> Unit = {},
+    onCommitModelAvatar: suspend (me.rerere.ai.provider.Model, me.rerere.ai.provider.AIAvatar?) -> Boolean = { _, _ -> false },
     update: ((AntigravityCli) -> AntigravityCli) -> Unit,
 ) {
+    var avatarEditingModel by remember { mutableStateOf<me.rerere.ai.provider.Model?>(null) }
+    avatarEditingModel?.let { target ->
+        val liveModel = provider.models.find { it.id == target.id } ?: target
+        me.rerere.rikkihub.ui.components.ui.AIAvatarPickerSheet(
+            name = liveModel.modelId.ifBlank { liveModel.displayName },
+            currentAvatar = liveModel.avatar,
+            providerAvatar = provider.avatar,
+            onPickImage = onPickImage,
+            onDismiss = { avatarEditingModel = null },
+            onCommit = { nextAvatar -> onCommitModelAvatar(liveModel, nextAvatar) },
+        )
+    }
     val controls = cliCatalogControls(settings, provider)
     val nav = LocalNavController.current
     val usesKey = settings.builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY }
@@ -68,6 +83,12 @@ internal fun AntigravityCliProviderConfigure(
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            me.rerere.rikkihub.ui.components.ui.AIAvatarEditorRow(
+                name = provider.name,
+                avatar = provider.avatar,
+                onClick = onEditProviderAvatar,
+                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+            )
             Row(Modifier.fillMaxWidth().heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.agy_show), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 Switch(checked = provider.enabled, modifier = Modifier.scale(0.86f),
@@ -123,6 +144,14 @@ internal fun AntigravityCliProviderConfigure(
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                             Row(Modifier.heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
                                 AppIcon(HugeIcons.DragDropHorizontal, null, Modifier.size(36.dp).draggableHandle().padding(7.dp))
+                                me.rerere.rikkihub.ui.components.ui.AutoAIIcon(
+                                    model = model,
+                                    providerAvatar = provider.avatar,
+                                    modifier = Modifier
+                                        .padding(end = 8.dp)
+                                        .size(28.dp)
+                                        .clickable { avatarEditingModel = model },
+                                )
                                 if (editing) {
                                     OutlinedTextField(name, { name = it }, Modifier.weight(1f), singleLine = true,
                                         label = { Text(stringResource(R.string.setting_provider_page_model_display_name)) })

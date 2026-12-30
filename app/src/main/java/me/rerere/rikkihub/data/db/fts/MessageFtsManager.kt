@@ -972,6 +972,7 @@ internal fun UIMessage.exceedsLegacyFtsLimit(): Boolean {
 }
 
 internal fun UIMessage.extractFtsText(): String {
+    if (isNoticeOnly()) return ""
     // 每轮标题放最前面：标签从正文里去掉，标题本身要能搜到
     val sb = StringBuilder()
     var hasAny = false

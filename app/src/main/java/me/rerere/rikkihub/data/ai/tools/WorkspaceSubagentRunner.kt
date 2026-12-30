@@ -325,7 +325,7 @@ class WorkspaceSubagentRunner(
         } else null
         val userMessage = if (lookup == null) assignment else assignment.copy(parts = assignment.parts + UIMessagePart.Text(lookup))
         val startingMessages = if (work?.resuming == true) {
-            val prior = work.ledger.history(work.task)?.let { JsonInstant.decodeFromString<List<UIMessage>>(it) }
+            val prior = work.ledger.historyMessages(work.task)
             val suppliedAfterCompletion = work.task.draftId != null && work.events.any { it.kind == WorkKind.INSTRUCTION }
             check(prior != null || work.task.attempt == 1 || suppliedAfterCompletion) {
                 "找不到上次工具批的回执。已保留原任务，未重新执行。"
@@ -471,6 +471,7 @@ class WorkspaceSubagentRunner(
 
                         is GenerationChunk.StepFinished -> lastStep = chunk
                         is GenerationChunk.GenerationEnd -> end = chunk
+                        is GenerationChunk.ToolBatchCompleted -> chunk.decision.complete(null)
                     }
                 }
             }

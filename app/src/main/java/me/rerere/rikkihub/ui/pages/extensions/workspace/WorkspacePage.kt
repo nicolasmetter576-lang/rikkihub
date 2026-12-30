@@ -94,6 +94,9 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
     val remoteConfigs by vm.remoteConfigs.collectAsStateWithLifecycle()
+    val sandboxConfigs by vm.sandboxConfigs.collectAsStateWithLifecycle()
+    val deleteFailure by vm.deleteFailure.collectAsStateWithLifecycle()
+    val deletingWorkspaceId by vm.deletingWorkspaceId.collectAsStateWithLifecycle()
     val sharedRuntime by vm.sharedRuntime.collectAsStateWithLifecycle()
     val storageStats by vm.storageStats.collectAsStateWithLifecycle()
     val sharedInstallProgress by vm.sharedInstallProgress.collectAsStateWithLifecycle()
@@ -109,8 +112,10 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     var confirmSharedReinstall by rememberSaveable { mutableStateOf(false) }
     var confirmSharedUninstall by rememberSaveable { mutableStateOf(false) }
     var pendingRemoteCreate by remember { mutableStateOf<Triple<String, WorkspaceMode, CodemodeMode>?>(null) }
+    var pendingSandboxCreate by remember { mutableStateOf<Pair<String, CodemodeMode>?>(null) }
     var editTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
+    var confirmLocalOnlyDelete by remember { mutableStateOf<WorkspaceEntity?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(cleanedFreedBytes) {
         val bytes = cleanedFreedBytes ?: return@LaunchedEffect
@@ -205,9 +210,11 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
 
             itemsIndexed(workspaces, key = { _, workspace -> workspace.id }) { index, workspace ->
                 val remoteHost = remoteConfigs[workspace.id]?.host
+                val sandboxConfig = sandboxConfigs[workspace.id]
                 WorkspaceCard(
                     workspace = workspace,
                     remoteHost = remoteHost,
+                    sandboxConfig = sandboxConfig,
                     shape = cardGroupItemShape(index, workspaces.size),
                     divider = index > 0,
                     onRename = { editTarget = workspace },
@@ -326,10 +333,32 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                 showAddDialog = false
                 pendingRemoteCreate = Triple(name, mode, codemodeMode)
             },
+            onConfigureSandbox = { name, codemodeMode ->
+                showAddDialog = false
+                pendingSandboxCreate = name to codemodeMode
+            },
             onConfirm = { name, mode, envMirror, codemodeMode ->
                 vm.create(name, mode, envMirror, codemodeMode = codemodeMode)
                 showAddDialog = false
             },
+        )
+    }
+
+    pendingSandboxCreate?.let { (name, codemodeMode) ->
+        WorkspaceSandboxEditorDialog(
+            title = stringResource(R.string.workspace_sandbox_title_create),
+            workspaceId = null,
+            initialSnapshot = null,
+            onTestConnection = vm::testSandboxConnection,
+            onSave = { draft, apiKeyInput, _, _, _ ->
+                val key = requireNotNull(apiKeyInput?.trim()?.takeIf { it.isNotEmpty() }) {
+                    "Cloud sandbox API key is required"
+                }
+                val created = vm.createSandbox(name, draft, key, codemodeMode = codemodeMode)
+                pendingSandboxCreate = null
+                navController.navigate(Screen.WorkspaceDetail(created.id))
+            },
+            onDismiss = { pendingSandboxCreate = null },
         )
     }
 
@@ -362,6 +391,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         )
     }
 
+    val backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager = org.koin.compose.koinInject()
     RikkaConfirmDialog(
         show = deleteTarget != null,
         title = stringResource(R.string.workspace_page_delete),
@@ -374,13 +404,120 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         onDismiss = { deleteTarget = null },
     ) {
         val target = deleteTarget
-        Column {
-            if (target?.remoteEnabled == true) {
-                Text(stringResource(R.string.workspace_remote_delete_confirm, target.name))
-            } else {
-                Text(stringResource(R.string.workspace_page_delete_confirm))
+        val activeBgCount = target?.let { backgroundShellManager.activeTaskCountForWorkspace(it.id) } ?: 0
+        val hasUnconfirmedBg = target?.let { backgroundShellManager.hasUnconfirmedTasksForWorkspace(it.id) } == true
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            when {
+                target?.isSandbox == true ->
+                    Text(stringResource(R.string.workspace_sandbox_delete_confirm, target.name))
+                target?.isSsh == true ->
+                    Text(stringResource(R.string.workspace_remote_delete_confirm, target.name))
+                else ->
+                    Text(stringResource(R.string.workspace_page_delete_confirm))
+            }
+            if (activeBgCount > 0) {
+                Text(
+                    text = stringResource(R.string.background_tasks_confirm_delete_workspace, activeBgCount),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (hasUnconfirmedBg) {
+                Text(
+                    text = stringResource(R.string.background_shell_unconfirmed_exit_blocked, activeBgCount.coerceAtLeast(1)),
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
+    }
+
+    deleteFailure?.let { failure ->
+        val isSandbox = failure.workspace.isSandbox
+        AlertDialog(
+            onDismissRequest = vm::dismissDeleteFailure,
+            title = {
+                Text(
+                    stringResource(
+                        if (isSandbox) R.string.workspace_sandbox_delete_kill_failed_title
+                        else R.string.workspace_page_delete,
+                    ),
+                )
+            },
+            text = {
+                Text(
+                    if (isSandbox) {
+                        stringResource(
+                            R.string.workspace_sandbox_delete_kill_failed_desc,
+                            failure.workspace.name,
+                            failure.message,
+                        )
+                    } else {
+                        failure.message
+                    },
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isSandbox) {
+                        TextButton(
+                            enabled = deletingWorkspaceId == null,
+                            onClick = {
+                                val target = failure.workspace
+                                vm.dismissDeleteFailure()
+                                confirmLocalOnlyDelete = target
+                            },
+                        ) {
+                            Text(
+                                text = stringResource(R.string.workspace_sandbox_delete_local_only),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        TextButton(
+                            enabled = deletingWorkspaceId == null,
+                            onClick = {
+                                val target = failure.workspace
+                                vm.dismissDeleteFailure()
+                                vm.delete(target, skipRemoteSandboxKill = false)
+                            },
+                        ) {
+                            Text(stringResource(R.string.workspace_sandbox_delete_retry))
+                        }
+                    } else {
+                        TextButton(onClick = vm::dismissDeleteFailure) {
+                            Text(stringResource(R.string.common_confirm))
+                        }
+                    }
+                }
+            },
+            dismissButton = if (isSandbox) {
+                {
+                    TextButton(onClick = vm::dismissDeleteFailure) {
+                        Text(stringResource(R.string.common_cancel))
+                    }
+                }
+            } else null,
+        )
+    }
+
+    RikkaConfirmDialog(
+        show = confirmLocalOnlyDelete != null,
+        title = stringResource(R.string.workspace_sandbox_delete_local_only),
+        confirmText = stringResource(R.string.workspace_sandbox_delete_local_only),
+        dismissText = stringResource(R.string.common_cancel),
+        onConfirm = {
+            val target = confirmLocalOnlyDelete
+            confirmLocalOnlyDelete = null
+            if (target != null) {
+                vm.delete(target, skipRemoteSandboxKill = true)
+            }
+        },
+        onDismiss = { confirmLocalOnlyDelete = null },
+    ) {
+        Text(
+            stringResource(
+                R.string.workspace_sandbox_delete_local_only_confirm,
+                confirmLocalOnlyDelete?.name.orEmpty(),
+            ),
+        )
     }
 }
 
@@ -416,6 +553,7 @@ private fun EmptyWorkspaceState() {
 private fun WorkspaceCard(
     workspace: WorkspaceEntity,
     remoteHost: String? = null,
+    sandboxConfig: me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity? = null,
     shape: Shape,
     divider: Boolean,
     onRename: () -> Unit,
@@ -460,16 +598,23 @@ private fun WorkspaceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (workspace.remoteEnabled) {
-                            stringResource(R.string.workspace_remote_badge, remoteHost ?: "PC")
-                        } else {
-                            workspace.shellStatus.toShellStatusLabel()
+                        text = when {
+                            workspace.isSandbox -> {
+                                val presetLabel = sandboxConfig?.resolvedPreset()?.let { stringResource(it.labelRes()) }
+                                    ?: stringResource(R.string.workspace_sandbox_preset_e2b)
+                                stringResource(R.string.workspace_sandbox_badge, presetLabel)
+                            }
+                            workspace.isSsh -> {
+                                stringResource(R.string.workspace_remote_badge, remoteHost ?: "PC")
+                            }
+                            else -> workspace.shellStatus.toShellStatusLabel()
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val sandboxNeedsConfig = workspace.isSandbox && (sandboxConfig == null || sandboxConfig.secretRef.isNullOrBlank())
                     val modeBadgeRes = workspace.mode.badge()
                     val cmBadgeRes = when (workspace.effectiveCodemodeMode) {
                         CodemodeMode.HYBRID -> R.string.workspace_codemode_badge_hybrid
@@ -482,12 +627,18 @@ private fun WorkspaceCard(
                         !workspace.isSharedRuntime && workspace.shellReady -> R.string.workspace_runtime_badge_isolated
                         else -> null
                     }
-                    if (modeBadgeRes != null || cmBadgeRes != null || runtimeBadgeRes != null) {
+                    if (sandboxNeedsConfig || modeBadgeRes != null || cmBadgeRes != null || runtimeBadgeRes != null) {
                         @OptIn(ExperimentalLayoutApi::class)
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            if (sandboxNeedsConfig) {
+                                WorkspaceCompactBadge(
+                                    text = stringResource(R.string.workspace_sandbox_badge_needs_config),
+                                    highlight = true,
+                                )
+                            }
                             runtimeBadgeRes?.let { res ->
                                 WorkspaceCompactBadge(
                                     text = stringResource(res),
@@ -563,6 +714,8 @@ private fun WorkspaceCompactBadge(text: String, highlight: Boolean) {
     }
 }
 
+private enum class WorkspaceCreateSource { LOCAL, SSH, SANDBOX }
+
 @Composable
 private fun EditWorkspaceDialog(
     title: String,
@@ -574,21 +727,28 @@ private fun EditWorkspaceDialog(
     sharedRuntimeReady: Boolean = false,
     onDismiss: () -> Unit,
     onConfigureRemote: ((String, WorkspaceMode, CodemodeMode) -> Unit)? = null,
+    onConfigureSandbox: ((String, CodemodeMode) -> Unit)? = null,
     /** name, mode, mirror of the environment setup to run (null = none), codemodeMode. */
     onConfirm: (String, WorkspaceMode, WorkspaceEnvMirror?, CodemodeMode) -> Unit,
 ) {
     var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
     var mode by rememberSaveable { mutableStateOf(WorkspaceMode.NORMAL) }
-    var useRemote by rememberSaveable { mutableStateOf(false) }
+    var source by rememberSaveable { mutableStateOf(WorkspaceCreateSource.LOCAL) }
     var enableCodemode by rememberSaveable { mutableStateOf(false) }
     var setupEnvironment by rememberSaveable { mutableStateOf(false) }
     var envMirror by rememberSaveable { mutableStateOf(initialEnvMirror ?: WorkspaceEnvMirror.OFFICIAL) }
     val trimmedName = name.trim()
     val isDuplicate = trimmedName.isNotEmpty() && trimmedName in existingNames
-    val selectedCodemode = if (enableCodemode && mode != WorkspaceMode.FREEHAND) CodemodeMode.HYBRID else CodemodeMode.OFF
-    val canSetupLocalLinux = initialEnvMirror != null && !useRemote
+    val effectiveMode = if (source == WorkspaceCreateSource.SANDBOX) WorkspaceMode.NORMAL else mode
+    val selectedCodemode = if (enableCodemode && effectiveMode != WorkspaceMode.FREEHAND) CodemodeMode.HYBRID else CodemodeMode.OFF
+    val canSetupLocalLinux = initialEnvMirror != null && source == WorkspaceCreateSource.LOCAL
     androidx.compose.runtime.LaunchedEffect(canSetupLocalLinux) {
         if (!canSetupLocalLinux) setupEnvironment = false
+    }
+    androidx.compose.runtime.LaunchedEffect(source) {
+        if (source == WorkspaceCreateSource.SANDBOX && mode != WorkspaceMode.NORMAL) {
+            mode = WorkspaceMode.NORMAL
+        }
     }
 
     AlertDialog(
@@ -610,20 +770,30 @@ private fun EditWorkspaceDialog(
                         { Text(stringResource(R.string.workspace_page_name_duplicate)) }
                     } else null,
                 )
-                if (onConfigureRemote != null) {
+                if (onConfigureRemote != null || onConfigureSandbox != null) {
+                    val choices = buildList {
+                        add(WorkspaceCreateSource.LOCAL to R.string.workspace_storage_local)
+                        if (onConfigureRemote != null) add(WorkspaceCreateSource.SSH to R.string.workspace_storage_remote)
+                        if (onConfigureSandbox != null) add(WorkspaceCreateSource.SANDBOX to R.string.workspace_storage_sandbox)
+                    }
+                    val descRes = when (source) {
+                        WorkspaceCreateSource.LOCAL -> R.string.workspace_storage_local_desc
+                        WorkspaceCreateSource.SSH -> R.string.workspace_storage_remote_desc
+                        WorkspaceCreateSource.SANDBOX -> R.string.workspace_storage_sandbox_desc
+                    }
                     WorkspaceChoice(
                         title = R.string.workspace_storage_source,
-                        choices = listOf(false to R.string.workspace_storage_local, true to R.string.workspace_storage_remote),
-                        selected = useRemote,
-                        description = if (useRemote) R.string.workspace_storage_remote_desc else R.string.workspace_storage_local_desc,
-                        onSelect = { useRemote = it },
+                        choices = choices,
+                        selected = source,
+                        description = descRes,
+                        onSelect = { source = it },
                     )
                 }
-                if (showModeOption) {
+                if (showModeOption && source != WorkspaceCreateSource.SANDBOX) {
                     Text(stringResource(R.string.workspace_create_mode), style = MaterialTheme.typography.labelMedium)
-                    WorkspaceModeSelector(selected = mode, onSelect = { mode = it }, remote = useRemote)
+                    WorkspaceModeSelector(selected = mode, onSelect = { mode = it }, remote = source == WorkspaceCreateSource.SSH)
                 }
-                if (showModeOption && mode != WorkspaceMode.FREEHAND) {
+                if (showModeOption && effectiveMode != WorkspaceMode.FREEHAND) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -672,18 +842,26 @@ private fun EditWorkspaceDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    if (useRemote && onConfigureRemote != null) {
-                        onConfigureRemote(trimmedName, mode, selectedCodemode)
-                    } else {
-                        onConfirm(trimmedName, mode, envMirror.takeIf { canSetupLocalLinux && !sharedRuntimeReady && setupEnvironment }, selectedCodemode)
+                    when {
+                        source == WorkspaceCreateSource.SANDBOX && onConfigureSandbox != null ->
+                            onConfigureSandbox(trimmedName, selectedCodemode)
+                        source == WorkspaceCreateSource.SSH && onConfigureRemote != null ->
+                            onConfigureRemote(trimmedName, effectiveMode, selectedCodemode)
+                        else ->
+                            onConfirm(trimmedName, effectiveMode, envMirror.takeIf { canSetupLocalLinux && !sharedRuntimeReady && setupEnvironment }, selectedCodemode)
                     }
                 },
                 enabled = name.isNotBlank() && !isDuplicate,
             ) {
                 Text(
                     stringResource(
-                        if (useRemote && onConfigureRemote != null) R.string.workspace_remote_configure_before_create
-                        else R.string.common_save,
+                        when {
+                            source == WorkspaceCreateSource.SANDBOX && onConfigureSandbox != null ->
+                                R.string.workspace_sandbox_configure_before_create
+                            source == WorkspaceCreateSource.SSH && onConfigureRemote != null ->
+                                R.string.workspace_remote_configure_before_create
+                            else -> R.string.common_save
+                        },
                     ),
                 )
             }

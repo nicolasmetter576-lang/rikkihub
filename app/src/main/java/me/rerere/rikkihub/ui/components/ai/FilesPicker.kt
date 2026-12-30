@@ -98,6 +98,8 @@ import me.rerere.hugeicons.stroke.ComputerArrowUp
 import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.Lock
+import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Settings02
@@ -118,6 +120,9 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.data.model.isWorkspaceLocked
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
 import me.rerere.rikkihub.data.projects.ProjectStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ExtensionSelector
@@ -151,7 +156,8 @@ internal fun FilesPicker(
     mcpManager: McpManager,
     onOpenCompressDialog: () -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
-    onChangeWorkspace: (Uuid?) -> Unit,
+    onChangeWorkspaces: (List<Uuid>) -> Unit,
+    onToggleWorkspaceLock: () -> Unit,
     onChangeDirectory: (ConversationMetadataPatch) -> Unit,
     onDismiss: () -> Unit,
     onTakePic: () -> Unit,
@@ -190,8 +196,15 @@ internal fun FilesPicker(
     val toaster = LocalToaster.current
     val noQubaguRules = stringResource(R.string.qubagu_no_rules)
     val isCliSession = conversation.cliSession != null
-    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-        workspaces.find { it.id == assistant.workspaceId?.toString() }
+    val pendingWorkspace = WorkspaceSelection.pendingFor(conversation)
+    val effectiveWorkspaceIds = remember(pendingWorkspace?.workspaceIds, conversation.workspaceSelection, conversation.assistantId, settings.assistants) {
+        pendingWorkspace?.workspaceIds ?: conversation.effectiveWorkspaceIds(settings)
+    }
+    val effectiveLocked = pendingWorkspace?.locked ?: conversation.isWorkspaceLocked
+    val effectiveCorrupted = pendingWorkspace == null && conversation.isWorkspaceSelectionCorrupted
+    val effectivePrimaryId = effectiveWorkspaceIds.firstOrNull()
+    val boundWorkspace = remember(workspaces, effectivePrimaryId) {
+        effectivePrimaryId?.let { id -> workspaces.find { it.id == id.toString() } }
     }
     val face = LocalFinishes.current
 
@@ -428,9 +441,9 @@ internal fun FilesPicker(
             ConversationTavernSheet(conversation = conversation, settings = settings, onDismiss = { showTavernSheet = false })
         }
 
-        val showWorkspaceRow = !isStewardView && workspaces.isNotEmpty()
+        val showWorkspaceRow = !isStewardView && (workspaces.isNotEmpty() || effectiveLocked)
         val showCwdRow = !isStewardView && boundWorkspace != null && boundWorkspace.filesReady &&
-            WorkspaceSelection.pendingFor(assistant.id) == null
+            pendingWorkspace == null && !effectiveCorrupted
         val showMcpRow = !isStewardView && settings.mcpServers.isNotEmpty()
         if (showWorkspaceRow || showCwdRow || showMcpRow) {
             val groupShape = RoundedCornerShape(CardGroupCorner)
@@ -443,9 +456,14 @@ internal fun FilesPicker(
                 var hasPreviousRow = false
                 if (showWorkspaceRow) {
                     WorkspacePickerListItem(
-                        assistant = assistant,
+                        conversationId = conversation.id,
+                        effectiveWorkspaceIds = effectiveWorkspaceIds,
+                        locked = effectiveLocked,
+                        corrupted = effectiveCorrupted,
+                        pending = pendingWorkspace,
                         workspaces = workspaces,
-                        onChangeWorkspace = onChangeWorkspace,
+                        onChangeWorkspaces = onChangeWorkspaces,
+                        onToggleWorkspaceLock = onToggleWorkspaceLock,
                         onOpenTerminal = { id ->
                             onDismiss()
                             navController.navigate(Screen.WorkspaceTerminal(id))
@@ -552,98 +570,182 @@ internal fun FilesPicker(
 
 @Composable
 private fun WorkspacePickerListItem(
-    assistant: Assistant,
+    conversationId: Uuid,
+    effectiveWorkspaceIds: List<Uuid>,
+    locked: Boolean,
+    corrupted: Boolean,
+    pending: WorkspaceSelection?,
     workspaces: List<WorkspaceEntity>,
-    onChangeWorkspace: (Uuid?) -> Unit,
+    onChangeWorkspaces: (List<Uuid>) -> Unit,
+    onToggleWorkspaceLock: () -> Unit,
     onOpenTerminal: (String) -> Unit,
     onNavigateToDetail: (String) -> Unit,
     onNavigateToManage: () -> Unit,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-        workspaces.find { it.id == assistant.workspaceId?.toString() }
+    val primaryId = effectiveWorkspaceIds.firstOrNull()
+    val boundWorkspace = remember(workspaces, primaryId) {
+        primaryId?.let { id -> workspaces.find { it.id == id.toString() } }
     }
-    val pending = WorkspaceSelection.pendingFor(assistant.id)
+    val extraCount = (effectiveWorkspaceIds.size - 1).coerceAtLeast(0)
+    val failure = WorkspaceSelection.failureForConversation(conversationId)
 
-    CompactListItem(
-        leadingContent = {
-            Icon(
-                imageVector = HugeIcons.Codesandbox,
-                contentDescription = stringResource(R.string.assistant_page_workspace),
-                modifier = Modifier.size(20.dp),
-            )
-        },
-        headlineContent = {
-            Text(stringResource(R.string.assistant_page_workspace))
-        },
-        supportingContent = {
-            Text(
-                text = if (pending == null) {
-                    boundWorkspace?.name ?: stringResource(
-                        if (assistant.workspaceId == null) R.string.assistant_page_workspace_unbound else R.string.workspace_binding_updating,
-                    )
-                } else {
-                    val name = workspaces.firstOrNull { it.id == pending.workspaceId?.toString() }?.name
-                    if (name == null) stringResource(R.string.workspace_binding_updating)
-                    else stringResource(R.string.workspace_binding_progress, name)
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        trailingContent = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (boundWorkspace != null) {
+    val summaryText = when {
+        pending != null -> {
+            val primaryName = pending.workspaceId?.let { id ->
+                workspaces.firstOrNull { it.id == id.toString() }?.name
+            }
+            if (primaryName == null) {
+                stringResource(R.string.workspace_binding_updating)
+            } else {
+                val extra = (pending.workspaceIds.size - 1).coerceAtLeast(0)
+                val targetLabel = if (extra > 0) {
+                    stringResource(R.string.workspace_bound_more, primaryName, extra)
+                } else primaryName
+                stringResource(R.string.workspace_binding_progress, targetLabel)
+            }
+        }
+        corrupted -> stringResource(R.string.workspace_lock_corrupted)
+        effectiveWorkspaceIds.isEmpty() -> stringResource(
+            if (locked) R.string.workspace_chat_unbound else R.string.assistant_page_workspace_unbound
+        )
+        else -> {
+            val primaryName = boundWorkspace?.name ?: stringResource(R.string.workspace_binding_updating)
+            val base = if (extraCount > 0) {
+                stringResource(R.string.workspace_bound_more, primaryName, extraCount)
+            } else primaryName
+            if (locked) "$base · ${stringResource(R.string.workspace_locked_badge)}" else base
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        CompactListItem(
+            leadingContent = {
+                Icon(
+                    imageVector = HugeIcons.Codesandbox,
+                    contentDescription = stringResource(R.string.assistant_page_workspace),
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            headlineContent = {
+                Text(stringResource(R.string.assistant_page_workspace))
+            },
+            supportingContent = {
+                Text(
+                    text = summaryText,
+                    color = if (corrupted) MaterialTheme.colorScheme.error else Color.Unspecified,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingContent = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (boundWorkspace != null) {
+                        if (!boundWorkspace.isSandbox) {
+                            IconButton(
+                                onClick = {
+                                    if (boundWorkspace.shellReady) onOpenTerminal(boundWorkspace.id)
+                                    else onNavigateToDetail(boundWorkspace.id)
+                                },
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .testTag("files_picker_workspace_terminal"),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.CommandLine,
+                                    contentDescription = stringResource(R.string.workspace_terminal),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { onNavigateToDetail(boundWorkspace.id) },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Settings02,
+                                contentDescription = stringResource(R.string.workspace_detail),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    // Fixed rightmost lock button: always reachable at a constant coordinate, even when unbound.
                     IconButton(
-                        onClick = {
-                            if (boundWorkspace.shellReady) onOpenTerminal(boundWorkspace.id)
-                            else onNavigateToDetail(boundWorkspace.id)
-                        },
+                        onClick = onToggleWorkspaceLock,
                         modifier = Modifier
                             .size(34.dp)
-                            .testTag("files_picker_workspace_terminal"),
+                            .testTag("files_picker_workspace_lock"),
                     ) {
                         Icon(
-                            imageVector = HugeIcons.CommandLine,
-                            contentDescription = stringResource(R.string.workspace_terminal),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = { onNavigateToDetail(boundWorkspace.id) },
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Settings02,
-                            contentDescription = stringResource(R.string.workspace_detail),
+                            imageVector = if (locked) HugeIcons.Lock else HugeIcons.LockOpen,
+                            contentDescription = stringResource(
+                                if (locked) R.string.workspace_unlock_follow_assistant
+                                else R.string.workspace_lock_this_chat
+                            ),
+                            tint = if (locked) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             modifier = Modifier.size(18.dp),
                         )
                     }
                 }
+            },
+            colors = ListItemDefaults.colors(
+                containerColor = Color.Transparent,
+            ),
+            modifier = Modifier.clickable { showSheet = true },
+        )
+
+        if (failure != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = failure.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = failure.retry,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.testTag("files_picker_workspace_retry"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.workspace_editor_retry),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
             }
-        },
-        colors = ListItemDefaults.colors(
-            containerColor = Color.Transparent
-        ),
-        modifier = Modifier.clickable { showSheet = true },
-    )
+        }
+    }
 
     if (showSheet) {
         WorkspaceSelectSheet(
-            assistant = assistant,
+            selectedWorkspaceIds = effectiveWorkspaceIds,
             workspaces = workspaces,
-            onSelect = { workspaceId ->
-                onChangeWorkspace(workspaceId?.let(Uuid::parse))
-                showSheet = false
-            },
+            onChangeWorkspaces = onChangeWorkspaces,
             onManage = {
                 showSheet = false
                 onNavigateToManage()
             },
             onDismiss = { showSheet = false },
+            scopeHint = stringResource(
+                if (locked) R.string.workspace_select_scope_locked
+                else R.string.workspace_select_scope_unlocked
+            ),
+            corruptedNotice = if (corrupted) stringResource(R.string.workspace_lock_corrupted) else null,
         )
     }
 }

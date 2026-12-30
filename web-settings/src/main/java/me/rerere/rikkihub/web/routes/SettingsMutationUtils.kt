@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.withWorkspaceIds
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
@@ -392,6 +393,16 @@ internal fun parseAssistantWorkspaceId(body: kotlinx.serialization.json.JsonObje
         }
         else -> throw BadRequestException("workspaceId must be a string or null")
     }
+}
+
+/** Parses a JSON array of workspace UUID strings (e.g. `workspaceIds`, `extraWorkspaceIds`, `expectedExtraWorkspaceIds`). */
+internal fun parseAssistantWorkspaceUuidList(element: JsonElement?, fieldName: String): List<Uuid> {
+    val array = element as? JsonArray ?: throw BadRequestException("$fieldName must be an array")
+    return array.map { item ->
+        val prim = item as? JsonPrimitive ?: throw BadRequestException("Invalid $fieldName entry")
+        if (!prim.isString) throw BadRequestException("Invalid $fieldName entry")
+        runCatching { Uuid.parse(prim.content) }.getOrElse { throw BadRequestException("Invalid $fieldName entry") }
+    }.distinct()
 }
 
 internal fun withWorkspaceId(assistants: List<Assistant>, id: Uuid, workspaceId: Uuid?): List<Assistant>? {
@@ -861,7 +872,17 @@ internal fun mergeAssistantWithCoordination(
         else -> PromptPresetMergeResult(existing.promptPreset, emptySet(), emptyList())
     }
 
-    var merged = existing.withWorkspace(if (present("workspaceId")) incoming.workspaceId else existing.workspaceId).copy(
+    val withWorkspaces = when {
+        present("extraWorkspaceIds") -> {
+            val primary = if (present("workspaceId")) incoming.workspaceId else existing.workspaceId
+            val extras = if (removed == null) incoming.extraWorkspaceIds
+                else listSelection(existing.extraWorkspaceIds, incoming.extraWorkspaceIds, removed.extraWorkspaceIds)
+            existing.withWorkspaceIds(listOfNotNull(primary) + extras)
+        }
+        present("workspaceId") -> existing.withWorkspace(incoming.workspaceId)
+        else -> existing
+    }
+    var merged = withWorkspaces.copy(
         localTools = if (removed == null) localTools ?: existing.localTools
             else listSelection(existing.localTools, localTools.orEmpty(), removed.localTools),
         enabledSkills = if (removed == null) enabledSkills ?: existing.enabledSkills
@@ -1387,13 +1408,13 @@ internal fun mergeProviderOverwrite(
     existing: ProviderSetting?,
     overwriteElement: JsonElement?,
 ): ProviderSetting? = when (overwriteElement) {
-    null -> existing
+    null -> existing?.copyProvider(avatar = null)
     JsonNull -> null
     is JsonObject -> {
         val draft = parseProviderUpdate(overwriteElement)
         if (draft.incoming is ProviderSetting.AntigravityCli) throw BadRequestException("CLI is a local provider")
         val base = existing ?: draft.incoming
-        mergeProvider(base, draft)
+        mergeProvider(base, draft).copyProvider(avatar = null)
     }
     else -> throw BadRequestException("providerOverwrite must be an object or null")
 }
@@ -1468,6 +1489,7 @@ internal fun mergeProvider(
                 models = existing.models,
                 builtIn = existing.builtIn,
                 balanceOption = existing.balanceOption,
+                quotaQuery = existing.quotaQuery,
             )
         }
 
@@ -1535,6 +1557,7 @@ internal fun mergeProvider(
                 models = existing.models,
                 builtIn = existing.builtIn,
                 balanceOption = existing.balanceOption,
+                quotaQuery = existing.quotaQuery,
             )
         }
 
@@ -1554,6 +1577,7 @@ internal fun mergeProvider(
                 models = existing.models,
                 builtIn = existing.builtIn,
                 balanceOption = existing.balanceOption,
+                quotaQuery = existing.quotaQuery,
             )
         }
 
@@ -1656,6 +1680,7 @@ internal fun mergeModel(existing: Model, draft: ModelUpdateDraft): Model {
     val incoming = draft.incoming
     return incoming.copy(
         id = existing.id,
+        avatar = existing.avatar,
         contextLength = if (draft.contextLengthPresent) incoming.contextLength else existing.contextLength,
         codexManualContext = incoming.codexManualContext ?: existing.codexManualContext,
         pricing = if (draft.pricingPresent) incoming.pricing?.takeUnless { it.isEmpty } else existing.pricing,

@@ -340,7 +340,7 @@ internal fun ChatInput(
     fun toggleDictation() {
         if (polishing) return
         when (asrState.status) {
-            ASRStatus.Listening -> asr.stop()
+            ASRStatus.Connecting, ASRStatus.Listening -> asr.stop()
             ASRStatus.Idle, ASRStatus.Error -> {
                 if (!asrPermission.allRequiredPermissionsGranted) {
                     asrPermission.requestPermissions()
@@ -348,7 +348,7 @@ internal fun ChatInput(
                     startDictation()
                 }
             }
-            ASRStatus.Connecting, ASRStatus.Stopping -> Unit
+            ASRStatus.Stopping -> Unit
         }
     }
     val routeActivity = LocalContext.current as? RouteActivity
@@ -462,8 +462,13 @@ internal fun ChatInput(
             if (cliCapsule != null) {
                 cliCapsule()
             } else {
+                val providerAvatar = remember(model, settings.providers) {
+                    model?.findProvider(settings.providers, checkOverwrite = false)?.avatar
+                }
                 ChatModelButton(
                     modelId = model?.modelId,
+                    avatar = model?.avatar,
+                    providerAvatar = providerAvatar,
                     label = model?.let {
                         val label = it.selectionLabel(settings.providers, currentCliEffort)
                         if (codexDialog != null && it.id.toString() in codexDialog.fast) "Fast · $label" else label
@@ -540,7 +545,8 @@ internal fun ChatInput(
                 }
             }
 
-            if (loading) {
+            // 回答流式生成与语音听写共用同一个 KeepScreenOn，避免其中一个结束时清掉窗口常亮标志
+            if (loading || asrState.isRecording) {
                 KeepScreenOn()
             }
 
@@ -860,6 +866,8 @@ internal fun ChatModelButton(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     pureText: Boolean = false,
+    avatar: me.rerere.ai.provider.AIAvatar? = null,
+    providerAvatar: me.rerere.ai.provider.AIAvatar? = null,
 ) {
     Row(
         modifier = modifier
@@ -877,7 +885,12 @@ internal fun ChatModelButton(
         val iconName = remember(modelId, label) {
             modelId?.takeIf { computeAIIconByName(it) != null } ?: label
         }
-        ComposerModelIcon(name = iconName, modifier = Modifier.size(21.dp).clearAndSetSemantics { })
+        ComposerModelIcon(
+            name = iconName,
+            modifier = Modifier.size(21.dp).clearAndSetSemantics { },
+            avatar = avatar,
+            providerAvatar = providerAvatar,
+        )
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),

@@ -17,7 +17,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlin.time.Clock
 import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_ROUTED_PARAM
+import me.rerere.rikkihub.data.ai.tools.extractWorkspaceDisplayNameFromLabel
+import me.rerere.rikkihub.data.ai.tools.isRoutedWorkspaceLabel
 import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceLabel
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
@@ -53,6 +58,15 @@ import me.rerere.hugeicons.stroke.FileAdd
 import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.FileView
 import me.rerere.rikkihub.R
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
+import me.rerere.rikkihub.service.BackgroundShellManager
+import me.rerere.rikkihub.service.BackgroundTaskStatus
+import me.rerere.rikkihub.ui.components.ai.BackgroundTaskLog
+import me.rerere.rikkihub.ui.components.ai.statusText
 import me.rerere.rikkihub.ui.components.richtext.DiffAddedColor
 import me.rerere.rikkihub.ui.components.richtext.DiffRemovedColor
 import me.rerere.rikkihub.ui.components.richtext.DiffView
@@ -61,6 +75,41 @@ import me.rerere.rikkihub.ui.components.richtext.parseDiffStats
 import me.rerere.rikkihub.ui.modifier.shimmer
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import me.rerere.rikkihub.utils.jsonPrimitiveOrNull
+
+private val WORKSPACE_AND_SUBAGENT_TOOL_NAMES = setOf(
+    BuiltinToolIds.WORKSPACE_LIST_FILES,
+    BuiltinToolIds.WORKSPACE_SEARCH,
+    BuiltinToolIds.WORKSPACE_READ_FILE,
+    BuiltinToolIds.WORKSPACE_WRITE_FILE,
+    BuiltinToolIds.WORKSPACE_EDIT_FILE,
+    BuiltinToolIds.WORKSPACE_SHELL,
+    BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
+    BuiltinToolIds.WORKSPACE_SHELL_KILL,
+    BuiltinToolIds.BASH,
+    BuiltinToolIds.CODEMODE,
+    BuiltinToolIds.SUBAGENT,
+)
+
+/**
+ * 多工作区调用的工作区展示名：优先读签发的 `workspaceToolLabel`；无签发标签时，仅当属于工作区/子代理工具
+ * 且入参 `workspace` 符合 `#<hex>` 路由标签形态才回退提取，避免误伤带 `workspace` 参数的 MCP/第三方工具。
+ */
+internal fun ToolUIContext.multiWorkspaceName(): String? {
+    val metaLabel = tool.issuedWorkspaceLabel
+    if (metaLabel != null) {
+        return extractWorkspaceDisplayNameFromLabel(metaLabel).takeIf { it.isNotBlank() }
+    }
+    val isWorkspaceOrSubagent = tool.issuedWorkspaceIdentity != null ||
+        tool.toolName in WORKSPACE_AND_SUBAGENT_TOOL_NAMES
+    if (!isWorkspaceOrSubagent) return null
+    val argLabel = arguments.getStringContent(WORKSPACE_ROUTED_PARAM)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return null
+    if (!isRoutedWorkspaceLabel(argLabel)) return null
+    return extractWorkspaceDisplayNameFromLabel(argLabel).takeIf { it.isNotBlank() }
+}
+
+internal fun String.withWorkspacePrefix(workspaceName: String?): String =
+    if (workspaceName.isNullOrBlank()) this else "$workspaceName · $this"
 
 /**
  * 工作空间编辑文件: 摘要显示增删统计与精简 diff, 详情为完整 diff view
@@ -157,7 +206,8 @@ object EditFileToolUI : ToolUIRenderer {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = context.arguments.getStringContent("path") ?: toolName,
+                    text = (context.arguments.getStringContent("path") ?: toolName)
+                        .withWorkspacePrefix(context.multiWorkspaceName()),
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -219,7 +269,10 @@ object ReadFileToolUI : ToolUIRenderer {
             DefaultToolPreview(context = context)
             return
         }
-        FileContentPreview(path = context.arguments.getStringContent("path"), code = text)
+        FileContentPreview(
+            path = context.arguments.getStringContent("path")?.withWorkspacePrefix(context.multiWorkspaceName()),
+            code = text,
+        )
     }
 }
 
@@ -264,7 +317,10 @@ object WriteFileToolUI : ToolUIRenderer {
             DefaultToolPreview(context = context)
             return
         }
-        FileContentPreview(path = context.arguments.getStringContent("path"), code = text)
+        FileContentPreview(
+            path = context.arguments.getStringContent("path")?.withWorkspacePrefix(context.multiWorkspaceName()),
+            code = text,
+        )
     }
 }
 
@@ -383,6 +439,7 @@ internal object CommandToolUI : ToolUIRenderer {
         } else null
         val code = acp.int("exitCode") ?: context.content.int("exit_code")
         return listOfNotNull(
+            context.multiWorkspaceName(),
             if (acp == null) "Bash" else "Antigravity",
             stringResource(status),
             duration,
@@ -462,7 +519,22 @@ internal object CommandToolUI : ToolUIRenderer {
             val repository = koinInject<WorkspaceRepository>()
             val workspace by remember(id) { repository.getByIdFlow(id) }.collectAsStateWithLifecycle(null)
             if (workspace == null) return stringResource(R.string.cli_status_checking)
-            if (workspace?.remoteEnabled == true) {
+            if (workspace?.isSandbox == true) {
+                val sandboxService = koinInject<me.rerere.rikkihub.data.workspace.WorkspaceSandboxService>()
+                val status by remember(id) { sandboxService.observeStatus(id) }.collectAsStateWithLifecycle(null)
+                val config = status?.config ?: return stringResource(R.string.cli_status_checking)
+                val presetLabel = stringResource(
+                    when (config.resolvedPreset()) {
+                        me.rerere.rikkihub.data.db.entity.SandboxServicePreset.E2B -> R.string.workspace_sandbox_preset_e2b
+                        me.rerere.rikkihub.data.db.entity.SandboxServicePreset.QWEN -> R.string.workspace_sandbox_preset_qwen
+                        me.rerere.rikkihub.data.db.entity.SandboxServicePreset.CUSTOM -> R.string.workspace_sandbox_preset_custom
+                    },
+                )
+                val baseDir = config.normalizedWorkspaceDir().trimEnd('/')
+                val fullDir = if (relative.isBlank()) baseDir.ifEmpty { "/" } else "$baseDir/$relative"
+                return "${stringResource(R.string.workspace_sandbox_badge, presetLabel)} · $fullDir"
+            }
+            if (workspace?.isSsh == true) {
                 val remote = koinInject<WorkspaceRemoteService>()
                 val status by remember(id) { remote.observeStatus(id) }.collectAsStateWithLifecycle(null)
                 val config = status?.config ?: return stringResource(R.string.cli_status_checking)
@@ -540,11 +612,21 @@ object StrReplaceEditorToolUI : ToolUIRenderer {
 }
 
 /**
- * 工作空间执行 Shell: 摘要显示退出状态与输出首部, 详情为命令 + stdout/stderr
+ * 工作空间执行 Shell: 有 description 时标题用它, 命令放进摘要; 摘要显示退出状态与输出首部, 详情为命令 + stdout/stderr
  */
 object ShellToolUI : ToolUIRenderer {
     private const val TITLE_MAX_CHARS = 40
     private const val SUMMARY_MAX_LINES = 8
+    private const val SUMMARY_COMMAND_MAX_LINES = 3
+
+    private val LINE_BREAK_REGEX = Regex("[\\r\\n]+")
+
+    private fun descriptionOf(context: ToolUIContext): String? =
+        context.arguments.getStringContent("description")?.replace(LINE_BREAK_REGEX, " ")?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun commandSummaryOf(context: ToolUIContext): String? =
+        context.arguments.getStringContent("command")?.trim()
+            .takeIf { descriptionOf(context) != null && !it.isNullOrEmpty() }
 
     override val toolName: String = "workspace_shell"
 
@@ -552,27 +634,68 @@ object ShellToolUI : ToolUIRenderer {
 
     @Composable
     override fun title(context: ToolUIContext): String {
+        descriptionOf(context)?.let { return it }
         val command = context.arguments.getStringContent("command") ?: return stringResource(R.string.tool_ui_shell_default)
-        val preview = command.replace("\n", " ").trim()
+        val preview = command.replace(LINE_BREAK_REGEX, " ").trim()
         val truncated = if (preview.length > TITLE_MAX_CHARS) preview.take(TITLE_MAX_CHARS) + "…" else preview
         return stringResource(R.string.tool_ui_shell, truncated)
     }
 
-    override fun hasSummary(context: ToolUIContext): Boolean = context.content?.jsonObjectOrNull != null
+    // 标题换成 description 后命令要在摘要里露出来, 等待审批时用户才看得到目标端点与真实命令
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        context.content?.jsonObjectOrNull != null ||
+            commandSummaryOf(context) != null ||
+            (context.tool.isPending && context.tool.reviewInfo() != null)
 
     @Composable
     override fun Summary(context: ToolUIContext) {
-        val content = context.content?.jsonObjectOrNull ?: return
+        val content = context.content?.jsonObjectOrNull
+        val review = remember(context.tool.metadata) { context.tool.reviewInfo() }
+        val pending = context.tool.isPending
+        val bgTaskId = content?.getStringContent("taskId")?.takeIf { it.isNotBlank() }
+        val isBackgroundLaunch = bgTaskId != null || context.arguments.boolean("run_in_background") == true
+        val command = if (pending) {
+            context.arguments.getStringContent("command")?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            commandSummaryOf(context)
+        }
+        if (content == null && command == null && (!pending || review == null)) return
         val combined = remember(content) {
-            listOf(content.getStringContent("stdout"), content.getStringContent("stderr"), content.getStringContent("error"))
-                .filterNot { it.isNullOrBlank() }
-                .joinToString("\n")
-                .trim()
+            if (content == null) "" else {
+                listOf(content.getStringContent("stdout"), content.getStringContent("stderr"), content.getStringContent("error"))
+                    .filterNot { it.isNullOrBlank() }
+                    .joinToString("\n")
+                    .trim()
+            }
         }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            ShellExitStatus(content, MaterialTheme.typography.labelSmall)
-            content.boolean("book_locks_restored")?.let { restored ->
-                BookLockBadge(stringResource(if (restored) R.string.tool_ui_book_restored else R.string.tool_ui_book_not_restored))
+            if (pending && review != null) {
+                ToolReviewMetaBlock(review = review, isPending = true, showPath = true)
+            }
+            if (command != null) {
+                Text(
+                    text = command,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    maxLines = if (pending) Int.MAX_VALUE else SUMMARY_COMMAND_MAX_LINES,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (bgTaskId != null && context.conversationId != null) {
+                InlineBackgroundTaskCard(
+                    conversationId = context.conversationId,
+                    taskId = bgTaskId,
+                    compact = true,
+                )
+            } else if (content != null) {
+                if (!isBackgroundLaunch) {
+                    ShellExitStatus(content, MaterialTheme.typography.labelSmall)
+                }
+                content.boolean("book_locks_restored")?.let { restored ->
+                    BookLockBadge(stringResource(if (restored) R.string.tool_ui_book_restored else R.string.tool_ui_book_not_restored))
+                }
             }
             if (combined.isNotEmpty()) {
                 Box(
@@ -603,8 +726,45 @@ object ShellToolUI : ToolUIRenderer {
             DefaultToolPreview(context = context)
             return
         }
+        val bgTaskId = content.getStringContent("taskId")?.takeIf { it.isNotBlank() }
         val command = context.arguments.getStringContent("command").orEmpty()
         val cwd = context.arguments.getStringContent("cwd")
+        if (bgTaskId != null && context.conversationId != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxHeight(0.82f)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = (descriptionOf(context) ?: stringResource(R.string.tool_ui_shell_default))
+                        .withWorkspacePrefix(context.multiWorkspaceName()),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .clip(MaterialTheme.shapes.large)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    HighlightCodeBlock(
+                        code = if (cwd.isNullOrBlank()) command else "# cwd: $cwd\n$command",
+                        language = "bash",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                InlineBackgroundTaskCard(
+                    conversationId = context.conversationId,
+                    taskId = bgTaskId,
+                    compact = false,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            return
+        }
         val stdout = content.getStringContent("stdout").orEmpty()
         val stderr = content.getStringContent("stderr").orEmpty()
         val error = content.getStringContent("error").orEmpty()
@@ -621,8 +781,11 @@ object ShellToolUI : ToolUIRenderer {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.tool_ui_shell_default),
+                    text = (descriptionOf(context) ?: stringResource(R.string.tool_ui_shell_default))
+                        .withWorkspacePrefix(context.multiWorkspaceName()),
                     style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 ShellExitStatus(content, MaterialTheme.typography.labelMedium)
@@ -662,6 +825,233 @@ object ShellToolUI : ToolUIRenderer {
                     code = error,
                     language = "plaintext",
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineBackgroundTaskCard(
+    conversationId: kotlin.uuid.Uuid,
+    taskId: String,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val manager = koinInject<BackgroundShellManager>()
+    val tasks by remember(manager, conversationId) { manager.observeTasks(conversationId) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val task = remember(tasks, taskId) { tasks.firstOrNull { it.taskId == taskId } }
+    val scope = rememberCoroutineScope()
+    var stopping by remember(taskId) { mutableStateOf(false) }
+    var stopNotice by remember(taskId) { mutableStateOf<String?>(null) }
+    val unconfirmedFallback = stringResource(R.string.background_shell_unconfirmed_exit_blocked, 1)
+    val isActive = task?.isActive == true
+    val now by produceState(System.currentTimeMillis(), isActive) {
+        if (!isActive) return@produceState
+        while (true) {
+            delay(1_000L)
+            value = System.currentTimeMillis()
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val statusColor = when {
+                task == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                task.isActive -> MaterialTheme.colorScheme.primary
+                task.status == BackgroundTaskStatus.EXITED && task.exitCode == 0 -> DiffAddedColor
+                task.status == BackgroundTaskStatus.KILLED -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> MaterialTheme.colorScheme.error
+            }
+            Text(
+                text = task?.statusText(now) ?: taskId,
+                style = MaterialTheme.typography.labelSmall,
+                color = statusColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (task != null && (task.isActive || task.isUnconfirmed)) {
+                TextButton(
+                    enabled = !stopping,
+                    onClick = {
+                        stopping = true
+                        stopNotice = null
+                        scope.launch {
+                            try {
+                                val res = manager.stopByUser(conversationId, taskId)
+                                if (!res.confirmed) {
+                                    stopNotice = unconfirmedFallback
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                stopNotice = e.message?.takeIf { it.isNotBlank() } ?: unconfirmedFallback
+                            } finally {
+                                stopping = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        stringResource(
+                            when {
+                                stopping -> R.string.background_tasks_stopping
+                                task.isUnconfirmed -> R.string.background_tasks_retry_stop
+                                else -> R.string.stop
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+        stopNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (task != null) {
+            BackgroundTaskLog(
+                conversationId = conversationId,
+                task = task,
+                modifier = if (compact) {
+                    Modifier.fillMaxWidth().heightIn(max = 160.dp)
+                } else {
+                    Modifier.fillMaxWidth().weight(1f)
+                },
+            )
+        }
+    }
+}
+
+object ShellOutputToolUI : ToolUIRenderer {
+    private const val SUMMARY_MAX_LINES = 8
+
+    override val toolName: String = BuiltinToolIds.WORKSPACE_SHELL_OUTPUT
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val taskId = context.arguments.getStringContent("task_id")?.trim()?.takeIf { it.isNotEmpty() }
+        return if (taskId != null) {
+            stringResource(R.string.tool_ui_shell_output, taskId)
+        } else {
+            stringResource(R.string.tool_ui_shell_output_default)
+        }
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = context.content?.jsonObjectOrNull != null
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val content = context.content?.jsonObjectOrNull ?: return
+        val output = content.getStringContent("output").orEmpty().trim()
+        val error = content.getStringContent("error").orEmpty().trim()
+        val status = content.getStringContent("status")
+        val exitCode = content.int("exitCode")
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (status != null || exitCode != null) {
+                val statusLabel = buildString {
+                    if (status != null) append(status)
+                    if (exitCode != null) {
+                        if (isNotEmpty()) append(" · ")
+                        append("exit $exitCode")
+                    }
+                }
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (error.isNotEmpty() || (exitCode != null && exitCode != 0)) {
+                        MaterialTheme.colorScheme.error
+                    } else if (exitCode == 0) {
+                        DiffAddedColor
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            val snippet = error.ifEmpty { output }
+            if (snippet.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = snippet.lineSequence().take(SUMMARY_MAX_LINES).joinToString("\n"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        maxLines = SUMMARY_MAX_LINES,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+object ShellKillToolUI : ToolUIRenderer {
+    override val toolName: String = BuiltinToolIds.WORKSPACE_SHELL_KILL
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val taskId = context.arguments.getStringContent("task_id")?.trim()?.takeIf { it.isNotEmpty() }
+        return if (taskId != null) {
+            stringResource(R.string.tool_ui_shell_kill, taskId)
+        } else {
+            stringResource(R.string.tool_ui_shell_kill_default)
+        }
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = context.content?.jsonObjectOrNull != null
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val content = context.content?.jsonObjectOrNull ?: return
+        val confirmed = content.boolean("confirmed")
+        val status = content.getStringContent("status")
+        val exitCode = content.int("exitCode")
+        val warning = content.getStringContent("warning") ?: content.getStringContent("error")
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val label = buildString {
+                if (status != null) append(status)
+                if (exitCode != null) {
+                    if (isNotEmpty()) append(" · ")
+                    append("exit $exitCode")
+                }
+            }
+            if (label.isNotEmpty()) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (confirmed == false || warning != null) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            if (!warning.isNullOrBlank()) {
+                Text(
+                    text = warning,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
         }

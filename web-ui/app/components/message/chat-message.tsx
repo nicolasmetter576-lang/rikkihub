@@ -34,6 +34,7 @@ import type {
   UIMessagePart,
   WorkspaceTarget,
 } from "~/types";
+import { isNoticeOnly } from "~/types/helpers";
 
 import { toast } from "sonner";
 import { agyEditableBody } from "~/lib/cli";
@@ -130,6 +131,8 @@ function hasRenderablePart(part: UIMessagePart): boolean {
     case "tool":
     case "server_tool":
       return true;
+    case "notice":
+      return false;
   }
 }
 
@@ -157,6 +160,8 @@ export function formatPartForCopy(part: UIMessagePart, t: TFunction): string | n
       return `[${t("chat_message.copy_tool")}] ${part.toolName}`;
     case "server_tool":
       return `${t("server_tool.label", { name: part.toolName })}\n${JSON.stringify({ input: part.input, output: part.output }, null, 2)}`;
+    case "notice":
+      return null;
   }
 }
 
@@ -1039,6 +1044,10 @@ export const ChatMessage = React.memo(
       },
       [citationUrlMap],
     );
+
+    if (isNoticeOnly(message)) {
+      return null;
+    }
 
     if (message.isContextCheckpoint) {
       return (

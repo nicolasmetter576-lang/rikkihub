@@ -28,8 +28,12 @@ export function WorkspaceDestination({ before, target }: {
     enabled: !!target.workspaceId || !!before?.workspaceId,
   });
   function label(value: WorkspaceTarget) {
-    if (!value.workspaceId) return t("workspace.unbound");
-    const name = data?.find(item => item.id === value.workspaceId)?.name ?? value.workspaceId;
+    if (!value.workspaceId) {
+      return value.locked ? t("workspace.chat_unbound") : t("workspace.unbound");
+    }
+    const baseName = data?.find(item => item.id === value.workspaceId)?.name ?? value.workspaceId;
+    const extraCount = value.extraWorkspaceIds?.length ?? 0;
+    const name = extraCount > 0 ? `${baseName} +${extraCount}` : baseName;
     return [name, value.workspaceCwd ?? "/workspace", value.workspaceCwd && value.workspaceCwdScoped
       ? t("workspace.scoped") : t("workspace.all_folders")].join(" · ");
   }

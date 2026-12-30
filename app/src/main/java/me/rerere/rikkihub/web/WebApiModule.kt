@@ -104,6 +104,8 @@ fun Application.configureWebApi(
     draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
     distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
+    sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
+    backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -214,6 +216,8 @@ fun Application.configureWebApi(
                     draftHandoffs = draftHandoffs,
                     creatorSkill = creatorSkill,
                     distillServices = distillServices,
+                    sandboxService = sandboxService,
+                    backgroundShellManager = backgroundShellManager,
                 )
             }
 
@@ -270,6 +274,8 @@ private fun Route.installApiRoutes(
     draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
     distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
+    sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
+    backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
 ) {
     if (modelsDevUpdater != null) {
         get("/providers/models-dev") { call.respond(modelsDevUpdater.status.value) }
@@ -283,6 +289,7 @@ private fun Route.installApiRoutes(
         filesManager = filesManager,
         workspaceRepository = workspaceRepository,
         creatorSkill = creatorSkill,
+        backgroundShellManager = backgroundShellManager,
     )
     draftHandoffs?.let { draftHandoffRoutes(it, conversationRepo) }
     collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
@@ -298,7 +305,10 @@ private fun Route.installApiRoutes(
         creatorSkill = creatorSkill,
         acpSessionManager = acpSessionManager,
         boardChanges = boardChanges,
-        draftHandoffChanges = draftHandoffs?.webChanges)
+        draftHandoffChanges = draftHandoffs?.webChanges,
+        backgroundShellManager = backgroundShellManager,
+        sandboxService = sandboxService,
+    )
     settingsRoutes(settingsStore, workspaceRepository = workspaceRepository)
     installWebSettingsRoutes(
         settingsStore,
@@ -329,6 +339,7 @@ private fun Route.installApiRoutes(
         localConversion = localConversion,
         lanSync = lanSync,
         distillServices = distillServices,
+        sandboxService = sandboxService,
     )
     filesRoutes(filesManager, context, settingsStore)
     assetsRoutes(context)

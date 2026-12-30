@@ -52,7 +52,10 @@ import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.runQuotaQuery
+import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.LEADING_USER_PLACEHOLDER
@@ -346,6 +349,19 @@ class ClaudeProvider(
     ): Flow<ImageGenerationItem> {
         error("Claude provider does not support image generation")
     }
+
+    override suspend fun getBalance(providerSetting: ProviderSetting.Claude): String =
+        client.runQuotaQuery(
+            setting = providerSetting,
+            baseUrl = providerSetting.baseUrl,
+        )
+
+    override suspend fun getQuota(providerSetting: ProviderSetting.Claude): ProviderQuota? =
+        if (providerSetting.supportsQuota) {
+            ProviderQuota.Balance(getBalance(providerSetting))
+        } else {
+            null
+        }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.Claude,
@@ -755,22 +771,23 @@ class ClaudeProvider(
         promptCaching: Boolean,
         promptCacheTtl: ClaudePromptCacheTtl,
         sensitiveContent: Boolean = false,
-    ) = buildJsonArray {
+    ): JsonArray {
         val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }.fitImages(ImageLimits.CLAUDE)
+        val built = mutableListOf<JsonObject>()
         if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) {
-            addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER), sensitiveContent)
+            built.addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER), sensitiveContent)
         }
         sendable
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantMessage(message, sensitiveContent)
+                    built.addAssistantMessage(message, sensitiveContent)
                 } else {
-                    addUserMessage(message, sensitiveContent)
+                    built.addUserMessage(message, sensitiveContent)
                 }
             }
-    }.let { messagesArray ->
-        if (!promptCaching) return@let messagesArray
-        insertMessagesCacheControl(messagesArray, promptCacheTtl)
+        val messagesArray = JsonArray(built)
+        if (!promptCaching) return messagesArray
+        return insertMessagesCacheControl(messagesArray, promptCacheTtl)
     }
 
     /**
@@ -814,7 +831,7 @@ class ClaudeProvider(
         })
     }
 
-    private fun JsonArrayBuilder.addAssistantMessage(message: UIMessage, sensitiveContent: Boolean) {
+    private fun MutableList<JsonObject>.addAssistantMessage(message: UIMessage, sensitiveContent: Boolean) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<JsonObject>()
 
@@ -855,11 +872,22 @@ class ClaudeProvider(
         }
     }
 
-    private fun JsonArrayBuilder.addUserMessage(message: UIMessage, sensitiveContent: Boolean) {
+    private fun MutableList<JsonObject>.addUserMessage(message: UIMessage, sensitiveContent: Boolean) {
+        val role = message.role.name.lowercase()
+        val blocks = message.parts.flatMap { it.toContentBlocks(sensitiveContent) }
+        if (blocks.isEmpty()) return
+        val last = lastOrNull()
+        if (role == "user" && last?.get("role")?.jsonPrimitive?.contentOrNull == "user") {
+            val prevContent = last["content"]?.jsonArray.orEmpty()
+            this[lastIndex] = JsonObject(
+                last + mapOf("content" to JsonArray(prevContent + blocks))
+            )
+            return
+        }
         add(buildJsonObject {
-            put("role", message.role.name.lowercase())
+            put("role", role)
             putJsonArray("content") {
-                message.parts.flatMap { it.toContentBlocks(sensitiveContent) }.forEach { add(it) }
+                blocks.forEach { add(it) }
             }
         })
     }

@@ -51,6 +51,7 @@ data class DesktopSendMessageRequest(
     val folderId: String? = null,
     val answer: Boolean = true,
     val webOperation: String? = null,
+    val messageId: String? = null,
     val initialTitle: String? = null,
     val expectedAssistantId: String? = null,
     val expectedBranch: String? = null,
@@ -316,6 +317,24 @@ data class DesktopUploadFilesResponseDto(
 }
 
 @Serializable
+data class DesktopWorkspaceTargetDto(
+    val assistantId: String,
+    val workspaceId: String? = null,
+    val bindingId: String = "",
+    val workspaceCwd: String? = null,
+    val workspaceCwdScoped: Boolean = true,
+    val generation: Long = 0,
+    val branch: String = "",
+    val cliAgentId: String = "",
+    val freehand: Boolean = false,
+    val extraWorkspaceIds: List<String> = emptyList(),
+    val locked: Boolean = false,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val corrupted: Boolean = false,
+)
+
+@Serializable
 data class DesktopConversationDto(
     val id: String,
     val assistantId: String,
@@ -340,6 +359,7 @@ data class DesktopConversationDto(
     val replyMessageId: String? = null,
     val generation: Long = 0,
     val linkedTavernSources: List<String> = emptyList(),
+    val workspaceTarget: DesktopWorkspaceTargetDto? = null,
     val replyEpoch: Long = 0,
     val replyPathKey: String = "",
     val pathStamp: String? = null,

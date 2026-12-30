@@ -11,19 +11,30 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
+import me.rerere.ai.provider.BUILTIN_AI_ICON_KEYS
 import me.rerere.rikkihub.utils.computeAIIconByName
 import me.rerere.rikkihub.web.BadRequestException
 
 fun Route.aiIconRoutes(context: Context) {
     route("/ai-icon") {
         get {
+            val key = call.request.queryParameters["key"]?.trim()
             val name = call.request.queryParameters["name"]?.trim()
-                ?: throw BadRequestException("Missing name")
-            if (name.isEmpty()) {
-                throw BadRequestException("Missing name")
+            val iconPath = when {
+                !key.isNullOrEmpty() -> {
+                    if (key !in BUILTIN_AI_ICON_KEYS) {
+                        if (call.request.queryParameters["fallback"] == "none") {
+                            call.respond(HttpStatusCode.NoContent)
+                            return@get
+                        }
+                        throw BadRequestException("Invalid icon key")
+                    }
+                    key
+                }
+                !name.isNullOrEmpty() -> computeAIIconByName(name)
+                else -> throw BadRequestException("Missing name or key")
             }
 
-            val iconPath = computeAIIconByName(name)
             if (iconPath != null) {
                 val assetPath = "icons/$iconPath"
                 runCatching {
@@ -45,7 +56,7 @@ fun Route.aiIconRoutes(context: Context) {
                 return@get
             }
             call.respondText(
-                text = buildFallbackSvg(name),
+                text = buildFallbackSvg(name ?: key ?: "A"),
                 contentType = ContentType.Image.SVG,
             )
         }

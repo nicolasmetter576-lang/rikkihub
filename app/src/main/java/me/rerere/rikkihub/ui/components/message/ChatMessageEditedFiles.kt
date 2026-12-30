@@ -97,6 +97,7 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Share08
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.hasUnavailableOutcome
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -194,19 +195,37 @@ private val ACP_FALLBACK_INPUT_KEYS = listOf(
 )
 private val URI_SCHEME_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 
+private data class EditedFileEntry(
+    val path: String,
+    val workspaceId: String? = null,
+)
+
+private fun extractEditedFileEntries(
+    parts: List<UIMessagePart>,
+    workspaceCwd: String? = null,
+    workspaceCwdScoped: Boolean = false,
+): List<EditedFileEntry> = parts
+    .filterIsInstance<UIMessagePart.Tool>()
+    .flatMap { tool ->
+        when {
+            tool.toolName in WORKSPACE_FILE_TOOL_NAMES -> listOfNotNull(
+                extractWorkspaceToolPath(tool)?.let { path ->
+                    EditedFileEntry(path = path, workspaceId = tool.issuedWorkspaceIdentity?.workspaceId)
+                }
+            )
+            AcpParts.isAcpTool(tool) -> extractAcpEditedFilePaths(tool, workspaceCwd, workspaceCwdScoped)
+                .map { EditedFileEntry(path = it, workspaceId = null) }
+            else -> emptyList()
+        }
+    }
+    .distinct()
+
 internal fun extractEditedFilePaths(
     parts: List<UIMessagePart>,
     workspaceCwd: String? = null,
     workspaceCwdScoped: Boolean = false,
-): List<String> = parts
-    .filterIsInstance<UIMessagePart.Tool>()
-    .flatMap { tool ->
-        when {
-            tool.toolName in WORKSPACE_FILE_TOOL_NAMES -> listOfNotNull(extractWorkspaceToolPath(tool))
-            AcpParts.isAcpTool(tool) -> extractAcpEditedFilePaths(tool, workspaceCwd, workspaceCwdScoped)
-            else -> emptyList()
-        }
-    }
+): List<String> = extractEditedFileEntries(parts, workspaceCwd, workspaceCwdScoped)
+    .map { it.path }
     .distinct()
 
 private fun extractWorkspaceToolPath(tool: UIMessagePart.Tool): String? {
@@ -349,23 +368,33 @@ internal fun EditedFilesList(
     parts: List<UIMessagePart>,
     assistant: Assistant?,
     onPreviewFile: ((String) -> Unit)? = null,
+    onPreviewFileRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
+    workspaceId: String? = assistant?.workspaceId?.toString(),
+    boundWorkspaceIds: List<String> = listOfNotNull(workspaceId),
     workspaceCwd: String? = null,
     workspaceCwdScoped: Boolean = false,
 ) {
-    val workspaceId = assistant?.workspaceId?.toString() ?: return
-    val editedFiles = remember(parts, workspaceCwd, workspaceCwdScoped) {
-        extractEditedFilePaths(
+    val boundSet = remember(boundWorkspaceIds, workspaceId) {
+        (boundWorkspaceIds + listOfNotNull(workspaceId)).toSet()
+    }
+    if (boundSet.isEmpty()) return
+    val editedFiles = remember(parts, workspaceCwd, workspaceCwdScoped, boundSet, workspaceId) {
+        extractEditedFileEntries(
             parts = parts,
             workspaceCwd = workspaceCwd,
             workspaceCwdScoped = workspaceCwdScoped,
-        )
+        ).mapNotNull { entry ->
+            val targetWs = entry.workspaceId?.takeIf { it in boundSet }
+                ?: if (entry.workspaceId == null) workspaceId else null
+            targetWs?.let { entry.copy(workspaceId = it) }
+        }.distinct()
     }
     if (editedFiles.isEmpty()) return
 
     val scopeResult = remember(workspaceCwd, workspaceCwdScoped) {
         runCatching { WorkspaceFilesScope.normalize(workspaceCwd).takeIf { workspaceCwdScoped } }
     }
-    var selectedPath by remember { mutableStateOf<String?>(null) }
+    var selectedEntry by remember { mutableStateOf<EditedFileEntry?>(null) }
     var expanded by remember { mutableStateOf(false) }
     val visibleFiles = if (expanded) editedFiles else editedFiles.take(DEFAULT_VISIBLE_COUNT)
     val hasMore = editedFiles.size > DEFAULT_VISIBLE_COUNT
@@ -374,14 +403,18 @@ internal fun EditedFilesList(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        visibleFiles.forEach { path ->
-            val fileName = remember(path) { path.substringAfterLast('/') }
+        visibleFiles.forEach { entry ->
+            val fileName = remember(entry.path) { entry.path.substringAfterLast('/') }
             Card(
                 onClick = {
-                    if (onPreviewFile != null) {
-                        onPreviewFile(path)
-                    } else if (scopeResult.isSuccess) {
-                        selectedPath = path
+                    val targetWs = entry.workspaceId
+                    val isPrimaryTarget = targetWs == workspaceId
+                    if (onPreviewFileRequest != null) {
+                        onPreviewFileRequest(WorkspacePreviewRequest(path = entry.path, workspaceId = targetWs))
+                    } else if (onPreviewFile != null && isPrimaryTarget) {
+                        onPreviewFile(entry.path)
+                    } else if (!isPrimaryTarget || scopeResult.isSuccess) {
+                        selectedEntry = entry
                     }
                 },
                 shape = MaterialTheme.shapes.small,
@@ -422,13 +455,15 @@ internal fun EditedFilesList(
         }
     }
 
-    selectedPath?.let { path ->
-        if (scopeResult.isSuccess) {
+    selectedEntry?.let { entry ->
+        val targetWs = entry.workspaceId ?: return@let
+        val isPrimaryTarget = targetWs == workspaceId
+        if (!isPrimaryTarget || scopeResult.isSuccess) {
             EditedFileActionsSheet(
-                workspaceId = workspaceId,
-                path = path,
-                filesScope = scopeResult.getOrThrow(),
-                onDismiss = { selectedPath = null },
+                workspaceId = targetWs,
+                path = entry.path,
+                filesScope = if (isPrimaryTarget) scopeResult.getOrThrow() else null,
+                onDismiss = { selectedEntry = null },
             )
         }
     }
@@ -439,6 +474,7 @@ data class WorkspacePreviewRequest(
     val fallbackPath: String? = null,
     val startLine: Int? = null,
     val endLine: Int? = null,
+    val workspaceId: String? = null,
 )
 
 private const val MAX_PREVIEW_BYTES = 8L * 1024 * 1024

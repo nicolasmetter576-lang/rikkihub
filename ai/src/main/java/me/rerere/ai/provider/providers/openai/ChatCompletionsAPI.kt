@@ -49,6 +49,7 @@ import me.rerere.ai.ui.OpenRouterReasoningMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.expandNoticesForRequest
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.CredentialLogTag
@@ -638,7 +639,7 @@ class ChatCompletionsAPI(
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
         sensitiveContent: Boolean = false,
     ) = buildJsonArray {
-        val filteredMessages = messages.filter { it.isValidToUpload() }
+        val filteredMessages = messages.expandNoticesForRequest().filter { it.isValidToUpload() }
             .let { if (Modality.IMAGE in supportInputModalities) it.fitImages(ImageLimits.OPENAI) else it }
 
         filteredMessages.forEach { message ->
@@ -890,9 +891,9 @@ class ChatCompletionsAPI(
     }
 
     private fun parseMessage(jsonObject: JsonObject): UIMessage {
-        val role = MessageRole.valueOf(
-            jsonObject["role"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "ASSISTANT"
-        )
+        val role = MessageRole.fromValueOrNull(
+            jsonObject["role"]?.jsonPrimitiveOrNull?.contentOrNull
+        ) ?: MessageRole.ASSISTANT
 
         // 也许支持其他模态的输出content?
         val content = jsonObject["content"]?.jsonPrimitiveOrNull?.contentOrNull ?: ""

@@ -33,6 +33,7 @@ import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
 import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.automaticCollaboration
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
@@ -93,8 +94,12 @@ internal fun collaborationPreviewKey(
     settings: Settings,
 ): String {
     val route = CompanionRoute(conversation, assistant, board, emptyList(), settings)
-    val epochs = assistant.workspaceId?.let { workspaces?.runtimeGate?.epochsFlow(it.toString())?.value }
-    val identity = "${route.identity}:${route.legacyBoard}:${board?.locked}:${epochs?.viewEpoch}:${epochs?.policyEpoch}"
+    val effectiveIds = conversation.effectiveWorkspaceIds(settings)
+    val epochsKey = effectiveIds.joinToString(",") { id ->
+        val ep = workspaces?.runtimeGate?.epochsFlow(id.toString())?.value
+        "$id:${ep?.viewEpoch}:${ep?.policyEpoch}"
+    }
+    val identity = "${route.identity}:${route.legacyBoard}:${board?.locked}:$epochsKey"
     return UUID.nameUUIDFromBytes(identity.toByteArray()).toString()
 }
 

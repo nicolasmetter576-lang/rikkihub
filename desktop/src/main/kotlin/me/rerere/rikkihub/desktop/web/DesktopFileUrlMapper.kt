@@ -5,7 +5,11 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.http.content.LocalFileContent
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -298,11 +302,73 @@ internal object DesktopSecretMasker {
             is ProviderSetting.Claude -> listOf(provider.apiKey) + provider.apiKeys.map { it.key }
             else -> emptyList()
         }
-        return (keys.flatMap { it.split(Regex("[\\s,]+")) } + provider.customHeaders.map { it.value })
+        val quotaQuery = when (provider) {
+            is ProviderSetting.OpenAI -> provider.quotaQuery
+            is ProviderSetting.Google -> provider.quotaQuery
+            is ProviderSetting.Claude -> provider.quotaQuery
+            else -> null
+        }
+        val quotaSecrets = buildList {
+            if (quotaQuery != null) {
+                quotaQuery.headers.map { it.value }.filterNot { it.contains("{{") }.forEach(::add)
+                extractUrlSecrets(quotaQuery.url, this)
+                extractBodySecrets(quotaQuery.body, this)
+            }
+        }
+        return (keys.flatMap { it.split(Regex("[\\s,]+")) } + provider.customHeaders.map { it.value } + quotaSecrets)
             .map { it.trim() }
             .filter { it.length >= 6 }
             .distinct()
             .sortedByDescending { it.length }
+    }
+
+    private val templatePlaceholder = Regex("""\{\{[^}]*\}\}""")
+    private val leadingTemplatePlaceholder = Regex("""^\{\{[^}]*\}\}""")
+    private const val TEMPLATE_SENTINEL = "__rikkihub_tpl__"
+
+    private fun extractUrlSecrets(url: String, out: MutableList<String>) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        val sanitized = trimmed
+            .replaceFirst(leadingTemplatePlaceholder, "https://placeholder.invalid")
+            .replace(templatePlaceholder, TEMPLATE_SENTINEL)
+        val uri = runCatching { URI(sanitized) }.getOrNull()
+        uri?.rawUserInfo?.split(':')?.forEach { part ->
+            if (part.isNotBlank() && TEMPLATE_SENTINEL !in part && "{{" !in part) out += part
+        }
+        val rawQuery = uri?.rawQuery
+            ?: sanitized.substringAfter('?', "").substringBefore('#').takeIf { it.isNotEmpty() }
+        rawQuery?.split('&')?.forEach { pair ->
+            val value = pair.substringAfter('=', "")
+            if (value.isNotBlank() && TEMPLATE_SENTINEL !in value && "{{" !in value) {
+                out += value
+                runCatching { URLDecoder.decode(value, StandardCharsets.UTF_8.name()) }
+                    .getOrNull()
+                    ?.takeIf { it != value && TEMPLATE_SENTINEL !in it && "{{" !in it }
+                    ?.let(out::add)
+            }
+        }
+    }
+
+    private fun extractBodySecrets(body: String, out: MutableList<String>) {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            collectJsonStringLiterals(parsed, out)
+        } else if (!trimmed.contains("{{")) {
+            out += trimmed
+        }
+    }
+
+    private fun collectJsonStringLiterals(element: JsonElement, out: MutableList<String>) {
+        when (element) {
+            is JsonPrimitive -> if (element.isString && !element.content.contains("{{")) {
+                out += element.content
+            }
+            is JsonArray -> element.forEach { collectJsonStringLiterals(it, out) }
+            is JsonObject -> element.values.forEach { collectJsonStringLiterals(it, out) }
+        }
     }
 
     fun mask(text: String, secrets: List<String>): String =

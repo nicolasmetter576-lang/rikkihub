@@ -17,6 +17,8 @@ import me.rerere.rikkihub.ui.pages.distill.DistillVM
 import me.rerere.rikkihub.ui.pages.favorite.FavoriteVM
 import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.rikkihub.ui.pages.history.HistoryVM
+import me.rerere.rikkihub.ui.pages.home.HomeVM
+import me.rerere.rikkihub.ui.pages.home.ProfileVM
 import me.rerere.rikkihub.ui.pages.stats.StatsVM
 import me.rerere.rikkihub.ui.pages.imggen.ImgGenVM
 import me.rerere.rikkihub.ui.pages.extensions.PromptVM
@@ -42,7 +44,8 @@ val viewModelModule = module {
     viewModel<ChatVM> { params ->
         ChatVM(
             id = params.get(),
-            characterId = params.getOrNull<Uuid>(),
+            characterId = params.values.getOrNull(1) as? Uuid,
+            routeAssistantId = params.values.getOrNull(3) as? Uuid,
             drafts = params.get<ChatDraftStore>(),
             context = get(),
             settingsStore = get(),
@@ -56,6 +59,8 @@ val viewModelModule = module {
         )
     }
     viewModelOf(::ChatDrawerVM)
+    viewModelOf(::HomeVM)
+    viewModelOf(::ProfileVM)
     viewModelOf(::CharacterVM)
     viewModelOf(::SettingVM)
     viewModelOf(::SubagentLibraryVM)
@@ -128,6 +133,7 @@ val viewModelModule = module {
             context = get(),
             remoteService = get(),
             localConversion = get(),
+            sandboxService = get(),
         )
     }
     viewModelOf(::FavoriteVM)

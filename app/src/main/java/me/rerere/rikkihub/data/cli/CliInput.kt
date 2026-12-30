@@ -65,7 +65,7 @@ internal sealed interface CliInput {
             parts.firstOrNull { it !is UIMessagePart.Text || it.text.isNotBlank() } as? UIMessagePart.Text
 
         fun isDirectCommand(message: UIMessage): Boolean {
-            if (message.role != MessageRole.USER || message.isContextCheckpoint || message.isSynthetic || message.literalInput) {
+            if (message.role != MessageRole.USER || message.isContextCheckpoint || message.isNoticeOnly() || message.isSynthetic || message.literalInput) {
                 return false
             }
             val text = firstText(message.parts)?.text ?: return false
@@ -150,7 +150,7 @@ internal sealed interface CliInput {
 
         fun onlyContinuationOnRetry(message: UIMessage): UIMessage {
             if (message.parts.messageRecord(COMMAND_KEY) != JsonPrimitive("compact") ||
-                message.role != MessageRole.USER || message.isSynthetic || message.isContextCheckpoint || message.literalInput
+                message.role != MessageRole.USER || message.isSynthetic || message.isContextCheckpoint || message.isNoticeOnly() || message.literalInput
             ) return message
             val part = firstText(message.parts) ?: return message
             if (slashName(part.text) != "compact" || isBareCompact(part.text)) return message
@@ -165,7 +165,7 @@ internal sealed interface CliInput {
             hasPrefix: Boolean,
         ): RoutedPrompt {
             val unchanged = RoutedPrompt(null, message)
-            if (message.role != MessageRole.USER || message.isContextCheckpoint || message.isSynthetic || message.literalInput) {
+            if (message.role != MessageRole.USER || message.isContextCheckpoint || message.isNoticeOnly() || message.isSynthetic || message.literalInput) {
                 return unchanged
             }
             val name = (message.parts.messageRecord(COMMAND_KEY) as? JsonPrimitive)?.content ?: return unchanged

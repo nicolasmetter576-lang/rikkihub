@@ -23,7 +23,10 @@ import me.rerere.ai.provider.ImageEditParams
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.runQuotaQuery
+import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.rotationStrategyOrDefault
@@ -44,7 +47,6 @@ import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.common.http.await
-import me.rerere.common.http.getByKey
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MultipartBody
@@ -110,46 +112,18 @@ class OpenAIProvider(
             }
         }
 
-    override suspend fun getBalance(providerSetting: ProviderSetting.OpenAI): String = withContext(Dispatchers.IO) {
-        val url = if (providerSetting.balanceOption.apiPath.startsWith("http")) {
-            providerSetting.balanceOption.apiPath
-        } else {
-            "${providerSetting.baseUrl}${providerSetting.balanceOption.apiPath}"
-        }
-        credentialPool.executeWithFailover(
-            providerId = providerSetting.id.toString(),
-            modelId = null,
-            candidates = providerSetting.apiKeyCandidates(),
-            strategy = providerSetting.rotationStrategyOrDefault(),
-        ) { cred ->
-            val request = Request.Builder()
-                .url(url)
-                .headers(providerSetting.mergeCustomHeaders())
-                .addHeader("Authorization", "Bearer ${cred.value}")
-                .tag(CredentialLogTag::class.java, CredentialLogTag(cred.displayLabel))
-                .get()
-                .build()
-            client.newCall(request).await().use { response ->
-                if (!response.isSuccessful) {
-                    throw HttpException(
-                        "Failed to get balance: ${response.code} ${response.body?.string()}",
-                        statusCode = response.code,
-                        retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
-                    )
-                }
+    override suspend fun getBalance(providerSetting: ProviderSetting.OpenAI): String =
+        client.runQuotaQuery(
+            setting = providerSetting,
+            baseUrl = providerSetting.baseUrl,
+        )
 
-                val bodyStr = response.body.string()
-                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-                val value = bodyJson.getByKey(providerSetting.balanceOption.resultPath)
-                val digitalValue = value.toFloatOrNull()
-                if (digitalValue != null) {
-                    "%.2f".format(digitalValue)
-                } else {
-                    value
-                }
-            }
+    override suspend fun getQuota(providerSetting: ProviderSetting.OpenAI): ProviderQuota? =
+        if (providerSetting.supportsQuota) {
+            ProviderQuota.Balance(getBalance(providerSetting))
+        } else {
+            null
         }
-    }
 
     override suspend fun streamText(
         providerSetting: ProviderSetting.OpenAI,

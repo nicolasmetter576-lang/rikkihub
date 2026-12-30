@@ -27,7 +27,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 private const val TAG = "WebView"
 
-internal class MyWebChromeClient(private val state: WebViewState) : WebChromeClient() {
+internal class MyWebChromeClient(initialState: WebViewState) : WebChromeClient() {
+    @Volatile
+    var state: WebViewState = initialState
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
         state.loadingProgress = newProgress / 100f
     }
@@ -49,7 +51,9 @@ internal class MyWebChromeClient(private val state: WebViewState) : WebChromeCli
     }
 }
 
-internal class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
+internal class MyWebViewClient(initialState: WebViewState) : WebViewClient() {
+    @Volatile
+    var state: WebViewState = initialState
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest
@@ -105,9 +109,11 @@ fun WebView(
     onCreated: (WebView) -> Unit = {},
     onUpdated: (WebView) -> Unit = {},
 ) {
-    // Remember the clients based on the state
+    // Remember clients and keep their state reference synced when rememberWebViewState recreates state
     val webChromeClient = remember { MyWebChromeClient(state) }
     val webViewClient = remember { MyWebViewClient(state) }
+    webChromeClient.state = state
+    webViewClient.state = state
 
     Box(
         modifier = modifier
@@ -151,6 +157,8 @@ fun WebView(
                 Log.d(TAG, "AndroidView: Releasing WebView")
             },
             update = { webView ->
+                webChromeClient.state = state
+                webViewClient.state = state
                 state.webView = webView
                 state.interfaces.forEach { (name, obj) ->
                     webView.addJavascriptInterface(obj, name)

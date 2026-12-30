@@ -414,7 +414,7 @@ class AgyPreviewAndTraceRegressionTest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long): Int = 0
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long): Int = 0
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int = 0
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int = 0
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long): Int = 0
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
             if (rows.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int = 0

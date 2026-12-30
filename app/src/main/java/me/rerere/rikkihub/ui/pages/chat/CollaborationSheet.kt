@@ -87,6 +87,7 @@ import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.choosesMode
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
 import me.rerere.rikkihub.data.repository.SubagentPresetLibraryState
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -139,7 +140,7 @@ private fun currentPreview(
 ): Result<CompanionPreview>? {
     val engine: CompanionEngine = koinInject()
     val workspace: WorkspaceRepository = koinInject()
-    val workspaceEpochs = route.assistant.workspaceId?.let {
+    val workspaceEpochs = route.conversation.effectivePrimaryWorkspaceId(route.settings)?.let {
         workspace.runtimeGate.epochsFlow(it.toString()).collectAsStateWithLifecycle().value
     }
     val settings = LocalSettings.current
@@ -195,7 +196,12 @@ internal fun CollaborationSheet(
     val legacy = route?.legacyBoard == true
     val chat: ChatService = koinInject()
     val workspaces: WorkspaceRepository = koinInject()
-    val epochs = if (instructionsOnly) null else assistant.workspaceId?.let {
+    val effectivePrimaryWorkspaceId = if (route != null) {
+        route.conversation.effectivePrimaryWorkspaceId(route.settings)
+    } else {
+        assistant.workspaceId
+    }
+    val epochs = if (instructionsOnly) null else effectivePrimaryWorkspaceId?.let {
         workspaces.runtimeGate.epochsFlow(it.toString()).collectAsStateWithLifecycle().value
     }
     val conversationId = route?.conversation?.id
@@ -420,7 +426,7 @@ internal fun CollaborationSheet(
                                         when {
                                             "*" in reasons -> refresh++
                                             preview.codes["workspace"] == "access" -> open(Screen.SettingSubagentPresets(specialistId))
-                                            "workspace" in reasons -> open(assistant.workspaceId?.let { id -> Screen.WorkspaceDetail(id.toString()) }
+                                            "workspace" in reasons -> open(effectivePrimaryWorkspaceId?.let { id -> Screen.WorkspaceDetail(id.toString()) }
                                                 ?: Screen.AssistantBasic(assistant.id.toString()))
                                             else -> repairModel()
                                         }

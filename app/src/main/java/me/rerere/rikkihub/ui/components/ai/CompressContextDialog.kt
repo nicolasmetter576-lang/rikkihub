@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,8 +38,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -784,41 +792,122 @@ private fun <T> LabeledDropdown(
 }
 
 @Composable
-private fun KeepRecentStepper(keepRecent: Int, onChange: (Int) -> Unit) {
+internal fun KeepRecentStepper(
+    keepRecent: Int,
+    onChange: (Int) -> Unit,
+    maxValue: Int = CompressRequest.MAX_KEEP_RECENT,
+    showTitle: Boolean = true,
+    showDescription: Boolean = true,
+    testTagPrefix: String = "compress_keep_recent",
+) {
+    val safeMax = maxValue.coerceAtLeast(0)
+    val maxDigits = safeMax.toString().length
+    val clampedKeep = keepRecent.coerceIn(0, safeMax)
+    var text by remember { mutableStateOf(clampedKeep.toString()) }
+    var focused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(clampedKeep, focused) {
+        if (!focused && text != clampedKeep.toString()) {
+            text = clampedKeep.toString()
+        }
+    }
+
+    fun commitText() {
+        val committed = text.toLongOrNull()?.coerceIn(0L, safeMax.toLong())?.toInt() ?: 0
+        text = committed.toString()
+        if (committed != keepRecent) onChange(committed)
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = stringResource(R.string.chat_page_compress_keep_recent),
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f),
-            )
+            if (showTitle) {
+                Text(
+                    text = stringResource(R.string.chat_page_compress_keep_recent),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             FilledTonalIconButton(
-                onClick = { onChange((keepRecent - 1).coerceAtLeast(0)) },
-                enabled = keepRecent > 0,
+                onClick = {
+                    val next = (clampedKeep - 1).coerceIn(0, safeMax)
+                    text = next.toString()
+                    onChange(next)
+                },
+                enabled = clampedKeep > 0,
+                modifier = Modifier.testTag("${testTagPrefix}_decrease"),
             ) {
                 Icon(HugeIcons.Remove01, contentDescription = stringResource(R.string.chat_page_compress_keep_recent_decrease))
             }
-            Text(
-                text = keepRecent.toString(),
-                style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.widthIn(min = 40.dp),
-            )
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.widthIn(min = 52.dp, max = 88.dp),
+            ) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = { raw ->
+                        val rawDigits = raw.filter(Char::isDigit)
+                        if (rawDigits.isEmpty()) {
+                            text = ""
+                            if (keepRecent != 0) onChange(0)
+                        } else {
+                            val normalized = rawDigits.trimStart('0').ifEmpty { "0" }.take(maxDigits)
+                            val parsed = normalized.toLongOrNull() ?: safeMax.toLong()
+                            val clamped = parsed.coerceIn(0L, safeMax.toLong()).toInt()
+                            text = clamped.toString()
+                            if (clamped != keepRecent) onChange(clamped)
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.titleMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            commitText()
+                            focusManager.clearFocus()
+                        },
+                    ),
+                    modifier = Modifier
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .onFocusChanged { state ->
+                            val wasFocused = focused
+                            focused = state.isFocused
+                            if (wasFocused && !state.isFocused) commitText()
+                        }
+                        .testTag("${testTagPrefix}_input"),
+                )
+            }
             FilledTonalIconButton(
-                onClick = { onChange((keepRecent + 1).coerceAtMost(CompressRequest.MAX_KEEP_RECENT)) },
-                enabled = keepRecent < CompressRequest.MAX_KEEP_RECENT,
+                onClick = {
+                    val next = (clampedKeep + 1).coerceIn(0, safeMax)
+                    text = next.toString()
+                    onChange(next)
+                },
+                enabled = clampedKeep < safeMax,
+                modifier = Modifier.testTag("${testTagPrefix}_increase"),
             ) {
                 Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.chat_page_compress_keep_recent_increase))
             }
         }
-        Text(
-            text = stringResource(R.string.chat_page_compress_keep_recent_desc),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (showDescription) {
+            Text(
+                text = stringResource(R.string.chat_page_compress_keep_recent_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

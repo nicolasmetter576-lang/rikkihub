@@ -26,12 +26,12 @@ export function useWorkspaceDirectory(
   workspaceId: string,
   area: WorkspaceStorageArea,
   path: string,
-  { enabled = true, topology, view }: { enabled?: boolean; topology?: string; view?: string } = {},
+  { enabled = true, topology, view, noWake = true }: { enabled?: boolean; topology?: string; view?: string; noWake?: boolean } = {},
 ) {
-  const queryKey = ["workspace-directory", workspaceId, area, path, topology];
+  const queryKey = ["workspace-directory", workspaceId, area, path, topology, noWake ? "noWake" : "wake"];
   const query = useQuery({
     queryKey,
-    queryFn: () => workspaceApi.listFiles(workspaceId, area, path),
+    queryFn: () => workspaceApi.listFiles(workspaceId, area, path, noWake ? { noWake: true } : undefined),
     enabled,
     retry: false,
     refetchOnWindowFocus: false,

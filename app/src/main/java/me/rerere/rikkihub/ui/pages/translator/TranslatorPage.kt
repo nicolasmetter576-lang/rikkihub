@@ -21,6 +21,7 @@ import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.data.ai.translationModel
+import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.components.ai.rememberModelListState
@@ -302,9 +303,13 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                         modifier = Modifier.widthIn(max = 176.dp).semantics { contentDescription = description },
                                         contentPadding = PaddingValues(horizontal = 8.dp),
                                     ) {
+                                        val modelProviderAvatar = remember(model, settings.providers) {
+                                            model.findProvider(settings.providers, checkOverwrite = false)?.avatar
+                                        }
                                         AutoAIIcon(
-                                            model.modelId,
-                                            Modifier.padding(end = 6.dp).size(22.dp).clearAndSetSemantics {},
+                                            model = model,
+                                            providerAvatar = modelProviderAvatar,
+                                            modifier = Modifier.padding(end = 6.dp).size(22.dp).clearAndSetSemantics {},
                                             color = Color.Transparent,
                                         )
                                         Text(
@@ -352,7 +357,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (model == null) GlyphIcon(Glyphs.Translate, null)
-                            else AutoAIIcon(model.modelId, Modifier.size(24.dp).clearAndSetSemantics {}, color = Color.Transparent)
+                            else AutoAIIcon(
+                                model = model,
+                                providerAvatar = model.findProvider(settings.providers, checkOverwrite = false)?.avatar,
+                                modifier = Modifier.size(24.dp).clearAndSetSemantics {},
+                                color = Color.Transparent,
+                            )
                             Text(
                                 text = model?.selectionLabel(settings.providers, settings.translateCliEffort)
                                     ?: stringResource(R.string.model_list_select_model),

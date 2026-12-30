@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.workspace
 
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 /**
  * 单个 provider 请求的工作区能力快照（提示/输出按真实能力渲染）。
@@ -22,6 +23,39 @@ import me.rerere.rikkihub.data.db.entity.CodemodeMode
  * @property viewFingerprint 装配时刻的视图指纹（binding 签发用的
  *   workspaceToolViewFingerprint / 未来 merged view 指纹），无则 null。
  */
+/**
+ * 多工作区提示词总览中的单个工作区摘要信息（纯数据，无 Android/DB 依赖）。
+ * 单工作区时 [WorkspaceRequestCapabilities.boundWorkspaces] 为空，完全沿用旧单区模板。
+ */
+data class BoundWorkspacePromptInfo(
+    val workspaceId: String,
+    val workspaceName: String,
+    val label: String,
+    val isPrimary: Boolean,
+    val remoteEnabled: Boolean,
+    val remotePath: String?,
+    val freehandMode: Boolean,
+    val filesReady: Boolean,
+    val shellReady: Boolean,
+    val unavailableReason: String? = null,
+    val cwd: String? = null,
+    val filesScope: String? = null,
+    val exposedTargets: Set<String> = emptySet(),
+    val availableToolNames: Map<String, String> = emptyMap(),
+    val rootfsEnvironment: String = "",
+    val codemodeMode: CodemodeMode = CodemodeMode.OFF,
+    val codemodeCallableTools: Map<String, String> = emptyMap(),
+    val backendKind: WorkspaceBackendKind = if (remoteEnabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL,
+    val sandboxWorkspaceDir: String? = null,
+    val sandboxEffectivePublicHost: String? = null,
+    val sandboxPublicAccessEnabled: Boolean = false,
+    val sandboxIdleMinutes: Int? = null,
+    val sandboxAutoPause: Boolean = true,
+) {
+    val isSsh: Boolean get() = backendKind == WorkspaceBackendKind.SSH_DIRECT
+    val isSandbox: Boolean get() = backendKind == WorkspaceBackendKind.SANDBOX
+}
+
 data class WorkspaceRequestCapabilities(
     val workspaceId: String,
     val workspaceName: String,
@@ -61,7 +95,23 @@ data class WorkspaceRequestCapabilities(
     val codemodeManagedToolCount: Int = 0,
     /** Deferred MCP tools callable inside Codemode without top-level schema bloat. */
     val codemodeDeferredMcpCount: Int = 0,
+    /** 多工作区绑定时的有序工作区能力摘要；单区为空列表以保持旧模板与旧行为逐字节一致。 */
+    val boundWorkspaces: List<BoundWorkspacePromptInfo> = emptyList(),
+    /** 后端类型：LOCAL / SSH_DIRECT / SANDBOX（默认由 remoteEnabled 兼容派生）。 */
+    val backendKind: WorkspaceBackendKind = if (remoteEnabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL,
+    /** 云沙箱工作目录（如 `/home/user`），仅 SANDBOX 有效。 */
+    val sandboxWorkspaceDir: String? = null,
+    /** 方案 A 生效公网主机（`<sandboxId>.<domain>`）；仅活实例、非 LOST 且公网开启时非空，关闭/未建/LOST 恒 null。 */
+    val sandboxEffectivePublicHost: String? = null,
+    /** 方案 A 公网访问是否开启且非 LOST（含尚未懒创建的首轮对话，用于输出 `$SANDBOX_HOST` 模板与安全警示）。 */
+    val sandboxPublicAccessEnabled: Boolean = false,
+    /** 云沙箱空闲超时（分钟），用于公网端口失效说明。 */
+    val sandboxIdleMinutes: Int? = null,
+    /** 云沙箱空闲后是否自动暂停保留文件（false 表示直接终止并清除文件）。 */
+    val sandboxAutoPause: Boolean = true,
 ) {
+    val isSsh: Boolean get() = backendKind == WorkspaceBackendKind.SSH_DIRECT
+    val isSandbox: Boolean get() = backendKind == WorkspaceBackendKind.SANDBOX
     /** [stableId] 对应的本次 wire 名（null = 未启用/不在快照）。 */
     fun wireNameOf(stableId: String): String? = availableToolNames[stableId]
 

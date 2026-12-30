@@ -8,6 +8,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
@@ -39,6 +40,8 @@ data class SingleStepConfig(
     val cancelRetention: CancelledRetentionPolicy = CancelledRetentionPolicy.ALWAYS_VISIBLE_OR_REASONING,
     val hasRetainableContent: (UIMessage) -> Boolean = ::hasVisibleOrReasoningContent,
     val onImageSnapshot: (suspend (StreamChunk.ImageSnapshot) -> Result<UIMessagePart.Image>)? = null,
+    /** 当模型使用 providerOverwrite 时，由调用方传入归属供应商头像（providerOverwrite 本身不存头像）。 */
+    val ownerProviderAvatar: AIAvatar? = null,
 )
 
 data class SingleStepResult(
@@ -134,7 +137,7 @@ class SingleStepStreamExecutor(
                                 hasCompleteUsage = hasCompleteUsage,
                                 stepFinished = stepFinished,
                             )
-                            .stampModelSnapshot(model)
+                            .stampModelSnapshot(model, config.ownerProviderAvatar ?: providerSetting.avatar)
                         if (stepFinished) {
                             val finishedAt = decorated.finishedAt
                                 ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
@@ -311,7 +314,7 @@ class SingleStepStreamExecutor(
                                 hasCompleteUsage = hasCompleteUsage,
                                 stepFinished = true,
                             )
-                            .stampModelSnapshot(model)
+                            .stampModelSnapshot(model, config.ownerProviderAvatar ?: providerSetting.avatar)
                             .finishReasoning()
                             .let { msg ->
                                 val stopReason = classifyProviderFinishReason(result.finishReason)
@@ -415,9 +418,16 @@ class SingleStepStreamExecutor(
 private fun Throwable.hasProtocolErrorCause(): Boolean =
     generateSequence(this) { it.cause }.take(8).any { it is ToolStreamProtocolException }
 
-private fun UIMessage.stampModelSnapshot(model: Model): UIMessage =
+private fun UIMessage.stampModelSnapshot(model: Model, providerAvatar: AIAvatar? = null): UIMessage =
     if (modelId == model.id && modelSnapshot == null) {
-        copy(modelSnapshot = ModelSnapshot(modelId = model.modelId, displayName = model.displayName))
+        copy(
+            modelSnapshot = ModelSnapshot(
+                modelId = model.modelId,
+                displayName = model.displayName,
+                avatar = model.avatar,
+                providerAvatar = providerAvatar,
+            )
+        )
     } else {
         this
     }

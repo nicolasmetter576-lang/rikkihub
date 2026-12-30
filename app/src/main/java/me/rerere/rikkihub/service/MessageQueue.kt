@@ -15,6 +15,10 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.addLocalFileUrls
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
+import me.rerere.rikkihub.data.model.isWorkspaceLocked
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.siwc.SiwcPermit
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
@@ -33,20 +37,37 @@ data class WorkspaceTarget(
     val branch: String,
     val cliAgentId: String,
     val freehand: Boolean,
-)
+    val extraWorkspaceIds: List<Uuid> = emptyList(),
+    val locked: Boolean = false,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val corrupted: Boolean = false,
+) {
+    val workspaceIds: List<Uuid>
+        get() = when {
+            workspaceId == null && extraWorkspaceIds.isEmpty() -> emptyList()
+            extraWorkspaceIds.isEmpty() -> listOf(workspaceId!!)
+            else -> (listOfNotNull(workspaceId) + extraWorkspaceIds).distinct()
+        }
+}
 
 internal fun Conversation.workspaceTarget(settings: Settings): WorkspaceTarget? {
-    val assistant = settings.getAssistantById(assistantId) ?: return null
+    settings.getAssistantById(assistantId) ?: return null
+    val bindingId = effectiveWorkspaceBindingId(settings) ?: return null
+    val ids = effectiveWorkspaceIds(settings)
     return WorkspaceTarget(
         assistantId = assistantId,
-        workspaceId = assistant.workspaceId,
-        bindingId = settings.workspaceBinding(assistantId),
+        workspaceId = ids.firstOrNull(),
+        bindingId = bindingId,
         workspaceCwd = workspaceCwd,
         workspaceCwdScoped = workspaceCwdScoped,
         generation = generation,
         branch = selectedBranch,
         cliAgentId = cliSession?.agentId.orEmpty(),
         freehand = cliSession?.isFreehandAgy == true,
+        extraWorkspaceIds = if (ids.size > 1) ids.drop(1) else emptyList(),
+        locked = isWorkspaceLocked,
+        corrupted = isWorkspaceSelectionCorrupted,
     )
 }
 
@@ -162,7 +183,10 @@ class MessageQueuePausedException : IllegalStateException()
 
 class MessageQueue {
     sealed interface FinishEditResult {
-        data class Applied(val previousForCleanup: QueuedMessage?) : FinishEditResult
+        data class Applied(
+            val previousForCleanup: QueuedMessage?,
+            val updatedQueueRunId: Uuid? = null,
+        ) : FinishEditResult
         data object AlreadyUnlocked : FinishEditResult
         data object EmptyInput : FinishEditResult
         data object NotFound : FinishEditResult
@@ -364,7 +388,7 @@ class MessageQueue {
         }
         publish(state.value.messages.map { if (it.id == id) next else it })
         // 取消编辑只释放占位，不能清理原附件。
-        FinishEditResult.Applied(previous.takeIf { parts != null })
+        FinishEditResult.Applied(previous.takeIf { parts != null }, next.queueRunId.takeIf { parts != null })
     }
 
     internal fun holdForChoice(reason: String? = null, affected: (QueuedMessage) -> Boolean) = changeHead {

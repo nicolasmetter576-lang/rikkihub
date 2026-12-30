@@ -26,7 +26,7 @@ class WorkspacePromptTemplatesTest {
 
     private fun workspace(remote: Boolean = false, freehand: Boolean = false) = WorkspaceEntity(
         id = "w", name = "W", root = "w", shellStatus = WorkspaceShellStatus.READY.name,
-        createdAt = 1L, updatedAt = 1L, remoteEnabled = remote, freehand = freehand,
+        createdAt = 1L, updatedAt = 1L, backendKind = if (remote) me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT else me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL, freehand = freehand,
     )
 
     private fun snapshot(

@@ -196,6 +196,10 @@ data class CodemodePendingSnapshot(
     val displayedDynamicAccess: Boolean? = null,
     val displayedCapabilityDigest: String? = null,
     val approvalPolicy: String? = null,
+    /** 多工作区时记录所有已参与本次快照的工作区 ID（单区为空/缺省保持旧格式）。 */
+    val targetWorkspaceIds: List<String>? = null,
+    /** 多工作区时记录各区 policyEpoch 映射（单区为空/缺省保持旧格式）。 */
+    val targetPolicyEpochs: Map<String, Long>? = null,
 )
 
 /**
@@ -213,6 +217,8 @@ data class CodemodeApprovalGrant(
     val dynamicApprovedCapabilityDigest: String? = null,
     val dynamicAccessApproved: Boolean? = null,
     val approvalPolicyAtGrant: String? = null,
+    /** 多工作区时记录获批快照覆盖的目标工作区 ID 列表（单区为 null 兼容旧凭证）。 */
+    val targetWorkspaceIds: List<String>? = null,
 )
 
 /**

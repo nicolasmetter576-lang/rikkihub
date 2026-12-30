@@ -26,6 +26,7 @@ internal val settingSearchAliases = mapOf(
     R.string.setting_provider_page_catalog to "参考模型目录 參考模型目錄 模型价格 模型價格 pricing catalog",
     R.string.setting_page_tts_service to "朗读 朗讀 TTS 语音合成 語音合成 text to speech",
     R.string.setting_page_preferences_network_proxy to "代理 Proxy SOCKS HTTP 配置",
+    R.string.setting_page_preferences_network_force_http1 to "HTTP/1.1 HTTP1 HTTP/2 h2 stream was reset 兼容模式 強制",
     R.string.setting_page_preferences_theme to "主题设置 主題設定 配色 外观 外觀 方圆 拟物 图标 图示 圖示 icons 夜间模式 夜間模式 dark mode theme",
     R.string.setting_page_message_display_settings to "界面 聊天样式 聊天樣式 排版 UI",
     R.string.setting_display_page_chat_font_family_title to "字体 字體 字型 换字体 換字體 font",
@@ -36,6 +37,8 @@ internal val settingSearchAliases = mapOf(
     R.string.setting_page_chat_storage to "存储管理 儲存空間管理 文件管理 清理 附件 空间 空間 cleanup storage management Speicherverwaltung ストレージ管理 저장 공간 관리 Управление хранилищем",
     R.string.lan_sync_title to "局域网 區域網路 LAN sync",
     R.string.forge_shell_title to "炼丹炉 煉丹爐 炼丹炉设置 煉丹爐設定 提炼设置 提煉設定 心炼 九法 合炼 精炼 化炼 衍炼 逆炼 对炼 淬炼 自由融合 丹方 试写 試寫 文风 文風 提炼 提煉 文风库 文風庫 小说文风 小說文風 模板 範本 格式 输出格式 輸出格式 排版 默认模型 預設模型 模型习惯 模型習慣 习惯参照 習慣參照 style forge furnace distill writing style template output format habit reference",
+    R.string.setting_page_im_mode to "IM 模式 IM模式 会话首页 會話首頁 消息首页 聊天首页 IM mode conversation home",
+    R.string.setting_display_page_chat_scroll_mode_title to "自动滚动 自動滾動 自動捲動 置顶我的消息 釘選我的訊息 跟随回复 跟隨回覆 手动 手動 auto scroll pin my message follow reply manual",
 )
 
 internal val settingSearchItems = listOf(
@@ -71,15 +74,17 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_display_page_show_token_usage_title, Screen.SettingMessageDisplay, display({ it.showTokenUsage }) { d, v -> d.copy(showTokenUsage = v) }),
     SettingSearchItem(R.string.setting_display_page_show_thinking_content_title, Screen.SettingMessageDisplay, display({ it.showThinkingContent }) { d, v -> d.copy(showThinkingContent = v) }),
     SettingSearchItem(R.string.setting_display_page_auto_collapse_thinking_title, Screen.SettingMessageDisplay, display({ it.autoCloseThinking }) { d, v -> d.copy(autoCloseThinking = v) }),
+    SettingSearchItem(R.string.setting_display_page_chain_of_thought_style_title, Screen.SettingMessageDisplay),
     SettingSearchItem(R.string.setting_display_page_collapse_long_user_message_title, Screen.SettingMessageDisplay, display({ it.collapseLongUserMessages }) { d, v -> d.copy(collapseLongUserMessages = v) }),
     SettingSearchItem(R.string.setting_display_page_collapse_long_user_message_chars_title, Screen.SettingMessageDisplay),
     // SettingPreferencesGeneralPage
+    SettingSearchItem(R.string.setting_page_im_mode, Screen.SettingPreferencesGeneral),
     SettingSearchItem(R.string.setting_display_page_create_new_conversation_on_start_title, Screen.SettingPreferencesGeneral),
     SettingSearchItem(R.string.setting_display_page_create_new_conversation_on_assistant_switch_title, Screen.SettingPreferencesGeneral),
     SettingSearchItem(R.string.setting_display_page_send_on_enter_title, Screen.SettingPreferencesGeneral, display({ it.sendOnEnter }) { d, v -> d.copy(sendOnEnter = v) }),
     SettingSearchItem(R.string.setting_display_page_show_message_jumper_title, Screen.SettingPreferencesGeneral, display({ it.showMessageJumper }) { d, v -> d.copy(showMessageJumper = v) }),
     SettingSearchItem(R.string.setting_display_page_message_jumper_position_title, Screen.SettingPreferencesGeneral, display({ it.messageJumperOnLeft }) { d, v -> d.copy(messageJumperOnLeft = v) }),
-    SettingSearchItem(R.string.setting_display_page_enable_auto_scroll_title, Screen.SettingPreferencesGeneral, display({ it.enableAutoScroll }) { d, v -> d.copy(enableAutoScroll = v) }),
+    SettingSearchItem(R.string.setting_display_page_chat_scroll_mode_title, Screen.SettingPreferencesGeneral),
     SettingSearchItem(R.string.setting_display_page_use_app_icon_style_loading_indicator_title, Screen.SettingPreferencesGeneral, display({ it.useAppIconStyleLoadingIndicator }) { d, v -> d.copy(useAppIconStyleLoadingIndicator = v) }),
     SettingSearchItem(R.string.setting_display_page_enable_blur_effect_title, Screen.SettingPreferencesGeneral, display({ it.enableBlurEffect }) { d, v -> d.copy(enableBlurEffect = v) }),
     SettingSearchItem(R.string.setting_display_page_enable_message_generation_haptic_effect_title, Screen.SettingPreferencesGeneral, display({ it.enableMessageGenerationHapticEffect }) { d, v -> d.copy(enableMessageGenerationHapticEffect = v) }),
@@ -144,6 +149,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_page_preferences_network_auto_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableAutoRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableAutoRetry = v)) }),
     SettingSearchItem(R.string.setting_page_preferences_network_model_heartbeat, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableModelHeartbeat }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableModelHeartbeat = v)) }),
     SettingSearchItem(R.string.setting_page_preferences_network_rate_limit_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableRateLimitRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableRateLimitRetry = v)) }),
+    SettingSearchItem(R.string.setting_page_preferences_network_force_http1, Screen.SettingPreferencesNetwork),
     SettingSearchItem(R.string.setting_page_preferences_network_proxy, Screen.SettingPreferencesNetwork),
     SettingSearchItem(R.string.setting_provider_page_test_connection, Screen.SettingPreferencesNetwork),
     // SettingLanSyncPage

@@ -55,9 +55,27 @@ import {
   Conversation,
   ConversationContent,
   ConversationEmptyState,
-  ConversationScrollButton,
 } from "~/components/extended/conversation";
+import {
+  ConversationPinScroll,
+  clearPendingHomeFirstSend,
+  computePinExtraHeight,
+  computePinTurnMinHeightCss,
+  findTurnUserForRegenerate,
+  groupConversationTurns,
+  rememberPendingHomeFirstSend,
+  takePendingHomeFirstSend,
+  type ActivePinPadState,
+  type PinScrollRequest,
+} from "~/components/conversation-pin";
 import { ChatInput } from "~/components/input/chat-input";
+import {
+  BackgroundTasksContext,
+  BackgroundTasksDrawer,
+  BackgroundTasksStrip,
+  extractBackgroundTaskCommands,
+  useBackgroundTasks,
+} from "~/components/background-tasks-panel";
 import { IncomingDraft } from "~/components/input/draft-handoffs";
 import { useDraftHandoffs } from "~/lib/draft-handoff";
 import { EditRecovery, rawMessageText } from "~/components/edit-recovery";
@@ -129,6 +147,7 @@ import {
   restartConversationCli,
   updateConversationCli,
 } from "~/lib/cli";
+import { isNoticeOnly } from "~/types/helpers";
 import { downloadMarkdown, exportConversationToMarkdownAsync } from "~/lib/export-markdown";
 import { isImeComposingEnter, useDesktopShortcuts } from "~/lib/desktop-shortcuts";
 import {
@@ -144,7 +163,14 @@ import { extractErrorMessage, workspaceErrorText } from "~/lib/error";
 import api, { ApiError, sse } from "~/services/api";
 import { subscribeToEvent } from "~/services/events";
 import { createConversationStream } from "~/lib/conversation-stream";
-import { sameTarget, useWorkspaceBinding, workspaceTarget } from "~/lib/workspace-binding";
+import {
+  assistantWorkspaceIds,
+  sameIdList,
+  sameTarget,
+  targetWorkspaceIds,
+  useWorkspaceBinding,
+  workspaceTarget,
+} from "~/lib/workspace-binding";
 import { recoverPendingSends, submitWorkspaceSend } from "~/lib/workspace-send";
 import { type Draft, useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
 import type { EditingSession } from "~/stores/slices/types";
@@ -159,6 +185,8 @@ import {
 } from "~/components/workbench/workbench-context";
 import {
   type AgyProfileMode,
+  type ConversationTurnResultEventDto,
+  resolveChatScrollMode,
   type AttachedSendDto,
   type CliRuntimeEvent,
   type CompressStateDto,
@@ -259,24 +287,24 @@ interface FileRequest {
 async function sendWithAttachments(
   send: (files: Record<number, number>) => Promise<unknown>,
   show: (request: FileRequest | null) => void,
-) {
+): Promise<{ sent: boolean; replaced: boolean }> {
   const replacements: Record<number, number> = {};
   while (true) {
     try {
       await send(replacements);
-      return;
+      return { sent: true, replaced: Object.keys(replacements).length > 0 };
     } catch (error) {
       const slot = error instanceof ApiError && /^AGY_FILE_(\d+)$/.exec(error.errorCode ?? "");
       if (!slot || !(error instanceof ApiError)) throw error;
       const file = await new Promise<File | null>(choose => show({ name: error.message, choose }));
       show(null);
-      if (!file) return;
+      if (!file) return { sent: false, replaced: false };
       const data = new FormData();
       data.append("files", file, file.name);
       const uploaded = await api.postMultipart<UploadFilesResponseDto>("files/upload", data);
       if (!uploaded.files.length) {
         toast.error(uploaded.rejected?.[0]?.fileName ?? file.name);
-        return;
+        return { sent: false, replaced: false };
       }
       replacements[Number(slot[1])] = uploaded.files[0].id;
     }
@@ -309,10 +337,26 @@ function collapseWhitespaceForPreview(value: string, maxLength = 48): string {
     .trimEnd();
 }
 
+function getQuickJumpCheckpointKind(
+  message: MessageDto,
+): "compressed" | "cleared" | "stale" | undefined {
+  if (!message.isContextCheckpoint) return undefined;
+  if (message.cliHistoryStatus === "stale") return "stale";
+  const hasText = message.parts.some(
+    (part) => part.type === "text" && part.text.trim().length > 0,
+  );
+  if (message.checkpointMeta?.kind === "clear" || !hasText) return "cleared";
+  return "compressed";
+}
+
 function getQuickJumpPreview(
   message: MessageDto,
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
+  const checkpointKind = getQuickJumpCheckpointKind(message);
+  if (checkpointKind === "cleared") {
+    return t("common:quick_jump.checkpoint_cleared");
+  }
   const textPreview = message.parts
     .filter((part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text")
     .map((part) => part.text.trim())
@@ -350,6 +394,7 @@ function getQuickJumpPreview(
           })
         : t("conversations.preview.tool_call");
     case "text":
+    case "notice":
       return t("conversations.preview.empty_message");
   }
 }
@@ -653,6 +698,7 @@ function useConversationDetail(
     compressState: state.compressState,
     compressSuggestion: state.compressSuggestion,
     generationErrors: state.generationErrors,
+    turnResults: state.turnResults,
     cliErrors: state.cliErrors,
     cliTitleFailures: state.cliTitleFailures,
     refineProgress: state.refineProgress,
@@ -704,10 +750,26 @@ function blockedSendChanged(
   if (!original.target) return !!target || !!binding;
   if (!target || !original.attached.runId || (binding && binding !== original.binding)) return true;
   if (original.binding && !binding) {
+    if (original.binding.scope === "conversation") {
+      return Boolean(target.locked) !== original.binding.locked ||
+        !sameIdList(targetWorkspaceIds(target), original.binding.workspaceIds);
+    }
     const saved = useSettingsStore.getState().settings?.assistants.find(item => item.id === target.assistantId);
+    const nextIds = saved ? assistantWorkspaceIds(saved) : [];
+    const nextPrimary = nextIds[0] ?? null;
+    const primaryChanged = original.target.workspaceId !== nextPrimary;
+    const resolvedBindingId = saved?.workspaceBindingId
+      ? (original.target.bindingId.startsWith("unlock:")
+          ? `${original.target.bindingId.slice(0, original.target.bindingId.lastIndexOf(":"))}:${saved.workspaceBindingId}`
+          : saved.workspaceBindingId)
+      : "";
     return saved?.workspaceBindingOperation !== original.binding.operation || !sameTarget(target, {
-      ...original.target, bindingId: saved.workspaceBindingId!, workspaceId: original.binding.workspaceId,
-      workspaceCwd: null, workspaceCwdScoped: true,
+      ...original.target,
+      bindingId: resolvedBindingId,
+      workspaceId: nextPrimary,
+      extraWorkspaceIds: nextIds.slice(1),
+      workspaceCwd: primaryChanged ? null : original.target.workspaceCwd,
+      workspaceCwdScoped: primaryChanged ? true : original.target.workspaceCwdScoped,
     });
   }
   return !sameTarget(target, original.target);
@@ -737,6 +799,10 @@ function useDraftInputController({
   folderId,
   navigate,
   refreshList,
+  isDesktop,
+  onBeginSend,
+  onSendConfirmed,
+  onSendCancelled,
 }: {
   activeId: string | null;
   routeId?: string;
@@ -762,6 +828,20 @@ function useDraftInputController({
   folderId: string | null;
   navigate: ReturnType<typeof useNavigate>;
   refreshList: () => void;
+  isDesktop: boolean;
+  onBeginSend?: (payload: {
+    conversationId: string;
+    operationId: string;
+    messageId?: string;
+    branchKey?: string;
+  }) => { seq: number; visitToken: number } | null;
+  onSendConfirmed?: (payload: {
+    token: { seq: number; visitToken: number };
+    messageId?: string;
+    queueRunId?: string;
+    confirmedByHttp?: boolean;
+  }) => void;
+  onSendCancelled?: (token: { seq: number; visitToken: number }) => void;
 }) {
   const ready = useChatInputStore(state => state.draftsReady);
   React.useEffect(() => {
@@ -918,11 +998,15 @@ function useDraftInputController({
       const conversationId = activeId ?? retry?.conversation ?? source.scriptChat ?? uuidv4();
       if (binding && !activeId) source.scriptChat = conversationId;
       const webOperation = track ? skip?.operation ?? history?.operation ?? retry?.operation ?? uuidv4() : undefined;
+      const clientMessageId = retry?.messageId ?? uuidv4();
+      let confirmedMessageId: string | undefined = previewToken ? undefined : clientMessageId;
+      let confirmedQueueRunId: string | undefined;
+      let confirmedAppliedByReceipt = false;
       // Track the submitted prefix before the first await. Deleting and then
       // retyping the same characters creates a new draft, even after reload.
       if (webOperation) {
         submitted = { ...submitted, webAttempt: {
-          key, operation: webOperation, conversation: conversationId, text: submitted.text, parts: submitted.parts,
+          key, operation: webOperation, messageId: clientMessageId, conversation: conversationId, text: submitted.text, parts: submitted.parts,
           position: store.draftPositions[draftKey],
         } };
         if (!staged) useChatInputStore.setState(state => ({ drafts: { ...state.drafts, [draftKey]: submitted } }));
@@ -930,10 +1014,21 @@ function useDraftInputController({
       protectSubmittedUploads(parts);
       source.sends++;
       const recovery = sendRecovery(pureText, answer, previewToken, expectedCliAgentId, expectedFreehand);
+      const effectiveOperationId = (webOperation && (!recovery || staged)) ? webOperation : clientMessageId;
+      // D3: 首个 await 之前按当前访问预登记待确认请求，保证在途手势让权与切页防串页
+      const pendingPinToken = activeId
+        ? onBeginSend?.({
+            conversationId,
+            operationId: effectiveOperationId,
+            messageId: confirmedMessageId,
+            branchKey: mainKey,
+          }) ?? null
+        : null;
       const request = {
         ...recovery,
         parts,
         answer,
+        messageId: clientMessageId,
         ...(skip?.attached && { skipAttachedMessageId: skip.attached.messageId }),
         ...(skip?.attached?.runId && { expectedRunId: skip.attached.runId }),
         ...(answer && !recovery && currentAssistantId && scriptVisitFor(conversationId, currentAssistantId)),
@@ -955,13 +1050,28 @@ function useDraftInputController({
       if (staged) captureReadingPosition.get(draftKey)?.();
       let submittedTarget = expectedWorkspace;
       const send = staged && expectedWorkspace
-        ? submitWorkspaceSend(draftKey, submitted, expectedWorkspace, binding, answer,
+        ? submitWorkspaceSend(
+            draftKey,
+            submitted,
+            expectedWorkspace,
+            binding,
+            answer,
             destination => {
               submittedTarget = destination;
-              return api.post(path, { ...request, expectedWorkspace: destination }, { retry: 0 });
-            })
-        : api.post<{ status: string }>(path, request, { retry: 0 }).then(receipt => {
-            if (receipt.status !== "cancelled") return true;
+              return api.post<{ status: string; messageId?: string; queueRunId?: string }>(path, { ...request, expectedWorkspace: destination }, { retry: 0 });
+            },
+            (messageId, queueRunId, phase) => {
+              if (messageId) confirmedMessageId = messageId;
+              if (queueRunId) confirmedQueueRunId = queueRunId;
+              if (phase === "APPLIED") confirmedAppliedByReceipt = true;
+            },
+          )
+        : api.post<{ status: string; messageId?: string; queueRunId?: string }>(path, request, { retry: 0 }).then(receipt => {
+            if (receipt.status !== "cancelled") {
+              if (receipt.messageId) confirmedMessageId = receipt.messageId;
+              if (receipt.queueRunId) confirmedQueueRunId = receipt.queueRunId;
+              return true;
+            }
             if (webOperation) releaseCancelledAttempt(draftKey, webOperation);
             return false;
           });
@@ -1000,10 +1110,14 @@ function useDraftInputController({
           throw new Error(i18n.t("page:conversations.cli.attached_send_cannot_exclude"));
         }
         if (!staged && webOperation && !recovery && (!(error instanceof ApiError) || error.code >= 500)) {
-          const checkDelivery = () => api.get<{ accepted: boolean; phase?: string }>(
+          const checkDelivery = () => api.get<{ accepted: boolean; phase?: string; messageId?: string }>(
             `conversations/${conversationId}/send-receipt/${webOperation}`, { retry: 0 },
           ).then(result => {
-            if (result.phase !== "CANCELLED") return result.accepted;
+            if (result.phase !== "CANCELLED") {
+              if (result.accepted && result.messageId) confirmedMessageId = result.messageId;
+              if (result.accepted && result.phase === "APPLIED") confirmedAppliedByReceipt = true;
+              return result.accepted;
+            }
             releaseCancelledAttempt(draftKey, webOperation);
             return null;
           }).catch(() => undefined);
@@ -1044,13 +1158,29 @@ function useDraftInputController({
           if (message !== error.message) throw new Error(message);
         }
         throw error;
+      }).catch(error => {
+        if (pendingPinToken) onSendCancelled?.(pendingPinToken);
+        throw error;
       }).finally(() => {
         source.sends--;
       }).then(accepted => {
-        if (!accepted) return;
+        if (!accepted) {
+          if (pendingPinToken) onSendCancelled?.(pendingPinToken);
+          return;
+        }
 
         if (activeId) {
           if (!staged) store.finishDraftSubmission(draftKey, draftKey, submitted);
+          if (visit.current === source && pendingPinToken) {
+            onSendConfirmed?.({
+              token: pendingPinToken,
+              messageId: confirmedMessageId,
+              queueRunId: confirmedQueueRunId,
+              confirmedByHttp: isDesktop || confirmedAppliedByReceipt,
+            });
+          } else if (pendingPinToken) {
+            onSendCancelled?.(pendingPinToken);
+          }
           return;
         }
 
@@ -1073,9 +1203,17 @@ function useDraftInputController({
         });
         if (!sameHome) return;
         if (targetDraft) {
+          clearPendingHomeFirstSend(conversationId);
           toast.info(i18n.t("input:chat.draft_conflict"));
         } else {
           if (!keepHome) setHomeDraftId(createHomeDraftId());
+          rememberPendingHomeFirstSend({
+            conversationId,
+            operationId: effectiveOperationId,
+            messageId: confirmedMessageId,
+            queueRunId: confirmedQueueRunId,
+            confirmedByHttp: isDesktop || confirmedAppliedByReceipt,
+          });
           navigate(`/c/${conversationId}`);
         }
         refreshList();
@@ -1105,6 +1243,11 @@ function useDraftInputController({
       refreshList,
       setHomeDraftId,
       useConversationPromptInjection,
+      mainKey,
+      isDesktop,
+      onBeginSend,
+      onSendConfirmed,
+      onSendCancelled,
     ],
   );
 
@@ -1696,18 +1839,44 @@ export function CliSessionBadge({
 
 const captureReadingPosition = new Map<string, () => void>();
 
-function ReadingPosition({ id, branch, legacy, previous, busy }: {
+function ReadingPosition({
+  id,
+  branch,
+  legacy,
+  previous,
+  busy,
+  isPinOrPaddingActive,
+  getPinPadNodeId,
+  getPinPadMessageId,
+  onRestorePinPad,
+  onRestorePinPadSettled,
+  isManualMode,
+  cancelRestoreRef,
+}: {
   busy: boolean;
   id: string;
   branch: string;
   legacy?: string;
-  previous: React.MutableRefObject<{ id: string; anchor: ReadingAnchor } | null>;
+  previous: React.MutableRefObject<{ id: string; branch?: string; anchor: ReadingAnchor } | null>;
+  isPinOrPaddingActive: () => boolean;
+  getPinPadNodeId: () => string | undefined;
+  getPinPadMessageId: () => string | undefined;
+  onRestorePinPad: (nodeId: string | undefined, messageId?: string) => void;
+  onRestorePinPadSettled: () => void;
+  isManualMode: () => boolean;
+  cancelRestoreRef: React.MutableRefObject<(() => void) | null>;
 }) {
   const { scrollRef, stopScroll, state } = useStickToBottomContext();
   const draftsReady = useChatInputStore((store) => store.draftsReady);
   const controllerRef = React.useRef<ReadingPositionController | null>(null);
   const prevDraftsReadyRef = React.useRef(draftsReady);
   const canFollow = React.useEffectEvent(() => !busy && useChatInputStore.getState().jump?.id !== id);
+  const checkPinOrPad = React.useEffectEvent(isPinOrPaddingActive);
+  const readPinPadNodeId = React.useEffectEvent(getPinPadNodeId);
+  const readPinPadMessageId = React.useEffectEvent(getPinPadMessageId);
+  const restorePinPad = React.useEffectEvent(onRestorePinPad);
+  const restorePinPadSettled = React.useEffectEvent(onRestorePinPadSettled);
+  const checkManual = React.useEffectEvent(isManualMode);
   React.useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
@@ -1720,23 +1889,33 @@ function ReadingPosition({ id, branch, legacy, previous, busy }: {
       stickState: state,
       stopScroll,
       canFollow,
+      isPinOrPaddingActive: checkPinOrPad,
+      getPinPadNodeId: readPinPadNodeId,
+      getPinPadMessageId: readPinPadMessageId,
+      onRestorePinPad: restorePinPad,
+      onRestorePinPadSettled: restorePinPadSettled,
+      isManualMode: checkManual,
       store: useChatInputStore,
       previous,
       readPanelDraft: (key) => getPanelDraft<ReadingAnchor>(key),
       writePanelDraft: (key, value) => setPanelDraft(key, value, { persist: true, expectedSession: session }),
     });
     controllerRef.current = controller;
+    cancelRestoreRef.current = controller.cancelRestore;
     captureReadingPosition.set(branch, controller.capture);
     return () => {
       if (captureReadingPosition.get(branch) === controller.capture) {
         captureReadingPosition.delete(branch);
+      }
+      if (cancelRestoreRef.current === controller.cancelRestore) {
+        cancelRestoreRef.current = null;
       }
       if (controllerRef.current === controller) {
         controllerRef.current = null;
       }
       controller.destroy();
     };
-  }, [id, branch, legacy, previous, scrollRef, stopScroll, state]);
+  }, [id, branch, legacy, previous, scrollRef, stopScroll, state, cancelRestoreRef]);
 
   React.useLayoutEffect(() => {
     const becameReady = !prevDraftsReadyRef.current && draftsReady;
@@ -1753,6 +1932,10 @@ const ConversationTimeline = React.memo(
     activeId,
     readingKey,
     legacyReadingKey,
+    replyEpoch,
+    pinScrollRequest,
+    turnResults,
+    onConsumePinRequest,
     isHomeRoute,
     detailLoading,
     detailError,
@@ -1794,6 +1977,10 @@ const ConversationTimeline = React.memo(
     activeId: string | null;
     readingKey?: string;
     legacyReadingKey?: string;
+    replyEpoch?: number;
+    pinScrollRequest: PinScrollRequest | null;
+    turnResults?: Record<string, ConversationTurnResultEventDto>;
+    onConsumePinRequest: (seq: number) => void;
     isHomeRoute: boolean;
     detailLoading: boolean;
     detailError: string | null;
@@ -1837,9 +2024,59 @@ const ConversationTimeline = React.memo(
   }) => {
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
-    const previousReading = React.useRef<{ id: string; anchor: ReadingAnchor } | null>(null);
+    const previousReading = React.useRef<{ id: string; branch?: string; anchor: ReadingAnchor } | null>(null);
+    const scrollMode = resolveChatScrollMode(settings?.displaySetting);
+    const [activePad, setActivePad] = React.useState<ActivePinPadState | null>(null);
+    const activePadRef = React.useRef<ActivePinPadState | null>(activePad);
+    activePadRef.current = activePad;
+    const cancelReadingRestoreRef = React.useRef<(() => void) | null>(null);
+    const branchKey = readingKey ?? activeId ?? "";
+    React.useLayoutEffect(() => {
+      setActivePad((current) => (current && current.branchKey === branchKey ? current : null));
+    }, [activeId, branchKey]);
+    const handleRestorePinPad = React.useCallback(
+      (nodeId: string | undefined, messageId?: string) => {
+        if (!nodeId) {
+          setActivePad(null);
+          return;
+        }
+        const entry = selectedNodeMessages.find(
+          ({ node, message }) => node.id === nodeId && (!messageId || message.id === messageId),
+        );
+        if (!entry) return;
+        const element = document.getElementById(getConversationMessageAnchorId(entry.message.id));
+        setActivePad({
+          nodeId: entry.node.id,
+          messageId: entry.message.id,
+          extraHeight: computePinExtraHeight(element?.offsetHeight ?? 0),
+          pinned: false,
+          branchKey,
+          restoring: true,
+        });
+      },
+      [branchKey, selectedNodeMessages],
+    );
+    const handleRestorePinPadSettled = React.useCallback(() => {
+      setActivePad((current) => (current?.restoring ? { ...current, restoring: false } : current));
+    }, []);
+    const handleCancelReadingRestore = React.useCallback(() => {
+      cancelReadingRestoreRef.current?.();
+    }, []);
+    const hasSavedReadingPosition = Boolean(
+      branchKey &&
+        (useChatInputStore.getState().readingPositions[branchKey]?.anchorId ||
+          (legacyReadingKey && useChatInputStore.getState().readingPositions[legacyReadingKey]?.anchorId)),
+    );
+    const groupedTimeline = React.useMemo(
+      () => groupConversationTurns(selectedNodeMessages),
+      [selectedNodeMessages],
+    );
     const results = useConfigurationResults(activeId);
-    const canQuickJump = visible && selectedNodeMessages.length > 1;
+    const visibleQuickJumpMessages = React.useMemo(
+      () => selectedNodeMessages.filter(({ message }) => !isNoticeOnly(message)),
+      [selectedNodeMessages],
+    );
+    const canQuickJump = visible && visibleQuickJumpMessages.length > 1;
     const assistant = React.useMemo(() => {
       if (!settings || !conversationAssistantId) return null;
       return settings.assistants.find((item) => item.id === conversationAssistantId) ?? null;
@@ -1879,7 +2116,9 @@ const ConversationTimeline = React.memo(
     ), [selectedNodeMessages]);
     const latestUserMessageId = React.useMemo(
       () =>
-        [...selectedNodeMessages].reverse().find(({ message }) => message.role === "USER" && !message.isContextCheckpoint)
+        [...selectedNodeMessages]
+          .reverse()
+          .find(({ message }) => message.role === "USER" && !message.isContextCheckpoint && !isNoticeOnly(message))
           ?.message.id ?? null,
       [selectedNodeMessages],
     );
@@ -1920,101 +2159,172 @@ const ConversationTimeline = React.memo(
           )}
           {!detailLoading &&
             !detailError &&
-            activeId &&
-            selectedNodeMessages.map(({ node, message }, index) => {
-              const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
-              const isLocalCommand = isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message);
-              const waitingTools = waiting?.replyId === message.id && !waiting.operationId &&
-                (waiting.reason === "approval" || waiting.reason === "write")
-                ? message.parts.flatMap((part, index) => part.type === "tool" && !part.output.length &&
-                    part.approvalState.type !== "denied" && (waiting.reason === "write" || part.approvalState.type === "pending")
-                  ? [index] : []) : [];
-              const toolWait = waiting && waitingTools.length === 1 ? { index: waitingTools[0], reason: waiting.reason } : undefined;
+            activeId && (() => {
+              const renderTimelineItem = (node: MessageNodeDto, message: MessageDto, index: number) => {
+                if (isNoticeOnly(message)) {
+                  return null;
+                }
+                const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
+                const isLocalCommand = isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message);
+                const waitingTools = waiting?.replyId === message.id && !waiting.operationId &&
+                  (waiting.reason === "approval" || waiting.reason === "write")
+                  ? message.parts.flatMap((part, partIndex) => part.type === "tool" && !part.output.length &&
+                      part.approvalState.type !== "denied" && (waiting.reason === "write" || part.approvalState.type === "pending")
+                    ? [partIndex] : []) : [];
+                const toolWait = waiting && waitingTools.length === 1 ? { index: waitingTools[0], reason: waiting.reason } : undefined;
+
+                return (
+                  <div
+                    key={message.id}
+                    data-chat-node={node.id}
+                    id={getConversationMessageAnchorId(message.id)}
+                    className="scroll-mt-24"
+                  >
+                    <PreviewMessageContext value={`${activeId}:${message.id}`}>
+                      <ChatMessage
+                        conversationId={activeId}
+                        linkedTavernSources={linkedTavernSources}
+                        result={results ? results.get(message.id) ?? null : undefined}
+                        resultVersion={results && node.messages.length > 1 && !results.has(message.id)
+                          ? node.messages.reduce((last, version, i) => results.has(version.id) ? i : last, -1) : -1}
+                        onQuote={onQuote}
+                        onInsertDraft={onInsertDraft}
+                        expectedWorkspace={expectedWorkspace}
+                        node={node}
+                        timelineNodes={timelineNodes}
+                        message={message}
+                        loading={isGenerating && index === selectedNodeMessages.length - 1}
+                        codexGenerating={replyMessageId === message.id}
+                        isLastMessage={index === selectedNodeMessages.length - 1}
+                        isCliSession={isCliSession}
+                        attachedSend={waiting?.messageId === attachedSend?.messageId && waiting?.runId &&
+                          waiting.runId === attachedSend?.runId ? null : attachedSend}
+                        onContinueAttachedSend={onContinueAttachedSend}
+                        onCancelAttachedSend={onCancelAttachedSend}
+                        assistant={assistant}
+                        model={model}
+                        translating={translatingIds.has(message.id)}
+                        onEdit={isLocalCommand || (isCliSession && (isGenerating || revisionBusy || awaitingApproval)) ? undefined : onEdit}
+                        onDelete={onDelete}
+                        skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
+                        onFork={onFork}
+                        onOpenContextUsage={onOpenContextUsage}
+                        onRegenerate={isLocalCommand ? undefined : onRegenerate}
+                        confirmRegeneration={reversible ? false : undefined}
+                        onRerollDice={
+                          !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
+                        }
+                        onSelectBranch={onSelectBranch}
+                        onToggleFavorite={onToggleFavorite}
+                        onTranslate={onTranslate}
+                        onClearTranslation={onClearTranslation}
+                        onToolApproval={onToolApproval}
+                        toolWait={toolWait}
+                      />
+                    </PreviewMessageContext>
+                    {waiting && !toolWait && message.id === (waiting.messageId ?? waiting.replyId) && (
+                      <SendWait key={waiting.runId ?? message.id} conversationId={activeId} wait={waiting} disabled={revisionBusy} />
+                    )}
+                    {refine?.messageId === message.id && <RefineStatus progress={refine} id={activeId} />}
+                    {message.role === "ASSISTANT" && <>
+                      <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
+                        busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
+                      <CompanionReports messageId={message.id} generating={isGenerating} />
+                    </>}
+                  </div>
+                );
+              };
 
               return (
-                <div
-                  key={message.id}
-                  data-chat-node={node.id}
-                  id={getConversationMessageAnchorId(message.id)}
-                  className="scroll-mt-24"
-                >
-                  <PreviewMessageContext value={`${activeId}:${message.id}`}>
-                    <ChatMessage
-                      conversationId={activeId}
-                      linkedTavernSources={linkedTavernSources}
-                      result={results ? results.get(message.id) ?? null : undefined}
-                      resultVersion={results && node.messages.length > 1 && !results.has(message.id)
-                        ? node.messages.reduce((last, version, i) => results.has(version.id) ? i : last, -1) : -1}
-                      onQuote={onQuote}
-                      onInsertDraft={onInsertDraft}
-                      expectedWorkspace={expectedWorkspace}
-                      node={node}
-                      timelineNodes={timelineNodes}
-                      message={message}
-                      loading={isGenerating && index === selectedNodeMessages.length - 1}
-                      codexGenerating={replyMessageId === message.id}
-                      isLastMessage={index === selectedNodeMessages.length - 1}
-                      isCliSession={isCliSession}
-                      attachedSend={waiting?.messageId === attachedSend?.messageId && waiting?.runId &&
-                        waiting.runId === attachedSend?.runId ? null : attachedSend}
-                      onContinueAttachedSend={onContinueAttachedSend}
-                      onCancelAttachedSend={onCancelAttachedSend}
-                      assistant={assistant}
-                      model={model}
-                      translating={translatingIds.has(message.id)}
-                      onEdit={isLocalCommand || (isCliSession && (isGenerating || revisionBusy || awaitingApproval)) ? undefined : onEdit}
-                      onDelete={onDelete}
-                      skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
-                      onFork={onFork}
-                      onOpenContextUsage={onOpenContextUsage}
-                      onRegenerate={isLocalCommand ? undefined : onRegenerate}
-                      confirmRegeneration={reversible ? false : undefined}
-                      onRerollDice={
-                        !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
-                      }
-                      onSelectBranch={onSelectBranch}
-                      onToggleFavorite={onToggleFavorite}
-                      onTranslate={onTranslate}
-                      onClearTranslation={onClearTranslation}
-                      onToolApproval={onToolApproval}
-                      toolWait={toolWait}
-                    />
-                  </PreviewMessageContext>
-                  {waiting && !toolWait && message.id === (waiting.messageId ?? waiting.replyId) && (
-                    <SendWait key={waiting.runId ?? message.id} conversationId={activeId} wait={waiting} disabled={revisionBusy} />
+                <>
+                  {groupedTimeline.leading.map(({ entry, index }) =>
+                    renderTimelineItem(entry.node, entry.message, index),
                   )}
-                  {refine?.messageId === message.id && <RefineStatus progress={refine} id={activeId} />}
-                  {message.role === "ASSISTANT" && <>
-                    <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
-                      busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
-                    <CompanionReports messageId={message.id} generating={isGenerating} />
-                  </>}
-                </div>
+                  {groupedTimeline.turns.map((turn, turnIndex) => {
+                    const isLastTurn = turnIndex === groupedTimeline.turns.length - 1;
+                    const isPadded = activePad?.nodeId === turn.userNodeId;
+                    return (
+                      <div
+                        key={turn.userNodeId}
+                        data-chat-turn={turn.userNodeId}
+                        className="flex flex-col gap-4"
+                        style={
+                          isPadded && activePad
+                            ? {
+                                minHeight: computePinTurnMinHeightCss(
+                                  activePad.extraHeight,
+                                  activePad.followingHeightPx,
+                                ),
+                              }
+                            : undefined
+                        }
+                      >
+                        {turn.items.map(({ entry, index }) =>
+                          renderTimelineItem(entry.node, entry.message, index),
+                        )}
+                        {isLastTurn && isGenerating && (
+                          <div className="flex items-start py-2">
+                            <TypingIndicator className="px-1 py-2" />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {groupedTimeline.turns.length === 0 && isGenerating && (
+                    <div className="flex items-start py-2">
+                      <TypingIndicator className="px-1 py-2" />
+                    </div>
+                  )}
+                </>
               );
-            })}
-          {!detailLoading && !detailError && activeId && isGenerating && (
-            <div className="flex items-start py-2">
-              <TypingIndicator className="px-1 py-2" />
-            </div>
-          )}
+            })()}
         </ConversationContent>
 
-        {visible && activeId && readingKey && <ReadingPosition id={activeId} branch={readingKey}
-          busy={isGenerating || compressRunning || !!refine || translatingIds.size > 0}
-          legacy={legacyReadingKey} previous={previousReading} />}
+        {visible && activeId && readingKey && (
+          <ReadingPosition
+            id={activeId}
+            branch={readingKey}
+            busy={isGenerating || compressRunning || !!refine || translatingIds.size > 0}
+            legacy={legacyReadingKey}
+            previous={previousReading}
+            isPinOrPaddingActive={() => activePadRef.current !== null}
+            getPinPadNodeId={() => activePadRef.current?.nodeId}
+            getPinPadMessageId={() => activePadRef.current?.messageId}
+            onRestorePinPad={handleRestorePinPad}
+            onRestorePinPadSettled={handleRestorePinPadSettled}
+            isManualMode={() => scrollMode === "MANUAL"}
+            cancelRestoreRef={cancelReadingRestoreRef}
+          />
+        )}
         {visible && refine && <RefineAnchor key={refine.messageId} messageId={getConversationMessageAnchorId(refine.messageId)}
           version={selectedNodeMessages.find(({ message }) => message.id === refine.messageId)?.message} />}
         {canQuickJump ? (
           <ConversationQuickJump
-            items={selectedNodeMessages.map(({ message }) => ({
+            items={visibleQuickJumpMessages.map(({ message }) => ({
               id: message.id,
               role: message.role,
               preview: getQuickJumpPreview(message, t),
+              checkpointKind: getQuickJumpCheckpointKind(message),
             }))}
           />
         ) : null}
 
-        <ConversationScrollButton />
+        {visible && activeId && (
+          <ConversationPinScroll
+            scrollMode={scrollMode}
+            conversationId={activeId}
+            branchKey={branchKey}
+            replyEpoch={replyEpoch}
+            selectedNodeMessages={selectedNodeMessages}
+            request={pinScrollRequest}
+            turnResults={turnResults}
+            onRequestConsumed={onConsumePinRequest}
+            activePad={activePad}
+            onActivePadChange={setActivePad}
+            hasSavedReadingPosition={hasSavedReadingPosition}
+            onCancelReadingRestore={handleCancelReadingRestore}
+          />
+        )}
       </Conversation>
       </ReadingSurface>
     );
@@ -2375,6 +2685,7 @@ function ConversationsPageInner() {
     compressState,
     compressSuggestion,
     generationErrors,
+    turnResults,
     cliErrors,
     cliTitleFailures,
     refineProgress,
@@ -2382,6 +2693,16 @@ function ConversationsPageInner() {
     syncStatus,
     syncNotice,
   } = useConversationDetail(activeId, updateConversationSummary, clearTranslating);
+  const isLocalNonCliChat = Boolean(activeId && !detail?.cliSession);
+  const backgroundTasks = useBackgroundTasks(isLocalNonCliChat ? (activeId ?? undefined) : undefined);
+  const [backgroundTasksOpen, setBackgroundTasksOpen] = React.useState(false);
+  React.useEffect(() => {
+    setBackgroundTasksOpen(false);
+  }, [activeId]);
+  const backgroundTaskCommands = React.useMemo(
+    () => (backgroundTasksOpen ? extractBackgroundTaskCommands(selectedNodeMessages.map((e) => e.message)) : {}),
+    [backgroundTasksOpen, selectedNodeMessages],
+  );
   const beforeGeneration = React.useRef<ConversationDto | null>(null);
   const lastSettled = React.useRef<ConversationDto | null>(null);
   React.useEffect(() => {
@@ -2662,7 +2983,7 @@ function ConversationsPageInner() {
     ? !!homeCliAgent && !!homeCli.data?.effectiveFreehand
     : isFreehandAgy(detail?.cliSession) || cliSnapshot?.effectiveProfileMode === "freehand";
   const workspaceAssistant = isNewChat ? currentAssistant : conversationAssistant;
-  const binding = useWorkspaceBinding(workspaceAssistant?.id);
+  const binding = useWorkspaceBinding(workspaceAssistant?.id, detail?.id, detail?.workspaceTarget?.locked);
   const expectedWorkspace = React.useMemo(() => workspaceTarget(
     workspaceAssistant, detail, effectiveAgent ?? "", effectiveFreehand,
   ), [workspaceAssistant, detail, effectiveAgent, effectiveFreehand]);
@@ -2899,6 +3220,112 @@ function ConversationsPageInner() {
     [detail?.messages],
   );
 
+  const pinScrollSeqRef = React.useRef(0);
+  const pinVisitTokenRef = React.useRef(0);
+  const [pinScrollRequest, setPinScrollRequest] = React.useState<PinScrollRequest | null>(null);
+  const handleBeginPinSend = React.useCallback(
+    (payload: {
+      conversationId: string;
+      operationId: string;
+      messageId?: string;
+      branchKey?: string;
+    }) => {
+      const visitToken = pinVisitTokenRef.current;
+      if (!activeId || payload.conversationId !== activeId || visitToken === 0) return null;
+      const seq = ++pinScrollSeqRef.current;
+      setPinScrollRequest({
+        seq,
+        visitToken,
+        pending: true,
+        type: "send",
+        conversationId: payload.conversationId,
+        operationId: payload.operationId,
+        branchKey: payload.branchKey,
+        messageId: payload.messageId,
+      });
+      return { seq, visitToken };
+    },
+    [activeId],
+  );
+  const handleConfirmPinSend = React.useCallback(
+    (payload: {
+      token: { seq: number; visitToken: number };
+      messageId?: string;
+      queueRunId?: string;
+      confirmedByHttp?: boolean;
+    }) => {
+      if (pinVisitTokenRef.current !== payload.token.visitToken) return;
+      setPinScrollRequest((current) => {
+        if (
+          !current ||
+          current.type !== "send" ||
+          current.seq !== payload.token.seq ||
+          current.visitToken !== payload.token.visitToken
+        ) {
+          return current;
+        }
+        return {
+          ...current,
+          pending: false,
+          messageId: payload.messageId ?? current.messageId,
+          queueRunId: payload.queueRunId ?? current.queueRunId,
+          confirmedByHttp: payload.confirmedByHttp ?? current.confirmedByHttp,
+        };
+      });
+    },
+    [],
+  );
+  const handleCancelPinToken = React.useCallback((token: { seq: number; visitToken: number }) => {
+    setPinScrollRequest((current) =>
+      current && current.seq === token.seq && current.visitToken === token.visitToken ? null : current,
+    );
+  }, []);
+  const handleUpdatePendingQueueRunId = React.useCallback((operationId: string, newRunId: string) => {
+    const visitToken = pinVisitTokenRef.current;
+    setPinScrollRequest((current) => {
+      if (
+        !current ||
+        current.type !== "send" ||
+        current.operationId !== operationId ||
+        (current.visitToken != null && current.visitToken !== visitToken)
+      ) {
+        return current;
+      }
+      return { ...current, queueRunId: newRunId };
+    });
+  }, []);
+  const handleConsumePinRequest = React.useCallback((seq: number) => {
+    setPinScrollRequest((current) => (current?.seq === seq ? null : current));
+  }, []);
+  React.useEffect(() => {
+    const nextVisit = ++pinVisitTokenRef.current;
+    if (!activeId) {
+      setPinScrollRequest(null);
+      return;
+    }
+    const pending = takePendingHomeFirstSend(activeId);
+    if (pending) {
+      setPinScrollRequest({
+        seq: ++pinScrollSeqRef.current,
+        visitToken: nextVisit,
+        pending: false,
+        type: "send",
+        conversationId: pending.conversationId,
+        operationId: pending.operationId,
+        messageId: pending.messageId,
+        queueRunId: pending.queueRunId,
+        confirmedByHttp: pending.confirmedByHttp,
+      });
+    } else {
+      setPinScrollRequest(null);
+    }
+    return () => {
+      if (pinVisitTokenRef.current === nextVisit) {
+        pinVisitTokenRef.current += 1;
+      }
+    };
+  }, [activeId]);
+
   const {
     draftKey,
     reserveScriptChat,
@@ -2939,6 +3366,10 @@ function ConversationsPageInner() {
     folderId: selectedFolderId,
     navigate,
     refreshList,
+    isDesktop,
+    onBeginSend: handleBeginPinSend,
+    onSendConfirmed: handleConfirmPinSend,
+    onSendCancelled: handleCancelPinToken,
   });
 
   const activeEditFragmentKeys = historyEditor?.history?.fragmentKeys;
@@ -3155,13 +3586,21 @@ function ConversationsPageInner() {
     if (!activeId || binding) throw new Error(t("input:workspace.wait_preview"));
     const attached = "messageId" in item;
     const path = attached ? `messages/${item.messageId}` : `queue/${item.id}`;
-    await api.post(`conversations/${activeId}/${path}/continue-send`, {
+    const response = await api.post<MessageQueueDto | undefined>(`conversations/${activeId}/${path}/continue-send`, {
       ...(attached && { confirmChanged, operationId: uuidv4() }),
       ...(item.runId && { expectedRunId: item.runId }),
       expectedWorkspace,
       historyChoice,
     }, { retry: 0 });
-  }, [activeId, binding, expectedWorkspace, t]);
+    if (!attached) {
+      const updatedRunId =
+        response?.updatedRunId ??
+        response?.messages?.find((entry) => entry.id === item.id)?.runId;
+      if (typeof updatedRunId === "string" && updatedRunId.length > 0) {
+        handleUpdatePendingQueueRunId(item.operationId ?? item.id, updatedRunId);
+      }
+    }
+  }, [activeId, binding, expectedWorkspace, handleUpdatePendingQueueRunId, t]);
 
   const withdrawQueued = useQueueWithdrawal(activeId ?? "", mainKey, queue, syncing);
   const handleContinueQueuedSend = React.useCallback(async (item: QueuedMessageDto) => {
@@ -3288,6 +3727,60 @@ function ConversationsPageInner() {
     [activeId, attachedSend, cancelAttached, t],
   );
 
+  const beginPendingRegeneratePin = React.useCallback(
+    (
+      messageId: string,
+      operationId: string,
+      options?: { allowUserReplacement?: boolean },
+    ) => {
+      const visitToken = pinVisitTokenRef.current;
+      if (!activeId || visitToken === 0) return null;
+      const turnUser = findTurnUserForRegenerate(selectedNodeMessages, messageId);
+      if (!turnUser) return null;
+      const seq = ++pinScrollSeqRef.current;
+      setPinScrollRequest({
+        seq,
+        visitToken,
+        pending: true,
+        type: "regenerate",
+        conversationId: activeId,
+        operationId,
+        userNodeId: turnUser.userNodeId,
+        userMessageId: turnUser.userMessageId,
+        isTailTurnAtInitiation: turnUser.isTailTurnAtInitiation,
+        allowUserReplacement: options?.allowUserReplacement,
+      });
+      return { seq, visitToken };
+    },
+    [activeId, selectedNodeMessages],
+  );
+
+  const confirmPendingRegeneratePin = React.useCallback(
+    (
+      token: { seq: number; visitToken: number } | null,
+      options?: { allowUserReplacement?: boolean; expectedReplyId?: string },
+    ) => {
+      if (!token || pinVisitTokenRef.current !== token.visitToken) return;
+      setPinScrollRequest((current) => {
+        if (
+          !current ||
+          current.type !== "regenerate" ||
+          current.seq !== token.seq ||
+          current.visitToken !== token.visitToken
+        ) {
+          return current;
+        }
+        return {
+          ...current,
+          pending: false,
+          allowUserReplacement: options?.allowUserReplacement ?? current.allowUserReplacement,
+          expectedReplyId: options?.expectedReplyId ?? current.expectedReplyId,
+        };
+      });
+    },
+    [],
+  );
+
   const handleRegenerate = React.useCallback(
     async (messageId: string, expectedWorkspace?: WorkspaceTarget) => {
       if (!activeId) return;
@@ -3295,6 +3788,7 @@ function ConversationsPageInner() {
         toast.info(t("conversations.compress.wait"));
         return;
       }
+      const operationId = uuidv4();
       const expected = detail?.replyEpoch != null
         ? { ...replyExpectations(detail), expectedFollowing: followingReply(detail, messageId) } : undefined;
       if (detail?.cliSession?.agentId === "builtin:agy") {
@@ -3303,14 +3797,21 @@ function ConversationsPageInner() {
         const history = selected.filter((item, i) => !isAgyLocalCommand(item, selected[i + 1]));
         const index = history.findIndex(item => item.id === messageId);
         const unanswered = history[index]?.role === "USER" && index === history.length - 1;
-        const request = { messageId, operationId: uuidv4(), expectedWorkspace, ...expected, ...(unanswered && { unanswered }) };
+        const request = { messageId, operationId, expectedWorkspace, ...expected, ...(unanswered && { unanswered }) };
         const start = index + (history[index]?.role === "USER" && history[index + 1]?.role === "ASSISTANT" &&
           !history[index + 1]?.isContextCheckpoint ? 2 : 1);
         const following = history.slice(start).map(item => item.id);
+        let pinToken = beginPendingRegeneratePin(messageId, operationId);
         try {
-          await sendWithAttachments(replacementFiles =>
+          const outcome = await sendWithAttachments(replacementFiles =>
             api.post(path, { ...request, ...(!expected && { confirmedFollowing: [] }), replacementFiles }, { retry: 0 }), setMissingFile);
+          if (outcome.sent) {
+            confirmPendingRegeneratePin(pinToken, { allowUserReplacement: outcome.replaced });
+          } else if (pinToken) {
+            handleCancelPinToken(pinToken);
+          }
         } catch (error) {
+          if (pinToken) handleCancelPinToken(pinToken);
           if (!(error instanceof ApiError)) throw error;
           if (error.errorCode === "ATTACHED_SEND_CHANGED") {
             setPendingAttachedConfirm({
@@ -3331,24 +3832,63 @@ function ConversationsPageInner() {
             removesLater && t("conversations.cli.remove_following"),
           ].filter(Boolean).join("\n");
           if (window.confirm(prompt)) {
-            await sendWithAttachments(replacementFiles =>
-              api.post(path, { ...request, includeOnce, ...(!expected && { confirmedFollowing: following }), replacementFiles }, { retry: 0 }), setMissingFile);
+            pinToken = beginPendingRegeneratePin(messageId, operationId);
+            try {
+              const outcome = await sendWithAttachments(replacementFiles =>
+                api.post(path, { ...request, includeOnce, ...(!expected && { confirmedFollowing: following }), replacementFiles }, { retry: 0 }), setMissingFile);
+              if (outcome.sent) {
+                confirmPendingRegeneratePin(pinToken, { allowUserReplacement: outcome.replaced });
+              } else if (pinToken) {
+                handleCancelPinToken(pinToken);
+              }
+            } catch (confirmError) {
+              if (pinToken) handleCancelPinToken(pinToken);
+              throw confirmError;
+            }
           }
         }
         return;
       }
       const lastNode = detail?.messages?.at(-1);
       const lastSelected = lastNode?.messages[lastNode.selectIndex];
-      await api.post<{ status: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
-        messageId,
-        ...(expected && { ...expected, operationId: uuidv4() }),
-        ...(expectedWorkspace && { expectedWorkspace }),
-        ...(lastSelected?.role === "USER" && lastSelected.id === messageId && { unanswered: true }),
-        ...(!pureText && detail?.assistantId && scriptVisitFor(activeId, detail.assistantId)),
-        ...(pureText && { pureTextWithoutTools: true }),
-      });
+      const pinToken = beginPendingRegeneratePin(messageId, operationId);
+      try {
+        const response = await api.post<{ status: string; replyId?: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
+          messageId,
+          operationId,
+          ...(expected && { ...expected }),
+          ...(expectedWorkspace && { expectedWorkspace }),
+          ...(lastSelected?.role === "USER" && lastSelected.id === messageId && { unanswered: true }),
+          ...(!pureText && detail?.assistantId && scriptVisitFor(activeId, detail.assistantId)),
+          ...(pureText && { pureTextWithoutTools: true }),
+        });
+        if (isDesktop) {
+          if (response?.replyId) {
+            confirmPendingRegeneratePin(pinToken, { expectedReplyId: response.replyId });
+          } else if (pinToken) {
+            handleCancelPinToken(pinToken);
+          }
+        } else if (response?.status === "accepted") {
+          confirmPendingRegeneratePin(pinToken);
+        } else if (pinToken) {
+          handleCancelPinToken(pinToken);
+        }
+      } catch (error) {
+        if (pinToken) handleCancelPinToken(pinToken);
+        throw error;
+      }
     },
-    [activeId, compressRunning, detail, pureText, t],
+    [
+      activeId,
+      beginPendingRegeneratePin,
+      compressRunning,
+      confirmPendingRegeneratePin,
+      detail,
+      handleCancelPinToken,
+      isDesktop,
+      pureText,
+      t,
+    ],
   );
 
   const handleMessageRegenerate = React.useCallback(
@@ -3390,9 +3930,12 @@ function ConversationsPageInner() {
         toast.info(t("conversations.compress.wait"));
         return;
       }
+      const operationId = uuidv4();
+      const pinToken = beginPendingRegeneratePin(messageId, operationId, { allowUserReplacement: true });
       try {
         const path = `conversations/${activeId}/messages/${messageId}/reroll-dice`;
         const params = new URLSearchParams();
+        params.set("operationId", operationId);
         if (detail?.replyEpoch != null) {
           params.set("expectedReplyEpoch", String(detail.replyEpoch));
           if (detail.pathStamp) params.set("expectedPathStamp", detail.pathStamp);
@@ -3400,18 +3943,38 @@ function ConversationsPageInner() {
           for (const id of following.length ? following : [""]) params.append("expectedFollowing", id);
         }
         if (detail?.cliSession?.agentId === "builtin:agy") {
-          params.set("operationId", uuidv4());
-          await sendWithAttachments(files => {
+          const outcome = await sendWithAttachments(files => {
             const query = new URLSearchParams(params);
             for (const [index, id] of Object.entries(files)) query.append("file", `${index}:${id}`);
             return api.post(`${path}?${query}`, undefined, { retry: 0 });
           }, setMissingFile);
-        } else await api.post<{ status: string }>(params.size ? `${path}?${params}` : path);
+          if (outcome.sent) {
+            confirmPendingRegeneratePin(pinToken, { allowUserReplacement: true });
+          } else if (pinToken) {
+            handleCancelPinToken(pinToken);
+          }
+        } else {
+          const response = await api.post<{ status: string }>(`${path}?${params}`);
+          if (response?.status === "accepted") {
+            confirmPendingRegeneratePin(pinToken, { allowUserReplacement: true });
+          } else if (pinToken) {
+            handleCancelPinToken(pinToken);
+          }
+        }
       } catch (error) {
+        if (pinToken) handleCancelPinToken(pinToken);
         toast.error(extractErrorMessage(error, t("conversations.dice_reroll_failed")));
       }
     },
-    [activeId, compressRunning, detail, t],
+    [
+      activeId,
+      beginPendingRegeneratePin,
+      compressRunning,
+      confirmPendingRegeneratePin,
+      detail,
+      handleCancelPinToken,
+      t,
+    ],
   );
 
   const handleSelectBranch = React.useCallback(
@@ -4291,14 +4854,30 @@ function ConversationsPageInner() {
   );
 
   const hasWorkbenchPanel = Boolean(panel);
-  const configuredWorkspaceId = currentAssistant?.workspaceId ?? null;
-  const [workspaceId, setEditorWorkspaceId] = React.useState(configuredWorkspaceId);
+  const configuredWorkspaceIds = React.useMemo(
+    () => (expectedWorkspace ? targetWorkspaceIds(expectedWorkspace) : assistantWorkspaceIds(workspaceAssistant)),
+    [expectedWorkspace, workspaceAssistant],
+  );
+  const configuredWorkspaceId = configuredWorkspaceIds[0] ?? null;
+  const [browsingWorkspaceId, setBrowsingWorkspaceId] = React.useState<string | null>(configuredWorkspaceId);
+  const desiredWorkspaceId = browsingWorkspaceId && configuredWorkspaceIds.includes(browsingWorkspaceId)
+    ? browsingWorkspaceId
+    : configuredWorkspaceId;
+  const [workspaceId, setEditorWorkspaceId] = React.useState(desiredWorkspaceId);
   React.useEffect(() => {
-    if (configuredWorkspaceId !== workspaceId) requestWorkspaceEditorLeave(() => {
-      setEditorWorkspaceId(configuredWorkspaceId);
+    if (desiredWorkspaceId !== workspaceId) requestWorkspaceEditorLeave(() => {
+      setEditorWorkspaceId(desiredWorkspaceId);
       setWorkspaceHost(null);
     });
-  }, [configuredWorkspaceId, workspaceId]);
+  }, [desiredWorkspaceId, workspaceId]);
+  const handleSelectBrowsingWorkspace = React.useCallback((nextId: string) => {
+    if (nextId === workspaceId || !configuredWorkspaceIds.includes(nextId)) return;
+    requestWorkspaceEditorLeave(() => {
+      setBrowsingWorkspaceId(nextId);
+      setEditorWorkspaceId(nextId);
+      setWorkspaceHost(null);
+    });
+  }, [configuredWorkspaceIds, workspaceId]);
 
   // 专注模式：聊天 | 编辑器（居中）| 文件列表。只改面板尺寸、不重挂编辑器；
   // 进入时收起侧边栏与工作台，退出时恢复原来的布局与侧边栏（不改「记住的开合」）。
@@ -4564,12 +5143,22 @@ function ConversationsPageInner() {
         toast.info(i18n.t("board:toast.sendBusyFallback"));
         return true;
       }
+      const clientMessageId = uuidv4();
+      const pinToken = targetId === activeId
+        ? handleBeginPinSend({
+            conversationId: targetId,
+            operationId: clientMessageId,
+            messageId: clientMessageId,
+            branchKey: mainKey,
+          })
+        : null;
       try {
-        await api.post<{ status: string }>(
+        const receipt = await api.post<{ status: string; messageId?: string; queueRunId?: string }>(
           `conversations/${targetId}/messages`,
           {
             parts: [{ type: "text", text }],
             answer: true,
+            messageId: clientMessageId,
             ...(detail?.assistantId && scriptVisitFor(targetId, detail.assistantId)),
             expectedAssistantId: detail?.assistantId,
             expectedWorkspace,
@@ -4578,8 +5167,21 @@ function ConversationsPageInner() {
           } satisfies SendMessageRequest & { expectedFreehand: boolean },
           { retry: 0 },
         );
+        if (pinToken) {
+          if (receipt?.status !== "cancelled") {
+            handleConfirmPinSend({
+              token: pinToken,
+              messageId: receipt?.messageId ?? clientMessageId,
+              queueRunId: receipt?.queueRunId,
+              confirmedByHttp: isDesktop,
+            });
+          } else {
+            handleCancelPinToken(pinToken);
+          }
+        }
         return false;
       } catch (err) {
+        if (pinToken) handleCancelPinToken(pinToken);
         handleBoardFill(text);
         if (err instanceof ApiError && err.errorCode === "CLI_CHANGED") {
           handleCliConflict();
@@ -4595,6 +5197,7 @@ function ConversationsPageInner() {
       }
     },
     [
+      activeId,
       boardConversationId,
       changing,
       compressRunning,
@@ -4606,8 +5209,13 @@ function ConversationsPageInner() {
       effectiveFreehand,
       expectedWorkspace,
       binding,
+      handleBeginPinSend,
       handleBoardFill,
+      handleCancelPinToken,
       handleCliConflict,
+      handleConfirmPinSend,
+      isDesktop,
+      mainKey,
       syncing,
     ],
   );
@@ -4795,17 +5403,19 @@ function ConversationsPageInner() {
     );
   }, [showBoardSplitPanel, focusActive, applyPanelLayout, boardDefaultShare]);
 
-  // 消息里写成工作区路径的图片（/workspace/out.png 等），到这个会话的工作区里取
+  // 消息里写成工作区路径的图片（/workspace/out.png 等），到这个会话的有效主工作区里取
   const workspaceImages = React.useMemo(() => {
-    const conversationAssistant = settings?.assistants.find(
-      (item) => item.id === detail?.assistantId,
-    );
+    const primaryWorkspaceId = expectedWorkspace
+      ? expectedWorkspace.workspaceId
+      : detail?.workspaceTarget
+        ? detail.workspaceTarget.workspaceId
+        : settings?.assistants.find((item) => item.id === detail?.assistantId)?.workspaceId;
     return workspaceImageContext(
-      conversationAssistant?.workspaceId,
+      primaryWorkspaceId,
       detail?.workspaceCwd,
       detail?.workspaceCwdScoped !== false,
     );
-  }, [settings, detail?.assistantId, detail?.workspaceCwd, detail?.workspaceCwdScoped]);
+  }, [expectedWorkspace, settings, detail?.assistantId, detail?.workspaceTarget, detail?.workspaceCwd, detail?.workspaceCwdScoped]);
 
   const activeCharacter = useActiveCharacter(detail?.characterId);
   const compactInput = isCliSession ? cliCompactInput(inputText) : null;
@@ -4850,6 +5460,10 @@ function ConversationsPageInner() {
                 activeId={activeId}
                 readingKey={editingSession ? editOwnerKey : mainKey}
                 legacyReadingKey={legacyKey}
+                replyEpoch={detail?.replyEpoch}
+                pinScrollRequest={pinScrollRequest}
+                turnResults={turnResults}
+                onConsumePinRequest={handleConsumePinRequest}
                 isHomeRoute={isHomeRoute}
                 detailLoading={detailLoading}
                 detailError={displayDetailError}
@@ -4981,6 +5595,7 @@ function ConversationsPageInner() {
             queuePaused={detail?.id === activeId ? (detail.queuePaused ?? false) : false}
             target={expectedWorkspace}
             onContinue={binding ? undefined : handleContinueQueuedSend}
+            onQueueRunUpdated={handleUpdatePendingQueueRunId}
             disabled={syncing}
             className="pb-2"
           />
@@ -5071,6 +5686,13 @@ function ConversationsPageInner() {
             status={attachedSend?.holdReason && !detail?.canRetryFork ? undefined : detail?.historyStatus} onReview={reviewHistory} />
         )}
         {handoffs.waiting && <div className="mx-auto w-full max-w-3xl px-4"><IncomingDraft handoffs={handoffs} /></div>}
+        {isLocalNonCliChat && (
+          <BackgroundTasksStrip
+            tasks={backgroundTasks.tasks}
+            keepAlive={backgroundTasks.keepAlive}
+            onOpen={() => setBackgroundTasksOpen(true)}
+          />
+        )}
         <ChatInput
           quoteRef={quoteRef}
           insertDraftRef={insertDraftRef}
@@ -5123,11 +5745,37 @@ function ConversationsPageInner() {
               : undefined
           }
           onSendDraftToPhone={handoffs.send}
+          onConversationCreated={!activeId ? (created) => {
+            const store = useChatInputStore.getState();
+            const homeDraft = store.drafts[homeDraftId];
+            if (homeDraft && !store.drafts[created.id]) {
+              const next = { ...store.drafts, [created.id]: homeDraft };
+              delete next[homeDraftId];
+              useChatInputStore.setState({ drafts: next });
+            }
+            setHomeDraftId(createHomeDraftId());
+            refreshList();
+            navigate(`/c/${created.id}`, { replace: true });
+          } : undefined}
+          folderId={selectedFolderId}
+          initialTitle={!activeId ? (useChatInputStore.getState().drafts[homeDraftId]?.title ?? null) : null}
           onOpenContextBreakdown={
             detail && contextAvailable ? () => setContextTarget({ tab: "preview" }) : undefined
           }
           adaptiveToolbar={!isMobile}
         />
+        {isLocalNonCliChat && activeId && (
+          <BackgroundTasksDrawer
+            open={backgroundTasksOpen}
+            onOpenChange={setBackgroundTasksOpen}
+            conversationId={activeId}
+            tasks={backgroundTasks.tasks}
+            keepAlive={backgroundTasks.keepAlive}
+            commandsByTaskId={backgroundTaskCommands}
+            onStop={backgroundTasks.stopTask}
+            onTaskUpdate={backgroundTasks.upsertTask}
+          />
+        )}
         {activeId && detail?.id === activeId && contextAvailable && contextTarget && (
           <ContextManager
             key={`context/${activeId}`}
@@ -5721,8 +6369,9 @@ function ConversationsPageInner() {
               settings?.assistants.find((item) => item.id === detail.assistantId) ?? null
             }
             workspaceId={
-              settings?.assistants.find((item) => item.id === detail.assistantId)?.workspaceId ??
-              null
+              expectedWorkspace?.workspaceId
+              ?? (detail.workspaceTarget ? detail.workspaceTarget.workspaceId : settings?.assistants.find((item) => item.id === detail.assistantId)?.workspaceId)
+              ?? null
             }
             canClearContext={(() => {
               const nodes = detail.messages ?? [];
@@ -5761,6 +6410,7 @@ function ConversationsPageInner() {
         </div>
       ) : null}
       <WorkContactContext.Provider value={work}>
+      <BackgroundTasksContext.Provider value={backgroundTasks}>
       <CompanionFrame
         progress={canWork ? <WorkProgress work={work} /> : null}
         controller={companion}
@@ -5769,6 +6419,7 @@ function ConversationsPageInner() {
       >
         {chatContent}
       </CompanionFrame>
+      </BackgroundTasksContext.Provider>
       </WorkContactContext.Provider>
     </div>
   );
@@ -5961,6 +6612,8 @@ function ConversationsPageInner() {
             <WorkspaceChatPanel
               key={workspaceId}
               workspaceId={workspaceId}
+              workspaceIds={configuredWorkspaceIds}
+              onSelectWorkspace={handleSelectBrowsingWorkspace}
               focus={focusActive}
               compact={isMobile}
               listContainer={focusListEl}

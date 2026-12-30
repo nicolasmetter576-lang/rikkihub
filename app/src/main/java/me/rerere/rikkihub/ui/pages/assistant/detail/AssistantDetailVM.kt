@@ -545,8 +545,8 @@ class AssistantDetailVM(
         RetainedPromptConflicts.emitReceipt(assistantId, receipt)
     }
 
-    internal fun changeWorkspace(seen: Assistant, bindingId: String, workspaceId: Uuid?) {
-        WorkspaceSelection.select(settingsStore, appScope, seen, bindingId, workspaceId)
+    internal fun changeWorkspaces(seen: Assistant, bindingId: String, workspaceIds: List<Uuid>) {
+        WorkspaceSelection.select(settingsStore, appScope, seen, bindingId, workspaceIds, workspaces.value)
     }
 
     fun update(assistant: Assistant, old: Assistant = this.assistant.value) {
@@ -565,6 +565,7 @@ class AssistantDetailVM(
                         enabledSkills = current.enabledSkills,
                         collaboration = current.collaboration,
                         workspaceId = current.workspaceId,
+                        extraWorkspaceIds = current.extraWorkspaceIds,
                         subagents = current.subagents,
                         defaultGenericSubagentEnabled = current.defaultGenericSubagentEnabled,
                     ) }

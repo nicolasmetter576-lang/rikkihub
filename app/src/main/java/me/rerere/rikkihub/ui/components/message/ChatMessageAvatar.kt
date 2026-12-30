@@ -21,6 +21,8 @@ import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.data.cli.displayModelOrNull
+import me.rerere.rikkihub.data.cli.displayProviderAvatarOrNull
+import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
@@ -124,11 +126,19 @@ fun ChatMessageAssistantAvatar(
                 }
             } else if (resolvedModel != null) {
                 if (showIcon) {
-                    if (remember(resolvedModel.modelId) { computeAIIconByName(resolvedModel.modelId) } == null) PelicanBadge()
-                    else AutoAIIcon(
-                        name = resolvedModel.modelId,
+                    val providerAvatar = remember(model, message, settings.providers) {
+                        if (model != null) {
+                            model.findProvider(settings.providers, checkOverwrite = false)?.avatar
+                        } else {
+                            message.displayProviderAvatarOrNull(settings.providers)
+                        }
+                    }
+                    AutoAIIcon(
+                        model = resolvedModel,
+                        providerAvatar = providerAvatar,
                         modifier = Modifier.size(28.dp),
-                        loading = loading
+                        loading = loading,
+                        fallback = { PelicanBadge() },
                     )
                 }
                 Row(

@@ -649,6 +649,11 @@ function TransferResultDialog({
                   ))}
                 </details>
               ) : null}
+              {conversion.detachedDuplicateLocalBindings && conversion.detachedDuplicateLocalBindings > 0 ? (
+                <p className="text-muted-foreground">
+                  {t("local_transfer.result_detached_bindings", { count: conversion.detachedDuplicateLocalBindings })}
+                </p>
+              ) : null}
               {showLinuxHint ? <p className="text-muted-foreground">{t("local_transfer.result_no_linux")}</p> : null}
             </>
           ) : pushback ? (

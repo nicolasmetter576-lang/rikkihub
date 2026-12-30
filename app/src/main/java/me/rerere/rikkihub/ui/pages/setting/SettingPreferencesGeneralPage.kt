@@ -31,13 +31,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.datastore.ChatScrollMode
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
+import me.rerere.rikkihub.ui.components.ui.segmentShape
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.hooks.rememberSharedPreferenceBoolean
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -93,9 +99,17 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                     NEW_CHAT_ON_ASSISTANT_SWITCH,
                     true
                 )
+                val navController = LocalNavController.current
                 CardGroup(
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                 ) {
+                    switchItem(
+                        headlineContent = { Text(stringResource(R.string.setting_page_im_mode)) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_im_mode_desc)) },
+                        checked = navController.isImMode,
+                        onCheckedChange = { navController.setImMode(it) },
+                        searchKey = R.string.setting_page_im_mode,
+                    )
                     switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc)) },
@@ -139,15 +153,41 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                             searchKey = R.string.setting_display_page_message_jumper_position_title,
                         )
                     }
-                    switchItem(
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_title)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_desc)) },
-                        checked = displaySetting.enableAutoScroll,
-                        onCheckedChange = {
-                            updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
-                        },
-                        searchKey = R.string.setting_display_page_enable_auto_scroll_title,
-                    )
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_chat_scroll_mode_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_chat_scroll_mode_desc)) },
+                        searchKey = R.string.setting_display_page_chat_scroll_mode_title,
+                    ) {
+                        val scrollModes = ChatScrollMode.entries
+                        val selectedScrollMode = displaySetting.resolvedChatScrollMode()
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            scrollModes.forEachIndexed { index, mode ->
+                                SegmentedButton(
+                                    shape = segmentShape(index = index, count = scrollModes.size),
+                                    selected = selectedScrollMode == mode,
+                                    onClick = {
+                                        updateDisplaySetting(displaySetting.withChatScrollMode(mode))
+                                    },
+                                ) {
+                                    Text(
+                                        text = when (mode) {
+                                            ChatScrollMode.FOLLOW_REPLY -> stringResource(
+                                                R.string.setting_display_page_chat_scroll_mode_follow
+                                            )
+                                            ChatScrollMode.PIN_MESSAGE -> stringResource(
+                                                R.string.setting_display_page_chat_scroll_mode_pin
+                                            )
+                                            ChatScrollMode.MANUAL -> stringResource(
+                                                R.string.setting_display_page_chat_scroll_mode_manual
+                                            )
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     switchItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_use_app_icon_style_loading_indicator_title)) },
                         supportingContent = {

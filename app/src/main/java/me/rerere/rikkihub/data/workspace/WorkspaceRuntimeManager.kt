@@ -6,16 +6,24 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.workspace.ClonedStagingResult
+import me.rerere.workspace.OrphanIsolatedDirConflictException
+import me.rerere.workspace.PrivateLinuxConflictReason
+import me.rerere.workspace.PrivateLinuxProbeResult
 import me.rerere.workspace.ProotShellRunner
+import me.rerere.workspace.RootfsCloneException
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.RootfsInstallStage
 import me.rerere.workspace.RootfsInstaller
@@ -25,6 +33,7 @@ import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.WorkspaceRuntimeTxn
 import me.rerere.workspace.readRootfsEnvironment
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -335,12 +344,47 @@ class WorkspaceRuntimeManager(
             WorkspaceRuntimeTxn.delete(runtimeBaseDir)
         }
 
-        // Sweep any residual per-workspace `linux.trash.*` or `linux.staging.*` left by merge/clone crashes.
-        val workspacesBase = File(filesRoot, "workspaces")
-        workspacesBase.listFiles()?.filter { it.isDirectory }?.forEach { wsDir ->
-            wsDir.listFiles().orEmpty().forEach { entry ->
-                if (entry.name.startsWith("linux.trash.") || entry.name.startsWith("linux.staging.")) {
-                    WorkspaceSafeDelete.deleteTreeNoFollow(entry)
+        // Sweep residual per-workspace `linux.trash.*` / `linux.staging.*` safely without racing
+        // active clones/installs or following workspace directory symlinks (Section 4.5).
+        val rootToId = runCatching { dao.getAll() }.getOrDefault(emptyList()).associate { it.root to it.id }
+        for (root in workspaceManager.listWorkspaceRootNamesNoFollow()) {
+            val wsId = rootToId[root]
+            if (wsId != null) {
+                val preSnapshot = workspaceManager.snapshotWorkspaceSweepCandidates(root) ?: continue
+                if (preSnapshot.candidates.isEmpty()) continue
+                val wsKey = WorkspaceRuntimeIds.runtimeKeyFor(wsId, null, false)
+                val lease = coordinator.tryAcquireLease(wsKey) ?: continue
+                val snapshot = try {
+                    workspaceManager.snapshotWorkspaceSweepCandidates(root)
+                } finally {
+                    lease.close()
+                } ?: continue
+                if (snapshot.workspaceIdentity != preSnapshot.workspaceIdentity) continue
+                val preSet = preSnapshot.candidates.toHashSet()
+                val verifiedCandidates = snapshot.candidates.filter { it in preSet }
+                for (candidate in verifiedCandidates) {
+                    workspaceManager.deleteSweepCandidateVerified(
+                        root = root,
+                        workspaceIdentity = snapshot.workspaceIdentity,
+                        candidate = candidate,
+                        acquireWriteLock = true,
+                    )
+                }
+            } else {
+                val snapshot = workspaceManager.snapshotWorkspaceSweepCandidates(root) ?: continue
+                if (snapshot.candidates.isEmpty()) continue
+                if (coordinator.maintenanceMode(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED) == RuntimeMaintenanceMode.CLONING) {
+                    continue
+                }
+                val registeredNow = runCatching { dao.getAll().any { it.root == root } }.getOrDefault(true)
+                if (registeredNow) continue
+                for (candidate in snapshot.candidates) {
+                    workspaceManager.deleteSweepCandidateVerified(
+                        root = root,
+                        workspaceIdentity = snapshot.workspaceIdentity,
+                        candidate = candidate,
+                        acquireWriteLock = false,
+                    )
                 }
             }
         }
@@ -400,14 +444,57 @@ class WorkspaceRuntimeManager(
         for (ws in workspaces) {
             if (ws.remoteEnabled) continue
             val privLinux = workspaceManager.privateLinuxDir(ws.root)
-            if (!privLinux.isDirectory) continue
-            val size = WorkspaceSafeDelete.directorySizeBytesNoFollow(privLinux)
-            if (size <= 0L) continue
             if (ws.isSharedRuntime) {
-                orphanIds += ws.id
-                isolatedSizes[ws.id] = size
+                when (val probe = workspaceManager.probePrivateLinuxDir(ws.root)) {
+                    is PrivateLinuxProbeResult.Conflict -> {
+                        orphanIds += ws.id
+                        val size = when (probe.reason) {
+                            PrivateLinuxConflictReason.NON_EMPTY_DIR ->
+                                WorkspaceSafeDelete.directorySizeBytesNoFollow(privLinux)
+                            PrivateLinuxConflictReason.NOT_DIRECTORY -> probe.sizeBytes
+                            PrivateLinuxConflictReason.SYMLINK,
+                            PrivateLinuxConflictReason.UNREADABLE_DIR,
+                            -> 0L
+                        }
+                        if (size > 0L) isolatedSizes[ws.id] = size
+                    }
+                    else -> Unit
+                }
             } else {
-                isolatedSizes[ws.id] = size
+                if (!privLinux.isDirectory) continue
+                val size = WorkspaceSafeDelete.directorySizeBytesNoFollow(privLinux)
+                if (size > 0L) {
+                    isolatedSizes[ws.id] = size
+                }
+            }
+        }
+        // Re-check rows that may have changed while scanning so an older slow stats scan never
+        // overwrites a newly published orphan conflict or completed cleanup/switch.
+        val currentPublishedOrphans = _storageStats.value?.orphanIsolatedWorkspaceIds.orEmpty()
+        val latestWorkspaces = runCatching { dao.getAll() }.getOrNull()
+        if (latestWorkspaces != null) {
+            val initialById = workspaces.associateBy { it.id }
+            val latestById = latestWorkspaces.associateBy { it.id }
+            val toReverify = (orphanIds + currentPublishedOrphans + latestById.keys.filter { id ->
+                initialById[id]?.isSharedRuntime != latestById[id]?.isSharedRuntime
+            }).distinct()
+            for (wsId in toReverify) {
+                val curWs = latestById[wsId]
+                if (curWs == null || curWs.remoteEnabled || !curWs.isSharedRuntime) {
+                    orphanIds.remove(wsId)
+                    if (curWs == null || curWs.remoteEnabled) isolatedSizes.remove(wsId)
+                } else {
+                    when (workspaceManager.probePrivateLinuxDir(curWs.root)) {
+                        is PrivateLinuxProbeResult.Conflict -> orphanIds += wsId
+                        is PrivateLinuxProbeResult.Absent,
+                        is PrivateLinuxProbeResult.EmptyDir,
+                        -> {
+                            orphanIds.remove(wsId)
+                            isolatedSizes.remove(wsId)
+                        }
+                        is PrivateLinuxProbeResult.IoError -> Unit
+                    }
+                }
             }
         }
         val stats = RuntimeStorageStats(
@@ -421,6 +508,46 @@ class WorkspaceRuntimeManager(
         _storageStats.value = stats
         _sharedState.update { it.copy(stats = stats, revision = revisionCounter.incrementAndGet()) }
         stats
+    }
+
+    private suspend fun recordOrphanConflict(workspaceId: String) {
+        if (_storageStats.value == null) {
+            runCatching { computeStorageStats() }
+        }
+        val updated = _storageStats.updateAndGet { current ->
+            val base = current ?: RuntimeStorageStats(computedAt = System.currentTimeMillis())
+            if (workspaceId in base.orphanIsolatedWorkspaceIds) base
+            else base.copy(
+                orphanIsolatedWorkspaceIds = base.orphanIsolatedWorkspaceIds + workspaceId,
+                computedAt = System.currentTimeMillis(),
+            )
+        }
+        _sharedState.update { it.copy(stats = updated, revision = revisionCounter.incrementAndGet()) }
+    }
+
+    private fun clearOrphanConflict(workspaceId: String) {
+        val updated = _storageStats.updateAndGet { current ->
+            current?.copy(
+                orphanIsolatedWorkspaceIds = current.orphanIsolatedWorkspaceIds - workspaceId,
+                isolatedSizes = current.isolatedSizes - workspaceId,
+                computedAt = System.currentTimeMillis(),
+            )
+        }
+        _sharedState.update { it.copy(stats = updated, revision = revisionCounter.incrementAndGet()) }
+    }
+
+    private fun hasUncleanSourcePermissions(error: Throwable): Boolean {
+        val seen = java.util.IdentityHashMap<Throwable, Boolean>()
+        val stack = java.util.ArrayDeque<Throwable>()
+        stack.addLast(error)
+        while (stack.isNotEmpty()) {
+            val cur = stack.pollFirst() ?: break
+            if (seen.put(cur, true) != null) continue
+            if (cur is RootfsCloneException && cur.sourcePermissionsUnclean) return true
+            cur.cause?.let { stack.addLast(it) }
+            cur.suppressed.forEach { stack.addLast(it) }
+        }
+        return false
     }
 
     /**
@@ -758,16 +885,40 @@ class WorkspaceRuntimeManager(
      * Detaches a shared workspace to an isolated copy cloned from `shared/`.
      * Acquires a quiescent `CLONING` maintenance window on `shared` so `/usr` and `/var/lib/dpkg`
      * are copied consistently without holding `publishPreparedMany` across the copy I/O.
+     *
+     * Runs entirely on `Dispatchers.IO` with cooperative cancellation (no `runInterruptible`),
+     * pre-checks target `linux` for non-empty/symlink/unreadable leftovers before stopping sessions,
+     * publishes via same-parent `renameat` + `dao.updateInTransaction`, and performs long cleanup
+     * outside Gate in `NonCancellable`.
      */
     suspend fun detachSharedToIsolatedClone(
         workspaceId: String,
         onEntryCopied: ((Int) -> Unit)? = null,
     ) {
+        withContext(Dispatchers.IO) {
         require(isSharedReady()) { "Global shared Linux runtime is not installed" }
         val ws = dao.getById(workspaceId) ?: throw NoSuchElementException("Workspace not found: $workspaceId")
         require(!ws.remoteEnabled) { "Remote SSH workspace cannot clone local runtime" }
+        require(ws.isSharedRuntime) { "Workspace is not using the shared runtime" }
 
-        val sharedBytes = withContext(Dispatchers.IO) { WorkspaceSafeDelete.directorySizeBytesNoFollow(sharedLinuxDir) }
+        // Pre-check target `linux` before stopping any sessions so conflicts surface immediately.
+        when (val preProbe = workspaceManager.probePrivateLinuxDir(ws.root)) {
+            is PrivateLinuxProbeResult.Conflict -> {
+                recordOrphanConflict(workspaceId)
+                throw OrphanIsolatedDirConflictException(
+                    "已有独立环境残留，已保留。请先备份，确认不再需要后再清理残留。",
+                    preProbe.reason,
+                )
+            }
+            is PrivateLinuxProbeResult.IoError -> {
+                throw IOException(preProbe.message, preProbe.cause)
+            }
+            is PrivateLinuxProbeResult.Absent,
+            is PrivateLinuxProbeResult.EmptyDir,
+            -> Unit
+        }
+
+        val sharedBytes = WorkspaceSafeDelete.directorySizeBytesNoFollow(sharedLinuxDir)
         val required = (sharedBytes * 1.2).toLong() + CLONE_SAFETY_MARGIN_BYTES
         val available = availableBytesFor(filesRoot)
         require(available >= required) {
@@ -779,19 +930,31 @@ class WorkspaceRuntimeManager(
             listOf(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED, wsKey),
             RuntimeMaintenanceMode.CLONING,
         )
-        var keepQuarantined = false
+        var keepBothQuarantined = false
+        var keepSharedQuarantined = false
         val privLinux = workspaceManager.privateLinuxDir(ws.root)
-        val staging = File(privLinux.parentFile, "linux.staging.${UUID.randomUUID().toString().take(10)}")
-        var oldTrash: File? = null
+        var createdStaging: ClonedStagingResult? = null
+        var committed = false
+
         try {
-            // Phase 1: Drain active sessions/leases on shared so /usr + dpkg are quiescent during copy.
+            // Phase 1: Drain active sessions/leases on shared (including shared CLI host) so source is quiescent.
             coordinator.withMembershipLock {
+                val latestBeforeDrain = dao.getById(workspaceId)
+                    ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+                require(latestBeforeDrain.isSharedRuntime && latestBeforeDrain.root == ws.root) {
+                    "Workspace runtime state changed before cloning"
+                }
                 val liveMembers = liveSharedWorkspaces()
-                val participants = participantIdsForShared((liveMembers + ws).distinctBy { it.id })
+                val participants = participantIdsForShared((liveMembers + latestBeforeDrain).distinctBy { it.id })
                 runtimeGate.publishPreparedMany(
                     workspaceIds = participants,
                     prepare = { participants.associateWith { WorkspaceChangeSpec.structural() } },
                     publish = {
+                        val liveTarget = dao.getById(workspaceId)
+                            ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+                        require(liveTarget.isSharedRuntime && liveTarget.root == ws.root) {
+                            "Workspace runtime state changed before cloning"
+                        }
                         closeRuntimeSessions(
                             WorkspaceRuntimeIds.RUNTIME_KEY_SHARED,
                             liveMembers.map { it.id to it.root } + (WorkspaceRuntimeIds.SHARED_RUNTIME_GATE_ID to WorkspaceRuntimeIds.SHARED_CLI_HOST_ID),
@@ -799,55 +962,155 @@ class WorkspaceRuntimeManager(
                         val drainedShared = coordinator.awaitLeasesDrained(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
                         val drainedWs = coordinator.awaitLeasesDrained(wsKey)
                         if (!drainedShared || !drainedWs) {
-                            keepQuarantined = true
+                            keepBothQuarantined = true
                             error("Timed out waiting for shared sessions to pause before cloning")
                         }
+                        // Materialize missing `workspaces/<root>` for legitimate lazy local workspaces
+                        // ONLY while Gate guarantees the workspace is live and not closed/deleted.
+                        workspaceManager.ensureWorkspaceParentDirNoFollow(ws.root)
                     },
                 )
             }
 
-            // Phase 2: Copy tree outside Gate while `CLONING` maintenance keeps shared quiescent.
-            runInterruptible(Dispatchers.IO) {
-                WorkspaceSafeDelete.copyTreeNoFollow(sharedLinuxDir, staging, onEntry = onEntryCopied)
-                WorkspaceRuntimeTxn.markComplete(staging)
+            // Phase 2: Lossless single-pass clone outside membership lock & Gate (cooperative cancellation).
+            createdStaging = try {
+                workspaceManager.cloneSharedRootfs(
+                    sharedLinuxDir = sharedLinuxDir,
+                    runtimeBaseDir = runtimeBaseDir,
+                    root = ws.root,
+                    onEntry = onEntryCopied,
+                )
+            } catch (t: Throwable) {
+                if (hasUncleanSourcePermissions(t)) {
+                    keepSharedQuarantined = true
+                }
+                throw t
             }
 
-            // Phase 3: Atomically swap into W/linux and commit DB.
+            // Phase 3: Re-verify row/staging/target inside Gate, atomic same-parent renameat + Room txn.
+            val staging = createdStaging!!
             coordinator.withMembershipLock {
                 runtimeGate.publishPreparedMany(
                     workspaceIds = listOf(workspaceId),
                     prepare = { mapOf(workspaceId to WorkspaceChangeSpec.structural()) },
                     publish = {
-                        if (privLinux.exists()) {
-                            val trash = File(privLinux.parentFile, "linux.trash.${UUID.randomUUID().toString().take(10)}")
-                            require(privLinux.renameTo(trash)) { "Failed to displace existing workspace linux directory" }
-                            oldTrash = trash
+                        val latest = dao.getById(workspaceId)
+                            ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+                        require(latest.isSharedRuntime && latest.root == ws.root) {
+                            "Workspace runtime state changed before clone commit"
                         }
-                        require(staging.renameTo(privLinux)) { "Failed to commit cloned rootfs into workspace" }
-                        ProotShellRunner.invalidatePatchedLinuxDir(privLinux)
-                        val now = System.currentTimeMillis()
-                        dao.updateLinuxRuntimeId(workspaceId, null, now)
-                        if (ws.shellStatus != WorkspaceShellStatus.BROKEN.name) {
-                            dao.updateShellStatus(workspaceId, WorkspaceShellStatus.READY.name, now)
+                        require(isSharedReady()) { "Global shared Linux runtime became unavailable before commit" }
+                        require(workspaceManager.verifyStagingIdentity(ws.root, staging.name, staging.identity)) {
+                            "Cloned staging directory changed or vanished before commit"
                         }
-                        dao.getById(workspaceId)?.let(onTopologyChanged)
+
+                        val savedEmptyDirMode = when (val targetProbe = workspaceManager.probePrivateLinuxDir(ws.root)) {
+                            is PrivateLinuxProbeResult.Absent -> null
+                            is PrivateLinuxProbeResult.EmptyDir -> targetProbe.mode
+                            is PrivateLinuxProbeResult.Conflict -> {
+                                recordOrphanConflict(workspaceId)
+                                throw OrphanIsolatedDirConflictException(
+                                    "已有独立环境残留，已保留。请先备份，确认不再需要后再清理残留。",
+                                    targetProbe.reason,
+                                )
+                            }
+                            is PrivateLinuxProbeResult.IoError -> {
+                                throw IOException(targetProbe.message, targetProbe.cause)
+                            }
+                        }
+
+                        currentCoroutineContext().ensureActive()
+
+                        withContext(NonCancellable) {
+                            try {
+                                workspaceManager.publishClonedStaging(ws.root, staging.name, staging.identity)
+                            } catch (conflict: OrphanIsolatedDirConflictException) {
+                                recordOrphanConflict(workspaceId)
+                                throw conflict
+                            }
+
+                            val updatedRow = try {
+                                dao.updateInTransaction(workspaceId) { current ->
+                                    check(current.isSharedRuntime && current.root == ws.root) {
+                                        "Workspace runtime state changed during commit transaction"
+                                    }
+                                    val nextShellStatus = if (current.shellStatus == WorkspaceShellStatus.BROKEN.name) {
+                                        current.shellStatus
+                                    } else {
+                                        WorkspaceShellStatus.READY.name
+                                    }
+                                    current.copy(
+                                        linuxRuntimeId = null,
+                                        shellStatus = nextShellStatus,
+                                    )
+                                }
+                            } catch (dbErr: Throwable) {
+                                val recheck = runCatching { dao.getById(workspaceId) }
+                                if (recheck.isSuccess) {
+                                    val row = recheck.getOrNull()
+                                    if (row == null || row.isSharedRuntime) {
+                                        workspaceManager.rollbackPublishedLinux(
+                                            ws.root,
+                                            staging.name,
+                                            staging.identity,
+                                            savedEmptyDirMode,
+                                        )
+                                    } else {
+                                        // DB actually committed; keep published linux intact.
+                                        committed = true
+                                    }
+                                } else {
+                                    // Ambiguous DB outcome; never guess-delete published linux.
+                                    committed = true
+                                }
+                                throw dbErr
+                            }
+
+                            if (updatedRow == null) {
+                                workspaceManager.rollbackPublishedLinux(
+                                    ws.root,
+                                    staging.name,
+                                    staging.identity,
+                                    savedEmptyDirMode,
+                                )
+                                throw NoSuchElementException("Workspace no longer exists during clone commit")
+                            }
+
+                            committed = true
+                            runCatching { onTopologyChanged(updatedRow) }
+                                .onFailure { Log.w(TAG, "onTopologyChanged failed after clone commit", it) }
+                            runCatching { ProotShellRunner.invalidatePatchedLinuxDir(privLinux) }
+                                .onFailure { Log.w(TAG, "invalidatePatchedLinuxDir failed after clone commit", it) }
+                            runCatching { clearOrphanConflict(workspaceId) }
+                                .onFailure { Log.w(TAG, "clearOrphanConflict failed after clone commit", it) }
+                        }
                     },
                 )
             }
-        } catch (e: Throwable) {
-            WorkspaceSafeDelete.deleteTreeNoFollow(staging)
-            throw e
         } finally {
-            token.release(keepQuarantined = keepQuarantined)
             withContext(NonCancellable) {
-                refreshSharedSnapshot()
-                oldTrash?.let { trash ->
-                    scope.launch(Dispatchers.IO) {
-                        WorkspaceSafeDelete.deleteTreeNoFollow(trash)
-                        refreshStorageStatsAsync()
+                val stagingToClean = createdStaging
+                if (!committed && stagingToClean != null) {
+                    runCatching {
+                        workspaceManager.deleteStagingIfMatches(ws.root, stagingToClean.name, stagingToClean.identity)
+                    }.onFailure {
+                        Log.w(TAG, "Failed cleaning clone staging outside Gate", it)
                     }
-                } ?: refreshStorageStatsAsync()
+                }
+                if (keepBothQuarantined) {
+                    token.release(keepQuarantined = true)
+                } else {
+                    if (keepSharedQuarantined) {
+                        coordinator.quarantine(WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
+                    }
+                    token.release(keepQuarantined = false)
+                }
+                runCatching { refreshSharedSnapshot() }
+                    .onFailure { Log.w(TAG, "refreshSharedSnapshot failed in clone finally", it) }
+                runCatching { refreshStorageStatsAsync() }
+                    .onFailure { Log.w(TAG, "refreshStorageStatsAsync failed in clone finally", it) }
             }
+        }
         }
     }
 
@@ -961,19 +1224,22 @@ class WorkspaceRuntimeManager(
 
     /** Removes an orphaned private `workspaces/<root>/linux/` directory on a workspace already bound to shared. */
     suspend fun cleanOrphanIsolatedDir(workspaceId: String): Long = withContext(Dispatchers.IO) {
-        val ws = dao.getById(workspaceId) ?: return@withContext 0L
-        require(ws.isSharedRuntime) { "Workspace is not using the shared runtime" }
-        val privLinux = workspaceManager.privateLinuxDir(ws.root)
-        if (!privLinux.exists()) return@withContext 0L
-        val size = WorkspaceSafeDelete.directorySizeBytesNoFollow(privLinux)
-        val trash = File(privLinux.parentFile, "linux.trash.${UUID.randomUUID().toString().take(10)}")
-        if (privLinux.renameTo(trash)) {
-            WorkspaceSafeDelete.deleteTreeNoFollow(trash)
-        } else {
-            WorkspaceSafeDelete.deleteTreeNoFollow(privLinux)
+        val wsKey = WorkspaceRuntimeIds.runtimeKeyFor(workspaceId, null, false)
+        val token = coordinator.beginMaintenance(listOf(wsKey), RuntimeMaintenanceMode.CLEANING_SYSTEM_CACHE)
+        try {
+            val ws = dao.getById(workspaceId) ?: return@withContext 0L
+            require(!ws.remoteEnabled) { "Remote SSH workspace does not have a local isolated directory" }
+            require(ws.isSharedRuntime) { "Workspace is not using the shared runtime" }
+            val freed = workspaceManager.cleanOrphanPrivateLinux(ws.root) {
+                clearOrphanConflict(workspaceId)
+            }
+            withContext(NonCancellable) {
+                refreshStorageStatsAsync()
+            }
+            freed
+        } finally {
+            token.release()
         }
-        refreshStorageStatsAsync()
-        size
     }
 
     private suspend fun publishSharedStatusAndCloseSessions(shellStatus: String) {

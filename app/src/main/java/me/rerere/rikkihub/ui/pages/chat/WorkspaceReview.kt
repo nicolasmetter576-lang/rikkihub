@@ -85,9 +85,14 @@ private fun workspaceName(id: Uuid?, workspaces: List<WorkspaceEntity>): String 
 @Composable
 private fun WorkspaceTarget.description(workspaces: List<WorkspaceEntity>): String {
     val name = workspaceName(workspaceId, workspaces)
-    if (workspaceId == null) return name
+    val base = if (workspaceId != null && extraWorkspaceIds.isNotEmpty()) {
+        stringResource(R.string.workspace_bound_more, name, extraWorkspaceIds.size)
+    } else name
+    if (workspaceId == null) {
+        return if (locked) stringResource(R.string.workspace_chat_unbound) else base
+    }
     val access = stringResource(if (workspaceCwdScoped) R.string.workspace_cwd_scoped else R.string.workspace_entire)
-    return "$name · ${workspaceCwd ?: "/workspace"} · $access"
+    return "$base · ${workspaceCwd ?: "/workspace"} · $access"
 }
 
 @Composable
@@ -97,8 +102,16 @@ internal fun WorkspaceDraftStatus(vm: ChatVM, draft: ChatDraft, target: Workspac
             Text(
                 when {
                     target == null -> stringResource(R.string.workspace_send_changed)
-                    target.workspaceId == null -> stringResource(R.string.workspace_currently_none)
-                    else -> stringResource(R.string.workspace_send_now, workspaceName(target.workspaceId, workspaces))
+                    target.workspaceId == null -> stringResource(
+                        if (target.locked) R.string.workspace_chat_unbound else R.string.workspace_currently_none
+                    )
+                    else -> {
+                        val primaryName = workspaceName(target.workspaceId, workspaces)
+                        val label = if (target.extraWorkspaceIds.isNotEmpty()) {
+                            stringResource(R.string.workspace_bound_more, primaryName, target.extraWorkspaceIds.size)
+                        } else primaryName
+                        stringResource(R.string.workspace_send_now, label)
+                    }
                 },
                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
             )
@@ -138,7 +151,7 @@ internal fun WorkspaceDraftStatus(vm: ChatVM, draft: ChatDraft, target: Workspac
                             send.unconfirmed == Unconfirmed.CANCELLATION -> stringResource(R.string.workspace_send_check)
                             send.submitting -> stringResource(R.string.workspace_submitting)
                             send.bindingOperation != null &&
-                                WorkspaceSelection.pendingFor(send.target.assistantId)?.operation == send.bindingOperation ->
+                                WorkspaceSelection.pendingFor(send.target, vm.conversation.value.id)?.operation == send.bindingOperation ->
                                 if (send.workspaceId == null) stringResource(R.string.workspace_unbinding_wait)
                                 else stringResource(R.string.workspace_binding_wait, workspaceName(send.workspaceId, workspaces))
                             else -> stringResource(R.string.media_creation_status_queued)
@@ -212,7 +225,7 @@ internal fun WorkspaceReviewSheet(
     attachedId: Uuid?,
 ) {
     val context = LocalContext.current
-    val binding = WorkspaceSelection.pendingFor(chat.assistantId)
+    val binding = WorkspaceSelection.pendingFor(chat)
     val previous = when (review) {
         is WorkspaceReview.Queued -> review.message.workspace
         is WorkspaceReview.Attached -> review.state.workspace

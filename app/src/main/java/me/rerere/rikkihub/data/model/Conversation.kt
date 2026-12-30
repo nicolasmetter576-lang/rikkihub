@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.ai.ui.ContextCheckpointMetadata
@@ -64,6 +65,11 @@ data class Conversation(
     val workspaceCwd: String? = null,
     // 选了 workspaceCwd 时模型只看得到该目录；默认开
     val workspaceCwdScoped: Boolean = true,
+    // 会话级工作区锁（默认开锁跟随助手；闭锁/损坏态独立于助手设置）
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    @Serializable(with = ChatWorkspaceSelectionSerializer::class)
+    val workspaceSelection: ChatWorkspaceSelection = ChatWorkspaceSelection.Unlocked(),
     // 所属文件夹（助手内分组），null 表示未归入任何文件夹
     val folderId: Uuid? = null,
     // 酒馆会话状态：聊天变量、世界书计时状态、{{pick}} 重掷种子等。形状由 :tavern 决定，这里是不透明 JSON
@@ -110,7 +116,7 @@ data class Conversation(
         }
 
     val files: List<Uri>
-        get() = localFileUrls().map { it.toUri() }
+        get() = localFileUrls().filter { it.startsWith("file:") }.map { it.toUri() }
 
     /**
      *  当前选中的 message
@@ -389,20 +395,31 @@ internal fun Conversation.insertContextCheckpoint(
     afterNodeId: Uuid,
     summary: String,
     meta: ContextCheckpointMetadata? = null,
+    checkpointNodeId: Uuid = Uuid.random(),
+    checkpointMessageId: Uuid = Uuid.random(),
 ): Conversation? {
     val index = messageNodes.indexOfFirst { it.id == afterNodeId }
     if (index == -1) return null
     val checkpointMessage = if (meta?.kind == ContextCheckpointKind.CLEAR && summary.isBlank()) {
         UIMessage(
+            id = checkpointMessageId,
             role = MessageRole.USER,
             parts = emptyList(),
             isContextCheckpoint = true,
             checkpointMeta = meta,
         )
     } else {
-        summaryMessage(summary, index).copy(isContextCheckpoint = true, checkpointMeta = meta)
+        summaryMessage(summary, index).copy(
+            id = checkpointMessageId,
+            isContextCheckpoint = true,
+            checkpointMeta = meta,
+        )
     }
-    val checkpoint = checkpointMessage.toMessageNode()
+    val checkpoint = MessageNode(
+        id = checkpointNodeId,
+        messages = listOf(checkpointMessage),
+        selectIndex = 0,
+    )
     return copy(
         messageNodes = messageNodes.subList(0, index + 1) + checkpoint +
             messageNodes.subList(index + 1, messageNodes.size),
@@ -427,7 +444,13 @@ internal fun Conversation.appendClearContextCheckpoint(meta: ContextCheckpointMe
  * 模型已经被删除的旧消息无从补起，保持原样。
  */
 fun Conversation.fillModelSnapshots(settings: Settings): Conversation {
-    val models = settings.providers.flatMap { it.models }.associateBy { it.id }
+    val models = buildMap<Uuid, Pair<Model, AIAvatar?>> {
+        for (provider in settings.providers) {
+            for (model in provider.models) {
+                put(model.id, model to provider.avatar)
+            }
+        }
+    }
     if (models.isEmpty()) return this
     val nodes = messageNodes.map { node ->
         val messages = node.messages.map { it.fillModelSnapshot(models) }
@@ -436,10 +459,17 @@ fun Conversation.fillModelSnapshots(settings: Settings): Conversation {
     return if (nodes == messageNodes) this else copy(messageNodes = nodes)
 }
 
-private fun UIMessage.fillModelSnapshot(models: Map<Uuid, Model>): UIMessage {
+private fun UIMessage.fillModelSnapshot(models: Map<Uuid, Pair<Model, AIAvatar?>>): UIMessage {
     if (modelSnapshot != null) return this
-    val model = modelId?.let(models::get) ?: return this
-    return copy(modelSnapshot = ModelSnapshot(modelId = model.modelId, displayName = model.displayName))
+    val (model, providerAvatar) = modelId?.let(models::get) ?: return this
+    return copy(
+        modelSnapshot = ModelSnapshot(
+            modelId = model.modelId,
+            displayName = model.displayName,
+            avatar = model.avatar,
+            providerAvatar = providerAvatar,
+        )
+    )
 }
 
 internal fun Conversation.localFileUrls(): Set<String> = buildSet {
@@ -450,10 +480,17 @@ internal fun List<UIMessagePart>.localFileUrls(): Set<String> = buildSet {
     addLocalFileUrls(this@localFileUrls)
 }
 
+/** 收集单条消息的本地文件引用（正文附件 + 模型/供应商头像快照路径）。 */
+internal fun MutableSet<String>.addLocalFileUrls(message: UIMessage) {
+    addLocalFileUrls(message.parts)
+    message.modelSnapshot?.avatar?.imagePathOrNull?.let(::add)
+    message.modelSnapshot?.providerAvatar?.imagePathOrNull?.let(::add)
+}
+
 /** 未选中的消息分支也要保护，嵌套工具和重复引用沿用首次出现的顺序。 */
 internal fun MutableSet<String>.addLocalFileUrls(conversation: Conversation) {
     for (node in conversation.messageNodes) {
-        for (i in node.messages.indices) addLocalFileUrls(node.messages[i].parts)
+        for (i in node.messages.indices) addLocalFileUrls(node.messages[i])
     }
 }
 
@@ -488,7 +525,7 @@ internal fun MutableSet<String>.addLocalFileUrls(parts: List<UIMessagePart>) {
                 continue
             }
 
-            is UIMessagePart.Text, is UIMessagePart.Reasoning, UIMessagePart.Search -> continue
+            is UIMessagePart.Text, is UIMessagePart.Notice, is UIMessagePart.Reasoning, UIMessagePart.Search -> continue
         }
         if (url.startsWith("file://")) add(url)
     }

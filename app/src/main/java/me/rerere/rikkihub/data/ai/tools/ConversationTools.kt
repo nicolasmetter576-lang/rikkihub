@@ -26,8 +26,8 @@ import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
-import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.effectiveHistory
 import me.rerere.rikkihub.utils.JsonInstant
@@ -58,9 +58,9 @@ private fun UIMessagePart.Tool.confirmedFileResult() =
 
 // Binds an immutable historical result to a single child and slot. It confers no tool or file access.
 private fun UIMessage.receiptDigest(
-    owner: Uuid, assistant: Uuid, settings: Settings, slot: Int, tool: UIMessagePart.Tool, source: String, generation: Long,
+    owner: Uuid, assistant: Uuid, binding: String?, settings: Settings, slot: Int, tool: UIMessagePart.Tool, source: String, generation: Long,
 ): String = CliPrompts.hash(JsonInstant.encodeToString(listOf(
-    owner.toString(), assistant.toString(), settings.workspaceBinding(assistant), settings.agyAuthGeneration,
+    owner.toString(), assistant.toString(), binding, settings.agyAuthGeneration,
     source, generation.toString(), cliToolScope, id.toString(), slot.toString(), tool.toolCallId, tool.toolName,
     tool.input, tool.metadata?.obj(AcpParts.META_KEY)?.toString(), JsonInstant.encodeToString(tool.output),
 )))
@@ -71,17 +71,20 @@ private fun UIMessage.receiptOwner(
     val saved = tool.metadata?.obj(FORK_RECEIPT) ?: return null
     val source = saved.str("source")?.let(Uuid::parseOrNull) ?: return null
     val generation = (saved["generation"] as? JsonPrimitive)?.longOrNull ?: return null
-    if (saved.str("digest") != receiptDigest(chat.id, chat.assistantId, settings, slot, tool, source.toString(), generation)) return null
+    val binding = chat.effectiveWorkspaceBindingId(settings)
+    if (saved.str("digest") != receiptDigest(chat.id, chat.assistantId, binding, settings, slot, tool, source.toString(), generation)) return null
     return source to generation
 }
 
 internal fun UIMessage.withForkToolReceipts(
     original: UIMessage, source: Conversation, childId: Uuid, settings: Settings,
+    childBinding: String? = source.effectiveWorkspaceBindingId(settings),
 ): UIMessage {
     val cli = source.cliSession ?: return this
+    val sourceBinding = source.effectiveWorkspaceBindingId(settings)
     if (cli.agentId != CliAgent.AGY || cliToolScope == null || id != original.id || cliToolScope != original.cliToolScope ||
         AgyWorkspaceBinding.managedLoginChanged(cli.agyLoginSource, settings) ||
-        cli.agyBindingId?.let { it != settings.workspaceBinding(source.assistantId) } == true
+        cli.agyBindingId?.let { it != sourceBinding } == true
     ) return this
     val copied = parts.mapIndexed { index, part ->
         if (part !is UIMessagePart.Tool || !part.confirmedFileResult()) return@mapIndexed part
@@ -95,7 +98,7 @@ internal fun UIMessage.withForkToolReceipts(
         val receipt = buildJsonObject {
             put("source", owner.toString())
             put("generation", generation)
-            put("digest", receiptDigest(childId, source.assistantId, settings, index, part, owner.toString(), generation))
+            put("digest", receiptDigest(childId, source.assistantId, childBinding, settings, index, part, owner.toString(), generation))
         }
         part.copy(metadata = JsonObject(part.metadata.orEmpty() + (FORK_RECEIPT to receipt)))
     }
@@ -119,16 +122,16 @@ internal fun Conversation.forkResultReader(
 }
 
 private suspend fun ConversationRepository.searchHistory(
-    query: String, limit: Int, assistants: Set<Uuid>? = null,
+    query: String, limit: Int, assistants: Set<Uuid>,
 ): List<MessageSearchResult> {
+    if (assistants.isEmpty()) return emptyList()
     val prefix = currentCoroutineContext()[ConversationToolHistory]?.prefix
     val matches = mutableListOf<MessageSearchResult>()
     var offset = 0
     while (matches.size < limit) {
-        val page = if (assistants == null) searchMessages(query, MessageSearchSort.RELEVANCE, offset = offset)
-        else searchMessagesOfAssistants(query, assistants, offset)
+        val page = searchMessagesOfAssistants(query, assistants, offset)
         if (page.isEmpty()) break
-        matches += modelSearchHits(page, query, prefix)
+        matches += modelSearchHits(page, query, prefix, assistants)
         offset += page.size
     }
     return matches.take(limit)
@@ -176,8 +179,9 @@ fun createConversationTools(
             listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
         }
     ),
+    // 和 recent_chats 一样只查当前助手的对话，防止跨助手泄漏隐私或串库 (#2372)
     conversationSearchTool { query, limit ->
-        conversationRepo.searchHistory(query, limit)
+        conversationRepo.searchHistory(query, limit, setOf(assistantId))
     },
 )
 

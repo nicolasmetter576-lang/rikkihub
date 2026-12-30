@@ -11,6 +11,7 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import me.rerere.ai.provider.BalanceOption
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.QuotaQuery
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -112,7 +113,12 @@ val DEFAULT_PROVIDERS = listOf(
             enabled = true,
             apiPath = "/user/balance",
             resultPath = "balance_infos[0].total_balance"
-        )
+        ),
+        quotaQuery = QuotaQuery(
+            enabled = true,
+            url = "{{baseUrl}}/user/balance",
+            resultPath = "balance_infos[0].total_balance",
+        ),
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("d6c4d8c6-3f62-4ca9-a6f3-7ade6b15ecc3"),
@@ -125,7 +131,12 @@ val DEFAULT_PROVIDERS = listOf(
             enabled = true,
             apiPath = "/users/me/balance",
             resultPath = "data.available_balance"
-        )
+        ),
+        quotaQuery = QuotaQuery(
+            enabled = true,
+            url = "{{baseUrl}}/users/me/balance",
+            resultPath = "data.available_balance",
+        ),
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("d5734028-d39b-4d41-9841-fd648d65440e"),
@@ -137,7 +148,12 @@ val DEFAULT_PROVIDERS = listOf(
             enabled = true,
             apiPath = "/credits",
             resultPath = "data.total_credits - data.total_usage",
-        )
+        ),
+        quotaQuery = QuotaQuery(
+            enabled = true,
+            url = "{{baseUrl}}/credits",
+            resultPath = "data.total_credits - data.total_usage",
+        ),
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("386e0f29-8228-4512-affe-8fd8add82d88"),
@@ -150,7 +166,12 @@ val DEFAULT_PROVIDERS = listOf(
             enabled = true,
             apiPath = "/credits",
             resultPath = "balance",
-        )
+        ),
+        quotaQuery = QuotaQuery(
+            enabled = true,
+            url = "{{baseUrl}}/credits",
+            resultPath = "balance",
+        ),
     ),
     ProviderSetting.OpenAI(
         id = TOKEN_PONY_PROVIDER_ID,
@@ -232,6 +253,11 @@ val DEFAULT_PROVIDERS = listOf(
         apiKey = "",
         enabled = false,
         builtIn = true,
+        quotaQuery = QuotaQuery(
+            enabled = true,
+            url = "{{baseUrl}}/platform/balance",
+            resultPath = "balance_infos[0].total_available",
+        ),
     ),
 )
 
@@ -273,22 +299,31 @@ internal fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): Provi
         else -> error("Unsupported provider type: $type")
     }
     val convertedBaseUrl = sourceBaseUrl.convertToTargetBaseUrl(targetDefaultBaseUrl)
+    val quotaQuery = when (this) {
+        is ProviderSetting.OpenAI -> this.quotaQuery
+        is ProviderSetting.Google -> this.quotaQuery
+        is ProviderSetting.Claude -> this.quotaQuery
+        else -> null
+    }
 
     return when (type) {
         ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
+            balanceOption = this.balanceOption, quotaQuery = quotaQuery, builtIn = this.builtIn, customHeaders = this.customHeaders,
+            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl,
+            avatar = this.avatar,
         )
         ProviderSetting.Google::class -> ProviderSetting.Google(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
+            balanceOption = this.balanceOption, quotaQuery = quotaQuery, builtIn = this.builtIn, customHeaders = this.customHeaders,
+            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl,
+            avatar = this.avatar,
         )
         ProviderSetting.Claude::class -> ProviderSetting.Claude(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
+            balanceOption = this.balanceOption, quotaQuery = quotaQuery, builtIn = this.builtIn, customHeaders = this.customHeaders,
+            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl,
+            avatar = this.avatar,
         )
         else -> error("Unsupported provider type: $type")
     }

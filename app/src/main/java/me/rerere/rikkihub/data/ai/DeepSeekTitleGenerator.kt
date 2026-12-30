@@ -39,7 +39,7 @@ internal fun selectCliTitleMessages(
         val message = nodes[index].currentMessage
         val user = message.role == MessageRole.USER
         if (!user && message.role != MessageRole.ASSISTANT) continue
-        val hidden = message.isSynthetic || message.isContextCheckpoint || message.isCancelledUnsent ||
+        val hidden = message.isSynthetic || message.isContextCheckpoint || message.isNoticeOnly() || message.isCancelledUnsent ||
             (excluded.isNotEmpty() && message.id.toString() in excluded)
         if (user) skipReply = hidden
         if (hidden || skipReply) continue
@@ -115,7 +115,7 @@ internal fun selectMessagesForDeepSeekTitle(
     maxCodePointsPerMessage: Int = MAX_TITLE_MESSAGE_CODE_POINTS,
 ): List<DeepSeekTitleMessage> {
     val selected = messages.asReversed().asSequence().mapNotNull { message ->
-        if (message.isSynthetic || message.isContextCheckpoint) return@mapNotNull null
+        if (message.isSynthetic || message.isContextCheckpoint || message.isNoticeOnly()) return@mapNotNull null
         if (message.role != MessageRole.USER && message.role != MessageRole.ASSISTANT) return@mapNotNull null
         val rawText = message.toText()
         val text = if (message.role == MessageRole.ASSISTANT) {
@@ -144,7 +144,7 @@ internal fun fallbackTruncatedTitle(
 ): String? {
     val firstUserText = messages.firstNotNullOfOrNull { message ->
         if (message.role != MessageRole.USER || message.isSynthetic || message.isContextCheckpoint ||
-            message.isCancelledUnsent
+            message.isNoticeOnly() || message.isCancelledUnsent
         ) {
             return@firstNotNullOfOrNull null
         }

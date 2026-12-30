@@ -46,6 +46,7 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
+import me.rerere.rikkihub.data.db.entity.SandboxServicePreset
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
@@ -89,11 +90,31 @@ import me.rerere.rikkihub.web.dto.WorkspaceRemoteProbeRequest
 import me.rerere.rikkihub.web.dto.WorkspaceRemoteProbeResponse
 import me.rerere.rikkihub.web.dto.WorkspaceRemoteStatusResponse
 import me.rerere.rikkihub.web.dto.WorkspaceRemoteUpsertRequest
+import me.rerere.rikkihub.web.dto.WorkspaceSandboxResetRequest
+import me.rerere.rikkihub.web.dto.WorkspaceSandboxTestResponse
+import me.rerere.rikkihub.web.dto.WorkspaceSandboxUpsertRequest
 import me.rerere.rikkihub.web.dto.toDto
 import me.rerere.rikkihub.web.dto.toRemoteDto
+import me.rerere.rikkihub.web.dto.toSandboxDto
+import me.rerere.rikkihub.data.workspace.SandboxApiKeyRequiredForEndpointChangeException
+import me.rerere.rikkihub.data.workspace.SandboxCreationConfigLockedException
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteDraft
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxDraft
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxService
+import me.rerere.workspace.sandbox.SandboxAddressException
+import me.rerere.workspace.sandbox.SandboxAuthException
+import me.rerere.workspace.sandbox.SandboxBusyException
+import me.rerere.workspace.sandbox.SandboxConfigMissingException
+import me.rerere.workspace.sandbox.SandboxConnectionConfig
+import me.rerere.workspace.sandbox.SandboxLostException
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
+import me.rerere.workspace.sandbox.SandboxRedirectException
+import me.rerere.workspace.sandbox.SandboxRequestException
+import me.rerere.workspace.sandbox.SandboxStatus
+import me.rerere.workspace.sandbox.SandboxUncertainCreateException
 import me.rerere.workspace.ssh.SshAuthType
 import me.rerere.workspace.ssh.SshAuthenticationException
 import me.rerere.workspace.ssh.SshHostKeyChangedException
@@ -139,6 +160,8 @@ fun Route.workspaceRoutes(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     // 转为本地 / 同步回电脑 / 重新连接（App/Web 共用的服务级任务）；null 时不挂这些路由
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
+    // 云沙箱工作区服务（E2B / 千问 / 自定义）；null 时不挂云沙箱路由
+    sandboxService: WorkspaceSandboxService? = null,
 ) {
     // (workspaceId / runtimeKey, area) 粒度互斥: 序列化单删/批删/归档（共享 LINUX 区按 runtimeKey 串行）
     val fileOpLocks = WorkspaceFileOperationLocks()
@@ -199,8 +222,9 @@ fun Route.workspaceRoutes(
 
     suspend fun WorkspaceEntity.toFullDto() =
         toDto(
-            remoteStatus = remoteService?.getStatus(id),
+            remoteStatus = if (isSsh) remoteService?.getStatus(id) else null,
             storageStats = sharedRuntimeManager()?.storageStats?.value,
+            sandboxStatus = if (isSandbox) sandboxService?.getStatus(id, refreshRemote = false) else null,
         )
 
     fun parseMirrorOrNull(raw: String?): me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror? {
@@ -412,7 +436,28 @@ fun Route.workspaceRoutes(
                 ?: CodemodeApprovalPolicy.FOLLOW_TOOLS
             val workspace = try {
                 val remoteReq = request.remote
-                if (remoteReq != null) {
+                val sandboxReq = request.sandbox
+                if (remoteReq != null && sandboxReq != null) {
+                    throw BadRequestException("Cannot configure both SSH remote and cloud sandbox at the same time")
+                }
+                if (sandboxReq != null) {
+                    if (mode == WorkspaceMode.FREEHAND) {
+                        throw BadRequestException("Freehand mode is not supported for cloud sandbox workspaces")
+                    }
+                    val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+                    val draft = parseSandboxDraft(sandboxReq)
+                    val apiKey = sandboxReq.apiKey?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: throw BadRequestException("Cloud sandbox API key is required")
+                    mapSandboxApiErrors {
+                        svc.createSandboxWorkspace(
+                            name = request.name.orEmpty(),
+                            draft = draft,
+                            apiKey = apiKey,
+                            codemodeMode = codemodeMode,
+                            codemodeApproval = codemodeApproval,
+                        )
+                    }
+                } else if (remoteReq != null) {
                     val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
                     val (draft, secret) = parseRemoteUpsert(remoteReq)
                     val requiredSecret = secret ?: throw BadRequestException("SSH credentials are required")
@@ -500,6 +545,9 @@ fun Route.workspaceRoutes(
                         harnessMinimal = patch.harnessMinimal,
                         freehand = patch.freehand,
                     )
+                    if (workspace.isSandbox && nextMode == WorkspaceMode.FREEHAND) {
+                        throw IllegalArgumentException("Freehand mode is not supported for cloud sandbox workspaces")
+                    }
                     val nextCodemodeMode = patch.codemodeMode ?: workspace.resolvedCodemodeMode
                     val nextCodemodeApproval = patch.codemodeApproval ?: workspace.resolvedCodemodeApproval
                     val leavingFreehand = workspace.mode == WorkspaceMode.FREEHAND && nextMode != workspace.mode
@@ -612,10 +660,148 @@ fun Route.workspaceRoutes(
 
         delete("/{id}") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val skipRemoteKill = when (val raw = call.request.queryParameters["skipRemoteKill"]) {
+                null -> false
+                "true" -> true
+                "false" -> false
+                else -> throw BadRequestException("Invalid skipRemoteKill parameter: $raw")
+            }
+            val targetWorkspace = workspaceRepository.getById(id)
             terminalManager.closeWorkspace(id)
-            val deleted = workspaceRepository.delete(id)
+            val deleted = try {
+                workspaceRepository.delete(id, skipRemoteSandboxKill = skipRemoteKill)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                if (targetWorkspace?.isSandbox == true && isSandboxDeleteKillFailure(error)) {
+                    throw CodedApiException(
+                        HttpStatusCode.BadGateway,
+                        "SANDBOX_DELETE_KILL_FAILED",
+                        error.message ?: "Failed to terminate the remote cloud sandbox instance",
+                    )
+                }
+                throw error
+            }
             if (!deleted) throw NotFoundException("Workspace not found")
             call.respond(HttpStatusCode.NoContent)
+        }
+
+        // ---- 云沙箱控制面路由（只读探测 / 状态 / 方案 A 保存 / 暂停 / 重置） ----
+
+        post("/sandbox/test") {
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            val request = call.receive<WorkspaceSandboxUpsertRequest>()
+            mapSandboxApiErrors {
+                val draft = parseSandboxDraft(request)
+                svc.testConnection(workspaceId = null, draft = draft, apiKeyInput = request.apiKey)
+            }
+            call.respond(WorkspaceSandboxTestResponse(ok = true))
+        }
+
+        post("/{id}/sandbox/test") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            val request = call.receive<WorkspaceSandboxUpsertRequest>()
+            mapSandboxApiErrors {
+                val draft = parseSandboxDraft(request)
+                svc.testConnection(workspaceId = id, draft = draft, apiKeyInput = request.apiKey)
+            }
+            call.respond(WorkspaceSandboxTestResponse(ok = true))
+        }
+
+        get("/{id}/sandbox") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            val refresh = call.request.queryParameters["refresh"]?.toBooleanStrictOrNull() == true
+            val snapshot = mapSandboxApiErrors {
+                svc.getStatus(id, refreshRemote = refresh)
+            } ?: throw NotFoundException("Cloud sandbox configuration not found")
+            call.respond(snapshot.toSandboxDto())
+        }
+
+        put("/{id}/sandbox") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            val request = call.receive<WorkspaceSandboxUpsertRequest>()
+            mapSandboxApiErrors {
+                val draft = parseSandboxDraft(request)
+                svc.saveConfig(
+                    workspaceId = id,
+                    draft = draft,
+                    apiKeyInput = request.apiKey,
+                    resetActiveSandbox = request.resetActiveSandbox,
+                    forceClearLocalWithoutKill = request.forceClearLocalWithoutKill,
+                )
+            }
+            val refreshed = requireWorkspace(workspaceRepository, id)
+            call.respond(refreshed.toFullDto())
+        }
+
+        post("/{id}/sandbox/pause") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            mapSandboxApiErrors {
+                svc.pause(id)
+            }
+            val snapshot = svc.getStatus(id, refreshRemote = false)
+                ?: throw NotFoundException("Cloud sandbox configuration not found")
+            call.respond(snapshot.toSandboxDto())
+        }
+
+        post("/{id}/sandbox/reset") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            val rawBody = call.receiveText()
+            val bodyReq = if (rawBody.isBlank()) {
+                WorkspaceSandboxResetRequest()
+            } else {
+                try {
+                    JsonInstant.decodeFromString<WorkspaceSandboxResetRequest>(rawBody)
+                } catch (_: Exception) {
+                    throw BadRequestException("Invalid sandbox reset payload")
+                }
+            }
+            val forceClearLocal = bodyReq.forceClearLocalWithoutKill ||
+                call.request.queryParameters["forceClearLocalWithoutKill"]?.toBooleanStrictOrNull() == true
+            mapSandboxApiErrors {
+                svc.reset(id, forceClearLocalWithoutKill = forceClearLocal)
+            }
+            val snapshot = svc.getStatus(id, refreshRemote = false)
+                ?: throw NotFoundException("Cloud sandbox configuration not found")
+            call.respond(snapshot.toSandboxDto())
+        }
+
+        post("/{id}/sandbox/clear-uncertain") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (!workspace.isSandbox) {
+                throw BadRequestException("Workspace is not a cloud sandbox workspace")
+            }
+            val svc = sandboxService ?: throw BadRequestException("Cloud sandbox workspaces are not enabled")
+            svc.clearUncertainCreate(id)
+            val snapshot = svc.getStatus(id, refreshRemote = false)
+                ?: throw NotFoundException("Cloud sandbox configuration not found")
+            call.respond(snapshot.toSandboxDto())
         }
 
         post("/remote/test") {
@@ -635,9 +821,13 @@ fun Route.workspaceRoutes(
         get("/{id}/remote") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             val workspace = requireWorkspace(workspaceRepository, id)
+            if (workspace.isSandbox) {
+                call.respond(WorkspaceRemoteStatusResponse(enabled = false))
+                return@get
+            }
             call.respond(
                 WorkspaceRemoteStatusResponse(
-                    enabled = workspace.remoteEnabled,
+                    enabled = workspace.isSsh,
                     remote = remoteService?.getStatus(id)?.toRemoteDto(),
                     converted = localConversion?.hasBaseline(workspace) == true,
                     localFiles = withContext(Dispatchers.IO) { localConversion?.hasUnboundLocalFiles(workspace) == true },
@@ -647,7 +837,10 @@ fun Route.workspaceRoutes(
 
         put("/{id}/remote") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (workspace.isSandbox) {
+                throw BadRequestException("Remote SSH settings are not supported for cloud sandbox workspaces")
+            }
             val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
             val request = call.receive<WorkspaceRemoteUpsertRequest>()
             try {
@@ -668,7 +861,10 @@ fun Route.workspaceRoutes(
 
         delete("/{id}/remote") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (workspace.isSandbox) {
+                throw BadRequestException("Remote SSH settings are not supported for cloud sandbox workspaces")
+            }
             val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
             val rawClear = call.request.queryParameters["clear"]
             val clearCredentials = when (rawClear) {
@@ -689,7 +885,10 @@ fun Route.workspaceRoutes(
 
         post("/{id}/remote/test") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (workspace.isSandbox) {
+                throw BadRequestException("Remote SSH settings are not supported for cloud sandbox workspaces")
+            }
             val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
             val request = call.receive<WorkspaceRemoteProbeRequest>()
             respondRemoteProbe(call, svc, workspaceId = id, request = request)
@@ -697,7 +896,10 @@ fun Route.workspaceRoutes(
 
         post("/{id}/remote/browse") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
+            if (workspace.isSandbox) {
+                throw BadRequestException("Remote SSH settings are not supported for cloud sandbox workspaces")
+            }
             val svc = remoteService ?: throw BadRequestException("Remote SSH workspaces are not enabled")
             val request = call.receive<WorkspaceRemoteProbeRequest>()
             val target = request.browsePath?.trim()?.takeIf { it.isNotEmpty() }
@@ -709,7 +911,8 @@ fun Route.workspaceRoutes(
 
         post("/{id}/runtime-mode-preflight") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val ws = requireWorkspace(workspaceRepository, id)
+            if (ws.isSandbox) throw BadRequestException("Local Linux runtime mode is not supported for cloud sandbox workspaces")
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val req = call.receive<me.rerere.rikkihub.web.dto.RuntimeModePreflightRequest>()
             val res = rt.preflightRuntimeModeSwitch(id, req.mode)
@@ -727,7 +930,8 @@ fun Route.workspaceRoutes(
 
         post("/{id}/runtime-mode") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val ws = requireWorkspace(workspaceRepository, id)
+            if (ws.isSandbox) throw BadRequestException("Local Linux runtime mode is not supported for cloud sandbox workspaces")
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val req = call.receive<me.rerere.rikkihub.web.dto.RuntimeModeSwitchRequest>()
             try {
@@ -739,6 +943,35 @@ fun Route.workspaceRoutes(
                     "clean_orphan" -> rt.cleanOrphanIsolatedDir(id)
                     else -> throw BadRequestException("Unsupported runtime mode action: ${req.mode}")
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: me.rerere.workspace.OrphanIsolatedDirConflictException) {
+                throw CodedApiException(
+                    HttpStatusCode.Conflict,
+                    "ORPHAN_ISOLATED_DIR_EXISTS",
+                    e.message ?: "已有独立环境残留，已保留。请先备份，确认不再需要后再清理残留。",
+                )
+            } catch (e: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeBusyException) {
+                throw CodedApiException(
+                    HttpStatusCode.Conflict,
+                    "WORKSPACE_RUNTIME_BUSY",
+                    e.message ?: "Workspace runtime is busy",
+                )
+            } catch (e: me.rerere.workspace.RootfsCloneException) {
+                val code = if (e.sourcePermissionsUnclean) "CLONE_PERMISSIONS_UNCLEAN" else "CLONE_IO_FAILED"
+                val safeMsg = e.message?.takeUnless { it.contains("/data/") || it.contains("/storage/") }
+                throw CodedApiException(
+                    HttpStatusCode.InternalServerError,
+                    code,
+                    safeMsg ?: "克隆失败",
+                )
+            } catch (e: java.io.IOException) {
+                val safeMsg = e.message?.takeUnless { it.contains("/data/") || it.contains("/storage/") }
+                throw CodedApiException(
+                    HttpStatusCode.InternalServerError,
+                    "RUNTIME_MODE_IO_FAILED",
+                    safeMsg ?: "操作失败：底层文件 I/O 错误",
+                )
             } catch (e: NoSuchElementException) {
                 throw NotFoundException(e.message ?: "Workspace not found")
             } catch (e: IllegalArgumentException) {
@@ -853,11 +1086,20 @@ fun Route.workspaceRoutes(
 
         get("/{id}/files") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            val workspace = requireWorkspace(workspaceRepository, id)
+            requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
             val path = call.request.queryParameters["path"].orEmpty()
+            val noWake = call.request.queryParameters["noWake"]?.toBooleanStrictOrNull() == true
             val entries = workspaceFileApiOperation {
-                workspaceRepository.listFiles(id, area, path)
+                if (noWake) {
+                    try {
+                        workspaceRepository.listFilesWithoutWake(id, area, path)
+                    } catch (_: SandboxNotCreatedException) {
+                        emptyList()
+                    }
+                } else {
+                    workspaceRepository.listFiles(id, area, path)
+                }
             }
             call.respond(
                 WorkspaceFileListResponse(
@@ -991,12 +1233,20 @@ fun Route.workspaceRoutes(
                 sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
             } else null
             try {
-                // 范围外、越界、未装 Linux 或不存在一律同一个 404，不泄露路径是否存在
+                // 范围外、越界、未装 Linux、云沙箱未运行或不存在一律同一个 404，绝不唤醒暂停沙箱计费
                 val info = try {
-                    workspaceRepository.statRootfs(id, request.path, request.filesScope)
+                    workspaceRepository.statRootfsWithoutWake(id, request.path, request.filesScope)
                 } catch (_: IllegalArgumentException) {
                     throw NotFoundException("File not found")
                 } catch (_: IllegalStateException) {
+                    throw NotFoundException("File not found")
+                } catch (_: SandboxNotCreatedException) {
+                    throw NotFoundException("File not found")
+                } catch (_: SandboxPausedException) {
+                    throw NotFoundException("File not found")
+                } catch (_: SandboxLostException) {
+                    throw NotFoundException("File not found")
+                } catch (_: SandboxConfigMissingException) {
                     throw NotFoundException("File not found")
                 }
                 if (!info.isFile) throw NotFoundException("File not found")
@@ -1019,7 +1269,12 @@ fun Route.workspaceRoutes(
                         override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
                         override fun close() = flush()
                     }
-                    workspaceRepository.exportRootfsFile(id = id, path = request.path, outputStream = sink, filesScope = request.filesScope)
+                    workspaceRepository.exportRootfsFileWithoutWake(
+                        id = id,
+                        path = request.path,
+                        outputStream = sink,
+                        filesScope = request.filesScope,
+                    )
                 }
             } finally {
                 lease?.close()
@@ -1045,6 +1300,24 @@ fun Route.workspaceRoutes(
 
             fun mapRootfsPreviewError(error: Throwable): ApiException {
                 if (error is ApiException) return error
+                when (error) {
+                    is SandboxPausedException -> return CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "SANDBOX_PAUSED",
+                        error.message ?: "Cloud sandbox is paused",
+                    )
+                    is SandboxLostException -> return CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "SANDBOX_LOST",
+                        error.message ?: "Cloud sandbox expired or was lost; reset it first",
+                    )
+                    is SandboxConfigMissingException -> return CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "SANDBOX_CONFIG_MISSING",
+                        error.message ?: "Cloud sandbox is not configured",
+                    )
+                    is SandboxNotCreatedException -> return NotFoundException("File not found")
+                }
                 val msg = error.message.orEmpty()
                 val outOfScope = (request.filesScope != null && msg.contains(me.rerere.workspace.WorkspaceFilesScope.outsideMessage(request.filesScope))) ||
                     (msg.contains("outside", ignoreCase = true) && (msg.contains("scope", ignoreCase = true) || msg.contains("directory", ignoreCase = true))) ||
@@ -1084,12 +1357,12 @@ fun Route.workspaceRoutes(
                         sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
                     } else null
                     try {
-                        val primaryStat = runCatching { workspaceRepository.statRootfs(id, request.path, request.filesScope) }
+                        val primaryStat = runCatching { workspaceRepository.statRootfsWithoutWake(id, request.path, request.filesScope) }
                         val (targetPath, info) = if (
                             request.fallbackPath != null &&
                             (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
                         ) {
-                            val altStat = runCatching { workspaceRepository.statRootfs(id, request.fallbackPath, request.filesScope) }
+                            val altStat = runCatching { workspaceRepository.statRootfsWithoutWake(id, request.fallbackPath, request.filesScope) }
                             if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
                                 request.fallbackPath to altStat.getOrThrow()
                             } else {
@@ -1116,7 +1389,7 @@ fun Route.workspaceRoutes(
                                 override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
                                 override fun close() = flush()
                             }
-                            workspaceRepository.exportRootfsFile(
+                            workspaceRepository.exportRootfsFileWithoutWake(
                                 id = id,
                                 path = targetPath,
                                 outputStream = sink,
@@ -1129,19 +1402,19 @@ fun Route.workspaceRoutes(
                     return@get
                 }
 
-                // Image extensions do not need their payload fetched into JSON; statRootfs validates existence & scope.
+                // Image extensions do not need their payload fetched into JSON; statRootfsWithoutWake validates existence & scope without waking cloud sandboxes.
                 val primaryExt = request.path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
                 if (isRootfsImageExtension(primaryExt)) {
                     val lease = if (!workspace.remoteEnabled) {
                         sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
                     } else null
                     val (targetPath, info) = try {
-                        val primaryStat = runCatching { workspaceRepository.statRootfs(id, request.path, request.filesScope) }
+                        val primaryStat = runCatching { workspaceRepository.statRootfsWithoutWake(id, request.path, request.filesScope) }
                         if (
                             request.fallbackPath != null &&
                             (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
                         ) {
-                            val altStat = runCatching { workspaceRepository.statRootfs(id, request.fallbackPath, request.filesScope) }
+                            val altStat = runCatching { workspaceRepository.statRootfsWithoutWake(id, request.fallbackPath, request.filesScope) }
                             if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
                                 request.fallbackPath to altStat.getOrThrow()
                             } else {
@@ -2190,3 +2463,120 @@ private suspend fun respondRemoteProbe(
 
 private fun computeRemoteParentPath(current: String): String? =
     me.rerere.workspace.ssh.SshRemotePaths.parentRemotePath(current)
+
+private fun parseSandboxDraft(request: WorkspaceSandboxUpsertRequest): WorkspaceSandboxDraft {
+    val preset = SandboxServicePreset.parseStrict(request.service)
+    return WorkspaceSandboxDraft(
+        service = preset,
+        apiUrl = request.apiUrl?.trim().takeUnless { it.isNullOrEmpty() } ?: preset.defaultApiUrl,
+        domain = request.domain?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: if (preset == SandboxServicePreset.E2B) preset.defaultDomain else "",
+        template = request.template?.trim().takeUnless { it.isNullOrEmpty() } ?: preset.defaultTemplate,
+        workspaceDir = request.workspaceDir?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: SandboxConnectionConfig.DEFAULT_WORKSPACE_DIR,
+        idleMinutes = request.idleMinutes ?: preset.defaultIdleMinutes,
+        autoPause = request.autoPause,
+        publicAccess = request.publicAccess,
+    )
+}
+
+private fun isSandboxDeleteKillFailure(error: Throwable): Boolean = when (error) {
+    is SandboxAuthException,
+    is SandboxRequestException,
+    is SandboxRedirectException,
+    is SandboxConfigMissingException,
+    is SandboxBusyException,
+    is SandboxUncertainCreateException,
+    is SandboxAddressException,
+    is IOException,
+    -> true
+    else -> false
+}
+
+private suspend fun <T> mapSandboxApiErrors(block: suspend () -> T): T = try {
+    block()
+} catch (error: CancellationException) {
+    throw error
+} catch (error: ApiException) {
+    throw error
+} catch (error: SandboxCreationConfigLockedException) {
+    throw CodedApiException(
+        HttpStatusCode.Conflict,
+        "SANDBOX_CREATION_CONFIG_LOCKED",
+        error.message ?: "Active cloud sandbox must be reset before changing creation-time settings",
+    )
+} catch (error: SandboxApiKeyRequiredForEndpointChangeException) {
+    throw CodedApiException(
+        HttpStatusCode.BadRequest,
+        "SANDBOX_API_KEY_REQUIRED_FOR_ENDPOINT_CHANGE",
+        error.message ?: "API key is required when changing the cloud sandbox endpoint",
+    )
+} catch (error: SandboxConfigMissingException) {
+    throw CodedApiException(
+        HttpStatusCode.BadRequest,
+        "SANDBOX_CONFIG_MISSING",
+        error.message ?: "Cloud sandbox configuration or API key is missing",
+    )
+} catch (error: SandboxAddressException) {
+    throw CodedApiException(
+        HttpStatusCode.BadRequest,
+        "SANDBOX_INVALID_CONFIG",
+        error.message ?: "Invalid cloud sandbox URL or domain",
+    )
+} catch (error: SandboxAuthException) {
+    throw CodedApiException(
+        HttpStatusCode.Unauthorized,
+        "SANDBOX_AUTH_FAILED",
+        error.message ?: "Cloud sandbox authentication failed",
+    )
+} catch (error: SandboxBusyException) {
+    throw CodedApiException(
+        HttpStatusCode.Conflict,
+        "SANDBOX_BUSY",
+        error.message ?: "Cloud sandbox is currently busy",
+    )
+} catch (error: SandboxLostException) {
+    throw CodedApiException(
+        HttpStatusCode.Conflict,
+        "SANDBOX_LOST",
+        error.message ?: "Cloud sandbox expired or was lost; reset it first",
+    )
+} catch (error: SandboxPausedException) {
+    throw CodedApiException(
+        HttpStatusCode.Conflict,
+        "SANDBOX_PAUSED",
+        error.message ?: "Cloud sandbox is paused",
+    )
+} catch (error: SandboxUncertainCreateException) {
+    throw CodedApiException(
+        HttpStatusCode.Conflict,
+        "SANDBOX_UNCERTAIN_CREATE",
+        error.message ?: "Cloud sandbox creation state is uncertain",
+    )
+} catch (error: SandboxRedirectException) {
+    throw CodedApiException(
+        HttpStatusCode.BadGateway,
+        "SANDBOX_REDIRECT_BLOCKED",
+        error.message ?: "Cloud sandbox redirect was blocked",
+    )
+} catch (error: SandboxRequestException) {
+    throw CodedApiException(
+        HttpStatusCode.BadGateway,
+        "SANDBOX_REQUEST_FAILED",
+        error.message ?: "Cloud sandbox request failed",
+    )
+} catch (error: NoSuchElementException) {
+    throw NotFoundException(error.message ?: "Workspace not found")
+} catch (error: IllegalArgumentException) {
+    throw CodedApiException(
+        HttpStatusCode.BadRequest,
+        "SANDBOX_INVALID_CONFIG",
+        error.message ?: "Invalid cloud sandbox settings",
+    )
+} catch (error: IOException) {
+    throw CodedApiException(
+        HttpStatusCode.BadGateway,
+        "SANDBOX_REQUEST_FAILED",
+        "Cloud sandbox connection failed",
+    )
+}

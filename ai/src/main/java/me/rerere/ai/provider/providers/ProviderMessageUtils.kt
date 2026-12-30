@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.expandNoticesForRequest
 
 /**
  * 只有一个系统提示词位置的协议（Claude、Gemini、Responses、Interactions、Devin）用的拆分，照酒馆的转换
@@ -13,7 +14,7 @@ import me.rerere.ai.ui.UIMessagePart
 internal class SystemPromptSplit(val system: List<UIMessage>, val conversation: List<UIMessage>)
 
 internal fun List<UIMessage>.splitSystemPrompt(): SystemPromptSplit {
-    val messages = filterNot { message ->
+    val messages = expandNoticesForRequest().filterNot { message ->
         message.role == MessageRole.SYSTEM && message.parts.all { it is UIMessagePart.Text && it.text.isBlank() }
     }
     val system = messages.takeWhile { it.role == MessageRole.SYSTEM }

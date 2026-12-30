@@ -1,14 +1,18 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
+import android.content.ClipData
 import android.content.Intent
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +24,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
@@ -45,8 +51,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -58,6 +67,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import kotlinx.coroutines.CancellationException
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowTurnBackward
 import me.rerere.hugeicons.stroke.CheckmarkSquare02
@@ -67,6 +79,7 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileAdd
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.FolderImport
 import me.rerere.hugeicons.stroke.FolderTransfer
 import me.rerere.hugeicons.stroke.FolderZip
@@ -74,6 +87,8 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Copy02
 import me.rerere.hugeicons.stroke.FileZip
+import me.rerere.hugeicons.stroke.Share08
+import java.io.File
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.utils.writeClipboardText
@@ -155,6 +170,9 @@ fun WorkspaceFilesBrowser(
     var newFileTarget by rememberSaveable(workspaceId) {
         mutableStateOf<WorkspaceNewFileTarget?>(null)
     }
+    var newFolderTarget by rememberSaveable(workspaceId) {
+        mutableStateOf<WorkspaceNewFileTarget?>(null)
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(vm, navController, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -232,6 +250,18 @@ fun WorkspaceFilesBrowser(
                 }
             }
         }
+    }
+
+    // System SAF multi-select import (supports third-party document providers / cloud storage).
+    // Registered at page level so closing menus/sheets never destroys the launcher.
+    var pendingSafImport by rememberSaveable(workspaceId) { mutableStateOf<PendingSafImport?>(null) }
+    val safImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val snapshot = pendingSafImport.also { pendingSafImport = null }
+            ?: return@rememberLauncherForActivityResult
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        vm.importSafFiles(uris, snapshot.area, snapshot.destinationPath)
     }
 
     // Single-file export keeps a saveable path snapshot for the same reason.
@@ -369,6 +399,28 @@ fun WorkspaceFilesBrowser(
             close = { showVault = false },
         )
     }
+    if (state.sandboxPausedAwaitingWake) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        ) {
+            Text(
+                text = stringResource(R.string.workspace_sandbox_paused_files_notice),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            me.rerere.rikkihub.ui.components.ui.FilledTonalButton(
+                onClick = vm::wakeAndRefreshSandboxFiles,
+            ) {
+                Text(stringResource(R.string.workspace_sandbox_paused_wake_action))
+            }
+        }
+        return
+    }
     WorkspaceFilesPage(
         onCollect = if (state.area == WorkspaceStorageArea.FILES) ({ showVault = true }) else null,
         state = state,
@@ -389,6 +441,14 @@ fun WorkspaceFilesBrowser(
                 }
             }
         } else null,
+        onCreateFolder = {
+            if (!creation.busy && creation.pendingOpen == null && !state.isTransferring &&
+                !state.loading && state.error == null && state.workspace != null
+            ) {
+                vm.dismissFileCreationError()
+                newFolderTarget = WorkspaceNewFileTarget(workspaceId, state.path, state.area)
+            }
+        },
         onSelectArea = vm::selectArea,
         onGoUp = vm::goUp,
         onImport = {
@@ -400,6 +460,18 @@ fun WorkspaceFilesBrowser(
                 navController.navigate(Screen.FileManager(pickRequest = request, importToWorkspace = true))
             }
         },
+        onSafImport = {
+            if (!state.isTransferring) {
+                pendingSafImport = PendingSafImport(state.area, state.path)
+                runCatching {
+                    safImportLauncher.launch(arrayOf("*/*"))
+                }.onFailure {
+                    pendingSafImport = null
+                    toaster.show(context.getString(R.string.workspace_import_failed), type = ToastType.Error)
+                }
+            }
+        },
+        onResolveImage = { entry, area -> vm.resolveImageFile(entry, area) },
         onToggleSelect = { toggleSelection(it) },
         onSelectAll = {
             val all = state.entries.mapTo(LinkedHashSet()) { it.path }
@@ -446,13 +518,13 @@ fun WorkspaceFilesBrowser(
                     WorkspaceFileType.TEXT -> if (onOpenTextFile != null) onOpenTextFile(state.area, entry.path)
                     else navController.navigate(Screen.WorkspaceFileEditor(workspaceId, state.area.name, entry.path))
 
-                    WorkspaceFileType.IMAGE -> vm.exportToCacheFile(entry, context.cacheDir) { file ->
+                    WorkspaceFileType.IMAGE -> vm.exportToCacheFile(entry, context.cacheDir, area = state.area) { file ->
                         // Pass an absolute path (not a content:// URI): Coil can load it
                         // directly, and ImagePreviewDialog's save button only accepts "/" paths.
                         previewImageUri = file.absolutePath
                     }
 
-                    WorkspaceFileType.OTHER -> vm.exportToCacheFile(entry, context.cacheDir) { file ->
+                    WorkspaceFileType.OTHER -> vm.exportToCacheFile(entry, context.cacheDir, area = state.area) { file ->
                         val uri = FileProvider.getUriForFile(
                             context,
                             "${context.packageName}.fileprovider",
@@ -494,6 +566,32 @@ fun WorkspaceFilesBrowser(
                 exportLauncher.launch(entry.name)
             }
         },
+        onShare = { entry ->
+            if (!state.isTransferring) {
+                val area = state.area
+                vm.exportToCacheFile(entry, context.cacheDir, area = area) { file ->
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        file,
+                    )
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                        file.extension.lowercase()
+                    ) ?: "application/octet-stream"
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newRawUri(entry.name, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(intent, null))
+                    }.onFailure {
+                        toaster.show(context.getString(R.string.workspace_detail_share_failed), type = ToastType.Error)
+                    }
+                }
+            }
+        },
         onExportZip = { entry -> launchArchiveExport(listOf(entry.path)) },
         onCopyPath = { entry ->
             context.writeClipboardText(workspaceGuestPath(state.area, entry.path))
@@ -513,6 +611,54 @@ fun WorkspaceFilesBrowser(
             onDismiss = { newFileTarget = null },
             onConfirm = { request ->
                 if (vm.createFile(request)) newFileTarget = null
+            },
+        )
+    }
+
+    newFolderTarget?.let { target ->
+        WorkspaceNewFolderDialog(
+            target = target,
+            busy = creation.busy,
+            onDismiss = { newFolderTarget = null },
+            onConfirm = { request ->
+                if (vm.createFile(request)) newFolderTarget = null
+            },
+        )
+    }
+
+    state.safImportResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = vm::dismissSafImportResult,
+            title = { Text(stringResource(R.string.workspace_saf_import_result_title)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.workspace_saf_import_result_summary,
+                            result.succeeded,
+                            result.total,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    result.failures.forEach { failure ->
+                        Text(
+                            text = "${failure.name}: ${failure.reason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = vm::dismissSafImportResult) {
+                    Text(stringResource(R.string.common_confirm))
+                }
             },
         )
     }
@@ -620,6 +766,7 @@ internal fun WorkspaceFilesPage(
     onOpen: (WorkspaceFileEntry) -> Unit,
     onDelete: (WorkspaceFileEntry) -> Unit,
     onExport: (WorkspaceFileEntry) -> Unit,
+    onShare: ((WorkspaceFileEntry) -> Unit)? = null,
     onExportZip: (WorkspaceFileEntry) -> Unit,
     onCopyPath: (WorkspaceFileEntry) -> Unit,
     /** null hides Extract (only the FILES area supports it) */
@@ -645,9 +792,12 @@ internal fun WorkspaceFilesPage(
     creation: WorkspaceFileCreationState,
     onDismissCreationError: () -> Unit,
     onCreateFile: (() -> Unit)?,
+    onCreateFolder: (() -> Unit)? = null,
     /** true when the current selection contains at least one directory entry */
     selectionHasDirectories: Boolean = false,
     onImport: (() -> Unit)? = null,
+    onSafImport: (() -> Unit)? = null,
+    onResolveImage: (suspend (WorkspaceFileEntry, WorkspaceStorageArea) -> File?)? = null,
     onCollect: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -710,7 +860,9 @@ internal fun WorkspaceFilesPage(
                     transferring = transferring,
                     onGoUp = onGoUp,
                     onImport = onImport.takeIf { linuxWriteAllowed },
+                    onSafImport = onSafImport.takeIf { linuxWriteAllowed },
                     onCreateFile = onCreateFile.takeIf { linuxWriteAllowed },
+                    onCreateFolder = onCreateFolder.takeIf { linuxWriteAllowed },
                     canCreateFile = linuxWriteAllowed && !creation.busy && creation.pendingOpen == null &&
                         !state.loading && state.error == null && state.workspace != null,
                 )
@@ -791,14 +943,17 @@ internal fun WorkspaceFilesPage(
         itemsIndexed(state.entries, key = { _, it -> "${state.area.name}:${it.path}" }) { index, entry ->
             WorkspaceFileCard(
                 entry = entry,
+                area = state.area,
                 shape = workspaceFileRowShape(index, state.entries.size),
                 selectionMode = selectionMode,
                 selected = entry.path in selectedPaths,
                 transferring = transferring,
+                onResolveImage = onResolveImage?.let { resolve -> { resolve(entry, state.area) } },
                 onOpen = { onOpen(entry) },
                 onToggleSelect = { onToggleSelect(entry) },
                 onDelete = { onDelete(entry) },
                 onExport = { onExport(entry) },
+                onShare = onShare?.let { share -> { share(entry) } },
                 onExportZip = { onExportZip(entry) },
                 onCopyPath = { onCopyPath(entry) },
                 onExtract = onExtract?.takeIf { !entry.isDirectory && WorkspaceArchiveExtractor.isArchiveName(entry.name) }
@@ -936,13 +1091,16 @@ private fun WorkspacePathBar(
     transferring: Boolean,
     onGoUp: () -> Unit,
     onImport: (() -> Unit)? = null,
+    onSafImport: (() -> Unit)? = null,
     onCreateFile: (() -> Unit)? = null,
+    onCreateFolder: (() -> Unit)? = null,
     canCreateFile: Boolean = true,
 ) {
+    var importMenuExpanded by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         IconButton(
             enabled = canGoUp,
@@ -958,17 +1116,56 @@ private fun WorkspacePathBar(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (onCreateFolder != null) {
+            IconButton(onClick = onCreateFolder, enabled = !transferring && canCreateFile) {
+                Icon(HugeIcons.FolderAdd, contentDescription = stringResource(R.string.workspace_new_folder_title))
+            }
+        }
         if (onCreateFile != null) {
             IconButton(onClick = onCreateFile, enabled = !transferring && canCreateFile) {
                 Icon(HugeIcons.FileAdd, contentDescription = stringResource(R.string.workspace_new_file_title))
             }
         }
-        if (onImport != null) {
-            IconButton(onClick = onImport, enabled = !transferring) {
-                Icon(
-                    HugeIcons.FileImport,
-                    contentDescription = stringResource(R.string.workspace_detail_import_file),
-                )
+        if (onImport != null || onSafImport != null) {
+            Box {
+                IconButton(
+                    onClick = {
+                        when {
+                            onImport != null && onSafImport != null -> importMenuExpanded = true
+                            onImport != null -> onImport()
+                            else -> onSafImport?.invoke()
+                        }
+                    },
+                    enabled = !transferring,
+                ) {
+                    Icon(
+                        HugeIcons.FileImport,
+                        contentDescription = stringResource(R.string.workspace_detail_import_file),
+                    )
+                }
+                if (onImport != null && onSafImport != null) {
+                    DropdownMenu(
+                        expanded = importMenuExpanded,
+                        onDismissRequest = { importMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.workspace_import_from_file_manager)) },
+                            leadingIcon = { Icon(HugeIcons.FolderImport, contentDescription = null) },
+                            onClick = {
+                                importMenuExpanded = false
+                                onImport()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.workspace_import_from_system)) },
+                            leadingIcon = { Icon(HugeIcons.FileImport, contentDescription = null) },
+                            onClick = {
+                                importMenuExpanded = false
+                                onSafImport()
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -977,14 +1174,17 @@ private fun WorkspacePathBar(
 @Composable
 private fun WorkspaceFileCard(
     entry: WorkspaceFileEntry,
+    area: WorkspaceStorageArea,
     shape: Shape,
     selectionMode: Boolean,
     selected: Boolean,
     transferring: Boolean,
+    onResolveImage: (suspend () -> File?)? = null,
     onOpen: () -> Unit,
     onToggleSelect: () -> Unit,
     onDelete: () -> Unit,
     onExport: () -> Unit,
+    onShare: (() -> Unit)? = null,
     onExportZip: () -> Unit,
     onCopyPath: () -> Unit,
     onExtract: (() -> Unit)?,
@@ -993,6 +1193,23 @@ private fun WorkspaceFileCard(
     onCopyTo: (() -> Unit)? = null,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val isImage = !entry.isDirectory && onResolveImage != null && entry.detectFileType() == WorkspaceFileType.IMAGE
+    val imageFile by produceState<File?>(
+        initialValue = null,
+        key1 = if (isImage) area else null,
+        key2 = if (isImage) entry.path else null,
+        key3 = if (isImage) "${entry.updatedAt}:${entry.sizeBytes}" else null,
+    ) {
+        if (isImage) {
+            value = try {
+                onResolveImage?.invoke()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
 
     Card(
         modifier = Modifier
@@ -1024,16 +1241,52 @@ private fun WorkspaceFileCard(
                 .padding(start = 16.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = if (entry.isDirectory) HugeIcons.Folder01 else HugeIcons.File02,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-                tint = if (entry.isDirectory) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
+            if (isImage) {
+                val context = LocalContext.current
+                val thumbPx = with(LocalDensity.current) { 40.dp.roundToPx() }
+                val imageRequest = remember(imageFile, entry.updatedAt, entry.sizeBytes, thumbPx) {
+                    imageFile?.let { file ->
+                        ImageRequest.Builder(context)
+                            .data(file)
+                            .size(thumbPx)
+                            .memoryCacheKey("workspace:${file.absolutePath}:${entry.updatedAt}:${entry.sizeBytes}")
+                            .build()
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.File02,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    imageRequest?.let { req ->
+                        AsyncImage(
+                            model = req,
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                }
+            } else {
+                Icon(
+                    imageVector = if (entry.isDirectory) HugeIcons.Folder01 else HugeIcons.File02,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = if (entry.isDirectory) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -1098,6 +1351,22 @@ private fun WorkspaceFileCard(
                                     onExport()
                                 },
                             )
+                            if (onShare != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.common_share)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = HugeIcons.Share08,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    enabled = !transferring,
+                                    onClick = {
+                                        menuExpanded = false
+                                        onShare()
+                                    },
+                                )
+                            }
                             if (onExtract != null) {
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.workspace_extract)) },
@@ -1277,3 +1546,9 @@ private data class PendingTransferSheet(
     val mode: WorkspaceTransferMode,
     val fromSelection: Boolean,
 )
+
+/** 系统 SAF 多选导入发起时的目录快照，避免选文件期间切目录改落点。 */
+private data class PendingSafImport(
+    val area: WorkspaceStorageArea,
+    val destinationPath: String,
+) : java.io.Serializable

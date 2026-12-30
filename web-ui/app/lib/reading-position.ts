@@ -2,6 +2,10 @@ export interface ReadingAnchor {
   anchorId: string;
   nodeId?: string;
   offset: number;
+  /** Pin-message turn user nodeId whose min-height padding must be restored before scrolling. */
+  pinPad?: string;
+  /** Selected user messageId owning pinPad, preventing cross-version pad reuse. */
+  pinPadMessageId?: string;
 }
 
 export interface ReadingPositionElement {
@@ -53,6 +57,7 @@ export interface ReadingPositionStore {
 export interface ReadingPositionController {
   capture(): void;
   onDraftsReady(): void;
+  cancelRestore(): void;
   destroy(): void;
 }
 
@@ -64,8 +69,14 @@ export interface AttachReadingPositionOptions {
   stickState: ReadingPositionStickState;
   stopScroll: () => void;
   canFollow: () => boolean;
+  isPinOrPaddingActive?: () => boolean;
+  getPinPadNodeId?: () => string | undefined;
+  getPinPadMessageId?: () => string | undefined;
+  onRestorePinPad?: (nodeId: string | undefined, messageId?: string) => void;
+  onRestorePinPadSettled?: () => void;
+  isManualMode?: () => boolean;
   store: ReadingPositionStore;
-  previous: { current: { id: string; anchor: ReadingAnchor } | null };
+  previous: { current: { id: string; branch?: string; anchor: ReadingAnchor } | null };
   readPanelDraft?: (key: string) => ReadingAnchor | undefined;
   writePanelDraft?: (key: string, value: ReadingAnchor) => void;
   debounceMs?: number;
@@ -164,6 +175,12 @@ export function attachReadingPosition(
     stickState,
     stopScroll,
     canFollow,
+    isPinOrPaddingActive,
+    getPinPadNodeId,
+    getPinPadMessageId,
+    onRestorePinPad,
+    onRestorePinPadSettled,
+    isManualMode,
     store,
     previous,
     readPanelDraft,
@@ -202,6 +219,7 @@ export function attachReadingPosition(
   let userScrolled = false;
   let restored = false;
   let restorePending = false;
+  let restoringPinPad = false;
   let programmaticScroll = false;
   let programmaticToken = 0;
   let resizeGuard = false;
@@ -285,13 +303,17 @@ export function attachReadingPosition(
   let height = viewport.clientHeight;
 
   const initialPositions = store.getState().readingPositions;
+  const previousAnchor =
+    previous.current?.id === id && (!previous.current.branch || previous.current.branch === branch)
+      ? previous.current.anchor
+      : null;
   const initialSaved =
     initialPositions[branch] ??
     readPanelDraft?.(key) ??
     (legacy
       ? (initialPositions[legacy] ?? readPanelDraft?.("chat-reading/" + legacy))
       : undefined) ??
-    (previous.current?.id === id ? previous.current.anchor : null);
+    previousAnchor;
   const jumping = store.getState().jump?.id === id;
   let bottom: number | null =
     initialSaved?.anchorId || jumping ? null : atBottom() ? viewport.scrollTop : null;
@@ -300,8 +322,8 @@ export function attachReadingPosition(
     restorePending = true;
   }
 
-  const applySavedAnchor = (saved: ReadingAnchor | null | undefined): boolean => {
-    if (!saved?.anchorId || store.getState().jump?.id === id) return false;
+  const commitSavedAnchor = (saved: ReadingAnchor): boolean => {
+    if (!saved.anchorId || store.getState().jump?.id === id || userScrolled) return false;
     const anchor = findAnchor(saved);
     if (!anchor) return false;
     clearScrollCaptureTimer();
@@ -316,6 +338,41 @@ export function attachReadingPosition(
     restorePending = false;
     settleProgrammaticScroll(token);
     return true;
+  };
+
+  const settleRestorePinPad = () => {
+    if (!restoringPinPad) return;
+    restoringPinPad = false;
+    onRestorePinPadSettled?.();
+  };
+
+  const applySavedAnchor = (saved: ReadingAnchor | null | undefined): boolean => {
+    if (!saved?.anchorId || store.getState().jump?.id === id) return false;
+    if (saved.pinPad && onRestorePinPad) {
+      // Mount turn min-height padding before adjusting scrollTop so short turns are not clamped to 0.
+      clearScrollCaptureTimer();
+      bottom = null;
+      stopScroll();
+      restorePending = true;
+      restoringPinPad = true;
+      onRestorePinPad(saved.pinPad, saved.pinPadMessageId);
+      const token = beginProgrammaticScroll();
+      requestFrame(() => {
+        if (destroyed || userScrolled || restored || store.getState().jump?.id === id) {
+          restorePending = false;
+          if (programmaticToken === token) programmaticScroll = false;
+          settleRestorePinPad();
+          return;
+        }
+        if (!commitSavedAnchor(saved)) {
+          restorePending = false;
+          if (programmaticToken === token) programmaticScroll = false;
+        }
+        settleRestorePinPad();
+      });
+      return true;
+    }
+    return commitSavedAnchor(saved);
   };
 
   requestFrame(() => {
@@ -336,6 +393,7 @@ export function attachReadingPosition(
 
   const keepBottom = () => {
     if (bottom === null || !rendered || !stickState.isAtBottom || !canFollow()) return false;
+    if (isManualMode?.() || isPinOrPaddingActive?.()) return false;
     const selection = getSelection();
     if (selection && !selection.isCollapsed && selection.containsNode(viewport as unknown as Node, true)) {
       return false;
@@ -362,8 +420,11 @@ export function attachReadingPosition(
     if (!rendered) return;
     if ((!hydrated || !store.getState().draftsReady || restorePending) && !userScrolled) return;
     const top = viewport.getBoundingClientRect().top;
+    const pinLocked = restoringPinPad || isPinOrPaddingActive?.() === true;
+    const pinPad = pinLocked ? getPinPadNodeId?.() : undefined;
+    const pinPadMessageId = pinPad ? getPinPadMessageId?.() : undefined;
     // Crossing the mobile breakpoint can unmount the old pane before its resize callback.
-    const atEnd = atBottom() || (viewport.clientHeight !== height && keepBottom());
+    const atEnd = !pinLocked && (atBottom() || (viewport.clientHeight !== height && keepBottom()));
     const anchor = !atEnd
       ? Array.from(viewport.querySelectorAll('[id^="message-anchor-"]')).find(
           (element) => element.getBoundingClientRect().bottom > top,
@@ -374,6 +435,8 @@ export function attachReadingPosition(
           anchorId: anchor.id,
           nodeId: anchor.getAttribute("data-chat-node") ?? undefined,
           offset: anchor.getBoundingClientRect().top - top,
+          ...(pinPad ? { pinPad } : {}),
+          ...(pinPadMessageId ? { pinPadMessageId } : {}),
         }
       : undefined;
     const currentPositions = store.getState().readingPositions;
@@ -383,7 +446,9 @@ export function attachReadingPosition(
           existing &&
             existing.anchorId === nextAnchor.anchorId &&
             existing.nodeId === nextAnchor.nodeId &&
-            existing.offset === nextAnchor.offset,
+            existing.offset === nextAnchor.offset &&
+            existing.pinPad === nextAnchor.pinPad &&
+            existing.pinPadMessageId === nextAnchor.pinPadMessageId,
         )
       : !(branch in currentPositions);
     if (!unchanged) {
@@ -395,7 +460,7 @@ export function attachReadingPosition(
       });
     }
     const position = store.getState().readingPositions[branch];
-    previous.current = position ? { id, anchor: position } : null;
+    previous.current = position ? { id, branch, anchor: position } : null;
     writePanelDraft?.(key, position ?? { anchorId: "", offset: 0 });
   };
 
@@ -406,6 +471,21 @@ export function attachReadingPosition(
     programmaticScroll = false;
     resizeToken += 1;
     resizeGuard = false;
+    settleRestorePinPad();
+  };
+
+  const onPointerDown: EventListener = (event) => {
+    if (event.target === (viewport as unknown as EventTarget)) {
+      markUserScrollIntent();
+    }
+  };
+
+  const cancelRestore = () => {
+    restorePending = false;
+    restored = true;
+    programmaticToken += 1;
+    programmaticScroll = false;
+    settleRestorePinPad();
   };
 
   const onKeyDown: EventListener = (event) => {
@@ -477,7 +557,7 @@ export function attachReadingPosition(
   });
   viewport.addEventListener("wheel", markUserScrollIntent, { passive: true });
   viewport.addEventListener("touchmove", markUserScrollIntent, { passive: true });
-  viewport.addEventListener("pointerdown", markUserScrollIntent, { passive: true });
+  viewport.addEventListener("pointerdown", onPointerDown, { passive: true });
   viewport.addEventListener("scroll", onScroll, true);
   win?.addEventListener("keydown", onKeyDown, { passive: true });
   win?.addEventListener("pagehide", capture, true);
@@ -492,7 +572,7 @@ export function attachReadingPosition(
     doc?.removeEventListener("visibilitychange", onVisibilityChange);
     viewport.removeEventListener("wheel", markUserScrollIntent);
     viewport.removeEventListener("touchmove", markUserScrollIntent);
-    viewport.removeEventListener("pointerdown", markUserScrollIntent);
+    viewport.removeEventListener("pointerdown", onPointerDown);
     viewport.removeEventListener("scroll", onScroll, true);
     stopObservingResize();
     cancelAllFrames();
@@ -502,6 +582,7 @@ export function attachReadingPosition(
   return {
     capture,
     onDraftsReady,
+    cancelRestore,
     destroy,
   };
 }

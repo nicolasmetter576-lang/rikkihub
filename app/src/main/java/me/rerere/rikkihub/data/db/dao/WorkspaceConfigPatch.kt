@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.db.dao
 
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 /**
  * 两版 WorkspaceEntity 之间的显式差分补丁.
@@ -27,7 +28,7 @@ data class WorkspaceConfigPatch(
     val firstMessageFileSnapshotDepth: Int? = null,
     val toolApprovals: String? = null,
     val toolEnablement: String? = null,
-    val remoteEnabled: Boolean? = null,
+    val backendKind: WorkspaceBackendKind? = null,
     val freehand: Boolean? = null,
     val codemodeMode: String? = null,
     val codemodeApproval: String? = null,
@@ -41,7 +42,7 @@ data class WorkspaceConfigPatch(
             hasLastAccessAt || shellStatus != null || shellCompatibilityMode != null || firstMessageFileSnapshot != null ||
             firstMessageFileSnapshotDepth != null ||
             toolApprovals != null || toolEnablement != null || subagentPresets != null ||
-            remoteEnabled != null ||
+            backendKind != null ||
             freehand != null || codemodeMode != null || codemodeApproval != null ||
             hasLinuxRuntimeId
 
@@ -65,7 +66,7 @@ data class WorkspaceConfigPatch(
                 firstMessageFileSnapshotDepth = to.firstMessageFileSnapshotDepth.takeIf { it != from.firstMessageFileSnapshotDepth },
                 toolApprovals = to.toolApprovals.takeIf { it != from.toolApprovals },
                 toolEnablement = to.toolEnablement.takeIf { it != from.toolEnablement },
-                remoteEnabled = to.remoteEnabled.takeIf { it != from.remoteEnabled },
+                backendKind = to.backendKind.takeIf { it != from.backendKind },
                 freehand = to.freehand.takeIf { it != from.freehand },
                 codemodeMode = to.codemodeMode.takeIf { it != from.codemodeMode },
                 codemodeApproval = to.codemodeApproval.takeIf { it != from.codemodeApproval },

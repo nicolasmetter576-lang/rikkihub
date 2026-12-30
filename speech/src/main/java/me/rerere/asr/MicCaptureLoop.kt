@@ -26,7 +26,10 @@ internal class MicCaptureLoop(
     private val onFrame: (buffer: ByteArray, read: Int) -> Unit,
     private val onError: (Exception) -> Unit,
 ) {
+    @Volatile
     private var job: Job? = null
+
+    @Volatile
     private var audioRecord: AudioRecord? = null
 
     val isActive: Boolean
@@ -35,7 +38,7 @@ internal class MicCaptureLoop(
     @SuppressLint("MissingPermission")
     fun start() {
         job?.cancel()
-        job = scope.launch(Dispatchers.IO) {
+        val started = scope.launch(Dispatchers.IO) {
             val bufferSize = AudioRecord.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
@@ -50,6 +53,7 @@ internal class MicCaptureLoop(
             )
             audioRecord = recorder
             try {
+                if (!isActive) return@launch
                 recorder.startRecording()
                 val buffer = ByteArray(bufferSize)
                 while (isActive) {
@@ -69,12 +73,15 @@ internal class MicCaptureLoop(
                 if (audioRecord === recorder) audioRecord = null
             }
         }
+        job = started
     }
 
-    /** 打断阻塞中的 read() 并取消采集协程；recorder 由协程 finally 释放。 */
-    fun stop() {
-        job?.cancel()
+    /** 打断阻塞中的 read() 并取消采集协程；返回本次采集协程供调用方等待尾帧写完，recorder 由协程 finally 释放。 */
+    fun stop(): Job? {
+        val current = job
+        current?.cancel()
         runCatching { audioRecord?.stop() }
+        return current
     }
 
     /** 等待采集协程结束（stop() 之后的收尾同步用）。 */

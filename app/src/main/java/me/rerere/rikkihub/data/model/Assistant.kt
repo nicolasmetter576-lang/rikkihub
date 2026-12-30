@@ -56,6 +56,10 @@ data class Assistant(
     val localTools: List<LocalToolOption> = emptyList(), // 2.8.0 起默认不开启任何本地工具（含时间信息）
     val enableWebSearch: Boolean = false, // 网络搜索开关(每个助手独立)
     val workspaceId: Uuid? = null,
+    // 附加工作区有序列表（主工作区删掉后按此顺序顺位接替）；空时省略序列化以保持旧快照/预设兼容。
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val extraWorkspaceIds: List<Uuid> = emptyList(),
     val background: String? = null, // 聊天页背景图地址(本地文件 URI 或网络 URL), 为 null 时无背景
     val backgroundOpacity: Float = 1.0f, // 背景图不透明度(0~1)
     val useGradientBackground: Boolean = false, // 开启后聊天页使用动态渐变背景
@@ -101,20 +105,16 @@ data class Assistant(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val distillDeletedSources: Map<String, DistillDeletedSource> = emptyMap(),
 ) {
-    /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
+    /**
+     * 更新助手绑定的主工作区（旧单选接口兼容语义）：
+     * - 传 null 时清空全部工作区（含附加工作区）；
+     * - 与当前主工作区相同时保留既有附加工作区与 CLI/子代理配置；
+     * - 显式换到另一个非空主工作区时整体替换并清空默认 CLI 与其审批覆盖。
+     */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant {
+        if (newWorkspaceId == null) return withWorkspaceIds(emptyList())
         if (newWorkspaceId == workspaceId) return this
-        return copy(
-            workspaceId = newWorkspaceId,
-            subagents = subagents.copy(
-                legacyWorkspaceId = null,
-                genericDefaults = subagents.genericDefaults.takeUnless { subagents.followWorkspaceDefaults },
-                followWorkspaceDefaults = false,
-                revision = subagents.revision + 1,
-            ),
-            defaultCliAgentId = null,
-            defaultCliPermissionMode = null,
-        )
+        return withWorkspaceIds(listOf(newWorkspaceId))
     }
 }
 

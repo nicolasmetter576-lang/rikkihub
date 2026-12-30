@@ -231,7 +231,7 @@ export function fetchCliRuntime(id: string, signal?: AbortSignal) {
 export interface CliChoices {
   agents: Array<{ id: string; name: string; builtIn: boolean; installed?: boolean | null }>;
   available: boolean;
-  reason?: "remote" | "missing" | null;
+  reason?: "remote" | "missing" | "locked_empty" | null;
   shared: boolean;
   defaultAgentId?: string | null;
   effectiveAgentId?: string | null;

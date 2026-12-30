@@ -139,6 +139,7 @@ import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.service.agyBodyParts
 import me.rerere.rikkihub.ui.components.charts.ChartCard
+import me.rerere.rikkihub.ui.pages.chat.LocalChatReadingPosition
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
 import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
 import me.rerere.rikkihub.ui.components.richtext.LocalBodyMarks
@@ -149,6 +150,7 @@ import me.rerere.rikkihub.ui.components.richtext.MessageSelectionContainer
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
+import me.rerere.rikkihub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkihub.ui.components.ui.ChainOfThought
 import me.rerere.rikkihub.ui.components.ui.Favicon
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -235,6 +237,9 @@ fun ChatMessage(
     onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
+    onPreviewWorkspaceRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
+    workspaceId: String? = assistant?.workspaceId?.toString(),
+    boundWorkspaceIds: List<String> = listOfNotNull(workspaceId),
     onOpenContextBreakdown: (() -> Unit)? = null,
     onInsertDraft: ((String) -> Boolean)? = null,
     onEditUserMessage: ((UIMessage) -> Unit)? = null,
@@ -251,6 +256,9 @@ fun ChatMessage(
     workspaceConnected: Boolean = false,
 ) {
     val message = node.currentMessage
+    if (message.isNoticeOnly()) {
+        return
+    }
     if (message.isContextCheckpoint) {
         ChatMessageContextCheckpoint(
             message = message,
@@ -493,6 +501,9 @@ fun ChatMessage(
             parts = message.parts,
             assistant = assistant,
             onPreviewFile = onPreviewWorkspaceFile,
+            onPreviewFileRequest = onPreviewWorkspaceRequest,
+            workspaceId = workspaceId,
+            boundWorkspaceIds = boundWorkspaceIds,
             workspaceCwd = workspaceCwd,
             workspaceCwdScoped = workspaceCwdScoped,
         )
@@ -658,6 +669,7 @@ private const val COLLAPSED_USER_TEXT_LINES = 9
 private fun CollapsibleUserText(content: @Composable () -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var overflowing by remember { mutableStateOf(true) }
+    val reading = LocalChatReadingPosition.current
     // 会话内查找跳到这条消息时自动展开，免得命中藏在折叠的部分里
     val revealForFind = LocalFindHighlight.current?.current == true
     LaunchedEffect(revealForFind) { if (revealForFind) expanded = true }
@@ -702,7 +714,10 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
                 modifier = Modifier
                     .padding(top = 4.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { expanded = !expanded }
+                    .clickable {
+                        reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
+                        expanded = !expanded
+                    }
                     .padding(horizontal = 4.dp, vertical = 4.dp),
             )
         }
@@ -900,10 +915,13 @@ internal fun MessagePartsBlock(
                         it is ThinkingStep.ToolStep && (it.tool.isPending ||
                             loading && conversationId != null && it.tool.isSynchronousCompanionRequest())
                     }
-                    val collapsedVisibleCount = if (firstPendingIndex == -1) {
-                        COLLAPSED_VISIBLE_STEPS
-                    } else {
-                        maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
+                    val pendingStepCount = if (firstPendingIndex == -1) 0 else block.steps.size - firstPendingIndex
+                    val chainOfThoughtStyle = settings.displaySetting.chainOfThoughtStyle
+                    // 只有一个步骤时摘要和步骤本身说的是同一件事，直接显示步骤，省得点两次
+                    val isSingleStep = block.steps.size == 1
+                    val collapsedVisibleCount = when (chainOfThoughtStyle) {
+                        ChainOfThoughtStyle.CARD -> maxOf(COLLAPSED_VISIBLE_STEPS, pendingStepCount)
+                        ChainOfThoughtStyle.TEXT -> if (isSingleStep) 1 else pendingStepCount
                     }
                     val isLastBlock = blockIndex == groupedParts.lastIndex
                     val lastStep = block.steps.lastOrNull()
@@ -912,6 +930,19 @@ internal fun MessagePartsBlock(
                         steps = block.steps,
                         collapsedVisibleCount = collapsedVisibleCount,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                        style = chainOfThoughtStyle,
+                        collapsedSummary = if (isSingleStep) {
+                            null
+                        } else {
+                            {
+                                ThinkingStepsSummary(
+                                    steps = block.steps,
+                                    loading = loading,
+                                    assistant = assistant,
+                                    workspaceCwd = workspaceCwd,
+                                )
+                            }
+                        },
                         cardColors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                         ),

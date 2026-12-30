@@ -31,6 +31,7 @@ import kotlin.uuid.Uuid
 
 internal val LocalDirectory = compositionLocalOf { false }
 internal val LocalDetail = compositionLocalOf<Screen?> { null }
+internal val LocalHomeTwoPaneDetail = compositionLocalOf { false }
 internal val LocalTablet = staticCompositionLocalOf<TabletState?> { null }
 
 @Serializable
@@ -91,7 +92,18 @@ internal class TabletSession(app: Application) : AndroidViewModel(app) {
     )
     var jump by mutableStateOf<Jump?>(null)
     var movedChat: Screen.Chat? = null
-    data class ChatLocation(val key: String, val offset: Int, val atBottom: Boolean)
+    var movedChatIndex: Int? = null
+    data class ChatLocation(
+        val key: String,
+        val offset: Int,
+        val atBottom: Boolean,
+        val generation: Long = 0L,
+        val replyPathKey: String? = null,
+        val messageId: Uuid? = null,
+        val pinAnchorNodeId: Uuid? = null,
+        val pinAnchorMessageId: Uuid? = null,
+        val assistantId: Uuid? = null,
+    )
     val locations = mutableMapOf<Uuid, ChatLocation>()
     val directories = mutableMapOf<Pair<Uuid?, String>, Pair<WorkspaceStorageArea, String>>()
     val noteLists = mutableMapOf<Uuid, NoteListState>()
@@ -228,8 +240,9 @@ internal class TabletState(
     val chatVisible get() = activeChatId != null && (!shown || split || !session.right && !session.expanded)
     val rightVisible get() = shown && (split || session.right || session.expanded)
     val rightBack get() = rightVisible && !overlay && (session.right || !split)
+    val imMode get() = navigation.firstOrNull() == Screen.Home
     val inResults get() = wide && !shown && (navigation.getOrNull(navigation.lastIndex - 1) as? Screen)?.results == true
-    val permanentList get() = wide && !shown && !inResults
+    val permanentList get() = wide && !shown && !inResults && !imMode
     var editor by mutableStateOf<WorkspaceEditorHost?>(null)
     var chatBusy = false
     var messagePath by mutableStateOf<List<Uuid>>(emptyList())
@@ -241,6 +254,7 @@ internal class TabletState(
     val departure = androidx.compose.animation.core.Animatable(1f)
     var closeDrawer: (() -> Unit)? = null
     var workspace by mutableStateOf<String?>(null)
+    var workspaceIds by mutableStateOf<List<String>>(emptyList())
     var leaving by mutableStateOf(false)
         private set
 

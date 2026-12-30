@@ -87,6 +87,7 @@ data class RestoreMetadata(
     val preRestoreSnapshotId: String? = null,
     val archiveAppVersionName: String? = null,
     val archiveDatabaseVersion: Int? = null,
+    val skippedAvatarCount: Int = 0,
 )
 
 @Serializable
@@ -101,6 +102,7 @@ data class RestoreReceipt(
     val preRestoreSnapshotId: String? = null,
     val errorMessage: String? = null,
     val acknowledged: Boolean = false,
+    val skippedAvatarCount: Int = 0,
 )
 
 /**

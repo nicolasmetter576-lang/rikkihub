@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
@@ -72,6 +73,8 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.NodeFavoriteTarget
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -86,6 +89,7 @@ import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextPolicy
+import me.rerere.rikkihub.service.TurnOutcome
 import me.rerere.rikkihub.service.HistoryRef
 import me.rerere.rikkihub.service.ResultRequest
 import me.rerere.rikkihub.service.forkPrefixStamps
@@ -118,6 +122,7 @@ import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 import me.rerere.rikkihub.web.dto.ConversationNodeUpdateEvent
 import me.rerere.rikkihub.web.dto.ConversationQueueEvent
 import me.rerere.rikkihub.web.dto.ConversationSnapshotEvent
+import me.rerere.rikkihub.web.dto.ConversationTurnResultEvent
 import me.rerere.rikkihub.web.dto.ConversationWaitDto
 import me.rerere.rikkihub.web.dto.EditMessageRequest
 import me.rerere.rikkihub.web.dto.ErrorEvent
@@ -159,6 +164,7 @@ fun Route.conversationRoutes(
     filesManager: FilesManager? = null,
     workspaceRepository: WorkspaceRepository? = null,
     creatorSkill: CreatorSkillService? = null,
+    backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
 ) {
     suspend fun ApplicationCall.planPermit(id: Uuid): SiwcPermit? {
         val conversation = chatService.getConversationIfLoaded(id) ?: conversationRepo.managedRow(id) ?: return null
@@ -218,6 +224,9 @@ fun Route.conversationRoutes(
         }
         if (workspaceRepository != null) {
             cliSelectionRoutes(chatService, conversationRepo, settingsStore, workspaceRepository)
+        }
+        if (backgroundShellManager != null) {
+            backgroundTaskRoutes(conversationRepo, backgroundShellManager)
         }
 
         // GET /api/conversations - List conversations of current assistant
@@ -332,6 +341,49 @@ fun Route.conversationRoutes(
             call.respondConversation(conversation)
         }
 
+        // PUT /api/conversations/{id}/workspace - Lock/unlock or update locked workspace bindings for a single conversation
+        // Supports materializing an unsaved conversation when locking (e.g. from Web home page before first message).
+        put("/{id}/workspace") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val body = call.receive<JsonObject>()
+            val request = body.decodeConversationMutation(ChangeConversationWorkspaceRequest.serializer())
+            val parsedIds = request.ids?.map { it.toUuid("workspace id") }
+            val operation = request.operation?.toUuid("operation") ?: Uuid.random()
+            val expectedAssistantId = request.expectedAssistantId?.toUuid("assistant id")
+            val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
+            if (expectedAssistantId != null && expectedAssistantId != request.expectedWorkspace.assistantId) {
+                throw BadRequestException("Inconsistent expectedAssistantId")
+            }
+            val exists = conversationRepo.existsConversationById(uuid)
+            if (!exists && !request.locked) {
+                throw NotFoundException("Conversation not found")
+            }
+            val settings = settingsStore.settingsFlow.value
+            val ownerAssistant = settings.getAssistantById(request.expectedWorkspace.assistantId)
+                ?: throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+            if (!exists && !ownerAssistant.enabled) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+            }
+            try {
+                chatService.changeWorkspaceSelection(
+                    conversationId = uuid,
+                    expected = request.expectedWorkspace,
+                    locked = request.locked,
+                    ids = parsedIds,
+                    operation = operation,
+                    expectedAssistantId = expectedAssistantId ?: request.expectedWorkspace.assistantId,
+                    folderId = folderId,
+                    initialTitle = request.initialTitle?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict()
+            }
+            val updatedConversation = chatService.getConversationIfLoaded(uuid)
+                ?: conversationRepo.getConversationById(uuid, seedBaseline = false)
+                ?: throw NotFoundException("Conversation not found")
+            call.respondConversation(updatedConversation)
+        }
+
         // PUT /api/conversations/{id} - Merge-patch conversation metadata
         // allowlist: title / customSystemPrompt / workspaceCwd / workspaceCwdScoped; 未知键 400；显式 null = 清除
         put("/{id}") {
@@ -378,6 +430,8 @@ fun Route.conversationRoutes(
                 conversationRepo.deleteConversation(conversation, expected = selection, discardDocuments = discard)
             } catch (_: MutationConflictException) {
                 throw ConflictException("Conversation changed")
+            } catch (e: me.rerere.rikkihub.service.BackgroundTaskUnconfirmedExitException) {
+                throw ConflictException(e.message ?: "Background command exit could not be confirmed")
             }
             if (call.request.queryParameters["includeRestore"] == "true") {
                 call.respond(mapOf("generation" to (conversation.generation + 1).toString()))
@@ -525,9 +579,11 @@ fun Route.conversationRoutes(
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val accepted = chatService.receivedWebSend(uuid, operation)
             val phase = if (accepted) conversationRepo.sendPhase(uuid, operation) else null
+            val messageId = if (accepted) chatService.resolvedWebSendMessageId(uuid, operation) else null
             call.respond(buildJsonObject {
                 put("accepted", accepted)
                 phase?.let { put("phase", it) }
+                messageId?.let { put("messageId", it.toString()) }
             })
         }
 
@@ -549,10 +605,18 @@ fun Route.conversationRoutes(
                 it.jsonPrimitive.booleanOrNull ?: throw BadRequestException("Invalid expectedFreehand")
             }
             val request = JsonObject(body - "expectedFreehand").decodeConversationMutation(SendMessageRequest.serializer())
-            val operation = request.webOperation?.toUuid("send operation")
+            val requestMessageId = request.messageId?.takeIf { it.isNotBlank() }?.toUuid("message id")
+            val operation = request.webOperation?.takeIf { it.isNotBlank() }?.toUuid("send operation") ?: requestMessageId
             if (operation != null && chatService.receivedWebSend(uuid, operation)) {
-                call.respondToSend(conversationRepo, uuid, operation)
+                call.respondToSend(conversationRepo, chatService, uuid, operation)
                 return@post
+            }
+            if (requestMessageId != null && request.previewToken == null) {
+                try {
+                    chatService.checkExternalMessageIdAvailable(uuid, requestMessageId, operation)
+                } catch (conflict: MutationConflictException) {
+                    conflict.sendConflict("MESSAGE_ID_CONFLICT")
+                }
             }
             request.checkWorkspaceFields(expectedFreehand)
             if (request.previewToken != null) {
@@ -565,13 +629,14 @@ fun Route.conversationRoutes(
                         uuid, parts, request.previewToken, call.planPermit(uuid),
                         scriptVisit = request.scriptVisit?.toUuid("script visit"), webOperation = operation,
                         expectedWorkspace = request.expectedWorkspace, historyChoice = request.historyChoice,
+                        messageId = requestMessageId,
                     )
                 } catch (conflict: MutationConflictException) {
                     if (operation == null || conflict.message != "SEND_CANCELLED") conflict.sendConflict("CONTEXT_CHANGED")
                 } catch (_: IllegalArgumentException) {
                     throw CodedApiException(HttpStatusCode.Conflict, "CONTEXT_CHANGED", "Refresh the preview")
                 }
-                call.respondToSend(conversationRepo, uuid, operation)
+                call.respondToSend(conversationRepo, chatService, uuid, operation)
                 return@post
             }
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
@@ -618,6 +683,7 @@ fun Route.conversationRoutes(
                         webOperation = operation,
                         expectedWorkspace = target,
                         historyChoice = request.historyChoice,
+                        messageId = requestMessageId,
                         expectedRunId = request.expectedRunId?.toUuid("run id"),
                     )?.await()
                 } else {
@@ -631,6 +697,7 @@ fun Route.conversationRoutes(
                         webOperation = operation,
                         expectedWorkspace = target,
                         historyChoice = request.historyChoice,
+                        messageId = requestMessageId,
                     )?.await()
                 }
             } catch (blocked: ChatService.AttachedSendBlockingException) {
@@ -647,7 +714,7 @@ fun Route.conversationRoutes(
                 }
             }
 
-            call.respondToSend(conversationRepo, uuid, operation)
+            call.respondToSend(conversationRepo, chatService, uuid, operation)
         }
 
         // POST /api/conversations/{id}/messages/{messageId}/continue-send - Continue an attached HELD question
@@ -745,17 +812,18 @@ fun Route.conversationRoutes(
             chatService.prepareChat(uuid)
             val queued = chatService.getMessageQueueStateIfLoaded(uuid)?.messages?.firstOrNull { it.id == messageId }
                 ?: throw NotFoundException("Queued message not found")
-            try {
-                chatService.continueQueuedSend(
+            val newRunId = try {
+                val run = chatService.continueQueuedSend(
                     uuid, messageId, runId, target, request.historyChoice,
                     siwcPermit = if (queued.answer) call.planPermit(uuid) else null,
                 )
                 chatService.awaitQueueWrite(uuid)
+                run
             } catch (conflict: MutationConflictException) {
                 conflict.sendConflict("ATTACHED_SEND_STALE")
             }
             val state = chatService.getMessageQueueStateIfLoaded(uuid) ?: MessageQueueState()
-            call.respond(HttpStatusCode.OK, state.toDto(chatService.waitFor(uuid).first()?.toDto()))
+            call.respond(HttpStatusCode.OK, state.toDto(chatService.waitFor(uuid).first()?.toDto(), updatedRunId = newRunId.toString()))
         }
 
         // DELETE /api/conversations/{id}/queue/{messageId} - Withdraw a queued message
@@ -773,13 +841,36 @@ fun Route.conversationRoutes(
 
             val recover = call.request.queryParameters["recover"] == "true"
             val runId = call.request.queryParameters["expectedRunId"]?.toUuid("run id")
-            val withdrawn = chatService.removeQueuedMessage(uuid, messageId, recover, expectedRunId = runId)
-            if (runId != null && withdrawn == null &&
-                chatService.getMessageQueueStateIfLoaded(uuid)?.messages?.any { it.id == messageId && it.queueRunId != runId } == true
-            ) throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_STALE", "Pending message changed")
-            chatService.awaitQueueWrite(uuid)
-            if (recover && withdrawn != null) call.respond(withdrawn.toDto())
-            else call.respond(HttpStatusCode.NoContent)
+            val withdraw = chatService.withdrawQueuedMessage(uuid, messageId, recover, expectedRunId = runId)
+            when (withdraw.status) {
+                ChatService.QueuedWithdrawStatus.WITHDRAWN -> {
+                    chatService.awaitQueueWrite(uuid)
+                    val withdrawn = withdraw.message
+                    if (recover && withdrawn != null) call.respond(withdrawn.toDto())
+                    else call.respond(HttpStatusCode.NoContent)
+                }
+                ChatService.QueuedWithdrawStatus.STALE_RUN_ID -> {
+                    throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_STALE", "Pending message changed")
+                }
+                ChatService.QueuedWithdrawStatus.PENDING_VERIFY_CONFLICT -> {
+                    throw CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "SEND_OUTCOME_UNCERTAIN",
+                        "Pending send write outcome could not be confirmed; original message preserved",
+                    )
+                }
+                ChatService.QueuedWithdrawStatus.ALREADY_COMMITTED -> {
+                    throw CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "SEND_ALREADY_COMMITTED",
+                        "Queued message was already committed",
+                    )
+                }
+                ChatService.QueuedWithdrawStatus.NOT_FOUND -> {
+                    chatService.awaitQueueWrite(uuid)
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
         }
 
         // POST /api/conversations/{id}/queue/{messageId}/begin-edit - Lock a queued message for editing
@@ -840,8 +931,8 @@ fun Route.conversationRoutes(
             }
 
             val permit = request.parts?.let { call.planPermit(uuid) }
-            when (
-                chatService.finishEditQueuedMessageChecked(
+            val updatedRunId = when (
+                val editResult = chatService.finishEditQueuedMessageChecked(
                     conversationId = uuid,
                     messageId = messageId,
                     parts = request.parts,
@@ -849,9 +940,8 @@ fun Route.conversationRoutes(
                     expectedEditToken = expectedEditToken,
                 )
             ) {
-                is MessageQueue.FinishEditResult.Applied,
-                MessageQueue.FinishEditResult.AlreadyUnlocked,
-                -> Unit
+                is MessageQueue.FinishEditResult.Applied -> editResult.updatedQueueRunId?.toString()
+                MessageQueue.FinishEditResult.AlreadyUnlocked -> null
 
                 MessageQueue.FinishEditResult.NotFound ->
                     throw NotFoundException("Queued message not found")
@@ -869,7 +959,7 @@ fun Route.conversationRoutes(
             chatService.awaitQueueWrite(uuid)
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
-            call.respond(HttpStatusCode.OK, updatedState.toDto(chatService.waitFor(uuid).first()?.toDto()))
+            call.respond(HttpStatusCode.OK, updatedState.toDto(chatService.waitFor(uuid).first()?.toDto(), updatedRunId = updatedRunId))
         }
 
         // POST /api/conversations/{id}/messages/{messageId}/edit - Edit a message as a new branch version
@@ -1633,8 +1723,9 @@ fun Route.conversationRoutes(
 
         suspend fun cliHost(conversation: Conversation): String? {
             val settings = settingsStore.settingsFlow.value
-            val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
-            return assistant.workspaceId?.toString()
+            settings.getAssistantById(conversation.assistantId) ?: return null
+            if (conversation.isLockedToEmptyWorkspace) return null
+            return conversation.effectivePrimaryWorkspaceId(settings)?.toString()
                 ?: workspaceRepository?.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
         }
 
@@ -1940,6 +2031,44 @@ fun Route.conversationRoutes(
                         ConversationStreamPayload.Suggestion(suggestion)
                     }
 
+                    // 操作确证结果（发送落库 / 重答有效候选 / 终态），独立于 snapshot/node_update seq
+                    val sentTurnOutcomes = mutableMapOf<Uuid, TurnOutcome>()
+                    val turnResultEvents = chatService.getTurnOutcomesFlow(uuid).transform { outcomes ->
+                        for ((opId, outcome) in outcomes) {
+                            if (sentTurnOutcomes[opId] == outcome) continue
+                            sentTurnOutcomes[opId] = outcome
+                            val dto = when (outcome) {
+                                is TurnOutcome.Published -> ConversationTurnResultEvent(
+                                    conversationId = uuid.toString(),
+                                    kind = outcome.kind.name.lowercase(),
+                                    status = "published",
+                                    operationId = outcome.operationId.toString(),
+                                    assistantId = outcome.assistantId.toString(),
+                                    generation = outcome.generation,
+                                    userNodeId = outcome.userNodeId.toString(),
+                                    userMessageId = outcome.userMessageId.toString(),
+                                    queueRunId = outcome.queueRunId?.toString(),
+                                    answerMessageId = outcome.answerMessageId?.toString(),
+                                    answerAnchorNodeId = outcome.answerAnchorNodeId?.toString(),
+                                )
+                                is TurnOutcome.Ended -> ConversationTurnResultEvent(
+                                    conversationId = uuid.toString(),
+                                    kind = outcome.kind.name.lowercase(),
+                                    status = "ended",
+                                    operationId = outcome.operationId.toString(),
+                                    assistantId = outcome.assistantId.toString(),
+                                    generation = outcome.generation,
+                                )
+                            }
+                            emit(
+                                ConversationStreamPayload.Feedback(
+                                    "turn_result",
+                                    JsonInstant.encodeToString(ConversationTurnResultEvent.serializer(), dto),
+                                ),
+                            )
+                        }
+                    }
+
                     // Share the chat stream so two open tabs leave room for normal requests.
                     val feedback = if (call.request.queryParameters["feedback"] == "true") {
                         chatService.cliFeedbackEvents(uuid).map { (event, data) -> ConversationStreamPayload.Feedback(event, data) }
@@ -1959,6 +2088,7 @@ fun Route.conversationRoutes(
                             cacheWarmEvents,
                             compressEvents,
                             suggestionEvents,
+                            turnResultEvents,
                             runtimeEvents(uuid),
                             feedback,
                         ),
@@ -2436,6 +2566,17 @@ internal suspend fun applyInitialConversationInjections(
         )
     }
 }
+
+@Serializable
+private data class ChangeConversationWorkspaceRequest(
+    val expectedWorkspace: WorkspaceTarget,
+    val locked: Boolean,
+    val ids: List<String>? = null,
+    val operation: String? = null,
+    val expectedAssistantId: String? = null,
+    val folderId: String? = null,
+    val initialTitle: String? = null,
+)
 
 @Serializable
 private data class CliCompactRequest(

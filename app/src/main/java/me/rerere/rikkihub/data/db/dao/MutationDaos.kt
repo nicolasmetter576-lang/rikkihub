@@ -167,6 +167,46 @@ interface OperationReceiptDAO {
     @Query("SELECT * FROM operation_receipts WHERE object_key = :objectKey ORDER BY created_at DESC")
     suspend fun listByObject(objectKey: String): List<OperationReceiptEntity>
 
+    @Query("SELECT * FROM operation_receipts WHERE domain = :domain ORDER BY created_at DESC")
+    suspend fun listByDomain(domain: String): List<OperationReceiptEntity>
+
+    @Query("SELECT * FROM operation_receipts WHERE domain = :domain AND object_key = :objectKey ORDER BY created_at DESC")
+    suspend fun listByDomainAndObject(domain: String, objectKey: String): List<OperationReceiptEntity>
+
+    @Query("SELECT * FROM operation_receipts WHERE domain = :domain AND phase IN (:phases) ORDER BY created_at ASC")
+    suspend fun listByDomainAndPhases(domain: String, phases: List<String>): List<OperationReceiptEntity>
+
+    @Query(
+        "UPDATE operation_receipts SET phase=:phase, after_token=:afterToken, error_code=:errorCode, updated_at=:now " +
+            "WHERE operation_id=:operationId AND phase=:expectedPhase"
+    )
+    suspend fun advanceDomainPhase(
+        operationId: String,
+        expectedPhase: String,
+        phase: String,
+        afterToken: String,
+        errorCode: String,
+        now: Long,
+    ): Int
+
+    @Query(
+        "UPDATE operation_receipts SET after_token=:afterToken, updated_at=:now " +
+            "WHERE operation_id=:operationId AND phase=:expectedPhase AND after_token=:expectedAfterToken"
+    )
+    suspend fun updateAfterTokenCas(
+        operationId: String,
+        expectedPhase: String,
+        expectedAfterToken: String,
+        afterToken: String,
+        now: Long,
+    ): Int
+
+    @Query("DELETE FROM operation_receipts WHERE domain = :domain AND object_key = :objectKey")
+    suspend fun deleteByDomainAndObject(domain: String, objectKey: String): Int
+
+    @Query("DELETE FROM operation_receipts WHERE domain = :domain AND object_key IN (:objectKeys)")
+    suspend fun deleteByDomainAndObjects(domain: String, objectKeys: List<String>): Int
+
     /** 启动扫描：仍停在 INTENT/APPLYING 相位的 operationId（Vault 缺失时的参与记录重建）。 */
     @Query("SELECT operation_id FROM operation_receipts WHERE phase IN ('INTENT', 'APPLYING')")
     suspend fun openOperationIds(): List<String>

@@ -2,6 +2,7 @@
 from pathlib import Path
 from itertools import product
 import hashlib
+import os
 import re
 import struct
 import subprocess
@@ -26,16 +27,21 @@ for arch, machine in [("x86_64", 62), ("arm64-v8a", 183)]:
         headers = [struct.unpack_from("<IIQQQQQQ", data, offset + i * size) for i in range(count)]
         loads = [h for h in headers if h[0] == 1]
         assert loads and all(h[7] >= 16384 and (h[2] - h[3]) % 16384 == 0 for h in loads), path
-        dynamic = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+        readelf_env = {**os.environ, "LC_ALL": "C"}
+        dynamic = subprocess.check_output(["readelf", "-d", str(path)], text=True, env=readelf_env)
         assert "TEXTREL" not in dynamic
         libs = re.findall(r"Shared library: \[(.*?)\]", dynamic)
         if role == "exec":
             revision = prefix == "libproot_agy"
             extra = {"libandroid.so", "libm.so"} if revision else set()
             assert set(libs) == {"liblog.so", "libdl.so", "libc.so"} | extra, libs
-            version = b"5.1.107.96-rikki-revision\0" if revision else b"5.1.107.96-rikki\0"
+            dynsyms = subprocess.check_output(["readelf", "-W", "--dyn-syms", str(path)], text=True, env=readelf_env)
+            assert re.search(r"\bsigprocmask(?:@|\s|$)", dynsyms), path
+            version = b"5.1.107.105-rikki-revision\0" if revision else b"5.1.107.105-rikki\0"
             assert version in data and b"/system/bin/linker64" in data
             assert (b"RIKKIHUB_AGY_REVISION" in data) == revision
         else:
             assert not libs and not any(h[0] == 3 for h in headers)
+            if arch == "arm64-v8a":
+                assert any(h[3] == 0x5400000000 for h in loads), path
         print(hashlib.sha256(data).hexdigest(), f"{arch}/{name}", len(data), "bytes, 16 KiB aligned")

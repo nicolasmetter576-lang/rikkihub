@@ -517,9 +517,10 @@ private fun InlineSheetModelPicker(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                currentModel?.modelId?.let {
+                currentModel?.let {
                     AutoAIIcon(
-                        name = it,
+                        model = it,
+                        providerAvatar = it.findProvider(settings.providers, checkOverwrite = false)?.avatar,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -698,7 +699,8 @@ private fun InlineModelRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             AutoAIIcon(
-                name = model.modelId,
+                model = model,
+                providerAvatar = provider.avatar,
                 modifier = Modifier.size(18.dp),
             )
             Text(

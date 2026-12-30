@@ -2,6 +2,7 @@ package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,10 +28,17 @@ import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
 import me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxDraft
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxService
 import me.rerere.rikkihub.data.workspace.defaultRootfsUrl
 import me.rerere.workspace.ssh.SshProbeResult
 import me.rerere.workspace.ssh.SshSecret
 import java.util.Locale
+
+data class WorkspaceDeleteFailure(
+    val workspace: WorkspaceEntity,
+    val message: String,
+)
 
 class WorkspaceVM(
     private val repository: WorkspaceRepository,
@@ -39,12 +47,22 @@ class WorkspaceVM(
     private val remoteService: WorkspaceRemoteService,
     private val runtimeManager: WorkspaceRuntimeManager,
     private val rootfsInstallService: WorkspaceRootfsInstallService,
+    private val sandboxService: WorkspaceSandboxService,
 ) : ViewModel() {
     val workspaces = repository.listFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     val remoteConfigs = remoteService.observeAllConfigs()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+
+    val sandboxConfigs = sandboxService.observeAllConfigs()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
+
+    private val _deleteFailure = MutableStateFlow<WorkspaceDeleteFailure?>(null)
+    val deleteFailure = _deleteFailure.asStateFlow()
+
+    private val _deletingWorkspaceId = MutableStateFlow<String?>(null)
+    val deletingWorkspaceId = _deletingWorkspaceId.asStateFlow()
 
     val sharedRuntime = runtimeManager.sharedRuntimeState
         .stateIn(viewModelScope, SharingStarted.Eagerly, SharedRuntimeSnapshot())
@@ -203,6 +221,8 @@ class WorkspaceVM(
             _sharedActionError.value = null
             try {
                 _cleanedFreedBytes.value = runtimeManager.cleanOrphanIsolatedDir(workspaceId)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 _sharedActionError.value = t.message
             } finally {
@@ -265,20 +285,61 @@ class WorkspaceVM(
         return remoteService.createRemoteWorkspace(name, mode, draft, secret, codemodeMode, codemodeApproval)
     }
 
+    suspend fun testSandboxConnection(
+        draft: WorkspaceSandboxDraft,
+        apiKeyInput: String?,
+    ) {
+        sandboxService.testConnection(
+            workspaceId = null,
+            draft = draft,
+            apiKeyInput = apiKeyInput,
+        )
+    }
+
+    suspend fun createSandbox(
+        name: String,
+        draft: WorkspaceSandboxDraft,
+        apiKey: String,
+        codemodeMode: CodemodeMode = CodemodeMode.OFF,
+        codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
+    ): WorkspaceEntity = sandboxService.createSandboxWorkspace(
+        name = name,
+        draft = draft,
+        apiKey = apiKey,
+        codemodeMode = codemodeMode,
+        codemodeApproval = codemodeApproval,
+    )
+
     fun rename(workspace: WorkspaceEntity, name: String) {
         viewModelScope.launch {
             runCatching { repository.rename(workspace.id, name) }
         }
     }
 
-    fun delete(workspace: WorkspaceEntity) {
+    fun dismissDeleteFailure() {
+        _deleteFailure.value = null
+    }
+
+    fun delete(workspace: WorkspaceEntity, skipRemoteSandboxKill: Boolean = false) {
+        if (_deletingWorkspaceId.value != null) return
         viewModelScope.launch {
-            if (!workspace.isSharedRuntime) {
-                envSetupService.cancel(workspace.id)
+            _deletingWorkspaceId.value = workspace.id
+            _deleteFailure.value = null
+            try {
+                if (!workspace.isSharedRuntime) {
+                    envSetupService.cancel(workspace.id)
+                }
+                terminalSessionManager.closeWorkspace(workspace.root)
+                // Credential & SSH/Sandbox cleanup runs inside repository.delete() with recoverable seal.
+                repository.delete(workspace.id, skipRemoteSandboxKill = skipRemoteSandboxKill)
+            } catch (t: Throwable) {
+                _deleteFailure.value = WorkspaceDeleteFailure(
+                    workspace = workspace,
+                    message = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName,
+                )
+            } finally {
+                _deletingWorkspaceId.value = null
             }
-            terminalSessionManager.closeWorkspace(workspace.root)
-            // Credential & SSH pool cleanup runs inside repository.delete() AFTER gate/closer succeed and DB commits.
-            repository.delete(workspace.id)
         }
     }
 }

@@ -78,6 +78,10 @@ data class ConversionReport(
     val failed: Map<String, String>,
     /** Name of the workspace the phone's earlier content was saved to, if there was any. */
     val savedAsideName: String? = null,
+    /** Number of assistant/locked-conversation bindings detached because another local primary already existed. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val detachedDuplicateLocalBindings: Int = 0,
 )
 
 @Serializable
@@ -168,16 +172,16 @@ class WorkspaceLocalConversion(
     fun state(workspaceId: String): WorkspaceTransferState? = _states.value[workspaceId]
 
     /** Whether [workspace] was converted to local and can be synced back (it keeps a baseline). */
-    fun hasBaseline(workspace: WorkspaceEntity): Boolean = !workspace.remoteEnabled && baselineFile(workspace.root).isFile
+    fun hasBaseline(workspace: WorkspaceEntity): Boolean = workspace.isLocal && baselineFile(workspace.root).isFile
 
     fun hasUnboundLocalFiles(workspace: WorkspaceEntity): Boolean =
-        !workspace.remoteEnabled && !manager.filesDir(workspace.root).list().isNullOrEmpty()
+        workspace.isLocal && !manager.filesDir(workspace.root).list().isNullOrEmpty()
 
     // ---- conversion ------------------------------------------------------------------------------------------------
 
     suspend fun preflight(workspaceId: String): ConversionPreflight = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(workspaceId)
-        require(workspace.remoteEnabled) { "Workspace is not bound to a PC" }
+        require(workspace.isSsh) { "Workspace is not bound to a PC" }
         val result = transfer.preflight(requireTarget(workspaceId))
         ConversionPreflight(
             fileCount = result.fileCount,
@@ -194,7 +198,7 @@ class WorkspaceLocalConversion(
     fun startConversion(workspaceId: String, excludeNodeModules: Boolean): WorkspaceTransferState =
         launchTask(workspaceId, WorkspaceTransferState.Kind.CONVERT) { report ->
             val workspace = requireWorkspace(workspaceId)
-            require(workspace.remoteEnabled) { "Workspace is not bound to a PC" }
+            require(workspace.isSsh) { "Workspace is not bound to a PC" }
             val root = workspace.root
             val target = requireTarget(workspaceId)
             val ctx = coroutineContext
@@ -209,7 +213,7 @@ class WorkspaceLocalConversion(
                 checkCancelled = { ctx.ensureActive() },
             )
             var outcome: ConversionReport? = null
-            val published = repository.publishRemoteConfigChange(workspaceId, enabled = false) { current ->
+            val (published, bindingReport) = repository.publishRemoteConfigChangeWithReport(workspaceId, enabled = false) { current ->
                 if (requireTarget(workspaceId) != target) {
                     discardStaging(root)
                     throw ConversionConfigChangedException()
@@ -227,7 +231,8 @@ class WorkspaceLocalConversion(
                 outcome = commitConversion(current, final)
             }
             if (!published) throw NoSuchElementException("Workspace not found: $workspaceId")
-            WorkspaceTransferState(workspaceId, WorkspaceTransferState.Kind.CONVERT, WorkspaceTransferState.Status.DONE, conversion = outcome)
+            val finalOutcome = outcome?.copy(detachedDuplicateLocalBindings = bindingReport.removedExtraLocalCount)
+            WorkspaceTransferState(workspaceId, WorkspaceTransferState.Kind.CONVERT, WorkspaceTransferState.Status.DONE, conversion = finalOutcome)
         }
 
     /** Drops an unfinished conversion's staging tree (the "abandon conversion" button). */
@@ -317,7 +322,10 @@ class WorkspaceLocalConversion(
 
     suspend fun previewPushback(workspaceId: String, mode: PushbackMode): PushbackPreview = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(workspaceId)
-        require(!workspace.remoteEnabled) { "Workspace is still bound to the PC" }
+        require(workspace.isLocal) {
+            if (workspace.isSandbox) "Cloud sandbox workspaces cannot sync back to a PC"
+            else "Workspace is still bound to the PC"
+        }
         if (jobs[workspaceId]?.isActive == true) throw WorkspaceTransferAlreadyRunningException()
         val target = requireTarget(workspaceId)
         val root = workspace.root
@@ -349,7 +357,10 @@ class WorkspaceLocalConversion(
         } ?: throw WorkspacePreviewExpiredException()
         return launchTask(workspaceId, WorkspaceTransferState.Kind.PUSHBACK) { report ->
             val workspace = requireWorkspace(workspaceId)
-            require(!workspace.remoteEnabled) { "Workspace is still bound to the PC" }
+            require(workspace.isLocal) {
+                if (workspace.isSandbox) "Cloud sandbox workspaces cannot sync back to a PC"
+                else "Workspace is still bound to the PC"
+            }
             val root = workspace.root
             val ctx = coroutineContext
             val result = transfer.executePushback(
@@ -373,7 +384,8 @@ class WorkspaceLocalConversion(
     }
 
     suspend fun reconnect(workspaceId: String, discardLocalCopy: Boolean) {
-        if (repository.getById(workspaceId) == null) throw NoSuchElementException("Workspace not found: $workspaceId")
+        val existing = repository.getById(workspaceId) ?: throw NoSuchElementException("Workspace not found: $workspaceId")
+        require(!existing.isSandbox) { "Cloud sandbox workspaces cannot reconnect to a PC" }
         val published = repository.publishRemoteConfigChange(workspaceId, enabled = true) { ws ->
             requireTarget(workspaceId)
             pool.evict(ws.root)

@@ -1,6 +1,12 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.PartData
+import io.ktor.server.request.contentType
+import io.ktor.server.request.receiveMultipart
+import io.ktor.utils.io.jvm.javaio.toInputStream
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliSourceException
@@ -35,9 +41,12 @@ import me.rerere.ai.util.HttpException
 import me.rerere.rikkihub.data.creator.runtime.CreatorProviderTester
 import me.rerere.rikkihub.data.datastore.DEFAULT_SIWC_PROVIDER_ID
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.files.AIAvatarFiles
+import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.siwc.SiwcFailure
 import me.rerere.rikkihub.data.siwc.SiwcProvider
 import me.rerere.rikkihub.web.ForbiddenException
+import me.rerere.rikkihub.web.PayloadTooLargeException
 import me.rerere.rikkihub.web.canUseSiwc
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
@@ -137,6 +146,7 @@ fun Route.providerRoutes(
     settingsStore: SettingsStore,
     providerManager: ProviderManager,
     chatService: me.rerere.rikkihub.service.ChatService? = null,
+    filesManager: FilesManager? = null,
 ) {
     route("/providers") {
         route("/antigravity-cli") {
@@ -229,6 +239,30 @@ fun Route.providerRoutes(
             val request = call.receive<ProviderEnablement>()
             val saved = updateProvider(settingsStore, id) { it.copyProvider(enabled = request.enabled) }
             call.respond(HttpStatusCode.OK, ProviderEnablement(saved.enabled))
+        }
+
+        // PUT /api/providers/{id}/avatar — multipart 图片上传或 JSON emoji/内置图标
+        put("/{id}/avatar") {
+            val id = call.parameters["id"].toUuid("providerId")
+            val (nextAvatar, uploadedRelPath) = receiveValidatedAvatarUpload(call, filesManager)
+            try {
+                val saved = updateProvider(settingsStore, id) { it.copyProvider(avatar = nextAvatar) }
+                uploadedRelPath?.let { filesManager?.attachmentLeases?.release(it) }
+                call.respond(HttpStatusCode.OK, projectProviderForWeb(saved))
+            } catch (failure: Throwable) {
+                uploadedRelPath?.let { path ->
+                    filesManager?.releaseDedicatedAvatarPaths(listOf(path), reason = "web-avatar-commit-failed")
+                    filesManager?.attachmentLeases?.release(path)
+                }
+                throw failure
+            }
+        }
+
+        // DELETE /api/providers/{id}/avatar — 恢复默认自动匹配
+        delete("/{id}/avatar") {
+            val id = call.parameters["id"].toUuid("providerId")
+            val saved = updateProvider(settingsStore, id) { it.copyProvider(avatar = null) }
+            call.respond(HttpStatusCode.OK, projectProviderForWeb(saved))
         }
 
         put("/{id}") {
@@ -404,7 +438,11 @@ fun Route.providerRoutes(
                 val id = call.parameters["id"].toUuid("providerId")
                 val raw = call.receive<JsonObject>()
                 val draft = parseModelUpdate(raw)
-                val model = draft.incoming.copy(id = kotlin.uuid.Uuid.random())
+                val model = draft.incoming.copy(
+                    id = kotlin.uuid.Uuid.random(),
+                    avatar = null,
+                    providerOverwrite = mergeProviderOverwrite(null, draft.providerOverwrite),
+                )
                 val updated = updateProvider(settingsStore, id) {
                     if (it is ProviderSetting.AntigravityCli) throw BadRequestException("Refresh the CLI catalog instead")
                     it.addModel(model)
@@ -412,6 +450,38 @@ fun Route.providerRoutes(
                 val created = updated.models.find { it.id == model.id }
                     ?: throw BadRequestException("Failed to add model")
                 call.respond(HttpStatusCode.Created, projectModelForWeb(created))
+            }
+
+            // PUT /api/providers/{id}/models/{modelId}/avatar — multipart 图片上传或 JSON emoji/内置图标
+            put("/{modelId}/avatar") {
+                val id = call.parameters["id"].toUuid("providerId")
+                val modelId = call.parameters["modelId"].toUuid("modelId")
+                val (nextAvatar, uploadedRelPath) = receiveValidatedAvatarUpload(call, filesManager)
+                try {
+                    val updated = updateProvider(settingsStore, id) { provider ->
+                        val target = requireModel(provider, modelId)
+                        provider.editModel(target.copy(avatar = nextAvatar))
+                    }
+                    uploadedRelPath?.let { filesManager?.attachmentLeases?.release(it) }
+                    call.respond(HttpStatusCode.OK, projectModelForWeb(requireModel(updated, modelId)))
+                } catch (failure: Throwable) {
+                    uploadedRelPath?.let { path ->
+                        filesManager?.releaseDedicatedAvatarPaths(listOf(path), reason = "web-avatar-commit-failed")
+                        filesManager?.attachmentLeases?.release(path)
+                    }
+                    throw failure
+                }
+            }
+
+            // DELETE /api/providers/{id}/models/{modelId}/avatar — 恢复默认自动匹配
+            delete("/{modelId}/avatar") {
+                val id = call.parameters["id"].toUuid("providerId")
+                val modelId = call.parameters["modelId"].toUuid("modelId")
+                val updated = updateProvider(settingsStore, id) { provider ->
+                    val target = requireModel(provider, modelId)
+                    provider.editModel(target.copy(avatar = null))
+                }
+                call.respond(HttpStatusCode.OK, projectModelForWeb(requireModel(updated, modelId)))
             }
 
             put("/{modelId}") {
@@ -446,6 +516,66 @@ fun Route.providerRoutes(
             }
         }
     }
+}
+
+private suspend fun receiveValidatedAvatarUpload(
+    call: io.ktor.server.application.ApplicationCall,
+    filesManager: FilesManager?,
+): Pair<AIAvatar, String?> {
+    val contentType = call.request.contentType()
+    if (contentType.match(ContentType.MultiPart.FormData)) {
+        val manager = filesManager ?: throw BadRequestException("Avatar image upload is unavailable")
+        val multipart = call.receiveMultipart(formFieldLimit = AIAvatarFiles.MAX_UPLOAD_BYTES.toLong())
+        var rawBytes: ByteArray? = null
+        while (true) {
+            val part = multipart.readPart() ?: break
+            try {
+                if (part is PartData.FileItem && rawBytes == null) {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    part.provider().toInputStream().use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            total += read
+                            if (total > AIAvatarFiles.MAX_UPLOAD_BYTES) {
+                                throw PayloadTooLargeException("Avatar image exceeds size limit")
+                            }
+                            out.write(buf, 0, read)
+                        }
+                    }
+                    rawBytes = out.toByteArray()
+                }
+            } finally {
+                part.dispose()
+            }
+        }
+        val bytes = rawBytes ?: throw BadRequestException("Missing avatar image file")
+        val entity = try {
+            manager.saveDedicatedAvatarFromRawBytes(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalArgumentException) {
+            throw BadRequestException(e.message ?: "Invalid avatar image")
+        }
+        return AIAvatar.image(entity.relativePath) to entity.relativePath
+    }
+
+    val body = call.receive<JsonObject>()
+    val kind = (body["kind"] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        ?: throw BadRequestException("Missing avatar kind")
+    val value = (body["value"] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+        ?: throw BadRequestException("Missing avatar value")
+    val validated = when (kind) {
+        AIAvatar.KIND_EMOJI -> AIAvatar.emoji(value).emojiOrNull?.let(AIAvatar::emoji)
+            ?: throw BadRequestException("Invalid emoji avatar")
+        AIAvatar.KIND_ICON -> AIAvatar.icon(value).iconKeyOrNull?.let(AIAvatar::icon)
+            ?: throw BadRequestException("Invalid built-in icon key")
+        AIAvatar.KIND_IMAGE -> throw BadRequestException("Use multipart upload for image avatars")
+        else -> throw BadRequestException("Unsupported avatar kind: $kind")
+    }
+    return validated to null
 }
 
 private suspend fun updateProvider(

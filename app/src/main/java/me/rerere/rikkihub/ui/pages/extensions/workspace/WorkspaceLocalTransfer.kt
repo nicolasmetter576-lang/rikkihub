@@ -502,6 +502,15 @@ private fun ConversionResultDialog(
                     }
                     if (skipped.size > MAX_LISTED) Text("…", style = MaterialTheme.typography.bodySmall)
                 }
+                if (report.detachedDuplicateLocalBindings > 0) {
+                    Text(
+                        stringResource(
+                            R.string.workspace_convert_result_detached_bindings,
+                            report.detachedDuplicateLocalBindings,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (showLinuxHint) {
                     Text(stringResource(R.string.workspace_convert_result_no_linux), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

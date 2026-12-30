@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -33,11 +34,21 @@ import me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvStatus
 import me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxDraft
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxService
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxStatusSnapshot
+import me.rerere.workspace.sandbox.SandboxConfigMissingException
+import me.rerere.workspace.sandbox.SandboxLostException
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
+import me.rerere.workspace.sandbox.SandboxStatus
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import android.webkit.MimeTypeMap
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
@@ -57,6 +68,11 @@ import me.rerere.workspace.WorkspaceTransferResult
 import me.rerere.rikkihub.data.repository.WorkspaceTransferWorkspaceNotFoundException
 import kotlinx.coroutines.Job
 
+internal data class SandboxResetFailure(
+    val sandboxId: String,
+    val message: String,
+)
+
 class WorkspaceDetailVM(
     private val id: String,
     private val repository: WorkspaceRepository,
@@ -66,6 +82,7 @@ class WorkspaceDetailVM(
     private val context: Context,
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService,
     private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion,
+    private val sandboxService: WorkspaceSandboxService,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(WorkspaceDetailState())
@@ -73,6 +90,131 @@ class WorkspaceDetailVM(
 
     val remoteStatus = remoteService.observeStatus(id)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val sandboxStatus = sandboxService.observeStatus(id)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val _sandboxActionBusy = MutableStateFlow(false)
+    val sandboxActionBusy = _sandboxActionBusy.asStateFlow()
+
+    private val _sandboxActionError = MutableStateFlow<String?>(null)
+    val sandboxActionError = _sandboxActionError.asStateFlow()
+
+    private val _sandboxResetFailure = MutableStateFlow<SandboxResetFailure?>(null)
+    internal val sandboxResetFailure = _sandboxResetFailure.asStateFlow()
+
+    fun dismissSandboxResetFailure() {
+        _sandboxResetFailure.value = null
+    }
+
+    fun refreshSandboxStatus() {
+        if (_sandboxActionBusy.value) return
+        viewModelScope.launch {
+            _sandboxActionBusy.value = true
+            _sandboxActionError.value = null
+            try {
+                sandboxService.getStatus(id, refreshRemote = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _sandboxActionError.value = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            } finally {
+                _sandboxActionBusy.value = false
+            }
+        }
+    }
+
+    suspend fun testSandboxConnection(
+        draft: WorkspaceSandboxDraft,
+        apiKeyInput: String?,
+    ) {
+        sandboxService.testConnection(
+            workspaceId = id,
+            draft = draft,
+            apiKeyInput = apiKeyInput,
+        )
+    }
+
+    suspend fun saveSandboxConfig(
+        draft: WorkspaceSandboxDraft,
+        apiKeyInput: String?,
+        resetActiveSandbox: Boolean,
+        forceClearLocalWithoutKill: Boolean = false,
+        expectedResetSandboxId: String? = null,
+    ) {
+        sandboxService.saveConfig(
+            workspaceId = id,
+            draft = draft,
+            apiKeyInput = apiKeyInput,
+            resetActiveSandbox = resetActiveSandbox,
+            forceClearLocalWithoutKill = forceClearLocalWithoutKill,
+            expectedResetSandboxId = expectedResetSandboxId,
+        )
+        _sandboxActionError.value = null
+        _sandboxResetFailure.value = null
+    }
+
+    fun pauseSandbox() {
+        if (_sandboxActionBusy.value) return
+        viewModelScope.launch {
+            _sandboxActionBusy.value = true
+            _sandboxActionError.value = null
+            try {
+                sandboxService.pause(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _sandboxActionError.value = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            } finally {
+                _sandboxActionBusy.value = false
+            }
+        }
+    }
+
+    fun resetSandbox(
+        expectedSandboxId: String? = null,
+        forceClearLocalWithoutKill: Boolean = false,
+    ) {
+        if (_sandboxActionBusy.value) return
+        val originSandboxId = expectedSandboxId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: sandboxStatus.value?.config?.sandboxId?.trim()?.takeIf { it.isNotEmpty() }
+        viewModelScope.launch {
+            _sandboxActionBusy.value = true
+            _sandboxActionError.value = null
+            _sandboxResetFailure.value = null
+            try {
+                sandboxService.reset(
+                    workspaceId = id,
+                    forceClearLocalWithoutKill = forceClearLocalWithoutKill,
+                    expectedSandboxId = originSandboxId,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                _sandboxActionError.value = msg
+                val currentSandboxId = sandboxStatus.value?.config?.sandboxId?.trim()?.takeIf { it.isNotEmpty() }
+                if (!forceClearLocalWithoutKill && originSandboxId != null && currentSandboxId == originSandboxId) {
+                    _sandboxResetFailure.value = SandboxResetFailure(
+                        sandboxId = originSandboxId,
+                        message = msg,
+                    )
+                }
+            } finally {
+                _sandboxActionBusy.value = false
+            }
+        }
+    }
+
+    fun clearSandboxUncertainCreate() {
+        sandboxService.clearUncertainCreate(id)
+        _sandboxActionError.value = null
+    }
+
+    fun wakeAndRefreshSandboxFiles() {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch { loadEntries(allowWakeSandbox = true) }
+    }
 
     suspend fun testAndBrowseRemote(
         draft: me.rerere.rikkihub.data.workspace.WorkspaceRemoteDraft,
@@ -258,12 +400,13 @@ class WorkspaceDetailVM(
 
     fun createFile(request: WorkspaceNewFileRequest): Boolean {
         if (request.target.workspaceId != id || request.target.mountId != null ||
-            request.target.area != WorkspaceStorageArea.FILES || state.value.isTransferring
+            (!request.isDirectory && request.target.area != WorkspaceStorageArea.FILES) ||
+            state.value.isTransferring
         ) return false
         if (!fileCreation.begin(request)) return false // Synchronous double-tap admission.
         viewModelScope.launch {
             try {
-                if (request.isDirectory) repository.createDirectory(id, request.path)
+                if (request.isDirectory) repository.createDirectory(id, request.target.area, request.path)
                 else repository.createFile(id, request.path)
                 fileCreation.created(request)
                 refresh()
@@ -327,21 +470,25 @@ class WorkspaceDetailVM(
                     if (!installing && _state.value.area == WorkspaceStorageArea.LINUX) refresh()
                 }
         }
-        // 统一观察工作区实体与远程连接配置，避免首帧占位 null 误重置目录，并在切远程/换机/切模式时单飞刷新
+        // 统一观察工作区实体与远程/云沙箱配置，避免首帧占位 null 误重置目录，并在切远程/换机/切模式时单飞刷新
         viewModelScope.launch {
             combine(
                 repository.getByIdFlow(id),
                 remoteService.observeStatus(id),
-            ) { workspace, status -> workspace to status }.collect { (workspace, status) ->
+                sandboxService.observeStatus(id),
+            ) { workspace, status, sandbox -> Triple(workspace, status, sandbox) }.collect { (workspace, status, sandbox) ->
                 val prevTopology = currentTopology
                 val nextTopology = workspace?.let { ws ->
                     WorkspaceBrowserTopology(
+                        backendKind = ws.backendKind,
                         remoteEnabled = ws.remoteEnabled,
-                        host = status?.config?.host,
-                        port = status?.config?.port,
-                        username = status?.config?.username,
-                        remotePath = status?.config?.remotePath,
-                        configUpdatedAt = status?.config?.updatedAt,
+                        host = if (ws.isSsh) status?.config?.host else null,
+                        port = if (ws.isSsh) status?.config?.port else null,
+                        username = if (ws.isSsh) status?.config?.username else null,
+                        remotePath = if (ws.isSsh) status?.config?.remotePath else null,
+                        configUpdatedAt = if (ws.isSandbox) sandbox?.config?.updatedAt else status?.config?.updatedAt,
+                        sandboxId = if (ws.isSandbox) sandbox?.config?.sandboxId else null,
+                        sandboxWorkspaceDir = if (ws.isSandbox) sandbox?.config?.workspaceDir else null,
                         linuxRuntimeId = ws.linuxRuntimeId,
                         shellReady = ws.shellReady,
                     )
@@ -451,32 +598,73 @@ class WorkspaceDetailVM(
 
     fun refresh() {
         refreshJob?.cancel()
-        refreshJob = viewModelScope.launch { loadEntries() }
+        refreshJob = viewModelScope.launch { loadEntries(allowWakeSandbox = false) }
     }
 
     /** 列当前目录；会清掉 error，所以要在它之后再写结果提示；按请求序号+拓扑校验防止旧结果覆盖新端点 */
-    private suspend fun loadEntries() {
+    private suspend fun loadEntries(allowWakeSandbox: Boolean = false) {
         val seq = refreshSeq.incrementAndGet()
         val expectedTopology = currentTopology
-        _state.update { it.copy(loading = true, error = null) }
+        val ws = state.value.workspace
+        if (ws?.isSandbox == true && !allowWakeSandbox) {
+            val cachedSnap = sandboxStatus.value ?: sandboxService.getStatus(id, refreshRemote = false)
+            if (cachedSnap == null || cachedSnap.needsConfiguration) {
+                _state.update {
+                    it.copy(
+                        entries = emptyList(),
+                        loading = false,
+                        sandboxPausedAwaitingWake = false,
+                        error = context.getString(R.string.workspace_sandbox_needs_config_notice),
+                    )
+                }
+                return
+            }
+            if (cachedSnap.config.sandboxId.isNullOrBlank()) {
+                // Lazy create: browsing an uncreated cloud sandbox must not start a billable instance.
+                _state.update {
+                    it.copy(
+                        entries = emptyList(),
+                        loading = false,
+                        sandboxPausedAwaitingWake = false,
+                        error = null,
+                    )
+                }
+                return
+            }
+        }
+        _state.update { it.copy(loading = true, error = null, sandboxPausedAwaitingWake = false) }
         val (area, path) = state.value.let { it.area to it.path }
         runCatching {
-            repository.listFiles(id = id, area = area, path = path)
+            if (allowWakeSandbox) {
+                repository.listFiles(id = id, area = area, path = path)
+            } else {
+                repository.listFilesWithoutWake(id = id, area = area, path = path)
+            }
         }.onSuccess { entries ->
             if (refreshSeq.get() != seq || currentTopology != expectedTopology) return
             _state.update { state ->
                 if (state.area != area || state.path != path) return@update state
-                state.copy(entries = entries, loading = false)
+                state.copy(entries = entries, loading = false, sandboxPausedAwaitingWake = false)
             }
         }.onFailure { error ->
             if (error is CancellationException) throw error
             if (refreshSeq.get() != seq || currentTopology != expectedTopology) return
+            val isNotCreated = error is SandboxNotCreatedException || error.cause is SandboxNotCreatedException
+            val isPaused = error is SandboxPausedException || error.cause is SandboxPausedException
+            val isLost = error is SandboxLostException || error.cause is SandboxLostException
+            val isMissingConfig = error is SandboxConfigMissingException || error.cause is SandboxConfigMissingException
             _state.update { state ->
                 if (state.area != area || state.path != path) return@update state
                 state.copy(
                     entries = emptyList(),
                     loading = false,
-                    error = error.message ?: context.getString(R.string.workspace_files_load_failed),
+                    sandboxPausedAwaitingWake = isPaused,
+                    error = when {
+                        isNotCreated || isPaused -> null
+                        isLost -> context.getString(R.string.workspace_sandbox_lost_files_notice)
+                        isMissingConfig -> context.getString(R.string.workspace_sandbox_needs_config_notice)
+                        else -> error.message ?: context.getString(R.string.workspace_files_load_failed)
+                    },
                 )
             }
         }
@@ -518,9 +706,21 @@ class WorkspaceDetailVM(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList(),
     )
 
-    /** 移动/复制面板浏览用: 列 [workspaceId] FILES 区 [path] 下的全部条目（文件夹供进入，名字供重名预告）。 */
+    /** 移动/复制面板浏览用: 列 [workspaceId] FILES 区 [path] 下的全部条目（文件夹供进入，名字供重名预告）；对云沙箱绝不自动唤醒。 */
     suspend fun listTransferEntries(workspaceId: String, path: String): List<WorkspaceFileEntry> =
-        repository.listFiles(id = workspaceId, area = WorkspaceStorageArea.FILES, path = path)
+        try {
+            repository.listFilesWithoutWake(id = workspaceId, area = WorkspaceStorageArea.FILES, path = path)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SandboxNotCreatedException) {
+            emptyList()
+        } catch (_: SandboxPausedException) {
+            emptyList()
+        } catch (_: SandboxLostException) {
+            emptyList()
+        } catch (_: SandboxConfigMissingException) {
+            emptyList()
+        }
 
     private val _extraction = MutableStateFlow<WorkspaceExtractionState?>(null)
     /** 解压对话框/进度；null = 没有进行中的解压 */
@@ -797,6 +997,86 @@ class WorkspaceDetailVM(
      * [area]/[destinationPath] 必须是发起时的快照, 由调用方传入, 这里不读 state,
      * 因此传输期间用户在 picker 里切目录不会改变落点. 已在传输中时忽略重入.
      */
+    fun dismissSafImportResult() {
+        _state.update { it.copy(safImportResult = null) }
+    }
+
+    /** 系统 SAF 多选导入：逐个写入快照目录，单项失败不阻断其余文件，全部结束后刷新并在有失败时弹窗明细。 */
+    fun importSafFiles(uris: List<Uri>, area: WorkspaceStorageArea, destinationPath: String) {
+        if (uris.isEmpty() || !beginTransfer()) return
+        _state.update {
+            it.copy(
+                transferTotal = uris.size,
+                transferCompleted = 0,
+                safImportResult = null,
+            )
+        }
+        viewModelScope.launch {
+            val failures = mutableListOf<WorkspaceSafImportFailure>()
+            try {
+                val resolver = context.contentResolver
+                uris.forEachIndexed { index, uri ->
+                    var fileName = sanitizeSafFileName(uri.lastPathSegment)
+                    try {
+                        withContext(Dispatchers.IO) {
+                            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (col >= 0 && cursor.moveToFirst()) {
+                                    cursor.getString(col)?.takeIf { it.isNotBlank() }?.let {
+                                        fileName = sanitizeSafFileName(it)
+                                    }
+                                }
+                            }
+                            val input = resolver.openInputStream(uri)
+                                ?: throw IllegalStateException(context.getString(R.string.workspace_import_failed))
+                            input.use { repository.importFile(id, area, destinationPath, fileName, it) }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        failures += WorkspaceSafImportFailure(
+                            name = fileName,
+                            reason = error.message?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.workspace_import_failed),
+                        )
+                    }
+                    _state.update { it.copy(transferCompleted = index + 1) }
+                }
+            } finally {
+                _state.update {
+                    it.copy(
+                        isTransferring = false,
+                        transferCompleted = 0,
+                        transferTotal = 0,
+                    )
+                }
+            }
+            loadEntries()
+            val succeeded = uris.size - failures.size
+            if (failures.isEmpty()) {
+                _state.update {
+                    it.copy(transferNotice = context.getString(R.string.workspace_import_done, succeeded))
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        safImportResult = WorkspaceSafImportResult(
+                            succeeded = succeeded,
+                            total = uris.size,
+                            failures = failures,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 仅对本地可直接访问且体积在上限内的图片返回宿主机文件，避免 SSH 远端目录自动全量拉图。 */
+    suspend fun resolveImageFile(entry: WorkspaceFileEntry, area: WorkspaceStorageArea): File? {
+        if (entry.isDirectory || entry.sizeBytes > MAX_THUMBNAIL_BYTES) return null
+        return repository.resolveLocalFile(id, area, entry.path)
+    }
+
     /**
      * Built-in file manager import: copies the picked files and folders into [area]/[destinationPath]
      * (names that already exist there become "name (n)", nothing is overwritten).
@@ -1026,21 +1306,40 @@ class WorkspaceDetailVM(
      * 把当前区域下的文件导出到 cacheDir 的临时文件, 完成后回调 [onReady].
      * 供分享 / 图片预览 / 交给系统应用打开等复用 (它们都需要一个 FileProvider 可访问的真实 File).
      */
-    fun exportToCacheFile(entry: WorkspaceFileEntry, cacheDir: File, onReady: (File) -> Unit) {
+    fun exportToCacheFile(
+        entry: WorkspaceFileEntry,
+        cacheDir: File,
+        area: WorkspaceStorageArea = state.value.area,
+        onReady: (File) -> Unit,
+    ) {
         viewModelScope.launch {
             runCatching {
-                val dir = File(cacheDir, "workspace_share").apply { mkdirs() }
-                val file = File(dir, entry.name)
-                file.outputStream().use { output ->
-                    repository.exportFile(
-                        id = id,
-                        area = state.value.area,
-                        path = entry.path,
-                        outputStream = output,
-                    )
+                withContext(Dispatchers.IO) {
+                    val baseDir = File(cacheDir, "workspace_share").apply { mkdirs() }
+                    val cutoff = System.currentTimeMillis() - SHARE_CACHE_RETENTION_MS
+                    baseDir.listFiles()?.forEach { child ->
+                        if (child.lastModified() < cutoff) child.deleteRecursively()
+                    }
+                    val targetDir = File(baseDir, UUID.randomUUID().toString()).apply { mkdirs() }
+                    val file = File(targetDir, sanitizeSafFileName(entry.name))
+                    try {
+                        file.outputStream().use { output ->
+                            repository.exportFile(
+                                id = id,
+                                area = area,
+                                path = entry.path,
+                                outputStream = output,
+                            )
+                        }
+                    } catch (error: Throwable) {
+                        file.delete()
+                        targetDir.delete()
+                        throw error
+                    }
+                    file
                 }
-                file
             }.onSuccess(onReady).onFailure { error ->
+                if (error is CancellationException) throw error
                 _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_files_export_failed)) }
             }
         }
@@ -1262,7 +1561,8 @@ class WorkspaceDetailVM(
         source = workspace,
         target = target,
         generating = hasActiveModelExecution() || repository.runtimeGate.hasActiveCliGeneration(id),
-        unconfirmed = repository.hasUnconfirmedFreehandCommand(id),
+        unconfirmed = repository.hasUnconfirmedFreehandCommand(id) || repository.hasUnconfirmedBackgroundTask(id),
+        backgroundTaskCount = repository.activeBackgroundTaskCount(id),
     )
 
     internal fun setMode(change: WorkspaceModeChange) {
@@ -1449,6 +1749,8 @@ class WorkspaceDetailVM(
                     "promote_to_shared" -> rt.promoteWorkspaceToShared(id)
                     "clean_orphan" -> rt.cleanOrphanIsolatedDir(id)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 _settingsError.value = t.message
             } finally {
@@ -1477,8 +1779,25 @@ data class WorkspaceDetailState(
     val transferProgressText: String? = null,
     /** 当前传输可取消（移动/复制） */
     val canCancelTransfer: Boolean = false,
+    /** 系统 SAF 多选导入存在失败项时弹出明细 */
+    val safImportResult: WorkspaceSafImportResult? = null,
+    /** 云沙箱处于暂停态，等待用户显式确认唤醒后再浏览文件（防误计费） */
+    val sandboxPausedAwaitingWake: Boolean = false,
     val error: String? = null,
 )
+
+data class WorkspaceSafImportFailure(
+    val name: String,
+    val reason: String,
+)
+
+data class WorkspaceSafImportResult(
+    val succeeded: Int,
+    val total: Int,
+    val failures: List<WorkspaceSafImportFailure>,
+)
+
+private const val MAX_THUMBNAIL_BYTES = 20L * 1024 * 1024
 
 data class WorkspaceExtractionState(
     val entry: WorkspaceFileEntry,
@@ -1494,8 +1813,9 @@ internal data class WorkspaceModeChange(
     val target: WorkspaceMode,
     val generating: Boolean,
     val unconfirmed: Boolean,
+    val backgroundTaskCount: Int = 0,
 ) {
-    val needsConfirmation get() = generating || unconfirmed
+    val needsConfirmation get() = generating || unconfirmed || backgroundTaskCount > 0
 }
 
 internal fun WorkspaceEntity.toolSettingPatch(tool: String, enabled: Boolean): Map<String, Boolean> =
@@ -1507,17 +1827,27 @@ internal fun WorkspaceEntity.toolSettingPatch(tool: String, enabled: Boolean): M
 
 internal data class WorkspaceBrowserTopology(
     val remoteEnabled: Boolean,
+    val backendKind: WorkspaceBackendKind = if (remoteEnabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL,
     val host: String? = null,
     val port: Int? = null,
     val username: String? = null,
     val remotePath: String? = null,
     val configUpdatedAt: Long? = null,
+    val sandboxId: String? = null,
+    val sandboxWorkspaceDir: String? = null,
     val linuxRuntimeId: String? = null,
     val shellReady: Boolean = false,
 ) {
     fun sameLocationTarget(other: WorkspaceBrowserTopology): Boolean =
-        remoteEnabled == other.remoteEnabled &&
-            (!remoteEnabled || (host == other.host && port == other.port && username == other.username && remotePath == other.remotePath))
+        backendKind == other.backendKind &&
+            remoteEnabled == other.remoteEnabled &&
+            when (backendKind) {
+                WorkspaceBackendKind.LOCAL -> true
+                WorkspaceBackendKind.SSH_DIRECT ->
+                    host == other.host && port == other.port && username == other.username && remotePath == other.remotePath
+                WorkspaceBackendKind.SANDBOX ->
+                    sandboxId == other.sandboxId && sandboxWorkspaceDir == other.sandboxWorkspaceDir
+            }
 }
 
 internal enum class WorkspaceBrowserRefreshAction { NONE, REFRESH_IN_PLACE, RESET_TO_FILES_ROOT }
@@ -1551,4 +1881,21 @@ internal fun resolveWorkspaceBrowserUpdate(
         return WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
     }
     return WorkspaceBrowserRefreshAction.NONE
+}
+
+private const val SHARE_CACHE_RETENTION_MS = 24L * 60 * 60 * 1000
+
+private fun sanitizeSafFileName(raw: String?): String {
+    val segment = raw
+        ?.replace('\\', '/')
+        ?.split('/')
+        ?.lastOrNull { it.isNotBlank() }
+        ?.trim()
+        ?: return "imported_file"
+    val cleaned = buildString(segment.length) {
+        for (ch in segment) {
+            if (ch.code < 0x20 || ch.code == 0x7F) append('_') else append(ch)
+        }
+    }.trim()
+    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "imported_file" else cleaned
 }

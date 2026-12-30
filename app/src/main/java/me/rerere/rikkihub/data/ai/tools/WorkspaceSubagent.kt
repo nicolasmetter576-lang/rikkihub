@@ -82,6 +82,7 @@ data class SubagentArgs(
     val description: String?,
     val context: String?,
     val agent: String = WorkspaceSubagentPresets.DEFAULT_AGENT,
+    val workspace: String? = null,
 )
 
 sealed class SubagentParseResult {
@@ -128,11 +129,22 @@ fun subagentParameters(
     allowGeneric: Boolean = true,
     withoutWorkspace: Boolean = false,
     managed: Boolean = false,
+    workspaceLabels: List<String>? = null,
 ): InputSchema.Obj {
     val required = if (allowGeneric) listOf("prompt") else listOf("prompt", "agent")
     return InputSchema.Obj(
         properties = buildJsonObject {
             if (managed) addDispatchOptions()
+            if (!workspaceLabels.isNullOrEmpty()) {
+                put(WORKSPACE_ROUTED_PARAM, buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray { workspaceLabels.forEach { add(it) } })
+                    put(
+                        "description",
+                        "Optional target workspace identifier for this subagent. Defaults to the primary workspace (${workspaceLabels.first()}). The subagent only sees this single workspace.",
+                    )
+                })
+            }
             put("agent", buildJsonObject {
                 put("type", "string")
                 put("enum", buildJsonArray {
@@ -184,12 +196,21 @@ internal fun kotlinx.serialization.json.JsonObjectBuilder.addDispatchOptions() {
     })
 }
 
-fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentParseResult {
+fun parseSubagentArgs(
+    element: JsonElement,
+    allowContext: Boolean,
+    allowWorkspace: Boolean = false,
+): SubagentParseResult {
     val obj = element as? JsonObject
         ?: return SubagentParseResult.Fail("error", "subagent arguments must be a JSON object")
-    val allowed = setOf("prompt", "description", "context", "agent")
+    val allowed = if (allowWorkspace) {
+        setOf("prompt", "description", "context", "agent", WORKSPACE_ROUTED_PARAM)
+    } else {
+        setOf("prompt", "description", "context", "agent")
+    }
     if (obj.keys.any { it !in allowed }) {
-        return SubagentParseResult.Fail("error", "Only prompt, description, context and agent arguments are allowed")
+        val list = if (allowWorkspace) "prompt, description, context, agent and workspace" else "prompt, description, context and agent"
+        return SubagentParseResult.Fail("error", "Only $list arguments are allowed")
     }
     for (field in allowed) {
         if (field == "context" && !allowContext) continue // legacy context is ignored
@@ -206,12 +227,14 @@ fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentPars
     }
     val description = obj.subagentString("description")?.trim()?.takeIf { it.isNotEmpty() }
     val context = if (allowContext) obj.subagentString("context")?.takeIf { it.isNotBlank() } else null
+    val workspace = if (allowWorkspace) obj.subagentString(WORKSPACE_ROUTED_PARAM)?.trim()?.takeIf { it.isNotEmpty() } else null
     return SubagentParseResult.Ok(
         SubagentArgs(
             prompt = prompt,
             description = description,
             context = context,
             agent = agent,
+            workspace = workspace,
         )
     )
 }

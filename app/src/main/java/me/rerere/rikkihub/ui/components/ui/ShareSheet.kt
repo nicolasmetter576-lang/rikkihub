@@ -27,6 +27,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.QuotaQuery
+import me.rerere.ai.provider.isSameOriginUrl
+import me.rerere.ai.provider.legacyBalanceUrl
+import me.rerere.ai.provider.renderQuotaTemplate
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.rikkihub.R
@@ -110,7 +114,12 @@ fun ProviderSetting.encodeForShare(): String {
         append("ai-provider:")
         append("v1:")
 
-        val value = JsonInstant.encodeToString(this@encodeForShare.copyProvider(models = emptyList()))
+        val value = JsonInstant.encodeToString(
+            this@encodeForShare.copyProvider(
+                models = emptyList(),
+                avatar = this@encodeForShare.avatar?.sanitizedForShare(),
+            )
+        )
         append(Base64.encode(value.encodeToByteArray()))
     }
 }
@@ -125,7 +134,65 @@ fun decodeProviderSetting(value: String): ProviderSetting {
     val jsonBytes = Base64.decode(base64Str)
     val jsonStr = jsonBytes.decodeToString()
 
-    return JsonInstant.decodeFromString<ProviderSetting>(jsonStr)
+    val decoded = JsonInstant.decodeFromString<ProviderSetting>(jsonStr)
+    return decoded.copyProvider(
+        avatar = decoded.avatar?.sanitizedForShare(),
+        models = decoded.models.map { model ->
+            model.copy(
+                avatar = model.avatar?.sanitizedForShare(),
+                providerOverwrite = model.providerOverwrite
+                    ?.copyProvider(avatar = null)
+                    ?.sanitizeImportedQuotaQuery(),
+            )
+        },
+    ).sanitizeImportedQuotaQuery()
+}
+
+/**
+ * 分享导入时阻止外部配置的自定义余额查询在后台静默向第三方发送后续填入的本机 API Key：
+ * - 新版 `quotaQuery` 保留完整字段供用户核对，但默认置为未启用，须用户手动检查后开启；
+ * - 旧版 `balanceOption` 仅在解析结果与 `baseUrl` 不同源时关闭，兼容同源旧分享链接与本地备份。
+ */
+private fun ProviderSetting.sanitizeImportedQuotaQuery(): ProviderSetting {
+    val sanitizedBalanceOption = if (balanceOption.enabled && !isSameOriginLegacyBalance(this)) {
+        balanceOption.copy(enabled = false)
+    } else {
+        balanceOption
+    }
+    return when (this) {
+        is ProviderSetting.OpenAI -> copy(
+            balanceOption = sanitizedBalanceOption,
+            quotaQuery = quotaQuery?.copy(enabled = false),
+        )
+        is ProviderSetting.Google -> copy(
+            balanceOption = sanitizedBalanceOption,
+            quotaQuery = quotaQuery?.copy(enabled = false),
+        )
+        is ProviderSetting.Claude -> copy(
+            balanceOption = sanitizedBalanceOption,
+            quotaQuery = quotaQuery?.copy(enabled = false),
+        )
+        else -> this
+    }
+}
+
+private fun isSameOriginLegacyBalance(setting: ProviderSetting): Boolean {
+    val baseUrl = when (setting) {
+        is ProviderSetting.OpenAI -> setting.baseUrl
+        is ProviderSetting.Google -> setting.baseUrl
+        is ProviderSetting.Claude -> setting.baseUrl
+        else -> return false
+    }.trim()
+    val rendered = runCatching {
+        renderQuotaTemplate(legacyBalanceUrl(setting.balanceOption)) { name ->
+            when (name) {
+                QuotaQuery.VARIABLE_BASE_URL -> baseUrl.trimEnd('/')
+                QuotaQuery.VARIABLE_API_KEY -> "placeholder"
+                else -> null
+            }
+        }
+    }.getOrNull() ?: return false
+    return isSameOriginUrl(baseUrl, rendered)
 }
 
 class ShareSheetState {

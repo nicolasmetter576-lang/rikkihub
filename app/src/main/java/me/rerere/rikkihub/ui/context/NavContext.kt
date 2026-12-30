@@ -14,6 +14,18 @@ class Navigator(private val backStack: MutableList<NavKey>) {
     internal var settingSearch by mutableStateOf<SettingSearchTarget?>(null)
     internal var assistantId: String? = null
     internal var tablet: TabletState? = null
+    internal var classicStartChat: (() -> Screen.Chat)? = null
+    internal var persistImMode: ((Boolean) -> Unit)? = null
+
+    /** IM 模式下 [Screen.Home] 固定在栈底；运行态与开关均由栈底派生。 */
+    val isImMode: Boolean get() = backStack.firstOrNull() == Screen.Home
+
+    /** 当前栈顶聊天页（若存在）。 */
+    val currentChat: Screen.Chat? get() = backStack.lastOrNull() as? Screen.Chat
+
+    /** 当前聊天上下文（允许跨过顶层 Profile 页追溯其背后的活动会话）。 */
+    internal val contextChat: Screen.Chat?
+        get() = backStack.dropLastWhile { it == Screen.Profile }.lastOrNull() as? Screen.Chat
 
     private fun change(screen: Screen?, action: () -> Unit) {
         val host = tablet
@@ -30,6 +42,7 @@ class Navigator(private val backStack: MutableList<NavKey>) {
     }
 
     fun navigate(screen: Screen, builder: NavigateOptionsBuilder.() -> Unit = {}) {
+        if (screen == Screen.Profile && !isImMode) return
         val options = NavigateOptionsBuilder().apply(builder)
 
         val host = tablet
@@ -112,7 +125,28 @@ class Navigator(private val backStack: MutableList<NavKey>) {
         val host = tablet
         val jump = node?.let { TabletSession.Jump(id, it, message, matchText, matchOffset) }
         if (host?.enabled != true) {
-            if (jump != null) {
+            if (isImMode) {
+                val target = chatScreen(id, nodeId = node)
+                change(target) {
+                    val directory = backStack.indexOfLast { (it as? Screen)?.results == true }
+                    if (directory < 0) {
+                        replace(target, jump)
+                        return@change
+                    }
+                    val current = backStack.lastOrNull() as? Screen.Chat
+                    if (current?.id != target.id) {
+                        while (backStack.lastIndex > directory) backStack.removeAt(backStack.lastIndex)
+                        val previous = backStack.indexOfLast { it is Screen.Chat && it.id == target.id }
+                        val entry = if (previous >= 0) backStack.removeAt(previous) as Screen.Chat else target
+                        if (previous >= 0) {
+                            host?.session?.movedChat = entry
+                            host?.session?.movedChatIndex = previous
+                        }
+                        backStack.add(entry)
+                    }
+                    host?.session?.jump = jump
+                }
+            } else if (jump != null) {
                 openChatJump(chatScreen(id, nodeId = node), jump, clearBackStack = true)
             } else {
                 clearAndNavigate(chatScreen(id, nodeId = node))
@@ -129,7 +163,10 @@ class Navigator(private val backStack: MutableList<NavKey>) {
                 // Move the original entry, including one-shot arguments, back above its results.
                 val previous = backStack.indexOfLast { it is Screen.Chat && it.id == target.id }
                 val entry = if (previous >= 0) backStack.removeAt(previous) as Screen.Chat else target
-                if (previous >= 0) host.session.movedChat = entry
+                if (previous >= 0) {
+                    host.session.movedChat = entry
+                    host.session.movedChatIndex = previous
+                }
                 backStack.add(entry)
             }
             host.session.jump = jump
@@ -146,7 +183,11 @@ class Navigator(private val backStack: MutableList<NavKey>) {
         if (clearBackStack && (backStack.lastOrNull() as? Screen.Chat)?.id == screen.id) {
             change(screen) {
                 settingSearch = null
-                while (backStack.size > 1) backStack.removeAt(0)
+                if (isImMode) {
+                    while (backStack.size > 2) backStack.removeAt(1)
+                } else {
+                    while (backStack.size > 1) backStack.removeAt(0)
+                }
                 host?.closeDrawer?.invoke()
                 host?.session?.jump = jump
                 host?.showChat()
@@ -164,14 +205,120 @@ class Navigator(private val backStack: MutableList<NavKey>) {
         }
     }
 
+    internal fun openNotificationChat(target: Screen.Chat) {
+        if (!isImMode) {
+            if (backStack.lastOrNull() != target) navigate(target)
+            return
+        }
+        val noPayload = target.text == null && target.files.isEmpty() && target.nodeId == null &&
+            target.characterId == null && target.assistantId == null
+        if (noPayload && backStack.size == 2 && (backStack.lastOrNull() as? Screen.Chat)?.id == target.id) {
+            tablet?.showChat()
+            return
+        }
+        if (noPayload && backStack.any { it is Screen.Chat && it.id == target.id }) {
+            change(target) {
+                settingSearch = null
+                tablet?.session?.movedChat = null
+                tablet?.session?.movedChatIndex = null
+                val existingIndex = backStack.indexOfLast { it is Screen.Chat && it.id == target.id }
+                if (existingIndex > 0) {
+                    while (backStack.size > existingIndex + 1) backStack.removeAt(backStack.lastIndex)
+                    while (backStack.size > 2) backStack.removeAt(1)
+                    tablet?.showChat()
+                } else {
+                    replace(target)
+                    tablet?.showChat()
+                }
+            }
+            return
+        }
+        change(target) {
+            replace(target)
+            tablet?.showChat()
+        }
+    }
+
+    fun setImMode(enabled: Boolean) {
+        if (enabled == isImMode || tablet?.leaving == true) return
+        val sourceTop = backStack.lastOrNull()
+        val guardTarget: Screen? = if (tablet?.activeChatId != null) null else (sourceTop as? Screen)
+        change(guardTarget) {
+            if (enabled == isImMode || backStack.lastOrNull() != sourceTop) return@change
+            persistImMode?.invoke(enabled)
+            if (enabled) {
+                val oldMovedIndex = tablet?.session?.movedChatIndex
+                var removedBeforeMoved = 0
+                val iter = backStack.listIterator()
+                var idx = 0
+                while (iter.hasNext()) {
+                    if (iter.next() == Screen.Home) {
+                        if (oldMovedIndex != null && idx < oldMovedIndex) removedBeforeMoved++
+                        iter.remove()
+                    }
+                    idx++
+                }
+                backStack.add(0, Screen.Home)
+                if (oldMovedIndex != null) {
+                    tablet?.session?.movedChatIndex = (oldMovedIndex - removedBeforeMoved + 1).coerceAtLeast(1)
+                }
+            } else {
+                val oldMovedIndex = tablet?.session?.movedChatIndex
+                var removedBeforeMoved = 0
+                val iter = backStack.listIterator()
+                var idx = 0
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry == Screen.Home || entry == Screen.Profile) {
+                        if (oldMovedIndex != null && idx < oldMovedIndex) removedBeforeMoved++
+                        iter.remove()
+                    }
+                    idx++
+                }
+                if (oldMovedIndex != null) {
+                    tablet?.session?.movedChatIndex = (oldMovedIndex - removedBeforeMoved).coerceAtLeast(0)
+                }
+                if (backStack.isEmpty()) {
+                    tablet?.session?.movedChat = null
+                    tablet?.session?.movedChatIndex = null
+                    backStack.add(classicStartChat?.invoke() ?: Screen.Chat(id = Uuid.random().toString()))
+                    return@change
+                }
+                val hasMovedRoot = tablet?.session?.movedChat != null && (backStack.firstOrNull() as? Screen)?.results == true
+                if (!hasMovedRoot && backStack.firstOrNull() !is Screen.Chat) {
+                    val fallback = classicStartChat?.invoke() ?: Screen.Chat(id = Uuid.random().toString())
+                    val existingIndex = backStack.indexOfLast { it is Screen.Chat && it.id == fallback.id }
+                    if (existingIndex >= 0 && (backStack.getOrNull(existingIndex - 1) as? Screen)?.results == true) {
+                        tablet?.session?.movedChat = backStack[existingIndex] as Screen.Chat
+                        tablet?.session?.movedChatIndex = 0
+                    } else if (existingIndex >= 0) {
+                        backStack.add(0, Screen.Chat(id = Uuid.random().toString()))
+                        tablet?.session?.movedChatIndex?.let { tablet?.session?.movedChatIndex = it + 1 }
+                    } else {
+                        backStack.add(0, fallback)
+                        tablet?.session?.movedChatIndex?.let { tablet?.session?.movedChatIndex = it + 1 }
+                    }
+                }
+            }
+        }
+    }
+
     fun clearAndNavigate(screen: Screen) = change(screen) { replace(screen) }
 
     internal fun replace(screen: Screen, jump: TabletSession.Jump? = null) {
         settingSearch = null
         tablet?.session?.movedChat = null
+        tablet?.session?.movedChatIndex = null
         tablet?.session?.jump = jump
-        backStack.clear()
-        backStack.add(screen)
+        if (isImMode) {
+            while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+            if (screen != Screen.Home) {
+                backStack.add(screen)
+            }
+        } else {
+            backStack.clear()
+            backStack.add(screen)
+        }
     }
 
     internal fun closeDirectory() {
@@ -182,9 +329,16 @@ class Navigator(private val backStack: MutableList<NavKey>) {
             settingSearch = null
             val moved = tablet?.session?.movedChat?.takeIf { (backStack[index] as Screen).results }
             if (moved != null) {
-                while (backStack.size > index + 1) backStack.removeAt(backStack.lastIndex)
-                backStack[index] = moved
+                val restoreAt = tablet?.session?.movedChatIndex
+                if (index == 0) {
+                    while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+                    backStack[0] = moved
+                } else {
+                    while (backStack.size > index) backStack.removeAt(backStack.lastIndex)
+                    backStack.add((restoreAt ?: backStack.size).coerceIn(0, backStack.size), moved)
+                }
                 tablet?.session?.movedChat = null
+                tablet?.session?.movedChatIndex = null
             } else {
                 while (backStack.size > index.coerceAtLeast(1)) backStack.removeAt(backStack.lastIndex)
             }
@@ -197,8 +351,11 @@ class Navigator(private val backStack: MutableList<NavKey>) {
             val target = backStack.getOrNull(backStack.lastIndex - 1)
             backStack.popKeepingLast()
             if ((target as? Screen)?.results == true) tablet?.session?.movedChat?.let { original ->
-                backStack.add(backStack.lastIndex, original)
+                val restoreAt = (tablet?.session?.movedChatIndex ?: backStack.lastIndex)
+                    .coerceIn(0, backStack.lastIndex)
+                backStack.add(restoreAt, original)
                 tablet?.session?.movedChat = null
+                tablet?.session?.movedChatIndex = null
             }
         }
     }

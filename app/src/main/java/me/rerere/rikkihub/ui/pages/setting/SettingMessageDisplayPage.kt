@@ -56,6 +56,7 @@ import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.datastore.ChainOfThoughtStyle
 import me.rerere.rikkihub.data.datastore.ChatFontFamily
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.files.FileFolders
@@ -66,8 +67,11 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CardGroupScope
+import me.rerere.rikkihub.ui.components.ui.SegmentedButton
 import me.rerere.rikkihub.ui.components.ui.Select
+import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
+import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalSettings
@@ -426,6 +430,34 @@ fun SettingMessageDisplayPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_display_page_auto_collapse_thinking_desc)) },
                         searchKey = R.string.setting_display_page_auto_collapse_thinking_title,
                     ) { Text(stringResource(R.string.setting_display_page_auto_collapse_thinking_title)) }
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_chain_of_thought_style_title)) },
+                        searchKey = R.string.setting_display_page_chain_of_thought_style_title,
+                    ) {
+                        val styles = ChainOfThoughtStyle.entries
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            styles.forEachIndexed { index, style ->
+                                SegmentedButton(
+                                    shape = segmentShape(index = index, count = styles.size),
+                                    selected = displaySetting.chainOfThoughtStyle == style,
+                                    onClick = {
+                                        updateDisplaySetting(displaySetting.copy(chainOfThoughtStyle = style))
+                                    },
+                                ) {
+                                    Text(
+                                        when (style) {
+                                            ChainOfThoughtStyle.CARD -> stringResource(
+                                                R.string.setting_display_page_chain_of_thought_style_card
+                                            )
+                                            ChainOfThoughtStyle.TEXT -> stringResource(
+                                                R.string.setting_display_page_chain_of_thought_style_text
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                     switchItem(
                         checked = displaySetting.collapseLongUserMessages,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(collapseLongUserMessages = it)) },

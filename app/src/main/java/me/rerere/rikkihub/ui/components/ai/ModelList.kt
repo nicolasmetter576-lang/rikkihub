@@ -102,6 +102,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.Tag
 import me.rerere.rikkihub.ui.components.ui.TagType
@@ -379,6 +380,9 @@ fun ModelSelector(
     )
 
     val model = state.currentModel
+    val modelProviderAvatar = remember(model, providers) {
+        model?.findProvider(providers, checkOverwrite = false)?.avatar
+    }
 
     if (!onlyIcon) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -393,9 +397,11 @@ fun ModelSelector(
                     modifier = modifier.weight(1f, fill = false),
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) {
-                    model?.modelId?.let {
+                    model?.let {
                         AutoAIIcon(
-                            it, Modifier
+                            model = it,
+                            providerAvatar = modelProviderAvatar,
+                            modifier = Modifier
                                 .padding(end = 4.dp)
                                 .size(22.dp),
                             color = Color.Transparent
@@ -432,8 +438,9 @@ fun ModelSelector(
         ) {
             if (model != null) {
                 AutoAIIcon(
+                    model = model,
+                    providerAvatar = modelProviderAvatar,
                     modifier = Modifier.size(36.dp),
-                    name = model.modelId,
                     color = Color.Transparent
                 )
             } else {
@@ -1126,7 +1133,7 @@ private fun ColumnScope.ModelList(
                         Text(provider.name)
                     },
                     leadingIcon = {
-                        AutoAIIcon(name = provider.name, modifier = Modifier.size(16.dp))
+                        AutoAIIcon(provider = provider, modifier = Modifier.size(16.dp))
                     },
                 )
             }
@@ -1211,7 +1218,7 @@ private fun DisabledProviderItem(
                 shape = MaterialTheme.shapes.small,
             ) {
                 AutoAIIcon(
-                    name = provider.name,
+                    provider = provider,
                     modifier = Modifier
                         .padding(4.dp)
                         .size(32.dp)
@@ -1301,7 +1308,8 @@ private fun ModelItem(
                     shape = MaterialTheme.shapes.small,
                 ) {
                     AutoAIIcon(
-                        name = model.modelId,
+                        model = model,
+                        providerAvatar = providerSetting.avatar,
                         modifier = Modifier
                             .padding(4.dp)
                             .size(32.dp)

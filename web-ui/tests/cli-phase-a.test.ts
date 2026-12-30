@@ -868,14 +868,25 @@ test("only changing a version behind a later checkpoint requires confirmation an
 
 test("plain API edit, branch and regeneration stay independent of AGY checks", async () => {
   const calls: unknown[][] = [];
+  const pinRequests: Array<[string, string]> = [];
+  const confirmedPins: unknown[] = [];
+  const cancelledPins: unknown[] = [];
   const editor = { conversationId: "c", messageId: "m", key: "k" };
   const base = {
     React: { useCallback: (cb: unknown) => cb }, activeId: "c", editingSession: editor,
     detail: {}, isCliSession: false, canEditAgyHistory: false, historyEditor: null, compressRunning: false, pureText: false,
+    isDesktop: false,
     mayCheckAgyHistory: false, checkAgyHistory: null,
+    uuidv4: () => "op-regen",
+    beginPendingRegeneratePin: (messageId: string, operationId: string) => {
+      pinRequests.push([messageId, operationId]);
+      return { seq: 1, visitToken: 1 };
+    },
+    confirmPendingRegeneratePin: (token: unknown) => { confirmedPins.push(token); },
+    handleCancelPinToken: (token: unknown) => { cancelledPins.push(token); },
     protectSubmittedUploads: () => {}, closeHistoryEditor: () => assert.fail("history editor used"),
     setEditingSession: (f: (e: unknown) => unknown) => assert.equal(f(editor), null),
-    t: (s: string) => s, api: { post: async (...args: unknown[]) => { calls.push(args); } },
+    t: (s: string) => s, api: { post: async (...args: unknown[]) => { calls.push(args); return { status: "accepted" }; } },
   };
   const run = (key: string) => extractExecutable("routes/conversations.tsx", key, base);
   const parts = [{ type: "text", text: "ordinary" }];
@@ -885,8 +896,11 @@ test("plain API edit, branch and regeneration stay independent of AGY checks", a
   assert.deepEqual(calls, [
     ["conversations/c/messages/m/edit", { parts, revokeAffectedCheckpoints: false }],
     ["conversations/c/nodes/n/select", { selectIndex: 1, expectedCurrentId: "m", expectedTargetId: "m2" }, { retry: 0 }],
-    ["conversations/c/regenerate", { messageId: "m2" }],
+    ["conversations/c/regenerate", { messageId: "m2", operationId: "op-regen" }],
   ]);
+  assert.deepEqual(pinRequests, [["m2", "op-regen"]]);
+  assert.deepEqual(confirmedPins, [{ seq: 1, visitToken: 1 }]);
+  assert.deepEqual(cancelledPins, []);
 });
 
 // --------------------------------------------------------------------------- 6. ACP Tools & Diffs

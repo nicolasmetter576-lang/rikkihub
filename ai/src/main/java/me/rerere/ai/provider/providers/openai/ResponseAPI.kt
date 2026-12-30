@@ -87,6 +87,7 @@ import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.await
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.Response
@@ -94,10 +95,16 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import java.io.IOException
+import java.util.UUID
 import kotlin.time.Clock
 
 /** OpenAI Responses API 的 `max_output_tokens` 最小值。 */
 private const val RESPONSES_MIN_OUTPUT_TOKENS = 16
+
+const val SIWC_REASONING_ACCOUNT_KEY = "siwc_account"
+const val SIWC_REASONING_MODEL_KEY = "siwc_model"
+private const val RESPONSES_REASONING_SOURCE_KEY = "responses_source"
+private const val RESPONSES_REASONING_MODEL_KEY = "responses_model"
 
 private val logger = LoggerFactory.getLogger("ResponseAPI")
 
@@ -106,6 +113,8 @@ class ResponseAPI(
     private val credentialPool: CredentialPool = CredentialPool(),
     private val interruptedFinalAnswer: ((IOException) -> Exception)? = null,
     private val codexAccount: String? = null,
+    private val siwcAccount: String? = null,
+    private val siwcModel: String? = null,
 ) : OpenAIImpl {
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
@@ -171,7 +180,11 @@ class ResponseAPI(
 
                 val bodyStr = response.body.string()
                 val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-                parseResponseOutput(bodyJson)
+                val parsed = parseResponseOutput(bodyJson)
+                val source = responsesReasoningSource(providerSetting)
+                parsed.copy(
+                    message = parsed.message.withResponsesReasoningProvenance(source, params.model.modelId),
+                )
             }
         }
     }
@@ -243,10 +256,24 @@ class ResponseAPI(
             .build()
 
         val decoder = ResponseApiStreamDecoder(interruptedFinalAnswer)
+        val reasoningSource = responsesReasoningSource(providerSetting)
+        val reasoningModel = params.model.modelId
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             // trySendBlocking 阻塞等待通道可收, 不会在缓冲满时丢弃 delta (#1295)
-            chunks.forEach { chunk ->
+            chunks.forEach { rawChunk ->
+                val chunk = when (rawChunk) {
+                    is StreamChunk.ReasoningStart -> rawChunk.copy(
+                        metadata = rawChunk.metadata.withResponsesProvenance(reasoningSource, reasoningModel),
+                    )
+                    is StreamChunk.ReasoningDelta -> rawChunk.copy(
+                        metadata = rawChunk.metadata.withResponsesProvenance(reasoningSource, reasoningModel),
+                    )
+                    is StreamChunk.ReasoningEnd -> rawChunk.copy(
+                        metadata = rawChunk.metadata.withResponsesProvenance(reasoningSource, reasoningModel),
+                    )
+                    else -> rawChunk
+                }
                 trySendBlocking(chunk).onFailure { e ->
                     if (params.sensitiveContent) {
                         logger.warn("onEvent: chunk dropped (${e?.javaClass?.simpleName})")
@@ -346,6 +373,13 @@ class ResponseAPI(
     ): Pair<JsonObject, Boolean> {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val capabilities = resolveResponseProviderCapabilities(host)
+        val reasoningSource = if (codexAccount == null && siwcAccount == null) {
+            responsesReasoningSource(providerSetting)
+        } else {
+            null
+        }
+        val customPromptCacheKey = params.customBody.lastOrNull { it.key == "prompt_cache_key" }?.value
+        val omitPromptCacheKey = customPromptCacheKey is JsonNull
         val merged = buildJsonObject {
             put("model", params.model.modelId)
             put("stream", stream)
@@ -370,10 +404,20 @@ class ResponseAPI(
             }
 
             // messages
-            put("input", buildMessages(messages, sensitiveContent = params.sensitiveContent))
+            put(
+                "input",
+                buildMessages(
+                    messages = messages,
+                    sensitiveContent = params.sensitiveContent,
+                    reasoningSource = reasoningSource,
+                    reasoningModel = params.model.modelId,
+                    allowEncryptedContent = capabilities.supportEncryptedContent,
+                ),
+            )
 
             // reasoning
-            if (params.model.abilities.contains(ModelAbility.REASONING)) {
+            val reasoningModel = params.model.abilities.contains(ModelAbility.REASONING)
+            if (reasoningModel) {
                 val level = params.reasoningLevel
                 put("reasoning", buildJsonObject {
                     if (capabilities.supportsReasoningSummary) {
@@ -383,10 +427,16 @@ class ResponseAPI(
                         put("effort", level.effort)
                     }
                 })
-                if (capabilities.supportEncryptedContent) {
-                    put("include", buildJsonArray {
-                        add("reasoning.encrypted_content")
-                    })
+            }
+            if (capabilities.supportEncryptedContent && reasoningModel) {
+                put("include", buildJsonArray {
+                    add("reasoning.encrypted_content")
+                })
+            }
+
+            if (capabilities.supportsPromptCacheKey && !omitPromptCacheKey) {
+                params.resolvedSessionId(providerSetting)?.takeIf { it.isNotBlank() }?.let {
+                    put("prompt_cache_key", it)
                 }
             }
 
@@ -439,7 +489,13 @@ class ResponseAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(params.customBody).let { obj ->
+            if (omitPromptCacheKey && obj["prompt_cache_key"] is JsonNull) {
+                JsonObject(obj - "prompt_cache_key")
+            } else {
+                obj
+            }
+        }
         val (body, autoTitleInjected) = applyDeepSeekNativeTitleIfEligible(
             requestUrl = "${providerSetting.baseUrl}${providerSetting.responsesPath}",
             allowedPaths = DEEPSEEK_RESPONSES_PATHS,
@@ -455,25 +511,77 @@ class ResponseAPI(
     internal fun buildMessages(
         messages: List<UIMessage>,
         sensitiveContent: Boolean = false,
+        reasoningSource: String? = null,
+        reasoningModel: String? = null,
+        allowEncryptedContent: Boolean = true,
     ) = buildJsonArray {
         messages.splitSystemPrompt().conversation
             .filter { message ->
                 message.isValidToUpload() || message.parts.any { part ->
                     part is UIMessagePart.Reasoning &&
-                        part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
+                        allowEncryptedContent &&
+                        part.isReasoningOriginAllowed() &&
+                        !part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent.isNullOrBlank() &&
+                        listOf(part).matchesEncryptedSource(reasoningSource, reasoningModel)
                 }
             }
             .fitImages(ImageLimits.OPENAI)
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message, sensitiveContent)
+                    addAssistantItems(
+                        message = message,
+                        sensitiveContent = sensitiveContent,
+                        reasoningSource = reasoningSource,
+                        reasoningModel = reasoningModel,
+                        allowEncryptedContent = allowEncryptedContent,
+                    )
                 } else {
                     addUserItems(message, sensitiveContent)
                 }
             }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, sensitiveContent: Boolean) {
+    private fun UIMessagePart.Reasoning.isReasoningOriginAllowed(): Boolean {
+        val partCodexAccount = metadata?.get("codex_account")?.jsonPrimitive?.contentOrNull
+        val partSiwcAccount = metadata?.get(SIWC_REASONING_ACCOUNT_KEY)?.jsonPrimitive?.contentOrNull
+        val partSiwcModel = metadata?.get(SIWC_REASONING_MODEL_KEY)?.jsonPrimitive?.contentOrNull
+        val partResponsesSource = metadata?.get(RESPONSES_REASONING_SOURCE_KEY)?.jsonPrimitive?.contentOrNull
+        return when {
+            codexAccount != null ->
+                partCodexAccount == codexAccount && partSiwcAccount == null && partResponsesSource == null
+            siwcAccount != null ->
+                partSiwcAccount == siwcAccount &&
+                    partSiwcModel == siwcModel &&
+                    partCodexAccount == null &&
+                    partResponsesSource == null
+            else ->
+                partCodexAccount == null && partSiwcAccount == null
+        }
+    }
+
+    private fun List<UIMessagePart.Reasoning>.matchesEncryptedSource(
+        reasoningSource: String?,
+        reasoningModel: String?,
+    ): Boolean {
+        if (codexAccount != null || siwcAccount != null) return true
+        val partSource = firstNotNullOfOrNull {
+            it.metadata?.get(RESPONSES_REASONING_SOURCE_KEY)?.jsonPrimitive?.contentOrNull
+        }
+        val partModel = firstNotNullOfOrNull {
+            it.metadata?.get(RESPONSES_REASONING_MODEL_KEY)?.jsonPrimitive?.contentOrNull
+        }
+        if (partSource != null && reasoningSource != null && partSource != reasoningSource) return false
+        if (partModel != null && reasoningModel != null && partModel != reasoningModel) return false
+        return true
+    }
+
+    private fun JsonArrayBuilder.addAssistantItems(
+        message: UIMessage,
+        sensitiveContent: Boolean,
+        reasoningSource: String?,
+        reasoningModel: String?,
+        allowEncryptedContent: Boolean,
+    ) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<UIMessagePart>()
 
@@ -484,12 +592,38 @@ class ResponseAPI(
                     group.parts.forEach { part ->
                         when (part) {
                             is UIMessagePart.Reasoning -> {
-                                if (codexAccount != null && part.metadata?.get("codex_account")?.jsonPrimitive?.contentOrNull != codexAccount) {
+                                if (!part.isReasoningOriginAllowed()) {
                                     return@forEach
                                 }
                                 val reasoningMetadata = part.metadataAs<OpenAIReasoningMetadata>()
                                 val reasoningId = reasoningMetadata?.reasoningId
                                 if (reasoningId != null && !emittedReasoningIds.add(reasoningId)) {
+                                    return@forEach
+                                }
+                                val reasoningParts = if (reasoningId == null) {
+                                    listOf(part)
+                                } else {
+                                    group.parts.filterIsInstance<UIMessagePart.Reasoning>().filter { candidate ->
+                                        candidate.isReasoningOriginAllowed() &&
+                                            candidate.metadataAs<OpenAIReasoningMetadata>()?.reasoningId == reasoningId
+                                    }
+                                }
+                                val rawEncryptedContent = reasoningParts.firstNotNullOfOrNull { candidate ->
+                                    candidate.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent?.takeIf { it.isNotBlank() }
+                                }
+                                val encryptedContent = if (
+                                    rawEncryptedContent != null &&
+                                    allowEncryptedContent &&
+                                    reasoningParts.matchesEncryptedSource(reasoningSource, reasoningModel)
+                                ) {
+                                    rawEncryptedContent
+                                } else {
+                                    null
+                                }
+                                if (siwcAccount != null && encryptedContent == null) {
+                                    return@forEach
+                                }
+                                if (rawEncryptedContent != null && encryptedContent == null) {
                                     return@forEach
                                 }
                                 // 先输出累积的文本/图片内容
@@ -498,13 +632,6 @@ class ResponseAPI(
                                     contentBuffer.clear()
                                 }
                                 // 输出 reasoning item
-                                val reasoningParts = if (reasoningId == null) {
-                                    listOf(part)
-                                } else {
-                                    group.parts.filterIsInstance<UIMessagePart.Reasoning>().filter {
-                                        it.metadataAs<OpenAIReasoningMetadata>()?.reasoningId == reasoningId
-                                    }
-                                }
                                 add(buildJsonObject {
                                     put("type", "reasoning")
                                     reasoningId?.let { put("id", it) }
@@ -519,7 +646,6 @@ class ResponseAPI(
                                                 })
                                             }
                                     })
-                                    val encryptedContent = reasoningMetadata?.encryptedContent
                                     val content = reasoningParts
                                         .filter { it.reasoningType == ReasoningType.REASONING_TEXT }
                                         .filter { it.reasoning.isNotEmpty() }
@@ -1073,16 +1199,55 @@ private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
 
 internal data class ResponseProviderCapabilities(
     val supportsReasoningSummary: Boolean = true,
-    val supportEncryptedContent: Boolean = true
+    val supportEncryptedContent: Boolean = true,
+    val supportsPromptCacheKey: Boolean = true,
 )
 
-internal fun resolveResponseProviderCapabilities(host: String): ResponseProviderCapabilities {
-    return when (host) {
-        "ark.cn-beijing.volces.com" -> ResponseProviderCapabilities(
-            supportsReasoningSummary = false,
-            supportEncryptedContent = false
-        )
+private fun isVolcengineArkHost(host: String): Boolean {
+    val normalized = host.lowercase()
+    return normalized == "ark.cn-beijing.volces.com" ||
+        (normalized.startsWith("ark.") &&
+            (normalized.endsWith(".volces.com") || normalized.endsWith(".bytepluses.com")))
+}
 
-        else -> ResponseProviderCapabilities()
+internal fun resolveResponseProviderCapabilities(host: String): ResponseProviderCapabilities {
+    return if (isVolcengineArkHost(host)) {
+        ResponseProviderCapabilities(
+            supportsReasoningSummary = false,
+            supportEncryptedContent = false,
+            supportsPromptCacheKey = false,
+        )
+    } else {
+        ResponseProviderCapabilities()
     }
+}
+
+private fun responsesReasoningSource(providerSetting: ProviderSetting.OpenAI): String {
+    val origin = providerSetting.baseUrl.trim().toHttpUrlOrNull()?.let {
+        "${it.scheme}://${it.host}:${it.port}"
+    } ?: providerSetting.baseUrl.trim()
+    return UUID.nameUUIDFromBytes(
+        "responses-source:${providerSetting.id}:$origin".encodeToByteArray()
+    ).toString()
+}
+
+private fun JsonObject?.withResponsesProvenance(source: String, modelId: String): JsonObject =
+    JsonObject(
+        orEmpty() + mapOf(
+            RESPONSES_REASONING_SOURCE_KEY to JsonPrimitive(source),
+            RESPONSES_REASONING_MODEL_KEY to JsonPrimitive(modelId),
+        ),
+    )
+
+private fun UIMessage.withResponsesReasoningProvenance(source: String, modelId: String): UIMessage {
+    if (parts.none { it is UIMessagePart.Reasoning }) return this
+    return copy(
+        parts = parts.map { part ->
+            if (part is UIMessagePart.Reasoning) {
+                part.copy(metadata = part.metadata.withResponsesProvenance(source, modelId))
+            } else {
+                part
+            }
+        },
+    )
 }

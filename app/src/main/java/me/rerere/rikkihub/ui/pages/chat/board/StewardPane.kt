@@ -197,7 +197,9 @@ internal fun StewardPane(
     val isAgy = backend is CompanionEngine.StewardBackend.Agy
     val apiModel = (backend as? CompanionEngine.StewardBackend.Api)?.model
     if (conversationId != null) ChatVolumePaging(listState, settings, conversationId)
-    if (settings.displaySetting.enableAutoScroll) FollowChatTail(listState, stewardRunning)
+    if (settings.displaySetting.resolvedChatScrollMode() != me.rerere.rikkihub.data.datastore.ChatScrollMode.MANUAL) {
+        FollowChatTail(listState, stewardRunning)
+    }
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize().chatViewport(innerPadding).testTag("steward_pane_list"),

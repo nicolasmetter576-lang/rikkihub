@@ -182,8 +182,15 @@ internal fun WorkspaceEmbeddedFileActions(
     onReader: (() -> Unit)?,
     onTypography: () -> Unit,
     onRevert: (() -> Unit)?,
+    showingWebPreview: Boolean = false,
+    onToggleWebPreview: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
+    if (onToggleWebPreview != null) {
+        AppBarAction(onClick = onToggleWebPreview) {
+            Text(stringResource(if (showingWebPreview) R.string.workspace_editor_source else R.string.workspace_editor_preview))
+        }
+    }
     if (editable) {
         AppBarAction(onClick = { onSave?.invoke() }, enabled = onSave != null) {
             Text(

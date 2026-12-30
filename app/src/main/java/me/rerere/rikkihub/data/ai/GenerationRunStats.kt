@@ -88,6 +88,7 @@ class GenerationRunStats {
             }
 
             is GenerationChunk.Messages -> {}
+            is GenerationChunk.ToolBatchCompleted -> {}
         }
     }
 }

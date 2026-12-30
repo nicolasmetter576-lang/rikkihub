@@ -6,7 +6,7 @@
 
 在 `设置 › 搜索服务` 配置第三方搜索。
 
-- 「添加提供商」选一种服务：Bing、DuckDuckGo、智谱、豆包、Tavily、Exa、SearXNG、LinkUp、Brave、秘塔（Metaso）、Ollama、Perplexity、Firecrawl、Jina、博查（Bocha）、Grok、Serper、DeepSeek 等，也可以用自定义 JS 脚本接自己的搜索接口。大多数要填 API 密钥。
+- 「添加提供商」选一种服务：Bing、DuckDuckGo、智谱、豆包、Kimi、AnySearch、Tavily、Exa、SearXNG、LinkUp、Brave、秘塔（Metaso）、Ollama、Perplexity、Firecrawl、Jina、博查（Bocha）、Grok、Serper、DeepSeek 等，也可以用自定义 JS 脚本接自己的搜索接口。大多数要填 API 密钥；**Kimi** 可选「国内版 (moonshot.cn)」「国际版 (moonshot.ai)」或自定义地址；**AnySearch** 的 API 密钥可选，留空可使用按 IP 限制的匿名免费额度。
 - 本地抓取和自定义 JS 抓取可以读取局域网内的 HTTP 或 HTTPS 文档。自定义 JS 搜索也可连接同一台手机上运行的搜索服务。
 - 在「通用选项」里设「结果数量」等。点「测试搜索」，输入一句查询，看看能否返回结果。
 - 在对话里点输入框上方的联网搜索图标切换开关，长按选择来源。**第三方搜索** 使用你配置的搜索服务，**模型内置搜索** 使用模型提供商自带的搜索能力。
@@ -17,7 +17,7 @@
 在 `设置 › 语音服务` 配置文字转语音和语音识别。
 
 - **文字转语音（TTS）** 支持 OpenAI、Gemini、系统自带 TTS、MiniMax、通义（Qwen）、Groq、xAI、MiMo、ElevenLabs、阶跃（Step）和 Fish Audio。选择当前使用的服务后，消息朗读、`设置 › 常规 › 自动朗读回复` 和本地工具「文字转语音」都会使用它。
-- **语音识别（ASR）** 支持 OpenAI Realtime、DashScope、火山、MiMo 和阶跃（Step）。语音输入和「语音模式」会使用它。「语音模式」需要支持服务端断句的识别服务，如 OpenAI Realtime、DashScope 或火山。
+- **语音识别（ASR）** 支持 OpenAI Realtime、DashScope、火山、MiMo 和阶跃（Step）。语音输入和「语音模式」会使用它。「语音模式」需要支持服务端断句的识别服务，如 OpenAI Realtime、DashScope 或火山。在聊天输入框听写录音期间屏幕会自动保持常亮；使用 OpenAI Realtime 停录时，会等待最后一段识别文字返回再结束，连接阶段点击按钮可立即取消。
 - 在 `设置 › 常规` 调整语速、是否只读引号内的内容、是否跳过括号内的内容、语音模式回复时是否继续聆听。
 
 ## 媒体（图片、视频生成）
@@ -80,4 +80,5 @@
 - 「自动重试」用于接口模型的网络错误，最多重试 3 次。
 - 「模型连接心跳」在 HTTP/2 和 WebSocket 连接上每 30 秒发送一次心跳，减少模型长时间思考时因连接空闲而断开的情况。如果开启后更容易断开，可以关闭后再试。心跳无法绕过网关的固定时限，也不能恢复已中断的生成。
 - 「限流自动重试」在接口返回 429 或 503 时等待后重发，最多 5 次。若「Antigravity CLI」提示登录失效或额度已满，先[检查本机环境和账号](troubleshooting.md)。
+- 「强制使用 HTTP/1.1」：部分代理环境下长对话报 `stream was reset` 时可开启（需重启应用后生效）。
 - 在 `设置 › Web 服务` 管理 HTTPS 证书，详见[网页端](web.md)。

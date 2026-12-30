@@ -91,6 +91,52 @@ internal fun WorkspaceNewFileDialog(
     )
 }
 
+@Composable
+internal fun WorkspaceNewFolderDialog(
+    target: WorkspaceNewFileTarget,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (WorkspaceNewFileRequest) -> Unit,
+) {
+    var name by rememberSaveable(target) { mutableStateOf("") }
+    val valid = runCatching { WorkspaceFileNames.creationName(name, "") }.isSuccess
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(stringResource(R.string.workspace_new_folder_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.workspace_new_file_parent, "/${target.parentPath}"))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    enabled = !busy,
+                    label = { Text(stringResource(R.string.workspace_new_folder_name)) },
+                    singleLine = true,
+                    isError = name.isNotEmpty() && !valid,
+                    supportingText = {
+                        if (name.isNotEmpty() && !valid) {
+                            Text(stringResource(R.string.workspace_new_file_invalid_name))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid && !busy,
+                onClick = { onConfirm(target.request(name, "")) },
+            ) { Text(stringResource(R.string.workspace_new_file_create_directory)) }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
+    )
+}
+
 /** Also visible outside the dialog, including a create-success/open-failure outcome. */
 @Composable
 internal fun WorkspaceFileCreationFeedback(

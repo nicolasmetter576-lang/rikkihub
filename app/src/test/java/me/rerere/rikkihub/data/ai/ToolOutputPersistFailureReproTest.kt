@@ -252,7 +252,12 @@ class ToolOutputPersistFailureReproTest {
         WorkspaceToolFixture(appFiles, shellName).use { fixture ->
             val shell = fixture.snapshot().tools.single { it.name == shellName }
             val prefix = UIMessagePart.Text("shell result", metadata = JsonObject(mapOf("other" to JsonPrimitive(true))))
-            val annotatedShell = shell.copy(execute = { args -> listOf(prefix) + shell.execute(args) })
+            val annotatedShell = shell.copy(
+                execute = { args -> listOf(prefix) + shell.execute(args) },
+                executeWithContext = shell.executeWithContext?.let { executeWithContext ->
+                    { args, ctx -> listOf(prefix) + executeWithContext(args, ctx) }
+                },
+            )
             val metadata = JsonObject(mapOf("marker" to JsonPrimitive("outer tool metadata")))
             val toolStep = toolStepScript(
                 toolCallId = "captured",

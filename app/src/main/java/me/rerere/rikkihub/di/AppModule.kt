@@ -126,6 +126,17 @@ val appModule = module {
     }
 
     single {
+        val koin = this
+        me.rerere.rikkihub.service.BackgroundShellManager(
+            context = get(),
+            appScope = get(),
+            workspaceRepositoryProvider = { koin.get() },
+            receiptDaoProvider = { koin.get<me.rerere.rikkihub.data.db.AppDatabase>().operationReceiptDao() },
+            conversationDaoProvider = { koin.get() },
+        )
+    }
+
+    single {
         val context: Context = get()
         val appTerminals = get<WorkspaceTerminalSessionManager>()
         val webTerminals = get<WebWorkspaceTerminalManager>()
@@ -151,6 +162,8 @@ val appModule = module {
             closeRuntimeSessions = { runtimeKey, participants ->
                 koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(runtimeKey)
                 for ((wsId, root) in participants) {
+                    koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                        .stopAllForWorkspaceOrThrow(wsId, me.rerere.rikkihub.service.BackgroundShellManager.REASON_RUNTIME_REVOKED)
                     appTerminals.closeWorkspace(root)
                     webTerminals.closeWorkspace(wsId)
                     cliSessions.closeWorkspace(wsId)
@@ -176,6 +189,8 @@ val appModule = module {
             scope = get<AppScope>(),
             closeSessions = { workspaceId, root ->
                 koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(workspaceId)
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .stopAllForWorkspaceOrThrow(workspaceId, me.rerere.rikkihub.service.BackgroundShellManager.REASON_RUNTIME_REVOKED)
                 appTerminals.closeWorkspace(root)
                 webTerminals.closeWorkspace(workspaceId)
                 cliSessions.closeWorkspace(workspaceId)
@@ -322,6 +337,7 @@ val appModule = module {
             usageRecorder = get(),
             boards = get(),
             boardWorker = get(),
+            backgroundShellManager = get(),
         )
     }
 
@@ -538,6 +554,7 @@ val appModule = module {
             agyGuardConfigStore = get(),
             agyProfileStore = get(),
             ledger = get(),
+            backgroundShellManager = get(),
         )
     }
 
@@ -766,6 +783,8 @@ val appModule = module {
             ),
             fileManager = get(),
             remoteService = get(),
+            sandboxService = get(),
+            backgroundShellManager = get(),
             acpSessionManager = get(),
             envSetupService = get(),
             localConversion = get(),

@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.ai.tools
 
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.workspace.multiWorkspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 
 /**
@@ -88,24 +89,51 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
         val newNames = caps.availableToolNames.mapValues { (_, wire) -> renames[wire] ?: wire }
         val newSkillWire = caps.useSkillWireName?.let { renames[it] ?: it }
         val newCodemodeWire = caps.codemodeWireName?.let { renames[it] ?: it }
+        val newBoundPrompts = caps.boundWorkspaces.map { info ->
+            info.copy(availableToolNames = info.availableToolNames.mapValues { (_, wire) -> renames[wire] ?: wire })
+        }
         val effectiveOverrides = caps.effectiveReminderOverrides ?: overrides
         val renamed = caps.copy(
             availableToolNames = newNames,
             useSkillWireName = newSkillWire,
             codemodeWireName = newCodemodeWire,
+            boundWorkspaces = newBoundPrompts,
         )
         if (wirePolicy?.freehandCommandName != null) return@let renamed
         renamed.copy(
             reminderPrompt = caps.reminderPrompt?.let {
-                workspaceReminderPrompt(
-                    workspaceName = caps.workspaceName,
-                    exposedTargets = caps.exposedTargets,
-                    cwd = caps.instructionsCwd,
-                    overrides = effectiveOverrides,
-                    capabilities = renamed,
-                    texts = texts,
-                )
+                if (newBoundPrompts.size >= 2) {
+                    multiWorkspaceReminderPrompt(
+                        primary = renamed,
+                        boundWorkspaces = newBoundPrompts,
+                        overrides = effectiveOverrides,
+                        texts = texts,
+                    )
+                } else {
+                    workspaceReminderPrompt(
+                        workspaceName = caps.workspaceName,
+                        exposedTargets = caps.exposedTargets,
+                        cwd = caps.instructionsCwd,
+                        overrides = effectiveOverrides,
+                        capabilities = renamed,
+                        texts = texts,
+                    )
+                }
             },
+        )
+    }
+    val newBoundWorkspaces = boundWorkspaces.map { bw ->
+        val sliceCaps = bw.slice.capabilities
+        val updatedSliceCaps = sliceCaps.copy(
+            availableToolNames = sliceCaps.availableToolNames.mapValues { (_, wire) -> renames[wire] ?: wire },
+            useSkillWireName = sliceCaps.useSkillWireName?.let { renames[it] ?: it },
+            codemodeWireName = sliceCaps.codemodeWireName?.let { renames[it] ?: it },
+        )
+        bw.copy(
+            slice = bw.slice.copy(
+                tools = bw.slice.tools.map { t -> renames[t.name]?.let { alias -> t.copy(name = alias) } ?: t },
+                capabilities = updatedSliceCaps,
+            ),
         )
     }
 
@@ -116,10 +144,13 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
         tools = finalTools,
         bindings = buildToolBindings(finalTools),
         workspaceCapabilities = newCapabilities,
+        boundWorkspaces = newBoundWorkspaces,
+        routedWorkspaceTools = routedWorkspaceTools.mapKeys { (name, _) -> renames[name] ?: name },
         wireRenames = renames,
         wirePolicy = wirePolicy?.copy(
             freehandCommandName = wirePolicy.freehandCommandName?.let { renames[it] ?: it },
             freehandToolNames = wirePolicy.freehandToolNames?.mapTo(linkedSetOf()) { renames[it] ?: it },
+            requiredWorkspaceEnumByWireName = wirePolicy.requiredWorkspaceEnumByWireName.mapKeys { (name, _) -> renames[name] ?: name },
         ),
         toolCategories = toolCategories.mapKeys { (name, _) -> renames[name] ?: name },
         collaborationIdentities = collaborationIdentities.mapKeys { (name, _) -> renames[name] ?: name },

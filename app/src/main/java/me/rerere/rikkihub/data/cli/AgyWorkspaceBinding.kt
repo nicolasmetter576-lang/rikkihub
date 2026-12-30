@@ -19,6 +19,10 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsLedger
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
@@ -344,11 +348,14 @@ internal class AgyWorkspaceBinding(
             currentCoroutineContext().ensureActive()
             current()
             val latest = settings()
-            val assistant = latest.getAssistantById(destination.assistantId) ?: throw MutationConflictException("ASSISTANT_CHANGED")
+            val assistant = destination.effectiveAssistant(latest) ?: throw MutationConflictException("ASSISTANT_CHANGED")
+            val effectiveBinding = destination.effectiveWorkspaceBindingId(latest)
+            val effectivePrimary = destination.effectivePrimaryWorkspaceId(latest)
             val permission = checkNotNull(source.cliSession).forWorkspacePermission(latest, assistant)
-            if (latest.workspaceBinding(destination.assistantId) != next.agyBindingId ||
-                shared != (assistant.workspaceId == null) ||
-                (assistant.workspaceId?.toString() ?: workspaces.resolveSharedCliWorkspaceId(latest.sharedCliWorkspaceId)) != targetId ||
+            if (effectiveBinding != next.agyBindingId ||
+                destination.isLockedToEmptyWorkspace ||
+                shared != (effectivePrimary == null) ||
+                (effectivePrimary?.toString() ?: workspaces.resolveSharedCliWorkspaceId(latest.sharedCliWorkspaceId)) != targetId ||
                 freehand && !next.belongsToFreehandWorkspace(assistant, workspaces.getById(targetId)) ||
                 next.permissionMode != permission.permissionMode || next.permissionModeExplicit != permission.permissionModeExplicit ||
                 CliAgent.find(latest, CliAgent.AGY) != launch.agent ||

@@ -47,6 +47,12 @@ private object FileFontCache {
     }
 }
 
+/** Preloads [file] into [FileFontCache] on IO so off-screen export renders hit the cache on frame 1. */
+internal suspend fun preloadFileFontFamily(file: File?) {
+    val target = file?.takeIf { it.isFile } ?: return
+    withContext(Dispatchers.IO) { FileFontCache.load(target) }
+}
+
 /** The family in [file], loaded on an IO thread; [fallback] until it is ready or when it cannot be read. */
 @Composable
 fun rememberFileFontFamily(file: File?, fallback: FontFamily = FontFamily.Default): FontFamily {

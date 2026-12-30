@@ -65,6 +65,8 @@ import com.termux.view.TerminalView
 import kotlinx.coroutines.flow.flowOf
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.ColorMode
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
 import org.koin.androidx.compose.koinViewModel
@@ -86,7 +88,17 @@ fun WorkspaceTerminalPage(id: String, command: String? = null, onBack: (() -> Un
     val terminalState by terminalStateFlow.collectAsStateWithLifecycle(
         initialValue = WorkspaceTerminalTabsState(),
     )
+    val toaster = LocalToaster.current
     var pendingCloseTabId by remember(root) { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(root, terminalState.errorMessage, terminalState.tabs.isNotEmpty()) {
+        val workspaceRoot = root ?: return@LaunchedEffect
+        val message = terminalState.errorMessage
+        if (!message.isNullOrBlank() && terminalState.tabs.isNotEmpty()) {
+            toaster.show(message, type = ToastType.Error)
+            sessionManager.clearError(workspaceRoot)
+        }
+    }
 
     val shellCompatibilityMode = if (isStandaloneShared) {
         sharedState.shellCompatibilityMode
@@ -290,8 +302,10 @@ private fun WorkspaceTerminalContent(
                                 stringResource(R.string.workspace_terminal_not_installed)
                             }
                             state.readiness == WorkspaceTerminalReadiness.Unavailable -> {
-                                stringResource(R.string.workspace_terminal_unavailable)
+                                state.errorMessage?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.workspace_terminal_unavailable)
                             }
+                            !state.errorMessage.isNullOrBlank() -> state.errorMessage
                             else -> stringResource(R.string.workspace_terminal_no_tabs)
                         },
                         style = MaterialTheme.typography.bodyLarge,

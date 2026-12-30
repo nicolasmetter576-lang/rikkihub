@@ -17,6 +17,7 @@ import io.ktor.server.routing.route
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.util.ImageFacts
 import me.rerere.ai.util.imageFacts
 import me.rerere.document.LegacyOfficeFormat
@@ -27,6 +28,7 @@ import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.respondManagedWebFile
 import me.rerere.rikkihub.web.resolveManagedWebFile
@@ -105,6 +107,12 @@ fun Route.filesRoutes(
                 ?: throw BadRequestException("Missing file id")
             val id = idParam.toLongOrNull()
                 ?: throw BadRequestException("Invalid file id")
+
+            val existing = filesManager.get(id)
+                ?: throw NotFoundException("File not found")
+            if (AIAvatar.isDedicatedAvatarPrefix(existing.relativePath)) {
+                throw ForbiddenException("Dedicated avatar files cannot be deleted via /api/files")
+            }
 
             // Managed-upload only, TOCTOU-safe: the canonical ownership check
             // and the delete run inside one locked critical section

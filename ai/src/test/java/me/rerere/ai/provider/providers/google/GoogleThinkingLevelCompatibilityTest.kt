@@ -52,7 +52,9 @@ class GoogleThinkingLevelCompatibilityTest(
                     ReasoningLevel.OFF -> "minimal"
                     ReasoningLevel.LOW -> "low"
                     ReasoningLevel.MEDIUM -> "medium"
-                    else -> "high"
+                    ReasoningLevel.HIGH -> "high"
+                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "xhigh"
+                    ReasoningLevel.AUTO -> error("AUTO handled above")
                 })
                 level != ReasoningLevel.OFF || mode != "budget_pro" -> put("thinkingBudget", level.budgetTokens)
             }

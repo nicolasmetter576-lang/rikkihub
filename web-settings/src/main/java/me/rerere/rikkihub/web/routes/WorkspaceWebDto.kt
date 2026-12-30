@@ -7,6 +7,53 @@ import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.workspace.WorkspaceFileEntry
+import me.rerere.workspace.ssh.WorkspaceBackendKind
+
+@Serializable
+data class WorkspaceSandboxUpsertRequest(
+    val service: String = "e2b",
+    val apiUrl: String? = null,
+    val domain: String? = null,
+    val apiKey: String? = null,
+    val template: String? = null,
+    val workspaceDir: String? = null,
+    val idleMinutes: Int? = null,
+    val autoPause: Boolean = true,
+    val publicAccess: Boolean = false,
+    val resetActiveSandbox: Boolean = false,
+    val forceClearLocalWithoutKill: Boolean = false,
+)
+
+@Serializable
+data class WorkspaceSandboxResetRequest(
+    val forceClearLocalWithoutKill: Boolean = false,
+)
+
+@Serializable
+data class WorkspaceSandboxWebDto(
+    val service: String,
+    val apiUrl: String,
+    val domain: String,
+    val template: String,
+    val workspaceDir: String,
+    val idleMinutes: Int,
+    val minIdleMinutes: Int,
+    val autoPause: Boolean,
+    val publicAccess: Boolean,
+    val sandboxId: String? = null,
+    val status: String? = null,
+    val hasApiKey: Boolean = false,
+    val needsConfiguration: Boolean = false,
+    val uncertainCreate: Boolean = false,
+    val effectivePublicHost: String? = null,
+    val pendingAbandonedSandboxIds: List<String> = emptyList(),
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class WorkspaceSandboxTestResponse(
+    val ok: Boolean = true,
+)
 
 @Serializable
 data class WorkspaceRemoteUpsertRequest(
@@ -94,6 +141,7 @@ data class CreateWorkspaceRequest(
     val bookMode: Boolean = false,
     val harnessMinimal: Boolean = false,
     val remote: WorkspaceRemoteUpsertRequest? = null,
+    val sandbox: WorkspaceSandboxUpsertRequest? = null,
     /** "off" | "hybrid" | "only"; null = off. */
     val codemodeMode: String? = null,
     /** "follow_tools" | "always" | "never"; null = follow_tools. */
@@ -156,8 +204,11 @@ data class WorkspaceDto(
     // 存储 JSON 损坏时为 null 且 toolEnablementCorrupt=true (fail-closed, UI 显示受限)
     val toolEnablement: Map<String, Boolean>? = null,
     val toolEnablementCorrupt: Boolean = false,
+    /** "local" | "ssh" | "sandbox" */
+    val backendKind: String = "local",
     val remoteEnabled: Boolean = false,
     val remote: WorkspaceRemoteWebDto? = null,
+    val sandbox: WorkspaceSandboxWebDto? = null,
     val codemodeMode: String = CodemodeMode.OFF.id,
     val codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
     val linuxRuntimeId: String? = null,
@@ -388,9 +439,33 @@ fun me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus.toRemoteDto(): Works
         hasSecret = hasSecret,
     )
 
+fun me.rerere.rikkihub.data.workspace.WorkspaceSandboxStatusSnapshot.toSandboxDto(): WorkspaceSandboxWebDto {
+    val preset = config.resolvedPreset()
+    return WorkspaceSandboxWebDto(
+        service = preset.dbValue,
+        apiUrl = config.apiUrl,
+        domain = config.domain,
+        template = config.template,
+        workspaceDir = config.normalizedWorkspaceDir(),
+        idleMinutes = config.effectiveIdleMinutes(),
+        minIdleMinutes = preset.minIdleMinutes,
+        autoPause = config.autoPause,
+        publicAccess = config.publicAccess,
+        sandboxId = config.sandboxId?.trim()?.takeIf { it.isNotEmpty() },
+        status = status?.name,
+        hasApiKey = hasApiKey,
+        needsConfiguration = needsConfiguration,
+        uncertainCreate = uncertainCreate,
+        effectivePublicHost = effectivePublicHost,
+        pendingAbandonedSandboxIds = pendingAbandonedSandboxIds,
+        updatedAt = config.updatedAt,
+    )
+}
+
 fun WorkspaceEntity.toDto(
     remoteStatus: me.rerere.rikkihub.data.workspace.WorkspaceRemoteStatus? = null,
     storageStats: me.rerere.rikkihub.data.workspace.RuntimeStorageStats? = null,
+    sandboxStatus: me.rerere.rikkihub.data.workspace.WorkspaceSandboxStatusSnapshot? = null,
 ): WorkspaceDto = WorkspaceDto(
     id = id,
     name = name,
@@ -412,8 +487,14 @@ fun WorkspaceEntity.toDto(
     firstMessageFileSnapshotDepth = firstMessageFileSnapshotDepth,
     toolEnablement = WorkspaceToolEnablement.tryParse(toolEnablement),
     toolEnablementCorrupt = WorkspaceToolEnablement.tryParse(toolEnablement) == null,
+    backendKind = when (backendKind) {
+        WorkspaceBackendKind.LOCAL -> "local"
+        WorkspaceBackendKind.SSH_DIRECT -> "ssh"
+        WorkspaceBackendKind.SANDBOX -> "sandbox"
+    },
     remoteEnabled = remoteEnabled,
-    remote = remoteStatus?.toRemoteDto(),
+    remote = if (isSsh) remoteStatus?.toRemoteDto() else null,
+    sandbox = if (isSandbox) sandboxStatus?.toSandboxDto() else null,
     codemodeMode = resolvedCodemodeMode.id,
     codemodeApproval = resolvedCodemodeApproval.id,
     linuxRuntimeId = linuxRuntimeId,

@@ -57,8 +57,17 @@ class S3Sync(
         Log.i(TAG, "testS3: Connection successful")
     }
 
-    suspend fun backupToS3(config: S3Config, encryptPassword: String? = null) = withContext(Dispatchers.IO) {
-        val file = prepareBackupFile(config, encryptPassword)
+    suspend fun backupToS3(config: S3Config, encryptPassword: String? = null) {
+        backupToS3WithReport(config, encryptPassword)
+    }
+
+    suspend fun backupToS3WithReport(config: S3Config, encryptPassword: String? = null): List<String> = withContext(Dispatchers.IO) {
+        val created = backupManager.createBackupWithReport(
+            includeDatabase = S3Config.BackupItem.DATABASE in config.items,
+            includeFiles = S3Config.BackupItem.FILES in config.items,
+            encryptPassword = encryptPassword,
+        )
+        val file = created.file
         val client = getS3Client(config)
         val scope = scopeFor(config)
         val partialName = "${file.name}.partial"
@@ -104,6 +113,7 @@ class S3Sync(
             )
 
             Log.i(TAG, "backupToS3: Uploaded ${file.name} (${file.length().fileSizeToString()})")
+            created.missingAvatarFiles
         } finally {
             file.delete()
         }

@@ -162,6 +162,23 @@ interface MessageNodeDAO : ReplyTailDAO {
     suspend fun getNodesByIds(nodeIds: List<String>): List<MessageNodeEntity> =
         nodeRowsByIds(nodeIds).map { readNode(it) }
 
+    @Query(
+        "SELECT $NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND $ACTIVE_NODE " +
+            "ORDER BY mn.node_index DESC, mn.rowid DESC LIMIT :limit"
+    )
+    suspend fun latestActiveNodeRows(conversationId: String, limit: Int): List<NodeRow>
+
+    @Transaction
+    suspend fun latestActiveNodeRowsByConversations(
+        conversationIds: List<String>,
+        limitPerConversation: Int,
+    ): Map<String, List<NodeRow>> = buildMap(conversationIds.size) {
+        for (id in conversationIds) {
+            put(id, latestActiveNodeRows(id, limitPerConversation))
+        }
+    }
+
     @Insert
     suspend fun insertNodes(nodes: List<MessageNodeEntity>)
 

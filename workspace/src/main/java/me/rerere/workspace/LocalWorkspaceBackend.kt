@@ -46,6 +46,8 @@ class LocalWorkspaceBackend(
     override fun mkdir(root: String, path: String, area: WorkspaceStorageArea) = manager.mkdir(root, path, area)
     override fun createFile(root: String, path: String, text: String) = manager.createFile(root, path, text)
     override fun createDirectory(root: String, path: String) = manager.createDirectory(root, path)
+    override fun createDirectory(root: String, path: String, area: WorkspaceStorageArea) =
+        manager.createDirectory(root, path, area)
     override fun writeText(root: String, path: String, text: String, overwrite: Boolean) =
         manager.writeText(root, path, text, overwrite)
     override fun importFile(root: String, destinationPath: String, area: WorkspaceStorageArea, fileName: String, inputStream: InputStream) =
@@ -63,6 +65,8 @@ class LocalWorkspaceBackend(
         onProgress: (WorkspaceExtractProgress) -> Unit,
     ) = manager.extractArchive(root, path, area, password, nameEncoding, onProgress)
     override fun fileSize(root: String, path: String, area: WorkspaceStorageArea) = manager.fileSize(root, path, area)
+    override fun resolveLocalFile(root: String, path: String, area: WorkspaceStorageArea): File? =
+        runCatching { manager.resolveFile(root, path, area) }.getOrNull()
     override fun exportFile(root: String, path: String, area: WorkspaceStorageArea, outputStream: OutputStream) =
         manager.exportFile(root, path, area, outputStream)
 

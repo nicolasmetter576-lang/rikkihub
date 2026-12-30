@@ -106,6 +106,7 @@ fun generationLoopDreamRunner(generationLoop: GenerationLoop) = MemoryDreamRunne
             is GenerationChunk.Messages -> messages = chunk.messages
             is GenerationChunk.GenerationEnd -> endReason = chunk.reason
             is GenerationChunk.StepFinished -> Unit
+            is GenerationChunk.ToolBatchCompleted -> chunk.decision.complete(null)
         }
     }
     if (endReason == GenerationChunk.GenerationEnd.Reason.STEP_LIMIT) {
@@ -424,7 +425,7 @@ private class Batch(
     init {
         val firstPosition = pending.turns.first().position
         val recent = (firstPosition - 1 downTo 0).asSequence()
-            .filterNot { dialogue[it].isContextCheckpoint }
+            .filterNot { dialogue[it].isContextCheckpoint || dialogue[it].isNoticeOnly() }
             .take(RECENT_CONTEXT_MESSAGES)
             .map { IndexedValue(it, dialogue[it]) }
             .toList().asReversed()
@@ -500,7 +501,7 @@ internal class PendingMemoryTurns(
 
 // 按用户消息切成轮；压缩检查点是模型写的摘要，不是用户说的话
 private fun memoryTurnsOf(messages: List<UIMessage>): List<MemoryTurn> {
-    val indexed = messages.withIndex().filterNot { it.value.isContextCheckpoint }
+    val indexed = messages.withIndex().filterNot { it.value.isContextCheckpoint || it.value.isNoticeOnly() }
     val starts = indexed.indices.filter { indexed[it].value.role == MessageRole.USER }
     return starts.mapIndexed { i, start ->
         MemoryTurn(indexed.subList(start, starts.getOrElse(i + 1) { indexed.size }))

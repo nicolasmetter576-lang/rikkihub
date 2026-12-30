@@ -9,6 +9,14 @@ import { toast } from "sonner";
 import { ApiError } from "~/services/api";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "~/components/ui/dialog";
 import { Switch } from "~/components/ui/switch";
 import {
   ConfirmDeleteDialog,
@@ -19,11 +27,15 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
+import { WorkspaceSandboxDialog } from "@overlay/components/workspace/workspace-sandbox-dialog";
 import { SharedRuntimeBanner } from "@overlay/components/workspace/workspace-shared-runtime";
 import {
   WORKSPACE_MODES,
+  isWorkspaceSandbox,
   isWorkspaceSharedRuntime,
+  isWorkspaceSsh,
   remoteHostBadgeText,
+  sandboxPresetKey,
   workspaceApi,
   workspaceCodemodeMode,
   workspaceMode,
@@ -31,7 +43,7 @@ import {
 } from "@overlay/lib/workspace";
 import type { CodemodeMode, Workspace, WorkspaceMode } from "@overlay/types/workspace";
 
-const STORAGE_SOURCES = ["local", "remote"] as const;
+const STORAGE_SOURCES = ["local", "remote", "sandbox"] as const;
 type WorkspaceStorageSource = (typeof STORAGE_SOURCES)[number];
 
 export default function WorkspacesIndexPage() {
@@ -50,10 +62,19 @@ export default function WorkspacesIndexPage() {
     mode: WorkspaceMode;
     codemodeMode: CodemodeMode;
   } | null>(null);
+  const [pendingSandboxCreate, setPendingSandboxCreate] = React.useState<{
+    name?: string;
+    codemodeMode: CodemodeMode;
+  } | null>(null);
   const [renameTarget, setRenameTarget] = React.useState<Workspace | null>(null);
   const [renaming, setRenaming] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<Workspace | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [sandboxKillFailure, setSandboxKillFailure] = React.useState<{
+    workspace: Workspace;
+    reason: string;
+  } | null>(null);
+  const [localOnlyConfirmTarget, setLocalOnlyConfirmTarget] = React.useState<Workspace | null>(null);
 
   const invalidateWorkspaces = React.useCallback(
     () => queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list }),
@@ -93,7 +114,8 @@ export default function WorkspacesIndexPage() {
   };
 
   const deleteMutation = useMutation({
-    mutationFn: (workspaceId: string) => workspaceApi.delete(workspaceId),
+    mutationFn: ({ workspaceId, skipRemoteKill = false }: { workspaceId: string; skipRemoteKill?: boolean }) =>
+      workspaceApi.delete(workspaceId, skipRemoteKill ? { skipRemoteKill: true } : undefined),
   });
 
   return (
@@ -125,8 +147,12 @@ export default function WorkspacesIndexPage() {
       ) : (
         <SettingsList>
           {workspaces.map((workspace) => {
+            const sandbox = isWorkspaceSandbox(workspace);
             const sshBadge = remoteHostBadgeText(workspace);
-            const statusText = sshBadge ?? t(`status.${workspace.shellStatus}`);
+            const sandboxBadge = sandbox
+              ? t("sandbox.badge", { service: t(`sandbox.preset_${sandboxPresetKey(workspace)}`) })
+              : null;
+            const statusText = sandboxBadge ?? sshBadge ?? t(`status.${workspace.shellStatus}`);
             const mode = workspaceMode(workspace);
             const badge = workspace.modeConflict || workspace.hasConflictingModeFlags
               ? t("freehand.conflict_badge")
@@ -141,10 +167,13 @@ export default function WorkspacesIndexPage() {
                     description={workspace.modeConflict || workspace.hasConflictingModeFlags ? t("freehand.conflict") : undefined}
                     badges={
                       <>
-                        <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
+                        <Badge variant={sandboxBadge || sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
                           {statusText}
                         </Badge>
-                        {!sshBadge && workspace.shellStatus === "READY" ? (
+                        {sandbox && workspace.sandbox?.needsConfiguration ? (
+                          <Badge variant="destructive">{t("sandbox.badge_needs_config")}</Badge>
+                        ) : null}
+                        {!sandbox && !sshBadge && workspace.shellStatus === "READY" ? (
                           <Badge variant="outline">
                             {isWorkspaceSharedRuntime(workspace)
                               ? t("shared_runtime.badge_shared")
@@ -209,43 +238,59 @@ export default function WorkspacesIndexPage() {
         }}
         title={t("list.new")}
         placeholder={t("list.create_name_placeholder")}
-        submitLabel={storageSource === "remote" ? t("list.next_remote_setup") : undefined}
+        submitLabel={
+          storageSource === "sandbox"
+            ? t("list.next_sandbox_setup")
+            : storageSource === "remote"
+              ? t("list.next_remote_setup")
+              : undefined
+        }
         extra={
           <div className="space-y-3">
             <fieldset className="space-y-1">
               <legend className="text-xs text-muted-foreground">{t("list.storage_source")}</legend>
-              <div className="rk-segments grid grid-cols-2 gap-0.5 p-0.5">
+              <div className="rk-segments grid grid-cols-3 gap-0.5 p-0.5">
                 {STORAGE_SOURCES.map(source => (
                   <label key={source} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
-                    <input type="radio" className="sr-only" name="workspace-storage-source"
-                      checked={storageSource === source} onChange={() => setStorageSource(source)} />
+                    <input
+                      type="radio"
+                      className="sr-only"
+                      name="workspace-storage-source"
+                      checked={storageSource === source}
+                      onChange={() => {
+                        setStorageSource(source);
+                        if (source === "sandbox") setMode("normal");
+                      }}
+                    />
                     {t(`list.storage_${source}`)}
                   </label>
                 ))}
               </div>
               <p className="text-xs text-muted-foreground">{t(`list.storage_${storageSource}_desc`)}</p>
             </fieldset>
-            <fieldset className="@container min-w-0 space-y-1">
-              <legend className="text-xs text-muted-foreground">{t("list.mode_title")}</legend>
-              <div className="rk-segments grid grid-cols-2 @min-[23rem]:grid-cols-4 gap-0.5 p-0.5">
-                {WORKSPACE_MODES.map(value => (
-                  <label key={value} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
-                    <input type="radio" className="sr-only" name="workspace-mode"
-                      aria-describedby="workspace-mode-description" checked={mode === value} onChange={() => setMode(value)} />
-                    {t(`list.mode.${value}`)}
-                  </label>
-                ))}
-              </div>
-              <p id="workspace-mode-description" aria-live="polite" className="text-xs text-muted-foreground">
-                {t(`list.mode_desc.${mode}`)}
-                {mode === "freehand" && storageSource === "remote" && <span className="mt-1 block text-foreground">{t("freehand.ssh")}</span>}
-              </p>
-            </fieldset>
+            {storageSource !== "sandbox" ? (
+              <fieldset className="@container min-w-0 space-y-1">
+                <legend className="text-xs text-muted-foreground">{t("list.mode_title")}</legend>
+                <div className="rk-segments grid grid-cols-2 @min-[23rem]:grid-cols-4 gap-0.5 p-0.5">
+                  {WORKSPACE_MODES.map(value => (
+                    <label key={value} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
+                      <input type="radio" className="sr-only" name="workspace-mode"
+                        aria-describedby="workspace-mode-description" checked={mode === value} onChange={() => setMode(value)} />
+                      {t(`list.mode.${value}`)}
+                    </label>
+                  ))}
+                </div>
+                <p id="workspace-mode-description" aria-live="polite" className="text-xs text-muted-foreground">
+                  {t(`list.mode_desc.${mode}`)}
+                  {mode === "freehand" && storageSource === "remote" && <span className="mt-1 block text-foreground">{t("freehand.ssh")}</span>}
+                </p>
+              </fieldset>
+            ) : null}
           </div>
         }
         afterName={
           <div className="space-y-2.5">
-            {mode !== "freehand" && (
+            {(storageSource === "sandbox" || mode !== "freehand") && (
               <div className="flex items-center justify-between gap-3 py-1.5">
                 <div className="min-w-0 space-y-0.5">
                   <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
@@ -273,11 +318,21 @@ export default function WorkspacesIndexPage() {
         }
         loading={creating}
         onSubmit={async (name) => {
-          const targetCodemode: CodemodeMode = mode !== "freehand" && codemodeEnabled ? "hybrid" : "off";
+          const effectiveMode: WorkspaceMode = storageSource === "sandbox" ? "normal" : mode;
+          const targetCodemode: CodemodeMode = effectiveMode !== "freehand" && codemodeEnabled ? "hybrid" : "off";
+          if (storageSource === "sandbox") {
+            setPendingSandboxCreate({
+              name: name.trim() || undefined,
+              codemodeMode: targetCodemode,
+            });
+            setCreateName(name);
+            setCreateOpen(false);
+            return;
+          }
           if (storageSource === "remote") {
             setPendingRemoteCreate({
               name: name.trim() || undefined,
-              mode,
+              mode: effectiveMode,
               codemodeMode: targetCodemode,
             });
             setCreateName(name);
@@ -358,6 +413,31 @@ export default function WorkspacesIndexPage() {
         }}
       />
 
+      <WorkspaceSandboxDialog
+        open={pendingSandboxCreate != null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSandboxCreate(null);
+        }}
+        onBack={() => {
+          setPendingSandboxCreate(null);
+          setCreateOpen(true);
+        }}
+        title={t("sandbox.dialog_create_title")}
+        submitLabel={t("sandbox.create_btn")}
+        onSubmit={async (sandboxPayload) => {
+          if (!pendingSandboxCreate) return;
+          const workspace = await workspaceApi.create(
+            pendingSandboxCreate.name,
+            "normal",
+            undefined,
+            pendingSandboxCreate.codemodeMode,
+            { sandbox: sandboxPayload },
+          );
+          finishCreation(workspace, "normal");
+          setPendingSandboxCreate(null);
+        }}
+      />
+
       <ConfirmDeleteDialog
         open={deleteTarget != null}
         onOpenChange={(open) => {
@@ -365,26 +445,159 @@ export default function WorkspacesIndexPage() {
         }}
         title={t("list.delete")}
         description={
-          deleteTarget?.remoteEnabled
-            ? t("list.delete_remote_confirm", { name: deleteTarget.name })
-            : t("list.delete_confirm", { name: deleteTarget?.name ?? "" })
+          deleteTarget && isWorkspaceSandbox(deleteTarget)
+            ? t("list.delete_sandbox_confirm", { name: deleteTarget.name })
+            : deleteTarget && isWorkspaceSsh(deleteTarget)
+              ? t("list.delete_remote_confirm", { name: deleteTarget.name })
+              : t("list.delete_confirm", { name: deleteTarget?.name ?? "" })
         }
         loading={deleting}
         onConfirm={async () => {
           if (!deleteTarget) return;
+          const target = deleteTarget;
           setDeleting(true);
           try {
-            await deleteMutation.mutateAsync(deleteTarget.id);
+            await deleteMutation.mutateAsync({ workspaceId: target.id });
             toast.success(t("files.deleted"));
             setDeleteTarget(null);
             await invalidateWorkspaces();
           } catch (error) {
-            reportSettingsError(error, t("files.delete_failed"));
+            if (
+              isWorkspaceSandbox(target) &&
+              error instanceof ApiError &&
+              error.errorCode === "SANDBOX_DELETE_KILL_FAILED"
+            ) {
+              setDeleteTarget(null);
+              setSandboxKillFailure({ workspace: target, reason: error.message });
+            } else {
+              reportSettingsError(error, t("files.delete_failed"));
+            }
           } finally {
             setDeleting(false);
           }
         }}
       />
+
+      <Dialog
+        open={sandboxKillFailure != null}
+        onOpenChange={(open) => {
+          if (!open) setSandboxKillFailure(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("sandbox.delete_kill_failed_title")}</DialogTitle>
+            <DialogDescription>
+              {sandboxKillFailure
+                ? t("sandbox.delete_kill_failed_desc", {
+                    name: sandboxKillFailure.workspace.name,
+                    reason: sandboxKillFailure.reason,
+                  })
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => setSandboxKillFailure(null)}
+            >
+              {t("files.cancel")}
+            </Button>
+            {sandboxKillFailure ? (
+              <Button
+                type="button"
+                variant="ghost"
+                className="text-destructive hover:text-destructive"
+                disabled={deleting}
+                onClick={() => {
+                  const ws = sandboxKillFailure.workspace;
+                  setSandboxKillFailure(null);
+                  setLocalOnlyConfirmTarget(ws);
+                }}
+              >
+                {t("sandbox.delete_local_only")}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              disabled={deleting}
+              onClick={async () => {
+                if (!sandboxKillFailure) return;
+                const target = sandboxKillFailure.workspace;
+                setDeleting(true);
+                try {
+                  await deleteMutation.mutateAsync({ workspaceId: target.id });
+                  toast.success(t("files.deleted"));
+                  setSandboxKillFailure(null);
+                  await invalidateWorkspaces();
+                } catch (error) {
+                  if (error instanceof ApiError && error.errorCode === "SANDBOX_DELETE_KILL_FAILED") {
+                    setSandboxKillFailure({ workspace: target, reason: error.message });
+                  } else {
+                    reportSettingsError(error, t("files.delete_failed"));
+                  }
+                } finally {
+                  setDeleting(false);
+                }
+              }}
+            >
+              {t("sandbox.delete_retry")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={localOnlyConfirmTarget != null}
+        onOpenChange={(open) => {
+          if (!open) setLocalOnlyConfirmTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("sandbox.delete_local_only")}</DialogTitle>
+            <DialogDescription>
+              {t("sandbox.delete_local_only_confirm", { name: localOnlyConfirmTarget?.name ?? "" })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => setLocalOnlyConfirmTarget(null)}
+            >
+              {t("files.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={async () => {
+                if (!localOnlyConfirmTarget) return;
+                setDeleting(true);
+                try {
+                  await deleteMutation.mutateAsync({
+                    workspaceId: localOnlyConfirmTarget.id,
+                    skipRemoteKill: true,
+                  });
+                  toast.success(t("files.deleted"));
+                  setLocalOnlyConfirmTarget(null);
+                  await invalidateWorkspaces();
+                } catch (error) {
+                  reportSettingsError(error, t("files.delete_failed"));
+                } finally {
+                  setDeleting(false);
+                }
+              }}
+            >
+              {t("sandbox.delete_local_only")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

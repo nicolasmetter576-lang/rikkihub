@@ -33,6 +33,7 @@ import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.expandNoticesForRequest
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.json
 import me.rerere.ai.util.parseRetryAfterMillis
@@ -101,7 +102,7 @@ class AntigravityChatApi(
         sourceModelIdOf: (UIMessage) -> String?,
     ): JsonObject {
         val modelId = params.model.modelId
-        val prepared = prepareAntigravityHistory(messages, modelId, sourceModelIdOf)
+        val prepared = prepareAntigravityHistory(messages.expandNoticesForRequest(), modelId, sourceModelIdOf)
         val gemini = google.buildGenerateContentBody(prepared, params)
         val body = buildAntigravityRequest(
             gemini,

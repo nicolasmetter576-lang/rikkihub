@@ -2,6 +2,50 @@ export type { WorkspaceSubagentPreset, SubagentPresetDraft, SubagentPresetsRespo
 
 export type WorkspaceShellStatus = "DISABLED" | "INSTALLING" | "READY" | "BROKEN";
 
+export type WorkspaceBackendKind = "local" | "ssh" | "sandbox";
+
+export type SandboxServicePreset = "e2b" | "qwen" | "custom";
+
+export type SandboxStatus = "NONE" | "RUNNING" | "PAUSED" | "LOST";
+
+export interface WorkspaceSandboxDto {
+  service: SandboxServicePreset | string;
+  apiUrl: string;
+  domain: string;
+  template: string;
+  workspaceDir: string;
+  idleMinutes: number;
+  minIdleMinutes: number;
+  autoPause: boolean;
+  publicAccess: boolean;
+  sandboxId?: string | null;
+  status?: SandboxStatus | null;
+  hasApiKey: boolean;
+  needsConfiguration: boolean;
+  uncertainCreate?: boolean;
+  effectivePublicHost?: string | null;
+  pendingAbandonedSandboxIds?: string[];
+  updatedAt?: number;
+}
+
+export interface WorkspaceSandboxUpsertPayload {
+  service: SandboxServicePreset;
+  apiUrl?: string;
+  domain?: string;
+  apiKey?: string | null;
+  template?: string;
+  workspaceDir?: string;
+  idleMinutes?: number;
+  autoPause: boolean;
+  publicAccess: boolean;
+  resetActiveSandbox?: boolean;
+  forceClearLocalWithoutKill?: boolean;
+}
+
+export interface WorkspaceSandboxTestResponse {
+  ok: boolean;
+}
+
 /** 工作区模式（前端本地值） */
 export type WorkspaceMode = "normal" | "freehand";
 
@@ -74,10 +118,14 @@ export interface Workspace {
   toolEnablement?: Record<string, boolean> | null;
   /** 存储 JSON 损坏标志：true 时 fail-closed（全部视为禁用），UI 显示受限 + 重置入口 */
   toolEnablementCorrupt?: boolean;
-  /** 是否通过 SSH / SFTP 直连电脑目录 */
+  /** 后端类型："local" | "ssh" | "sandbox" */
+  backendKind?: WorkspaceBackendKind;
+  /** 是否非本地后端（SSH 或云沙箱；兼容旧投影，区分请用 backendKind） */
   remoteEnabled?: boolean;
   /** 远程连接摘要（永不含密码或私钥明文） */
   remote?: WorkspaceRemoteDto | null;
+  /** 云沙箱配置与状态摘要（永不含 API Key / secretRef / envd token） */
+  sandbox?: WorkspaceSandboxDto | null;
   /** 绑定的 Linux 运行环境 ID："shared" 为全局共享，null 为独立目录 */
   linuxRuntimeId?: string | null;
   /** 文件区是否就绪（含轻量就绪的无 Linux 工作区） */
@@ -245,6 +293,7 @@ export interface WorkspaceTransferState {
     stillChanging: string[];
     failed: Record<string, string>;
     savedAsideName?: string | null;
+    detachedDuplicateLocalBindings?: number;
   } | null;
   pushback?: {
     mode: PushbackMode;

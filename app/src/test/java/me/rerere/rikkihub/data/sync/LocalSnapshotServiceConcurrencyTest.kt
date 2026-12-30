@@ -66,7 +66,7 @@ class LocalSnapshotServiceConcurrencyTest {
             arrayOf(Cursor::class.java),
         ) { _, method, args ->
             when (method.name) {
-                "moveToFirst" -> true
+                "moveToFirst" -> row.isNotEmpty()
                 "moveToNext" -> false
                 "getColumnCount" -> row.size
                 "getInt" -> row[(args!![0] as Int)].toInt()
@@ -156,6 +156,7 @@ class LocalSnapshotServiceConcurrencyTest {
         override fun workspaceDao() = error("unused")
         override fun workspaceDeviceMountDao() = error("unused")
         override fun workspaceRemoteConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO = error("unused")
+        override fun workspaceSandboxConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceSandboxConfigDAO = error("unused")
         override fun subagentPresetLibraryDao() = error("unused")
         override fun folderDao() = error("unused")
         override fun operationReceiptDao() = error("unused")
@@ -215,6 +216,7 @@ class LocalSnapshotServiceConcurrencyTest {
                 when {
                     sql.startsWith("SELECT id, cli_session") -> intCursor()
                     sql.startsWith("SELECT id, style_id") && sql.contains("FROM distill_work") -> intCursor()
+                    sql.startsWith("SELECT 1 FROM sqlite_master") && sql.contains("workspace_sandbox_configs") -> intCursor()
                     sql == "PRAGMA wal_checkpoint(TRUNCATE)" -> intCursor(0)
                     else -> error("Unexpected staged query: $sql")
                 }

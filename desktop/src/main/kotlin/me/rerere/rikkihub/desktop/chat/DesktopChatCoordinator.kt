@@ -75,6 +75,12 @@ data class DesktopChatError(
 data class DesktopSendReceipt(
     val accepted: Boolean,
     val phase: String? = null,
+    val messageId: Uuid? = null,
+)
+
+data class DesktopSendResult(
+    val status: String,
+    val messageId: Uuid? = null,
 )
 
 data class DesktopLiveConversationState(
@@ -132,6 +138,7 @@ class DesktopChatCoordinator(
     private data class SendReceiptEntry(
         val phase: String,
         val timestamp: Long,
+        val messageId: Uuid? = null,
     )
 
     internal class ConversationRuntime(val conversationId: Uuid) {
@@ -186,7 +193,7 @@ class DesktopChatCoordinator(
 
     fun getSendReceipt(conversationId: Uuid, operationId: Uuid): DesktopSendReceipt {
         val entry = sendReceipts[conversationId to operationId] ?: return DesktopSendReceipt(accepted = false)
-        return DesktopSendReceipt(accepted = true, phase = entry.phase)
+        return DesktopSendReceipt(accepted = true, phase = entry.phase, messageId = entry.messageId)
     }
 
     suspend fun cancelSendReceipt(conversationId: Uuid, operationId: Uuid): Boolean {
@@ -200,7 +207,7 @@ class DesktopChatCoordinator(
             false
         }
         if (existing == null || stopped) {
-            recordReceipt(conversationId, operationId, "CANCELLED")
+            recordReceipt(conversationId, operationId, "CANCELLED", existing?.messageId)
             return true
         }
         return false
@@ -284,17 +291,22 @@ class DesktopChatCoordinator(
         folderId: Uuid? = null,
         answer: Boolean = true,
         webOperation: Uuid? = null,
+        messageId: Uuid? = null,
         initialTitle: String? = null,
         expectedAssistantId: Uuid? = null,
         expectedBranch: String? = null,
-    ): String {
+    ): DesktopSendResult {
         if (rawParts.isEmptyInputMessage()) {
             throw BadRequestException("Empty message")
         }
-        if (webOperation != null) {
-            val prior = sendReceipts[conversationId to webOperation]
+        val operation = webOperation ?: messageId
+        if (operation != null) {
+            val prior = sendReceipts[conversationId to operation]
             if (prior != null) {
-                return if (prior.phase == "CANCELLED") "cancelled" else "accepted"
+                return DesktopSendResult(
+                    status = if (prior.phase == "CANCELLED") "cancelled" else "accepted",
+                    messageId = prior.messageId,
+                )
             }
         }
 
@@ -302,10 +314,29 @@ class DesktopChatCoordinator(
         val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
 
         val committed = runtime.mutex.withLock {
-            if (webOperation != null) {
-                val prior = sendReceipts[conversationId to webOperation]
+            if (operation != null) {
+                val prior = sendReceipts[conversationId to operation]
                 if (prior != null) {
-                    return@withLock null to (if (prior.phase == "CANCELLED") "cancelled" else "accepted")
+                    return@withLock null to DesktopSendResult(
+                        status = if (prior.phase == "CANCELLED") "cancelled" else "accepted",
+                        messageId = prior.messageId,
+                    )
+                }
+            }
+
+            if (messageId != null) {
+                val liveCollides = runtime.liveState.value?.conversation?.messageNodes?.any { node ->
+                    node.messages.any { it.id == messageId }
+                } == true
+                val storedCollides = !liveCollides && conversationStore.getConversation(conversationId)?.messageNodes?.any { node ->
+                    node.messages.any { it.id == messageId }
+                } == true
+                if (liveCollides || storedCollides) {
+                    throw CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "MESSAGE_ID_CONFLICT",
+                        "Message ID already exists",
+                    )
                 }
             }
 
@@ -333,7 +364,7 @@ class DesktopChatCoordinator(
             clearErrors(conversationId)
 
             val userMessage = UIMessage(
-                id = Uuid.random(),
+                id = messageId ?: Uuid.random(),
                 role = MessageRole.USER,
                 parts = normalizedParts,
                 createdAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
@@ -345,15 +376,15 @@ class DesktopChatCoordinator(
                 folderId = if (existing == null) folderId else null,
                 initialTitle = if (existing == null) initialTitle else null,
             )
-            if (webOperation != null) {
-                recordReceipt(conversationId, webOperation, "APPLIED")
+            if (operation != null) {
+                recordReceipt(conversationId, operation, "APPLIED", userMessage.id)
             }
             runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
-            updated to "accepted"
+            updated to DesktopSendResult("accepted", userMessage.id)
         }
 
-        val (conversation, status) = committed
-        if (conversation == null) return status
+        val (conversation, result) = committed
+        if (conversation == null) return result
 
         if (answer) {
             startGeneration(
@@ -364,7 +395,7 @@ class DesktopChatCoordinator(
                 appendAsCandidate = false,
             )
         }
-        return status
+        return result
     }
 
     /**
@@ -430,7 +461,8 @@ class DesktopChatCoordinator(
         messageId: Uuid,
         expectedReplyEpoch: Long? = null,
         expectedPathStamp: String? = null,
-    ) {
+        operationId: Uuid? = null,
+    ): Uuid? {
         val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
         val plan = runtime.mutex.withLock {
             stopActiveJobLocked(runtime)
@@ -468,7 +500,7 @@ class DesktopChatCoordinator(
         }
 
         val (conversation, historyNodes, targetSpec) = plan
-        startGeneration(
+        return startGeneration(
             runtime = runtime,
             baseConversation = conversation,
             historyNodes = historyNodes,
@@ -660,7 +692,7 @@ class DesktopChatCoordinator(
         historyNodes: List<DesktopMessageNode>,
         targetNodeId: Uuid?,
         appendAsCandidate: Boolean,
-    ) {
+    ): Uuid? {
         val conversationId = baseConversation.id
         val settings = settingsStore.current
         val assistant = settings.getAssistant(baseConversation.assistantId) ?: settings.getCurrentAssistant()
@@ -671,7 +703,7 @@ class DesktopChatCoordinator(
                 message = "No enabled chat model configured. Please configure a provider and model in Settings.",
                 title = "Model not configured",
             )
-            return
+            return null
         }
 
         val (ownerProvider, model) = resolved
@@ -684,7 +716,7 @@ class DesktopChatCoordinator(
                 message = t.message ?: "Unsupported provider type",
                 title = "Provider unavailable",
             )
-            return
+            return null
         }
 
         val replyId = Uuid.random()
@@ -695,7 +727,12 @@ class DesktopChatCoordinator(
             parts = emptyList(),
             createdAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
             modelId = model.id,
-            modelSnapshot = ModelSnapshot(modelId = model.modelId, displayName = model.displayName),
+            modelSnapshot = ModelSnapshot(
+                modelId = model.modelId,
+                displayName = model.displayName,
+                avatar = model.avatar,
+                providerAvatar = ownerProvider.avatar,
+            ),
             contextLength = model.contextLength,
         )
 
@@ -867,6 +904,7 @@ class DesktopChatCoordinator(
             runtime.activeJob = job
             job.start()
         }
+        return replyId
     }
 
     private suspend fun buildModelMessages(
@@ -1158,12 +1196,16 @@ class DesktopChatCoordinator(
         }
     }
 
-    private fun recordReceipt(conversationId: Uuid, operationId: Uuid, phase: String) {
+    private fun recordReceipt(conversationId: Uuid, operationId: Uuid, phase: String, messageId: Uuid? = null) {
         if (sendReceipts.size >= MAX_SEND_RECEIPTS) {
             val oldest = sendReceipts.entries.minByOrNull { it.value.timestamp }?.key
             if (oldest != null) sendReceipts.remove(oldest)
         }
-        sendReceipts[conversationId to operationId] = SendReceiptEntry(phase = phase, timestamp = nowMillis())
+        sendReceipts[conversationId to operationId] = SendReceiptEntry(
+            phase = phase,
+            timestamp = nowMillis(),
+            messageId = messageId,
+        )
     }
 
     private fun verifyReplyPath(

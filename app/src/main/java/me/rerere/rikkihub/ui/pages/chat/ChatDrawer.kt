@@ -221,7 +221,11 @@ fun ChatDrawerContent(
             )
             if (shouldNavigate) {
                 when (val action = result.action) {
-                    DrawerBatchAction.Delete -> navigateToChatPage(navController)
+                    DrawerBatchAction.Delete -> if (navController.isImMode) {
+                        navController.clearAndNavigate(Screen.Home)
+                    } else {
+                        navigateToChatPage(navController)
+                    }
                     is DrawerBatchAction.MoveToAssistant -> vm.updateSettings { latest ->
                         if (latest.assistants.any { it.id == action.assistantId }) {
                             latest.copy(assistantId = action.assistantId)

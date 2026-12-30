@@ -62,6 +62,13 @@ interface ConversationDAO {
         "AND instr(lower(title),lower(:text)) > 0 ORDER BY update_at DESC LIMIT :limit")
     suspend fun workTitles(text: String, limit: Int): List<LightConversationEntity>
 
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE deleted_at IS NULL AND (:text = '' OR instr(lower(title), lower(:text)) > 0) " +
+            "ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC, id DESC"
+    )
+    fun homePaging(text: String, sortByCreateTime: Boolean = false): PagingSource<Int, LightConversationEntity>
+
     // 含软删除的会话：撤销删除后标题也不会和新 fork 重名
     @Query("SELECT title FROM conversationentity WHERE assistant_id = :assistantId")
     suspend fun getTitlesOfAssistant(assistantId: String): List<String>
@@ -100,7 +107,7 @@ interface ConversationDAO {
         SELECT id, assistant_id, title, nodes, create_at, update_at, suggestions, is_pinned,
             custom_system_prompt, mode_injection_ids, lorebook_ids, dice_ids, workspace_cwd, workspace_cwd_scoped,
             folder_id, tavern_metadata, character_id, compression, collaboration_override, revision, generation,
-            deleted_at, reply_epoch, length(CAST(cli_session AS BLOB)) AS cliBytes,
+            deleted_at, reply_epoch, workspace_selection, length(CAST(cli_session AS BLOB)) AS cliBytes,
             CASE WHEN length(CAST(cli_session AS BLOB)) <= :inlineBytes THEN cli_session ELSE '' END AS cli_session,
             EXISTS(SELECT 1 FROM reply_tail WHERE conversation_id = c.id) AS hasReplyTails,
             EXISTS(SELECT 1 FROM chat_send_input WHERE conversation_id = c.id) AS hasInputs
@@ -153,7 +160,7 @@ interface ConversationDAO {
             "lorebook_ids=:lorebookIds, dice_ids=:diceIds, workspace_cwd=:workspaceCwd, workspace_cwd_scoped=:workspaceCwdScoped, " +
             "folder_id=:folderId, tavern_metadata=:tavernMetadata, character_id=:characterId, " +
             "cli_session=:cliSession, compression=:compression, collaboration_override=:collaborationOverride, " +
-            "reply_epoch=:replyEpoch, revision=revision+1 " +
+            "reply_epoch=:replyEpoch, workspace_selection=:workspaceSelection, revision=revision+1 " +
             "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration " +
             "AND reply_epoch=:expectedReplyEpoch AND deleted_at IS NULL"
     )
@@ -182,6 +189,7 @@ interface ConversationDAO {
         collaborationOverride: String?,
         expectedReplyEpoch: Long = 0,
         replyEpoch: Long = expectedReplyEpoch,
+        workspaceSelection: String? = null,
     ): Int
 
     /** 软删除（tombstone）：同事务置 deleted_at、generation+1（防 ABA）、revision+1。 */
@@ -331,6 +339,15 @@ interface ConversationDAO {
     @Query("SELECT id, mode_injection_ids AS modeInjectionIds, lorebook_ids AS lorebookIds, dice_ids AS diceIds, revision, generation FROM conversationentity WHERE deleted_at IS NULL ORDER BY id")
     suspend fun referenceRows(): List<ConversationReferenceRow>
 
+    /** 列出所有带会话工作区锁列的行（含软删除行），供工作区删除/转本地在单事务内清理与规范化。 */
+    @Query(
+        "SELECT id, assistant_id AS assistantId, generation, revision, reply_epoch AS replyEpoch, " +
+            "workspace_selection AS workspaceSelection, workspace_cwd AS workspaceCwd, " +
+            "workspace_cwd_scoped AS workspaceCwdScoped, deleted_at AS deletedAt " +
+            "FROM conversationentity WHERE workspace_selection IS NOT NULL"
+    )
+    suspend fun listWorkspaceSelectionRowsIncludingDeleted(): List<LockedWorkspaceConversationRow>
+
     /** Creator listing: conversations of every assistant except [excludedAssistantId], deleted ones last. */
     @Query(
         "SELECT id, assistant_id AS assistantId, title, is_pinned AS isPinned, update_at AS updateAt, deleted_at AS deletedAt " +
@@ -379,4 +396,16 @@ data class ConversationInvalidationRow(
     val id: String,
     val updateAt: Long,
     val folderId: String,
+)
+
+data class LockedWorkspaceConversationRow(
+    val id: String,
+    val assistantId: String,
+    val generation: Long,
+    val revision: Long,
+    val replyEpoch: Long,
+    val workspaceSelection: String,
+    val workspaceCwd: String,
+    val workspaceCwdScoped: Boolean,
+    val deletedAt: Long?,
 )

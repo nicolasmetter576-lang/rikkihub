@@ -1,6 +1,20 @@
 import type { LorebookSummary, PromptEntry, PromptPreset, TavernSettings } from "./tavern";
 import type { ModelPricing } from "../lib/model-pricing";
 
+export type ChatScrollMode = "FOLLOW_REPLY" | "PIN_MESSAGE" | "MANUAL";
+
+export function resolveChatScrollMode(
+  display?: { chatScrollMode?: string | null; enableAutoScroll?: boolean } | null,
+): ChatScrollMode {
+  const normalized = typeof display?.chatScrollMode === "string"
+    ? display.chatScrollMode.trim().toUpperCase()
+    : "";
+  if (normalized === "FOLLOW_REPLY" || normalized === "PIN_MESSAGE" || normalized === "MANUAL") {
+    return normalized;
+  }
+  return display?.enableAutoScroll === false ? "MANUAL" : "FOLLOW_REPLY";
+}
+
 /**
  * Display settings
  * @see app/src/main/java/me/rerere/rikkihub/data/datastore/PreferencesStore.kt - DisplaySetting
@@ -30,8 +44,10 @@ export interface DisplaySetting {
   codeBlockAutoWrap: boolean;
   codeBlockAutoCollapse: boolean;
   showLineNumbers: boolean;
+  enableLatexRendering?: boolean;
   sendOnEnter: boolean;
   enableAutoScroll: boolean;
+  chatScrollMode?: string | null;
   fontSizeRatio: number;
   pasteLongTextAsFile: boolean;
   pasteLongTextThreshold: number;
@@ -161,6 +177,7 @@ export interface AssistantProfile {
   promptPreset?: PromptPreset;
   messageTemplate?: string;
   workspaceId?: string | null;
+  extraWorkspaceIds?: string[];
   workspaceBindingId?: string;
   workspaceBindingOperation?: string | null;
   enableMemory?: boolean;
@@ -246,6 +263,11 @@ export interface BuiltInTool {
   [key: string]: unknown;
 }
 
+export interface AIAvatar {
+  kind: string;
+  value: string;
+}
+
 export interface ProviderModel {
   id: string;
   modelId: string;
@@ -263,6 +285,7 @@ export interface ProviderModel {
   codexManualContext?: boolean | null;
   pricing?: ModelPricing | null;
   providerOverwrite?: ProviderProfile | Record<string, unknown> | null;
+  avatar?: AIAvatar | null;
   [key: string]: unknown;
 }
 
@@ -319,6 +342,7 @@ interface ProviderProfileBase {
   models: ProviderModel[];
   apiKey?: string;
   baseUrl?: string;
+  avatar?: AIAvatar | null;
 }
 
 export interface OpenAIProviderProfile extends ProviderProfileBase {

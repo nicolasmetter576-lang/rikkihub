@@ -1049,6 +1049,7 @@ class ConversationIncrementalPersistTest {
             override fun workspaceDao() = error("unused")
             override fun workspaceDeviceMountDao() = error("unused")
             override fun workspaceRemoteConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO = error("unused")
+            override fun workspaceSandboxConfigDao(): me.rerere.rikkihub.data.db.dao.WorkspaceSandboxConfigDAO = error("unused")
             override fun subagentPresetLibraryDao() = error("unused")
             override fun folderDao() = error("unused")
             override fun operationReceiptDao(): OperationReceiptDAO = Proxy.newProxyInstance(

@@ -10,7 +10,11 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
@@ -61,6 +65,36 @@ fun Route.desktopAssistantRoutes(
             val ids = request.modelIds.map { it.toDesktopUuid("modelId") }
             settingsStore.setFavoriteModels(ids)
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+        }
+
+        post("/display/latex") {
+            val body = call.receive<JsonObject>()
+            val enabled = (body["enabled"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                ?: throw BadRequestException("'enabled' must be a boolean")
+            settingsStore.updateDisplaySetting { it.copy(enableLatexRendering = enabled) }
+            call.respond(
+                HttpStatusCode.OK,
+                buildJsonObject {
+                    put("status", "ok")
+                    put("enableLatexRendering", enabled)
+                },
+            )
+        }
+
+        post("/display/scroll-mode") {
+            val body = call.receive<JsonObject>()
+            val rawMode = (body["mode"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val mode = me.rerere.rikkihub.desktop.storage.DesktopDisplaySetting.normalizeChatScrollMode(rawMode)
+                ?: throw BadRequestException("'mode' must be FOLLOW_REPLY, PIN_MESSAGE, or MANUAL")
+            settingsStore.updateDisplaySetting { it.withChatScrollMode(mode) }
+            call.respond(
+                HttpStatusCode.OK,
+                buildJsonObject {
+                    put("status", "ok")
+                    put("chatScrollMode", mode)
+                    put("enableAutoScroll", mode == "FOLLOW_REPLY")
+                },
+            )
         }
 
         post("/model/built-in-tool") {

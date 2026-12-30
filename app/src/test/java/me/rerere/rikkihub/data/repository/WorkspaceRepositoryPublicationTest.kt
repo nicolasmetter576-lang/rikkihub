@@ -227,10 +227,10 @@ class WorkspaceRepositoryPublicationTest {
                 publish()
                 1
             }
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long): Int =
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
+                rows[id] = row.copy(backendKind = backendKind, updatedAt = updatedAt)
                 publish()
                 1
             }
@@ -468,7 +468,7 @@ class WorkspaceRepositoryPublicationTest {
     fun `a lost remote acknowledgement is reconciled once and offline results are never retried`() = runBlocking {
         newHarness().use { h ->
             val manager = WorkspaceManager(h.baseDir)
-            h.dao.insert(newWorkspace("remote").copy(remoteEnabled = true))
+            h.dao.insert(newWorkspace("remote").copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT))
             manager.ensureWorkspace("remote")
             val file = manager.filesDir("remote").resolve("draft.txt").apply { writeText("previous") }
             val delegate = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
@@ -1455,7 +1455,7 @@ class WorkspaceRepositoryPublicationTest {
             )
             dao.insert(
                 newWorkspace("rw1").copy(
-                    remoteEnabled = true,
+                    backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
                     firstMessageFileSnapshot = true,
                 ),
             )

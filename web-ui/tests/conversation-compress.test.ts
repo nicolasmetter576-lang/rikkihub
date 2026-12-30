@@ -45,7 +45,7 @@ await i18next.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
-function node(role: string, promptTokens?: number): MessageNodeDto {
+function node(role: MessageNodeDto["messages"][number]["role"], promptTokens?: number): MessageNodeDto {
   return {
     id: crypto.randomUUID(),
     selectIndex: 0,

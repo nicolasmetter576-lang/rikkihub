@@ -5,6 +5,7 @@ import { Download, HardDrive, RefreshCw, Settings2, Terminal, Trash2, X } from "
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { ApiError } from "~/services/api";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
@@ -31,6 +32,7 @@ import {
 import { WorkspaceTerminal } from "@overlay/components/workspace/workspace-terminal";
 import {
   formatWorkspaceBytes,
+  invalidateSharedRuntimeQueriesEvent,
   isWorkspaceSharedRuntime,
   isWorkspaceShellReady,
   workspaceApi,
@@ -747,7 +749,16 @@ export function WorkspaceRuntimeModeCard({
           : t("runtime_mode.switched"),
       );
     },
-    onError: (error) => reportSettingsError(error, t("runtime_mode.switch_failed")),
+    onError: (error) => {
+      if (
+        error instanceof ApiError &&
+        error.code === 409 &&
+        error.errorCode === "ORPHAN_ISOLATED_DIR_EXISTS"
+      ) {
+        invalidateSharedRuntimeQueriesEvent(queryClient);
+      }
+      reportSettingsError(error, t("runtime_mode.switch_failed"));
+    },
   });
 
   if (workspace.remoteEnabled) return null;

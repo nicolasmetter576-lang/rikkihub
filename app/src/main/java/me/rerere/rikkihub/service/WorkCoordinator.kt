@@ -58,6 +58,9 @@ import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
@@ -144,9 +147,23 @@ internal class WorkCoordinator(
 
     suspend fun awaitRecovery() = ready.await()
 
-    suspend fun approvalCurrent(conversationId: String, messageId: String, target: PendingToolRef): Boolean {
+    suspend fun approvalCurrent(
+        conversationId: String,
+        messageId: String,
+        target: PendingToolRef,
+        publicMessageIds: Set<Uuid>? = null,
+        publicMessage: UIMessage? = null,
+        projectedPublicMessage: UIMessage? = null,
+    ): Boolean {
         ready.await()
-        return ledger.approvalCurrent(conversationId, messageId, target)
+        return ledger.approvalCurrent(
+            conversationId = conversationId,
+            messageId = messageId,
+            target = target,
+            publicMessageIds = publicMessageIds,
+            publicMessage = publicMessage,
+            projectedPublicMessage = projectedPublicMessage,
+        )
     }
 
     suspend fun submitInbox(row: BoardStewardInboxEntity): Boolean {
@@ -512,11 +529,12 @@ internal class WorkCoordinator(
                 listOf(provider.id, provider.hostId, provider.generation, provider.sourceRevision, selected?.modelId)
             else -> listOf(provider?.id, selected?.modelId)
         }
-        return CliPrompts.hash((listOf(settings.workspaceBinding(assistant.id)) + source).joinToString("\u0000"))
+        return CliPrompts.hash((listOf(conversation.effectiveWorkspaceBindingId(settings)) + source).joinToString("\u0000"))
     }
 
     internal suspend fun target(
         route: CompanionRoute, anchor: String, model: String?, format: Int = 2, role: String = "main",
+        approvalMessageId: String? = null,
     ): WorkTarget? {
         val conversation = route.conversation
         val cli = conversation.cliSession?.let {
@@ -531,7 +549,15 @@ internal class WorkCoordinator(
         val messages = if (cli?.agentId == CliAgent.AGY) projected.messageNodes.withoutLocalCommands()
             .map { it.currentMessage } else projected.currentMessages
         val at = messages.indexOfFirst { it.id.toString() == anchor }
-        if (at < 0 && anchor != conversation.id.toString() || messages.drop(at + 1).any { it.isClearContextCheckpoint }) return null
+        val clearCheckMessages = if (approvalMessageId != null) {
+            val approvalIdx = messages.indexOfFirst { it.id.toString() == approvalMessageId }
+            if (approvalIdx < 0 || (at >= 0 && approvalIdx < at)) return null
+            val from = (at + 1).coerceAtLeast(0)
+            if (from <= approvalIdx) messages.subList(from, approvalIdx + 1) else emptyList()
+        } else {
+            messages.drop(at + 1)
+        }
+        if (at < 0 && anchor != conversation.id.toString() || clearCheckMessages.any { it.isClearContextCheckpoint }) return null
         val prefix = messages.take(at + 1)
         val dependencies = if (cli?.agentId == CliAgent.AGY) {
             prefix.limitContext(route.assistant.contextMessageLimit)
@@ -549,10 +575,14 @@ internal class WorkCoordinator(
             }
         })
         val actor = route.assistant
+        val effectiveWorkspaceIds = conversation.effectiveWorkspaceIds(route.settings)
+        val primaryWorkspaceId = effectiveWorkspaceIds.firstOrNull()
+        val effectiveBindingId = conversation.effectiveWorkspaceBindingId(route.settings)
         val authorization = CliPrompts.hash(listOf(
             conversation.assistantId, conversation.generation, conversation.subagents.workAuthorization(format),
             conversation.workspaceCwd, conversation.workspaceCwdScoped, conversation.customSystemPrompt,
-            actor.workspaceId, actor.workspaceId?.let { chat.workFileAccess(it) },
+            primaryWorkspaceId, effectiveWorkspaceIds, effectiveBindingId,
+            primaryWorkspaceId?.let { chat.workFileAccess(it) },
             actor.subagents.workAuthorization(format), actor.enabled, actor.enabledSkills,
             actor.localTools, actor.mcpServers, actor.enableMemory, actor.useGlobalMemory,
             actor.mcpServers.sortedBy { it.toString() }.map { route.settings.mcpAuthorization(it, actor.id) },
@@ -574,7 +604,7 @@ internal class WorkCoordinator(
             branch, authorization, model = model, process = process, format = format, reply = reply,
             recipient = actor.id.toString(), directory = conversation.workspaceCwd,
             source = if (format >= 2) route.sourceKey(role, model) else null,
-            permissionEpoch = actor.workspaceId?.let(chat::workEpoch),
+            permissionEpoch = primaryWorkspaceId?.let(chat::workEpoch),
         )
     }
 
@@ -619,12 +649,13 @@ internal class WorkCoordinator(
 
     private suspend fun targetChange(
         task: WorkTask, destination: WorkTarget, source: CompanionRoute,
+        approvalMessageId: String? = null,
     ): RecoveryReason? {
         if (task.role == "main" && (task.backend.startsWith("AGY") != (source.conversation.cliSession != null))) {
             return RecoveryReason.MODEL
         }
         val selectedModel = if (task.parentId == null) destination.model else destination.workerModel
-        val now = target(source, destination.deliveryAnchor ?: task.anchor, selectedModel, destination.format, task.role)
+        val now = target(source, destination.deliveryAnchor ?: task.anchor, selectedModel, destination.format, task.role, approvalMessageId)
             ?: return RecoveryReason.BRANCH
         return when {
             now.branch != destination.branch || destination.format >= 2 && task.contextKey != destination.branch -> RecoveryReason.BRANCH
@@ -643,9 +674,13 @@ internal class WorkCoordinator(
         }
     }
 
-    private suspend fun valid(task: WorkTask, destination: WorkTarget): Boolean {
+    private suspend fun valid(
+        task: WorkTask,
+        destination: WorkTarget,
+        approvalMessageId: String? = null,
+    ): Boolean {
         val source = route(task.conversationId) ?: return false
-        return targetChange(task, destination, source) == null
+        return targetChange(task, destination, source, approvalMessageId) == null
     }
 
     suspend fun main(
@@ -658,9 +693,28 @@ internal class WorkCoordinator(
         val parent = currentCoroutineContext()[Slot]?.takeIf { it.chat == conversation.id }
         val job = parent?.owner ?: currentCoroutineContext()[Job]!!
         suspend fun execute() {
-            val anchor = conversation.cliHistoryMessages().lastOrNull { it.role == MessageRole.USER } ?: return block()
+            val history = conversation.cliHistoryMessages()
+            val anchor = history.lastOrNull {
+                it.role == MessageRole.USER &&
+                    !it.isNoticeOnly() &&
+                    !it.isClearContextCheckpoint &&
+                    (!it.isContextCheckpoint || it.activeCheckpoint)
+            }?.let { msg ->
+                if (msg.isContextCheckpoint) {
+                    if (msg.checkpointMeta?.isInTurnContinuationCheckpoint() == true) {
+                        val targetId = msg.checkpointMeta.inTurnAnchor()
+                        val clearIdx = history.indexOfLast { it.isClearContextCheckpoint }
+                        history.subList(clearIdx + 1, history.size).lastOrNull {
+                            it.role == MessageRole.USER &&
+                                !it.isNoticeOnly() &&
+                                !it.isContextCheckpoint &&
+                                (targetId == null || it.id == targetId)
+                        } ?: msg
+                    } else msg
+                } else msg
+            } ?: return block()
             val source = chat.boardSteward?.route(conversation) ?: return block()
-            val destination = target(source, anchor.id.toString(), model?.toString())?.copy(reply = null) ?: return block()
+            val destination = target(source, anchor.id.toString(), model?.toString(), approvalMessageId = approval)?.copy(reply = null) ?: return block()
             val spec = WorkLedger.Spec(
                 conversation.id.toString(), anchor.id.toString(), "main", anchor.toRawText(),
                 backend = conversation.cliSession?.let { "AGY ${it.modelId ?: it.configValues["model"].orEmpty()}" } ?: model.toString(),
@@ -677,7 +731,7 @@ internal class WorkCoordinator(
                 }
             } ?: return
             try {
-                run(task, assignment, task.id != spec.id) { run, _ ->
+                run(task, assignment, task.id != spec.id, approvalMessageId = approval) { run, _ ->
                     block()
                     val dispatch = currentCoroutineContext()[AgyDispatch]
                     if (task.id == spec.id && dispatch?.waitingForHistoryChoice == true &&
@@ -696,13 +750,21 @@ internal class WorkCoordinator(
 
     private suspend fun run(
         task: WorkTask, assignment: Assignment, approval: Boolean = false,
+        approvalMessageId: String? = null,
         execute: suspend (WorkRun, CompanionRoute) -> Unit,
     ) {
         var segment: WorkRun? = null
         try {
             val destination = JsonInstant.decodeFromString<WorkTarget>(task.payload)
             val source = checkNotNull(route(task.conversationId)) { "原会话已删除或角色不可用。" }
-            check(valid(task, destination)) { "目标分支、角色、模型、上下文或权限已改变。原成果已保留。" }
+            val effectiveApprovalMessageId = approvalMessageId ?: if (approval && task.role == "main") {
+                ledger.operations(task.id)
+                    .lastOrNull { it.internalRecord && it.name == "APPROVAL" && it.attempt == task.attempt - 1 }
+                    ?.scope
+            } else {
+                ledger.savedDecision(task)?.toString()
+            }
+            check(valid(task, destination, effectiveApprovalMessageId)) { "目标分支、角色、模型、上下文或权限已改变。原成果已保留。" }
             val resumeVersion = if (task.role == "main" && task.attempt > 1 && task.backend.startsWith("AGY")) {
                 ledger.operations(task.id).singleOrNull { it.internalRecord && it.name == "RESUME_TEXT" && it.attempt == task.attempt }?.scope
             } else null
@@ -730,15 +792,15 @@ internal class WorkCoordinator(
             }
             val run = WorkRun(ledger, task, destination, source.config, events, delivery, resuming,
                 recipientSource = { role, model -> if (destination.format >= 2) source.sourceKey(role, model) else null },
-                freehand = chat.freehandWorkspace(source.assistant) != null,
+                freehand = chat.freehandWorkspace(source.conversation, source.settings) != null,
                 lookupLocation = chat::workLookupLocation,
                 filesScope = if (source.conversation.workspaceCwdScoped)
                     me.rerere.workspace.WorkspaceFilesScope.normalize(source.conversation.workspaceCwd) else null,
-                workspaceId = source.assistant.workspaceId?.toString(), resumedText = prefix, resumedVersion = resumeVersion,
+                workspaceId = source.conversation.effectivePrimaryWorkspaceId(source.settings)?.toString(), resumedText = prefix, resumedVersion = resumeVersion,
                 deliveryVersion = review?.version ?: destination.version, slot = currentCoroutineContext()[Slot],
                 interruptedBatch = interruptedBatch,
                 withheld = if (resuming) ledger.withheld(task, destination.forwardedFrom) else emptySet()) {
-                valid(task, destination) && (delivery?.contains("\"files\":") != true ||
+                valid(task, destination, effectiveApprovalMessageId) && (delivery?.contains("\"files\":") != true ||
                     chat.canReadWorkFiles(checkNotNull(route(task.conversationId)), task.role, destination.model))
             }
             segment = run
@@ -977,7 +1039,9 @@ internal class WorkCoordinator(
         val recipient = WorkLedger.Recipient(conversation)
         val fingerprint = CliPrompts.hash(JsonInstant.encodeToString(listOf(
             key, recipient.assistantId, recipient.generation.toString(), role, pathFingerprint,
-            assistant.workspaceId?.toString(), conversation.workspaceCwd, conversation.workspaceCwdScoped.toString(),
+            conversation.effectiveWorkspaceIds(settings).joinToString(","),
+            conversation.effectiveWorkspaceBindingId(settings),
+            conversation.workspaceCwd, conversation.workspaceCwdScoped.toString(),
             assistant.chatModelId?.toString() ?: settings.chatModelId.toString(), conversation.cliSession?.agentId,
             conversation.cliSession?.modelId, specialistId?.takeIf { role == "companion" },
             mode.name.takeIf { role == "companion" }, apiModel?.id?.toString()?.takeIf { role == "companion" },

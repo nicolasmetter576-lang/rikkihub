@@ -25,6 +25,7 @@ import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.DistillLiteralConflict
 import me.rerere.rikkihub.data.model.Tag
 import me.rerere.rikkihub.data.model.withClonedDistillMetadata
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -82,19 +83,44 @@ fun Route.assistantRoutes(
             workspaceId: Uuid?,
             request: JsonObject,
             editRequest: JsonObject? = null,
+            workspaceIds: List<Uuid>? = null,
             edit: (Settings, Assistant) -> Assistant,
         ): SettingsStore.WorkspaceCommit {
             fun string(key: String) = request[key]?.let { value ->
                 (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw BadRequestException("Invalid $key")
             }
             val bindingId = string("expectedWorkspaceBindingId")
-            val expected = request["expectedWorkspaceId"]?.let {
-                SettingsStore.WorkspaceExpectation(parseAssistantWorkspaceId(JsonObject(mapOf("workspaceId" to it))), bindingId)
+            val expectedExtras = request["expectedExtraWorkspaceIds"]?.let {
+                parseAssistantWorkspaceUuidList(it, "expectedExtraWorkspaceIds")
             }
-            if (bindingId != null && expected == null) throw BadRequestException("Missing expectedWorkspaceId")
+            val expected = request["expectedWorkspaceId"]?.let {
+                SettingsStore.WorkspaceExpectation(
+                    workspaceId = parseAssistantWorkspaceId(JsonObject(mapOf("workspaceId" to it))),
+                    bindingId = bindingId,
+                    extraWorkspaceIds = expectedExtras,
+                )
+            }
+            if ((bindingId != null || expectedExtras != null) && expected == null) {
+                throw BadRequestException("Missing expectedWorkspaceId")
+            }
             val operation = string("bindingOperation")?.toUuid("bindingOperation")
             val assistant = settingsStore.settingsFlow.value.assistants.firstOrNull { it.id == id }
                 ?: throw NotFoundException("Assistant not found")
+            if (workspaceIds != null) {
+                val existingSet = assistant.workspaceIds.toSet()
+                if (workspaceExists != null) {
+                    for (wsId in workspaceIds) {
+                        if ((editRequest == null || wsId !in existingSet) && !workspaceExists(wsId.toString())) {
+                            throw NotFoundException("Workspace not found")
+                        }
+                    }
+                }
+                return try {
+                    settingsStore.changeWorkspaces(id, workspaceIds, expected, operation, editRequest, edit)
+                } catch (_: MutationConflictException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "WORKSPACE_CHANGED", "Workspace changed")
+                }
+            }
             if (workspaceId != null && workspaceExists != null &&
                 (editRequest == null || assistant.workspaceId != workspaceId) && !workspaceExists(workspaceId.toString())
             ) throw NotFoundException("Workspace not found")
@@ -115,6 +141,7 @@ fun Route.assistantRoutes(
                 changes.filterKeys {
                     it !in setOf(
                         "expectedWorkspaceId",
+                        "expectedExtraWorkspaceIds",
                         "expectedWorkspaceBindingId",
                         "bindingOperation",
                         "workspaceBindingId",
@@ -168,18 +195,29 @@ fun Route.assistantRoutes(
                 committedAnyChange = stored != originalInStore
                 return stored
             }
-            val result = if ("workspaceId" in body) {
-                bindWorkspace(id, parseAssistantWorkspaceId(body), request, request, ::edit)
-            } else {
-                lateinit var commit: SettingsStore.WorkspaceCommit
-                settingsStore.update { current ->
-                    val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
-                    val stored = edit(current, existing)
-                    commit = SettingsStore.WorkspaceCommit(stored, current.workspaceBinding(id), current.workspaceBindingOperation(id))
-                    if (stored == existing) current
-                    else current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
+            val result = when {
+                "extraWorkspaceIds" in body -> {
+                    val existingAssistant = settingsStore.settingsFlow.value.assistants.firstOrNull { it.id == id }
+                        ?: throw NotFoundException("Assistant not found")
+                    val primary = if ("workspaceId" in body) parseAssistantWorkspaceId(body) else existingAssistant.workspaceId
+                    val extras = parseAssistantWorkspaceUuidList(body["extraWorkspaceIds"], "extraWorkspaceIds")
+                    val combined = (listOfNotNull(primary) + extras).distinct()
+                    bindWorkspace(id, combined.firstOrNull(), request, request, workspaceIds = combined, edit = ::edit)
                 }
-                commit
+                "workspaceId" in body -> {
+                    bindWorkspace(id, parseAssistantWorkspaceId(body), request, request, edit = ::edit)
+                }
+                else -> {
+                    lateinit var commit: SettingsStore.WorkspaceCommit
+                    settingsStore.update { current ->
+                        val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
+                        val stored = edit(current, existing)
+                        commit = SettingsStore.WorkspaceCommit(stored, current.workspaceBinding(id), current.workspaceBindingOperation(id))
+                        if (stored == existing) current
+                        else current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
+                    }
+                    commit
+                }
             }
             memoryChange?.let { (old, next) -> memoryScheduler?.onAssistantMemoryScopeChanged(id, old.memoryId, next.memoryId) }
             val projected = projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation)
@@ -275,8 +313,8 @@ fun Route.assistantRoutes(
             call.respond(HttpStatusCode.OK, projectAssistantForWeb(updated ?: throw NotFoundException("Assistant not found")))
         }
 
-        // Chat-bar workspace switch: only workspaceId changes, on the latest stored
-        // assistant, like PUT /{id}/skills. It is per assistant, so every conversation of it follows.
+        // Chat-bar workspace switch: supports multi-workspace `workspaceIds` (or `workspaceId` + `extraWorkspaceIds`)
+        // as well as legacy single-workspace `workspaceId`, applied to the latest stored assistant.
         put("/{id}/workspace") {
             val id = call.parameters["id"].toUuid("assistantId")
             val rawBody = try {
@@ -286,7 +324,21 @@ fun Route.assistantRoutes(
             } catch (e: Exception) {
                 throw BadRequestException("Invalid payload")
             }
-            val result = bindWorkspace(id, parseAssistantWorkspaceId(rawBody), rawBody) { _, bound -> bound }
+            val result = when {
+                "workspaceIds" in rawBody -> {
+                    val ids = parseAssistantWorkspaceUuidList(rawBody["workspaceIds"], "workspaceIds")
+                    bindWorkspace(id, ids.firstOrNull(), rawBody, workspaceIds = ids) { _, bound -> bound }
+                }
+                "extraWorkspaceIds" in rawBody -> {
+                    val primary = parseAssistantWorkspaceId(rawBody)
+                    val extras = parseAssistantWorkspaceUuidList(rawBody["extraWorkspaceIds"], "extraWorkspaceIds")
+                    val combined = (listOfNotNull(primary) + extras).distinct()
+                    bindWorkspace(id, combined.firstOrNull(), rawBody, workspaceIds = combined) { _, bound -> bound }
+                }
+                else -> {
+                    bindWorkspace(id, parseAssistantWorkspaceId(rawBody), rawBody) { _, bound -> bound }
+                }
+            }
             call.respond(HttpStatusCode.OK, projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation))
         }
 

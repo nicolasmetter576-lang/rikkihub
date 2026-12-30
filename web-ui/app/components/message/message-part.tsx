@@ -137,6 +137,10 @@ export function groupMessageParts(
   };
 
   parts.forEach((part, index) => {
+    if (part.type === "notice") {
+      return;
+    }
+
     if (part.type === "reasoning") {
       if (pendingReasoningParts.length === 0) {
         pendingReasoningStartIndex = index;
@@ -209,6 +213,8 @@ function renderContentPart(
       return <ServerToolPart part={part} />;
     case "reasoning":
       // Unreachable: groupMessageParts always folds reasoning into thinking blocks.
+      return null;
+    case "notice":
       return null;
     case "tool":
       return (

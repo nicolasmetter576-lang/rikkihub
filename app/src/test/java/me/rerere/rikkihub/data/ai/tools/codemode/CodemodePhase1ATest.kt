@@ -89,7 +89,7 @@ class CodemodePhase1ATest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(shellCompatibilityMode = enabled) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(firstMessageFileSnapshot = enabled) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = patch(id, updatedAt) { it.copy(firstMessageFileSnapshotDepth = depth) }
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) = patch(id, updatedAt) { it.copy(backendKind = backendKind) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeApproval = approval) }

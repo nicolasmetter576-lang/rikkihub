@@ -13,13 +13,28 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.hugeicons.stroke.CommandLine
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import org.koin.compose.koinInject
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.DrawerDefaults
 import androidx.compose.material3.MaterialTheme
@@ -601,6 +616,8 @@ fun ChatConversationDrawerHost(
 @Composable
 fun ChatWorkspaceFilesHost(
     workspaceId: String?,
+    workspaceIds: List<String> = listOfNotNull(workspaceId),
+    conversationId: String = "",
     isOpen: Boolean,
     onOpenChange: (Boolean) -> Unit,
     gesturesEnabled: Boolean,
@@ -608,12 +625,16 @@ fun ChatWorkspaceFilesHost(
     coordinator: ChatDrawerCoordinator = remember { ChatDrawerCoordinator() },
     content: @Composable () -> Unit,
 ) {
+    val resolvedIds = remember(workspaceId, workspaceIds) {
+        if (workspaceIds.isNotEmpty()) workspaceIds.distinct() else listOfNotNull(workspaceId)
+    }
+    val hasWorkspace = resolvedIds.isNotEmpty()
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val panelOpen = workspaceId != null && isOpen && !asPane
+        val panelOpen = hasWorkspace && isOpen && !asPane
         val edgeOrigin = remember { mutableFloatStateOf(0f) }
         val panelWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val scope = rememberCoroutineScope()
-        val displayedOffset = remember(workspaceId, panelWidthPx, asPane) {
+        val displayedOffset = remember(hasWorkspace, panelWidthPx, asPane) {
             mutableFloatStateOf(if (panelOpen) 0f else panelWidthPx)
         }
         var dragging by remember { mutableStateOf(false) }
@@ -695,7 +716,7 @@ fun ChatWorkspaceFilesHost(
             }
         }
 
-        val excludeRightEdge = workspaceId != null && !panelOpen && !dragging && gesturesEnabled &&
+        val excludeRightEdge = hasWorkspace && !panelOpen && !dragging && gesturesEnabled &&
             coordinator.activeOwner == DrawerOwner.None && !coordinator.boardOverlayActive
 
         Box(
@@ -719,8 +740,8 @@ fun ChatWorkspaceFilesHost(
                         Modifier
                     }
                 )
-                .pointerInput(workspaceId, panelWidthPx, asPane) {
-                    if (workspaceId == null) return@pointerInput
+                .pointerInput(hasWorkspace, panelWidthPx, asPane) {
+                    if (!hasWorkspace) return@pointerInput
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(
@@ -814,7 +835,7 @@ fun ChatWorkspaceFilesHost(
             ) {
                 content()
             }
-            if (workspaceId == null) return@Box
+            if (!hasWorkspace) return@Box
             if (asPane) {
                 val colors = MaterialTheme.colorScheme
                 Box(Modifier.matchParentSize().drawBehind {
@@ -841,7 +862,8 @@ fun ChatWorkspaceFilesHost(
                         .absoluteOffset { IntOffset(displayedOffset.floatValue.roundToInt(), 0) }
                         .drawerLayer(active)) {
                         if (active) ChatWorkspaceFilesPane(
-                            workspaceId = workspaceId,
+                            conversationId = conversationId,
+                            workspaceIds = resolvedIds,
                             isOpen = panelOpen,
                             boardOverlayActive = coordinator.boardOverlayActive,
                             onOpenChange = onOpenChange,
@@ -855,74 +877,136 @@ fun ChatWorkspaceFilesHost(
 
 @Composable
 private fun ChatWorkspaceFilesPane(
-    workspaceId: String,
+    conversationId: String,
+    workspaceIds: List<String>,
     isOpen: Boolean,
     boardOverlayActive: Boolean,
     onOpenChange: (Boolean) -> Unit,
 ) {
-    val vm: WorkspaceDetailVM = koinViewModel(
-        key = "workspace-files-$workspaceId",
-        parameters = { parametersOf(workspaceId) },
-    )
-    val state by vm.state.collectAsStateWithLifecycle()
+    val workspaceRepository: WorkspaceRepository = koinInject()
+    val allWorkspaces by remember(workspaceRepository) { workspaceRepository.listFlow() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val workspacesById = remember(allWorkspaces) { allWorkspaces.associateBy { it.id } }
+    var browsingWorkspaceId by rememberSaveable(conversationId) {
+        mutableStateOf(workspaceIds.firstOrNull())
+    }
+    val activeWorkspaceId = browsingWorkspaceId?.takeIf { it in workspaceIds } ?: workspaceIds.firstOrNull() ?: return
+    LaunchedEffect(activeWorkspaceId) {
+        if (browsingWorkspaceId != activeWorkspaceId) browsingWorkspaceId = activeWorkspaceId
+    }
     val nav = LocalNavController.current
 
-    BackHandler(enabled = isOpen && !boardOverlayActive) {
-        when (ChatWorkspaceSwipe.backAction(
-            filesDrawerOpen = true,
-            // A second Back may arrive before the first path change has recomposed.
-            canNavigateUpInFiles = vm.state.value.path.isNotBlank(),
-            conversationDrawerOpen = false,
-        )) {
-            ChatWorkspaceSwipe.BackAction.NavigateUpInFiles -> vm.goUp()
-            else -> onOpenChange(false)
-        }
-    }
+    key(conversationId, activeWorkspaceId) {
+        val vm: WorkspaceDetailVM = koinViewModel(
+            key = "workspace-files-$conversationId-$activeWorkspaceId",
+            parameters = { parametersOf(activeWorkspaceId) },
+        )
+        val state by vm.state.collectAsStateWithLifecycle()
 
-    Surface(
-        modifier = Modifier.fillMaxSize().testTag("workspace_files_drawer"),
-        color = CustomColors.topBarColors.containerColor,
-        shadowElevation = 4.dp,
-    ) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            topBar = {
-                AppTopBar(
-                    title = {
-                        Text(
-                            text = state.workspace?.name
-                                ?: stringResource(R.string.workspace_detail_tab_files),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+        BackHandler(enabled = isOpen && !boardOverlayActive) {
+            when (ChatWorkspaceSwipe.backAction(
+                filesDrawerOpen = true,
+                // A second Back may arrive before the first path change has recomposed.
+                canNavigateUpInFiles = vm.state.value.path.isNotBlank(),
+                conversationDrawerOpen = false,
+            )) {
+                ChatWorkspaceSwipe.BackAction.NavigateUpInFiles -> vm.goUp()
+                else -> onOpenChange(false)
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize().testTag("workspace_files_drawer"),
+            color = CustomColors.topBarColors.containerColor,
+            shadowElevation = 4.dp,
+        ) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                topBar = {
+                    Column {
+                        AppTopBar(
+                            title = {
+                                Text(
+                                    text = state.workspace?.name
+                                        ?: workspacesById[activeWorkspaceId]?.name
+                                        ?: stringResource(R.string.workspace_detail_tab_files),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            navigationIcon = {
+                                IconButton(
+                                    onClick = { onOpenChange(false) },
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.ArrowLeft01,
+                                        contentDescription = stringResource(R.string.back),
+                                    )
+                                }
+                            },
+                            actions = {
+                                val activeWorkspace = state.workspace ?: workspacesById[activeWorkspaceId]
+                                if (activeWorkspace?.shellReady == true) {
+                                    IconButton(
+                                        onClick = {
+                                            nav.navigate(Screen.WorkspaceTerminal(activeWorkspaceId))
+                                        },
+                                        modifier = Modifier.testTag("workspace_files_drawer_terminal"),
+                                    ) {
+                                        Icon(
+                                            imageVector = HugeIcons.CommandLine,
+                                            contentDescription = stringResource(R.string.workspace_terminal),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = vm::refresh) {
+                                    Icon(HugeIcons.Refresh01, contentDescription = null)
+                                }
+                            },
                         )
-                    },
-                    navigationIcon = {
-                        IconButton(
-                            onClick = { onOpenChange(false) },
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.ArrowLeft01,
-                                contentDescription = stringResource(R.string.back),
-                            )
+                        if (workspaceIds.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                workspaceIds.forEachIndexed { index, wsId ->
+                                    val name = workspacesById[wsId]?.name ?: wsId.take(8)
+                                    val label = if (index == 0) {
+                                        "$name · ${stringResource(R.string.workspace_primary_badge)}"
+                                    } else name
+                                    FilterChip(
+                                        selected = wsId == activeWorkspaceId,
+                                        onClick = { browsingWorkspaceId = wsId },
+                                        label = {
+                                            Text(
+                                                text = label,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("workspace_files_drawer_tab_$wsId"),
+                                    )
+                                }
+                            }
+                            HorizontalDivider()
                         }
-                    },
-                    actions = {
-                        IconButton(onClick = vm::refresh) {
-                            Icon(HugeIcons.Refresh01, contentDescription = null)
-                        }
-                    },
+                    }
+                },
+                containerColor = LocalFinishes.current.linen,
+            ) { innerPadding ->
+                WorkspaceFilesBrowser(
+                    workspaceId = activeWorkspaceId,
+                    vm = vm,
+                    state = state,
+                    interceptBackToGoUp = false,
+                    contentPadding = innerPadding,
+                    backEnabled = isOpen,
                 )
-            },
-            containerColor = LocalFinishes.current.linen,
-        ) { innerPadding ->
-            WorkspaceFilesBrowser(
-                workspaceId = workspaceId,
-                vm = vm,
-                state = state,
-                interceptBackToGoUp = false,
-                contentPadding = innerPadding,
-                backEnabled = isOpen,
-            )
+            }
         }
     }
 }

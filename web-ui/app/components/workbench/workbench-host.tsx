@@ -1,7 +1,9 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
+import { useQuery } from "@tanstack/react-query";
 import { Download, Loader2, RefreshCw, X } from "lucide-react";
+import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 
 import { ReadingSurface } from "~/components/reading-surface";
 import Markdown from "~/components/markdown/markdown";
@@ -49,7 +51,11 @@ function formatByteSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-function formatWorkspacePanelSubtitle(panel: WorkbenchPanel, t: (key: string, opts?: Record<string, unknown>) => string): string {
+function formatWorkspacePanelSubtitle(
+  panel: WorkbenchPanel,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  workspaceName?: string | null,
+): string {
   if (panel.type !== "workspace-file-preview") {
     return t("workbench.type_label", { type: panel.type });
   }
@@ -57,9 +63,10 @@ function formatWorkspacePanelSubtitle(panel: WorkbenchPanel, t: (key: string, op
   const startLine = readNullableNumberField(panel.payload, "startLine");
   const endLine = readNullableNumberField(panel.payload, "endLine");
   const showLine = startLine !== null && (startLine > 1 || (endLine !== null && endLine > startLine));
-  if (!showLine) return guestPath;
-  const lineBadge = endLine !== null && endLine > startLine ? `L${startLine}–${endLine}` : `L${startLine}`;
-  return `${guestPath} · ${lineBadge}`;
+  const lineBadge = showLine
+    ? (endLine !== null && endLine > startLine ? `L${startLine}–${endLine}` : `L${startLine}`)
+    : null;
+  return [workspaceName?.trim() || null, guestPath, lineBadge].filter(Boolean).join(" · ");
 }
 
 /** Rendered by the local mermaid runtime inside the preview sandbox; errors show in place. */
@@ -456,6 +463,22 @@ const PANEL_RENDERERS: Record<string, WorkbenchPanelRenderer> = {
 export function WorkbenchHost({ panel, onClose, className }: WorkbenchHostProps) {
   const { t } = useTranslation();
   const renderer = PANEL_RENDERERS[panel.type];
+  const previewWorkspaceId = panel.type === "workspace-file-preview"
+    ? readStringField(panel.payload, "workspaceId")
+    : "";
+  const explicitWorkspaceName = panel.type === "workspace-file-preview"
+    ? readStringField(panel.payload, "workspaceName")
+    : "";
+  const { data: workspaces } = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: () => workspaceApi.list(),
+    enabled: Boolean(previewWorkspaceId) && !explicitWorkspaceName,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const resolvedWorkspaceName = explicitWorkspaceName
+    || workspaces?.find((item) => item.id === previewWorkspaceId)?.name
+    || (previewWorkspaceId ? previewWorkspaceId.slice(0, 8) : null);
 
   return (
     <section className={cn("flex h-full min-h-0 flex-col border-l", className)}>
@@ -463,7 +486,7 @@ export function WorkbenchHost({ panel, onClose, className }: WorkbenchHostProps)
         <div className="min-w-0">
           <div className="truncate font-medium text-sm">{panel.title}</div>
           <div className="truncate text-muted-foreground text-xs">
-            {formatWorkspacePanelSubtitle(panel, t)}
+            {formatWorkspacePanelSubtitle(panel, t, resolvedWorkspaceName)}
           </div>
         </div>
         <Button

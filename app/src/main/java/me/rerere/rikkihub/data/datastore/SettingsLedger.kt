@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.datastore
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.model.regexScripts
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.mutation.ExpectedVersions
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.mutation.MutationDomain
@@ -43,8 +44,16 @@ internal data class SettingsLedger(
         val legacyUnbound: Boolean = false,
         val legacyPickerCleanup: Boolean = false,
         val resetsUnmarkedDirectory: Boolean = previousId != null && from != to && origin != WorkspaceOrigin.CREATE.name,
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val fromIds: List<Uuid>? = null,
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val toIds: List<Uuid>? = null,
     ) {
         val replacesSettings: Boolean get() = origin == WorkspaceOrigin.RESTORE.name || origin == WorkspaceOrigin.IMPORT.name
+        val effectiveFromIds: List<Uuid> get() = fromIds ?: listOfNotNull(from)
+        val effectiveToIds: List<Uuid> get() = toIds ?: listOfNotNull(to)
     }
 
     fun withWorkspaceChanges(
@@ -61,7 +70,9 @@ internal data class SettingsLedger(
             for (assistant in after.assistants) {
                 val id = assistant.id.toString()
                 val old = previous?.get(assistant.id)
-                if (!replacing && old != null && old.workspaceId == assistant.workspaceId) {
+                val oldIds = old?.workspaceIds.orEmpty()
+                val newIds = assistant.workspaceIds
+                if (!replacing && old != null && oldIds == newIds) {
                     workspaceBindings[id]?.let { put(id, it) }
                     continue
                 }
@@ -70,9 +81,10 @@ internal data class SettingsLedger(
                     WorkspaceOrigin.CREATE
                 } else origin
                 // A never-bound new assistant is eligible. An empty value after undo, restore or recreation isn't.
-                val firstCandidate = old != null && old.workspaceId == null && assistant.workspaceId != null &&
+                val firstCandidate = old != null && oldIds.isEmpty() && assistant.workspaceId != null &&
                     (source == WorkspaceOrigin.MANUAL || source == WorkspaceOrigin.SKILL) &&
                     (objects["assistant:$id"]?.generation ?: 0L) == 0L && prior?.from == null && prior?.to == null
+                val primaryChanged = old?.workspaceId != assistant.workspaceId
                 put(id, WorkspaceChange(
                     id = Uuid.random().toString(),
                     from = old?.workspaceId,
@@ -85,8 +97,11 @@ internal data class SettingsLedger(
                     legacyUnbound = firstCandidate && prior != null && prior.origin == null,
                     legacyPickerCleanup = legacyPickerCleanup && source == WorkspaceOrigin.MANUAL,
                     // A settings replay can precede the first load of a pre-DB62 conversation.
+                    // Changing only extraWorkspaceIds keeps resetsUnmarkedDirectory false unless already flagged.
                     resetsUnmarkedDirectory = before != null && source != WorkspaceOrigin.CREATE &&
-                        (old?.workspaceId != assistant.workspaceId || prior?.resetsUnmarkedDirectory == true),
+                        (primaryChanged || prior?.resetsUnmarkedDirectory == true),
+                    fromIds = oldIds.takeIf { it.size > 1 },
+                    toIds = newIds.takeIf { it.size > 1 },
                 ))
             }
         }
@@ -293,6 +308,7 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("assistants[].enabledSkills", settings.assistants.map { it.id to it.enabledSkills })
     put("assistants[].chatModelId", settings.assistants.map { it.id to it.chatModelId })
     put("assistants[].workspaceId", settings.assistants.map { it.id to it.workspaceId })
+    put("assistants[].workspaceIds", settings.assistants.map { it.id to it.workspaceIds })
     put("defaults.modelSlots", listOf(settings.chatModelId, settings.fastModelId, settings.translateModeId,
         settings.translateVisionModelId, settings.imageGenerationModelId, settings.ocrModelId, settings.titleModelId,
         settings.chatCliEffort, settings.fastCliEffort, settings.translateCliEffort, settings.translateVisionCliEffort,

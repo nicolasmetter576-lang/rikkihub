@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { SettingsPageHeader } from "./settings-ui";
+import { AIAvatarEditor } from "./ai-avatar-editor";
 import { CliCatalog } from "~/components/input/cli-catalog";
 import { Switch } from "~/components/ui/switch";
 import { cliIssue } from "~/lib/cli-models";
@@ -35,6 +36,12 @@ export function CliProviderPage({ provider }: { provider: CliProvider }) {
   const active = uses.filter(([, , id]) => id && ids.has(id));
   return <div className="max-w-2xl space-y-3">
     <SettingsPageHeader title={provider.name} description={t("local")} />
+    <AIAvatarEditor
+      name={provider.name}
+      mode="provider"
+      avatar={provider.avatar}
+      providerId={provider.id}
+    />
     <label className="flex items-center justify-between gap-2 text-sm">{t("show")}
       <Switch checked={provider.enabled} disabled={change.isPending} onCheckedChange={value => change.mutate(value)} />
     </label>
@@ -49,8 +56,19 @@ export function CliProviderPage({ provider }: { provider: CliProvider }) {
       {provider.models.map(model => {
         const info = provider.catalog[model.modelId];
         const issue = cliIssue(provider, model);
-        return <div className="flex flex-wrap items-center justify-between gap-1 py-2 text-sm" key={model.id}>
-          <span>{getModelDisplayName(model.displayName, model.modelId)}</span>
+        return <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm" key={model.id}>
+          <div className="flex min-w-0 items-center gap-2">
+            <AIAvatarEditor
+              name={model.modelId}
+              mode="model"
+              avatar={model.avatar}
+              providerAvatar={provider.avatar}
+              providerId={provider.id}
+              modelId={model.id}
+              compact
+            />
+            <span className="truncate">{getModelDisplayName(model.displayName, model.modelId)}</span>
+          </div>
           <span className="text-xs text-muted-foreground">{issue ? t(issue, { defaultValue: issue }) :
             [t("default"), ...info.efforts.map(e => e.label)].join(" · ")}</span>
         </div>;

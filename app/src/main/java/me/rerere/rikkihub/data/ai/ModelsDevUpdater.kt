@@ -22,7 +22,6 @@ import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 import java.io.File
-import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
 class ModelsDevUpdater(
@@ -70,10 +69,14 @@ class ModelsDevUpdater(
         try {
             if (automatic) {
                 val prefs = context.getSharedPreferences("models_dev", Context.MODE_PRIVATE)
-                val today = LocalDate.now().toEpochDay()
-                if (prefs.getLong("last_attempt_day", Long.MIN_VALUE) == today) return@withContext state.value
-                // 失败也记为当天已尝试，仍允许用户在设置中手动重试。
-                prefs.edit().putLong("last_attempt_day", today).apply()
+                val now = System.currentTimeMillis()
+                val lastAttemptAt = prefs.getLong(KEY_LAST_ATTEMPT_AT_MS, Long.MIN_VALUE)
+                val due = lastAttemptAt == Long.MIN_VALUE ||
+                    now < lastAttemptAt ||
+                    now - lastAttemptAt >= AUTO_REFRESH_INTERVAL_MS
+                if (!due) return@withContext state.value
+                // 失败也按本次尝试计入 4 小时节流，仍允许用户在设置中手动重试。
+                prefs.edit().putLong(KEY_LAST_ATTEMPT_AT_MS, now).apply()
             }
             state.value = state.value.copy(refreshing = true, failed = false)
             val request = Request.Builder().url("https://models.dev/api.json")
@@ -120,6 +123,8 @@ class ModelsDevUpdater(
 
     private companion object {
         const val TAG = "ModelsDevUpdater"
+        const val KEY_LAST_ATTEMPT_AT_MS = "last_attempt_at_ms"
+        const val AUTO_REFRESH_INTERVAL_MS = 4L * 60 * 60 * 1000
         const val MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024
         const val MAX_CACHE_BYTES = 16L * 1024 * 1024
     }

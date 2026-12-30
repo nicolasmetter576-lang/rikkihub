@@ -15,6 +15,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.sum
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.Model
 import me.rerere.ai.util.json
 import java.security.MessageDigest
@@ -344,6 +345,7 @@ data class UIMessage(
     fun isValidToUpload() = parts.any { part ->
         when (part) {
             is UIMessagePart.Text -> part.text.isNotBlank()
+            is UIMessagePart.Notice -> part.text.isNotBlank()
             is UIMessagePart.Image -> part.url.isNotBlank()
             is UIMessagePart.Video -> part.url.isNotBlank()
             is UIMessagePart.Audio -> part.url.isNotBlank()
@@ -353,6 +355,10 @@ data class UIMessage(
             else -> true
         }
     }
+
+    /** True for internal system/background notices stored as USER messages that must stay hidden from UI/exports. */
+    fun isNoticeOnly(): Boolean =
+        role == MessageRole.USER && parts.isNotEmpty() && parts.all { it is UIMessagePart.Notice }
 
     inline fun <reified P : UIMessagePart> hasPart(): Boolean {
         return parts.any {
@@ -384,7 +390,12 @@ data class UIMessage(
     fun snapshotModel(): Model? {
         val id = modelId ?: return null
         val snapshot = modelSnapshot ?: return null
-        return Model(modelId = snapshot.modelId, displayName = snapshot.displayName, id = id)
+        return Model(
+            modelId = snapshot.modelId,
+            displayName = snapshot.displayName,
+            id = id,
+            avatar = snapshot.avatar,
+        )
     }
 
     /**
@@ -474,6 +485,8 @@ data class ContextCheckpointMetadata(
 data class ModelSnapshot(
     val modelId: String,
     val displayName: String,
+    val avatar: AIAvatar? = null,
+    val providerAvatar: AIAvatar? = null,
 )
 
 /**
@@ -587,6 +600,20 @@ private fun List<UIMessage>.alignContextStart(startIndex: Int): Int {
 
         val currentMessage = this[adjustedStartIndex]
 
+        // 不把一串连续通知拆开，也不把紧随其后的用户提问与前置通知拆开
+        if (currentMessage.isNoticeOnly() ||
+            (currentMessage.role == MessageRole.USER && !currentMessage.isContextCheckpoint)
+        ) {
+            var noticeStart = adjustedStartIndex
+            while (noticeStart > 0 && this[noticeStart - 1].isNoticeOnly()) {
+                noticeStart--
+            }
+            if (noticeStart < adjustedStartIndex) {
+                adjustedStartIndex = noticeStart
+                needsAdjustment = true
+            }
+        }
+
         // 如果当前消息包含已执行的tool（有output），往前查找对应的tool call
         if (currentMessage.getTools().any { it.isExecuted }) {
             for (i in adjustedStartIndex - 1 downTo 0) {
@@ -601,7 +628,7 @@ private fun List<UIMessage>.alignContextStart(startIndex: Int): Int {
         // 如果当前消息包含未执行的tool call，往前查找对应的用户消息
         if (currentMessage.getTools().any { !it.isExecuted }) {
             for (i in adjustedStartIndex - 1 downTo 0) {
-                if (this[i].role == MessageRole.USER) {
+                if (this[i].role == MessageRole.USER && !this[i].isNoticeOnly()) {
                     adjustedStartIndex = i
                     needsAdjustment = true
                     break
@@ -638,6 +665,7 @@ fun List<UIMessagePart>.toSortedMessageParts(): List<UIMessagePart> {
         when (part) {
             is UIMessagePart.Reasoning -> -1
             is UIMessagePart.Text -> 0
+            is UIMessagePart.Notice -> 0
             is UIMessagePart.Tool -> 0
             is UIMessagePart.ServerTool -> 0
             is UIMessagePart.ToolCall -> 0

@@ -114,6 +114,13 @@ internal class ChatSendStore(private val database: AppDatabase) {
         val attachedHeld: Boolean,
     )
 
+    internal data class SendInspection(
+        val chatReceipt: OperationReceiptEntity?,
+        val storedTarget: Target?,
+        val hasAttachedInput: Boolean,
+        val webReceipt: OperationReceiptEntity?,
+    )
+
     sealed interface ClaimResult {
         data object Claimed : ClaimResult
         data class AlreadyActive(val phase: String, val operationKey: String) : ClaimResult
@@ -199,7 +206,9 @@ internal class ChatSendStore(private val database: AppDatabase) {
             dao.upsert(OperationReceiptEntity(
                 operationId = key, domain = "CHAT_SEND", objectKey = "conversation:$chat",
                 phase = if (target.holdReason != null) "HELD" else phase,
-                beforeToken = target.runId.toString(), createdAt = prior?.createdAt ?: now, updatedAt = now,
+                beforeToken = target.runId.toString(),
+                errorCode = target.id.toString(),
+                createdAt = prior?.createdAt ?: now, updatedAt = now,
             ))
             true
         }
@@ -354,6 +363,17 @@ internal class ChatSendStore(private val database: AppDatabase) {
 
     suspend fun receipt(operationKey: String): OperationReceiptEntity? = dao.get(operationKey)
 
+    internal suspend fun inspectSendState(chat: Uuid, operation: Uuid): SendInspection = database.withTransaction {
+        val chatKey = key(chat, operation)
+        val webKey = "web-send:$chat:$operation"
+        SendInspection(
+            chatReceipt = dao.get(chatKey),
+            storedTarget = storedTarget(chatKey),
+            hasAttachedInput = dao.hasAttachedInput(chatKey),
+            webReceipt = dao.get(webKey),
+        )
+    }
+
     suspend fun chats(): List<String> = dao.pendingChats()
 
     /** Busy check: unattached queued inputs or in-flight ATTACHED/WRITING rows; idle attached HELD does not block. */
@@ -395,6 +415,13 @@ internal class ChatSendStore(private val database: AppDatabase) {
 
     suspend fun received(chat: Uuid, operation: Uuid): Boolean =
         dao.get(key(chat, operation)) != null || dao.get("web-send:$chat:$operation")?.phase == "APPLIED"
+
+    suspend fun messageId(chat: Uuid, operation: Uuid): Uuid? {
+        val receiptKey = key(chat, operation)
+        return storedTarget(receiptKey)?.id
+            ?: dao.get(receiptKey)?.errorCode?.takeIf { it.isNotBlank() }?.let(Uuid::parseOrNull)
+            ?: dao.get("web-send:$chat:$operation")?.beforeToken?.takeIf { it.isNotBlank() }?.let(Uuid::parseOrNull)
+    }
 
     suspend fun hold(chat: Uuid) {
         dao.holdInputs("conversation:$chat", System.currentTimeMillis())
@@ -441,6 +468,8 @@ internal class ChatSendStore(private val database: AppDatabase) {
 
     suspend fun cancelByOperation(
         chat: Uuid, operation: Uuid, expectedRunId: Uuid? = null,
+        recordBeforeToken: Uuid? = null,
+        recordMessageId: Uuid? = null,
         cancelAttached: (suspend (Target, Boolean) -> Boolean)? = null,
     ): Boolean {
         val key = key(chat, operation)
@@ -455,7 +484,10 @@ internal class ChatSendStore(private val database: AppDatabase) {
                 // Cancellation and admission can arrive in either order.
                 dao.upsert(OperationReceiptEntity(
                     operationId = key, domain = "CHAT_SEND", objectKey = "conversation:$chat",
-                    phase = "CANCELLED", createdAt = now, updatedAt = now,
+                    phase = "CANCELLED",
+                    beforeToken = recordBeforeToken?.toString().orEmpty(),
+                    errorCode = recordMessageId?.toString().orEmpty(),
+                    createdAt = now, updatedAt = now,
                 ))
                 return@withTransaction true
             }
@@ -565,6 +597,53 @@ internal class ChatSendStore(private val database: AppDatabase) {
                 dao.removeInput(key)
                 dao.finishJoinedRequests("conversation:$chat", key, phase, "", now)
             }
+        }
+    }
+
+    internal suspend fun holdUnattached(chat: Uuid, target: Target): Boolean = withContext(Dispatchers.IO) {
+        val key = key(chat, target.operation)
+        database.withTransaction {
+            val prior = dao.get(key) ?: return@withTransaction false
+            if (prior.beforeToken != target.runId.toString() ||
+                prior.phase !in listOf("PREPARING", "QUEUED") ||
+                dao.hasAttachedInput(key)
+            ) {
+                return@withTransaction false
+            }
+            val now = System.currentTimeMillis()
+            if (dao.advanceInput(key, listOf("PREPARING", "QUEUED"), "HELD", now) != 1) {
+                return@withTransaction false
+            }
+            dao.finishJoinedRequests("conversation:$chat", key, "FAILED", "", now)
+            true
+        }
+    }
+
+    internal suspend fun holdAttachedWithToken(chat: Uuid, expectedTarget: Target): Boolean = withContext(Dispatchers.IO) {
+        val key = key(chat, expectedTarget.operation)
+        database.withTransaction {
+            val prior = dao.get(key) ?: return@withTransaction false
+            if (prior.phase != "ATTACHED" ||
+                prior.beforeToken != expectedTarget.runId.toString() ||
+                !dao.hasAttachedInput(key)
+            ) {
+                return@withTransaction false
+            }
+            if (storedTarget(key)?.copy(attached = true) != expectedTarget) {
+                return@withTransaction false
+            }
+            val now = System.currentTimeMillis()
+            val updated = dao.advanceInputWithToken(
+                key = key,
+                fromPhase = "ATTACHED",
+                expectedBeforeToken = expectedTarget.runId.toString(),
+                newPhase = "HELD",
+                newBeforeToken = expectedTarget.runId.toString(),
+                now = now,
+            )
+            if (updated != 1) return@withTransaction false
+            dao.finishJoinedRequests("conversation:$chat", key, "FAILED", "", now)
+            true
         }
     }
 

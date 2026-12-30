@@ -136,56 +136,71 @@ fun UIAvatar(
     }
 
     val rotationState = rememberAvatarRotation(loading)
-    Box(modifier = modifier.size(size)) {
-        Surface(
-            shape = if (rotationState == null) CircleShape else RectangleShape,
-            modifier = if (rotationState == null) {
-                Modifier.fillMaxSize()
-            } else {
-                Modifier.fillMaxSize().avatarOutlineClip(rotationState)
-            },
-            onClick = {
-                onClick?.invoke()
-                if (onUpdate != null) showPickOption = true
-            },
-            tonalElevation = 4.dp,
-            color = MaterialTheme.colorScheme.secondaryContainer,
+    val surfaceShape = if (rotationState == null) CircleShape else RectangleShape
+    val surfaceModifier = if (rotationState == null) {
+        Modifier.fillMaxSize()
+    } else {
+        Modifier.fillMaxSize().avatarOutlineClip(rotationState)
+    }
+    val interactive = onClick != null || onUpdate != null
+    val avatarContent: @Composable () -> Unit = {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.fillMaxSize()
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.fillMaxSize()
-            ) {
-                when (value) {
-                    is Avatar.Image -> {
-                        AsyncImage(
-                            model = value.url,
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                        )
-                    }
+            when (value) {
+                is Avatar.Image -> {
+                    AsyncImage(
+                        model = value.url,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
 
-                    is Avatar.Emoji -> {
-                        Text(
-                            text = value.content,
-                            autoSize = TextAutoSize.StepBased(
-                                minFontSize = 15.sp,
-                                maxFontSize = (size.value * .65f).coerceAtLeast(30f).sp,
-                            ),
-                            lineHeight = 0.8.em,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(5.dp)
-                        )
-                    }
+                is Avatar.Emoji -> {
+                    Text(
+                        text = value.content,
+                        autoSize = TextAutoSize.StepBased(
+                            minFontSize = 15.sp,
+                            maxFontSize = (size.value * .65f).coerceAtLeast(30f).sp,
+                        ),
+                        lineHeight = 0.8.em,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(5.dp)
+                    )
+                }
 
-                    is Avatar.Dummy -> {
-                        ProceduralAvatar(
-                            name = name,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                is Avatar.Dummy -> {
+                    ProceduralAvatar(
+                        name = name,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
+        }
+    }
+    Box(modifier = modifier.size(size)) {
+        if (interactive) {
+            Surface(
+                shape = surfaceShape,
+                modifier = surfaceModifier,
+                onClick = {
+                    onClick?.invoke()
+                    if (onUpdate != null) showPickOption = true
+                },
+                tonalElevation = 4.dp,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                content = avatarContent,
+            )
+        } else {
+            Surface(
+                shape = surfaceShape,
+                modifier = surfaceModifier,
+                tonalElevation = 4.dp,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                content = avatarContent,
+            )
         }
 
         // Show edit icon when editable

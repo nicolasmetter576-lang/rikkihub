@@ -318,17 +318,26 @@ export function scrollToConversationMessage(
   tryScroll(attempts);
 }
 
+export type QuickJumpCheckpointKind = "compressed" | "cleared" | "stale";
+
 export interface ConversationQuickJumpItem {
   id: string;
   role: string;
   preview?: string;
+  checkpointKind?: QuickJumpCheckpointKind;
 }
 
 interface ConversationQuickJumpProps {
   items: ConversationQuickJumpItem[];
 }
 
-function getRoleLineClass(role: string): string {
+function getRoleLineClass(role: string, checkpointKind?: QuickJumpCheckpointKind): string {
+  if (checkpointKind === "compressed") {
+    return "bg-amber-500/60 hover:bg-amber-500/90";
+  }
+  if (checkpointKind === "cleared" || checkpointKind === "stale") {
+    return "bg-muted-foreground/35 hover:bg-muted-foreground/60";
+  }
   const normalizedRole = role.toUpperCase();
   if (normalizedRole === "USER") {
     return "bg-primary/35 hover:bg-primary/60";
@@ -341,7 +350,13 @@ function getRoleLineClass(role: string): string {
   return "bg-muted hover:bg-foreground/40";
 }
 
-function getRoleDotClass(role: string): string {
+function getRoleDotClass(role: string, checkpointKind?: QuickJumpCheckpointKind): string {
+  if (checkpointKind === "compressed") {
+    return "bg-amber-500";
+  }
+  if (checkpointKind === "cleared" || checkpointKind === "stale") {
+    return "bg-muted-foreground";
+  }
   const normalizedRole = role.toUpperCase();
   if (normalizedRole === "USER") {
     return "bg-primary";
@@ -357,7 +372,11 @@ function getRoleDotClass(role: string): string {
 function getRoleLabel(
   role: string,
   t: (key: string, options?: Record<string, unknown>) => string,
+  checkpointKind?: QuickJumpCheckpointKind,
 ): string {
+  if (checkpointKind === "compressed") return t("quick_jump.checkpoint_compressed");
+  if (checkpointKind === "cleared") return t("quick_jump.checkpoint_cleared");
+  if (checkpointKind === "stale") return t("quick_jump.checkpoint_stale");
   const normalizedRole = role.toUpperCase();
   if (normalizedRole === "USER") return t("quick_jump.role_user");
   if (normalizedRole === "ASSISTANT") return t("quick_jump.role_assistant");
@@ -449,11 +468,12 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (!anchor) return;
 
+    stopConversationStickToBottom(scrollRef.current ?? anchor);
     stopScroll();
     setOpened(undefined);
     setActiveMessageId(messageId);
     anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [stopScroll]);
+  }, [scrollRef, stopScroll]);
 
   if (!canQuickJump) {
     return null;
@@ -483,7 +503,7 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
           const index = group * step;
           const end = Math.min(index + step, items.length);
           const item = items[index];
-          const role = getRoleLabel(item.role, t);
+          const role = getRoleLabel(item.role, t, item.checkpointKind);
           const active = Math.floor(Math.max(0, activeIndex - 1) / step) === group;
           const range = end - index > 1;
           const label = range
@@ -493,8 +513,8 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
             <button type="button" className="flex h-[14px] w-5 items-center justify-end gap-0.5 rounded-sm focus-visible:ring-2"
               aria-label={label} title={label} tabIndex={active ? 0 : -1} data-jump-index={index}
               onClick={range ? undefined : () => handleQuickJump(item.id)}>
-              <span className={cn("h-1 w-3 rounded-full transition-colors", getRoleLineClass(item.role), active && "bg-foreground/80")} />
-              <span className={cn("size-1.5 rounded-full", getRoleDotClass(item.role), !active && "opacity-0")} />
+              <span className={cn("h-1 w-3 rounded-full transition-colors", getRoleLineClass(item.role, item.checkpointKind), active && "bg-foreground/80")} />
+              <span className={cn("size-1.5 rounded-full", getRoleDotClass(item.role, item.checkpointKind), !active && "opacity-0")} />
             </button>
           );
           if (range) return (
@@ -505,7 +525,7 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
                 {items.slice(index, end).map((entry, offset) => (
                   <button key={entry.id} type="button" onClick={() => handleQuickJump(entry.id)}
                     className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-muted focus-visible:bg-muted">
-                    <span className="shrink-0 text-muted-foreground">{index + offset + 1} · {getRoleLabel(entry.role, t)}</span>
+                    <span className="shrink-0 text-muted-foreground">{index + offset + 1} · {getRoleLabel(entry.role, t, entry.checkpointKind)}</span>
                     <span className="line-clamp-2">{entry.preview?.trim() || t("quick_jump.no_preview")}</span>
                   </button>
                 ))}

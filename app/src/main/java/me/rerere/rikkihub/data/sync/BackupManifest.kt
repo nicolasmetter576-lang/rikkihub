@@ -38,6 +38,7 @@ data class BackupManifestStats(
     val noteCount: Int = 0,
     val distillStyleCount: Int = 0,
     val distillTemplateCount: Int = 0,
+    val missingAvatarFiles: List<String> = emptyList(),
 )
 
 @Serializable

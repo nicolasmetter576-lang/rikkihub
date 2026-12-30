@@ -102,10 +102,18 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
             ) {
                 throw BadRequestException("仅支持普通会话发送")
             }
-            val operation = request.webOperation?.toUuid("send operation")
+            val requestMessageId = request.messageId?.takeIf { it.isNotBlank() }?.toUuid("message id")
+            val operation = request.webOperation?.takeIf { it.isNotBlank() }?.toUuid("send operation") ?: requestMessageId
             if (operation != null && chat.receivedWebSend(id, operation)) {
-                call.respondToSend(repository, id, operation)
+                call.respondToSend(repository, chat, id, operation)
                 return@post
+            }
+            if (requestMessageId != null) {
+                try {
+                    chat.checkExternalMessageIdAvailable(id, requestMessageId, operation)
+                } catch (conflict: me.rerere.rikkihub.data.mutation.MutationConflictException) {
+                    conflict.sendConflict("MESSAGE_ID_CONFLICT")
+                }
             }
             request.checkWorkspaceFields(false)
             val assistantId = request.expectedAssistantId?.toUuid("assistant id")
@@ -126,6 +134,7 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
                         expectedCliAgentId = "", expectedFreehand = false, recovery = recovery,
                         expectedBranch = request.expectedBranch, webOperation = operation,
                         expectedWorkspace = target, historyChoice = request.historyChoice,
+                        messageId = requestMessageId,
                         expectedRunId = request.expectedRunId?.toUuid("run id"),
                     )?.await()
                 } else {
@@ -133,6 +142,7 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
                         id, request.parts, siwcPermit = permit, expectedCliAgentId = "", expectedFreehand = false, recovery = recovery,
                         expectedBranch = request.expectedBranch, webOperation = operation,
                         expectedWorkspace = target, historyChoice = request.historyChoice,
+                        messageId = requestMessageId,
                     )?.await()
                 }
             } catch (blocked: ChatService.AttachedSendBlockingException) {
@@ -143,7 +153,7 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
                     conflict.sendConflict(if (skipAttachedId != null) "ATTACHED_SEND_EXCLUDE_FAILED" else "CLI_CHANGED")
                 }
             }
-            call.respondToSend(repository, id, operation)
+            call.respondToSend(repository, chat, id, operation)
         }
         post("/regenerate") {
             val id = call.parameters["id"].toUuid()

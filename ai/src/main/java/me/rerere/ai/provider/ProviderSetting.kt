@@ -114,6 +114,33 @@ fun ProviderSetting.Google.effectiveServiceAccounts(): List<VertexServiceAccount
     )
 }
 
+// Vertex 上的 Interactions API 只开放 global 和 us/eu 多区域，不支持 us-central1 这类单区域
+val VERTEX_INTERACTIONS_LOCATIONS: Set<String> = setOf("global", "us", "eu")
+
+fun isVertexInteractionsLocation(location: String): Boolean =
+    location.trim().lowercase() in VERTEX_INTERACTIONS_LOCATIONS
+
+/**
+ * 判断当前 Google 提供商配置是否应走 Gemini Interactions API。
+ * 非 Vertex 直接看开关；Vertex 仅服务账号模式且满足区域条件时启用：
+ * - 无启用凭证时看默认区域；
+ * - FAILOVER 策略看主凭证（首个启用凭证）区域，避免静默跳过单区域主凭证；
+ * - ROUND_ROBIN 策略要求全部启用凭证均处于 global/us/eu，避免混合池静默丢弃单区域轮询凭证。
+ */
+fun ProviderSetting.Google.usesInteractionsApi(): Boolean {
+    if (!useInteractionsApi) return false
+    if (!vertexAI) return true
+    if (!useServiceAccount) return false
+    val enabled = effectiveServiceAccounts().filter { it.enabled }
+    return when {
+        enabled.isEmpty() -> isVertexInteractionsLocation(location)
+        rotationStrategy == CredentialRotationStrategy.FAILOVER ->
+            isVertexInteractionsLocation(enabled.first().resolvedLocation(location))
+        else ->
+            enabled.all { isVertexInteractionsLocation(it.resolvedLocation(location)) }
+    }
+}
+
 fun ProviderSetting.rotationStrategyOrDefault(): CredentialRotationStrategy = when (this) {
     is ProviderSetting.OpenAI -> rotationStrategy
     is ProviderSetting.Google -> rotationStrategy
@@ -238,6 +265,7 @@ sealed class ProviderSetting {
     abstract val models: List<Model>
     abstract val balanceOption: BalanceOption
     abstract val customHeaders: List<CustomHeader>
+    abstract val avatar: AIAvatar?
 
     abstract val builtIn: Boolean
 
@@ -253,6 +281,7 @@ sealed class ProviderSetting {
         balanceOption: BalanceOption = this.balanceOption,
         customHeaders: List<CustomHeader> = this.customHeaders,
         builtIn: Boolean = this.builtIn,
+        avatar: AIAvatar? = this.avatar,
     ): ProviderSetting
 
     @Serializable
@@ -263,6 +292,7 @@ sealed class ProviderSetting {
         override val name: String = "OpenAI",
         override val models: List<Model> = emptyList(),
         override val balanceOption: BalanceOption = BalanceOption(),
+        val quotaQuery: QuotaQuery? = null,
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
         val apiKey: String = "",
@@ -273,6 +303,7 @@ sealed class ProviderSetting {
         val useResponseApi: Boolean = false,
         val includeHistoryReasoning: Boolean = true,
         val responsesPath: String = "/responses",
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting {
             return copy(models = models + model)
@@ -304,6 +335,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -313,6 +345,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 builtIn = builtIn,
                 balanceOption = balanceOption,
+                avatar = avatar,
             )
         }
     }
@@ -325,6 +358,7 @@ sealed class ProviderSetting {
         override val name: String = "Google",
         override val models: List<Model> = emptyList(),
         override val balanceOption: BalanceOption = BalanceOption(),
+        val quotaQuery: QuotaQuery? = null,
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
         val apiKey: String = "",
@@ -341,6 +375,7 @@ sealed class ProviderSetting {
         val useInteractionsApi: Boolean = false,
         /** Vertex streaming only: ask Gemini 3+ to stream function-call arguments (`partialArgs`). */
         val streamFunctionCallArguments: Boolean = true,
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting {
             return copy(models = models + model)
@@ -372,6 +407,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -381,6 +417,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 builtIn = builtIn,
                 balanceOption = balanceOption,
+                avatar = avatar,
             )
         }
     }
@@ -393,6 +430,7 @@ sealed class ProviderSetting {
         override val name: String = "Claude",
         override val models: List<Model> = emptyList(),
         override val balanceOption: BalanceOption = BalanceOption(),
+        val quotaQuery: QuotaQuery? = null,
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
         val apiKey: String = "",
@@ -401,6 +439,7 @@ sealed class ProviderSetting {
         val baseUrl: String = "https://api.anthropic.com/v1",
         val promptCaching: Boolean = false,
         val promptCacheTtl: ClaudePromptCacheTtl = ClaudePromptCacheTtl.FIVE_MINUTES,
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting {
             return copy(models = models + model)
@@ -432,6 +471,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -441,6 +481,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
+                avatar = avatar,
             )
         }
     }
@@ -455,6 +496,7 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting = copy(models = models + model)
 
@@ -479,6 +521,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -488,6 +531,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
+                avatar = avatar,
             )
         }
     }
@@ -502,6 +546,7 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model) = copy(models = models + model)
         override fun editModel(model: Model) = copy(models = models.map { if (it.id == model.id) model else it })
@@ -516,7 +561,17 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-        ) = copy(id, enabled, name, models, balanceOption, customHeaders, builtIn)
+            avatar: AIAvatar?,
+        ) = copy(
+            id = id,
+            enabled = enabled,
+            name = name,
+            models = models,
+            balanceOption = balanceOption,
+            customHeaders = customHeaders,
+            builtIn = builtIn,
+            avatar = avatar,
+        )
     }
 
     @Serializable
@@ -531,6 +586,7 @@ sealed class ProviderSetting {
         @Transient override val builtIn: Boolean = true,
         val clientVersion: String = "3000.10.23",
         val deviceSeed: String = "",
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting = copy(models = models + model)
 
@@ -555,6 +611,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -564,6 +621,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
+                avatar = avatar,
             )
         }
     }
@@ -580,6 +638,7 @@ sealed class ProviderSetting {
         @Transient override val builtIn: Boolean = true,
         /** 上报的 Antigravity 客户端版本；空 = 自动（auto-updater manifest，取不到用 2.9.1）。 */
         val clientVersion: String = "",
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting = copy(models = models + model)
 
@@ -604,6 +663,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
+            avatar: AIAvatar?,
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -613,6 +673,7 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
+                avatar = avatar,
             )
         }
     }
@@ -631,6 +692,7 @@ sealed class ProviderSetting {
         val catalog: Map<String, CliModelInfo> = emptyMap(),
         val refreshError: String? = null,
         @Transient override val builtIn: Boolean = true,
+        override val avatar: AIAvatar? = null,
     ) : ProviderSetting() {
         override val customHeaders get() = emptyList<CustomHeader>()
         override val balanceOption get() = BalanceOption()
@@ -649,7 +711,7 @@ sealed class ProviderSetting {
         override fun addModel(model: Model) = this
         override fun delModel(model: Model) = this
         override fun editModel(model: Model) = copy(models = models.map {
-            if (it.id == model.id) it.copy(displayName = model.displayName) else it
+            if (it.id == model.id) it.copy(displayName = model.displayName, avatar = model.avatar) else it
         })
         override fun moveMove(from: Int, to: Int) = copy(models = models.toMutableList().apply {
             add(to, removeAt(from))
@@ -663,7 +725,8 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-        ) = copy(enabled = enabled, name = name)
+            avatar: AIAvatar?,
+        ) = copy(enabled = enabled, name = name, avatar = avatar)
 
         companion object {
             val ID = Uuid.parse("85a25e1e-8035-49fb-a51d-23bc9ecbcac0")

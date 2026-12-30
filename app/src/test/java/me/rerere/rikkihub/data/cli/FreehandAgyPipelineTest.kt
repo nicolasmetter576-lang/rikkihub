@@ -332,8 +332,8 @@ class FreehandAgyPipelineTest {
     }
 
     @Test fun A06_remoteMissingUnboundAndSharedPureChatFailClosed() {
-        assertNull(initial(override = PendingCliOverride.Enabled(cli), workspace = ws.copy(remoteEnabled = true)))
-        assertFalse(cli.matchesFreehandWorkspace(actor, ws.copy(remoteEnabled = true)))
+        assertNull(initial(override = PendingCliOverride.Enabled(cli), workspace = ws.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT)))
+        assertFalse(cli.matchesFreehandWorkspace(actor, ws.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT)))
         assertFalse(cli.matchesFreehandWorkspace(actor, null))
         assertFalse(cli.matchesFreehandWorkspace(actor.copy(workspaceId = null), ws))
         assertFalse(cli.copy(usesSharedWorkspace = true).matchesFreehandWorkspace(actor, ws))

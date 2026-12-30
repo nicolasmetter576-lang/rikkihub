@@ -24,11 +24,13 @@ import {
 import {
   type ApiKeyDraftItem,
   type VertexServiceAccountDraftItem,
+  isVertexInteractionsLocation,
   makeCredentialId,
   maskApiKeyPreview,
   mergeImportedServiceAccounts,
   parseBatchApiKeys,
   parseVertexServiceAccountJsons,
+  resolvedVertexSaLocation,
 } from "@overlay/lib/provider-credentials";
 import api from "~/services/api";
 import type {
@@ -415,6 +417,7 @@ export function VertexServiceAccountsEditor({
   items,
   expectedTarget,
   rotationStrategy,
+  interactionsActive = false,
   refreshSignal,
   disabled,
   onChangeItems,
@@ -425,6 +428,7 @@ export function VertexServiceAccountsEditor({
   items: VertexServiceAccountDraftItem[];
   expectedTarget: CredentialTarget | null;
   rotationStrategy: CredentialRotationStrategy;
+  interactionsActive?: boolean;
   refreshSignal: number;
   disabled?: boolean;
   onChangeItems: (next: VertexServiceAccountDraftItem[]) => void;
@@ -572,7 +576,9 @@ export function VertexServiceAccountsEditor({
       ) : (
         <div className="space-y-2">
           {items.map((item, index) => {
-            const effectiveLocation = item.location.trim() || defaultLocation.trim() || "us-central1";
+            const effectiveLocation = resolvedVertexSaLocation(item.location, defaultLocation);
+            const skippedByInteractions =
+              interactionsActive && item.enabled && !isVertexInteractionsLocation(effectiveLocation);
             const name = t("providers.credentials.sa_item", { index: index + 1 });
             return (
               <div key={item.id} className="space-y-2 rounded-lg border p-3">
@@ -586,6 +592,9 @@ export function VertexServiceAccountsEditor({
                         (item.privateKey.trim() || (!item.privateKeyTouched && item.privateKeyConfigured)))}
                         tested={testResult?.item === item ? testResult.ok : undefined}
                         status={item.privateKeyTouched ? undefined : statuses[item.id]} nowMs={nowMs} />
+                      {skippedByInteractions ? (
+                        <Badge variant="outline">{t("providers.credentials.interactions_skipped")}</Badge>
+                      ) : null}
                     </div>
                     <p className="truncate font-mono text-xs text-muted-foreground">
                       {item.projectId || "-"} · {effectiveLocation}

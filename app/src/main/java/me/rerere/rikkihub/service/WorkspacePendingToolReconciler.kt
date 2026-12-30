@@ -10,10 +10,19 @@ import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID
+import me.rerere.rikkihub.data.ai.tools.FREEHAND_BASH_IMPLEMENTATION_ID
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_ROUTED_PARAM
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_BINDING_ID
 import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_LABEL
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.isToolEnabled
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceBindingId
 import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import me.rerere.rikkihub.data.ai.tools.WorkspaceGateToolRunner
+import me.rerere.rikkihub.data.ai.tools.buildBoundWorkspaceLabels
 import me.rerere.rikkihub.data.ai.tools.toolImplementationId
 import me.rerere.rikkihub.data.ai.tools.workspaceToolIdentity
 import me.rerere.rikkihub.data.ai.tools.wireName
@@ -250,23 +259,54 @@ internal fun buildWorkspacePendingToolJudge(
     conversation: Conversation? = null,
     assistant: Assistant? = null,
     runtimeGate: WorkspaceRuntimeGate? = null,
+    sessionWorkspaces: Map<String, WorkspaceEntity>? = null,
+    effectiveWorkspaceIds: List<String>? = null,
+    effectiveBindingId: String? = null,
+    sandboxViewTokens: Map<String, String> = emptyMap(),
 ): WorkspacePendingToolJudge {
-    val resolvedNames: Map<String, String> =
-        if (sessionWorkspace != null) {
-            declaredWorkspaceToolIds(sessionWorkspace).associate { stableId ->
-                stableId to BuiltinToolCatalog.require(stableId).resolvedName(toolOverrides)
+    val workspacesById: Map<String, WorkspaceEntity> = sessionWorkspaces
+        ?: sessionWorkspace?.let { mapOf(it.id to it) }
+        ?: emptyMap()
+    val orderedIds: List<String> = effectiveWorkspaceIds
+        ?: listOfNotNull(sessionWorkspace?.id)
+    val primaryWorkspace: WorkspaceEntity? = sessionWorkspace
+        ?: orderedIds.firstOrNull()?.let { workspacesById[it] }
+    val isMultiWorkspace: Boolean = orderedIds.size >= 2
+
+    val declaredByWorkspace: Map<String, Set<String>> = workspacesById.mapValues { (_, ws) ->
+        declaredWorkspaceToolIds(ws)
+    }
+    val allDeclaredStableIds: Set<String> = buildSet {
+        declaredByWorkspace.values.forEach(::addAll)
+        if (isMultiWorkspace) {
+            for (ws in workspacesById.values) {
+                if (ws.mode == WorkspaceMode.FREEHAND && ws.filesReady && ws.shellReady && ws.isFreehandCommandEnabled()) {
+                    add(BuiltinToolIds.WORKSPACE_SHELL)
+                }
             }
-        } else {
-            emptyMap()
         }
+    }
+    val resolvedNames: Map<String, String> = allDeclaredStableIds.associateWith { stableId ->
+        BuiltinToolCatalog.require(stableId).resolvedName(toolOverrides)
+    }
     val wireNameCounts = resolvedNames.values.groupingBy { it }.eachCount()
     val collidedWireNames: Set<String> = wireNameCounts.filterValues { it > 1 }.keys
     val sessionWireNames: Set<String> = wireNameCounts.filterValues { it == 1 }.keys
 
-    // 会话工作区当前禁用/模式外 stableId 的解析名（非 READY 时含全部可配置 ID）。
-    val sessionForbidden: Map<String, String> = sessionWorkspace
-        ?.let { forbiddenWorkspaceToolNames(it, toolOverrides) }
-        ?: emptyMap()
+    // 会话工作区当前禁用/模式外 stableId 的解析名（多区只全局禁用所有区均无合法目标的名字）。
+    val sessionForbidden: Map<String, String> = if (workspacesById.isEmpty()) {
+        emptyMap()
+    } else if (!isMultiWorkspace && primaryWorkspace != null) {
+        forbiddenWorkspaceToolNames(primaryWorkspace, toolOverrides)
+    } else {
+        LinkedHashMap<String, String>().apply {
+            for (ws in workspacesById.values) {
+                for ((wire, sid) in forbiddenWorkspaceToolNames(ws, toolOverrides)) {
+                    if (wire !in sessionWireNames) putIfAbsent(wire, sid)
+                }
+            }
+        }
+    }
 
     // 兜底别名表：会话无工作区时仍能把「工作区形状的 pending part」挑出来关闭，
     // 而不是留在 pending 卡队列。
@@ -277,47 +317,163 @@ internal fun buildWorkspacePendingToolJudge(
         }
 
     val codemodeWireName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(toolOverrides)
-    val codemodeEnabled = sessionWorkspace != null &&
-        sessionWorkspace.filesReady &&
-        sessionWorkspace.effectiveCodemodeMode != CodemodeMode.OFF
-    val codemodeOnly = codemodeEnabled && sessionWorkspace?.effectiveCodemodeMode == CodemodeMode.ONLY
+    val codemodeEnabled = primaryWorkspace != null &&
+        primaryWorkspace.filesReady &&
+        primaryWorkspace.effectiveCodemodeMode != CodemodeMode.OFF
+    val codemodeOnly = codemodeEnabled && primaryWorkspace?.effectiveCodemodeMode == CodemodeMode.ONLY
     val dispatchName = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).resolvedName(toolOverrides)
+    val boundLabelToWorkspaceId: Map<String, String> = if (isMultiWorkspace) {
+        buildBoundWorkspaceLabels(
+            orderedIds.mapNotNull { id -> workspacesById[id]?.let { id to it.name } },
+        ).entries.associate { (id, label) -> label to id }
+    } else {
+        emptyMap()
+    }
     val bashName = BuiltinToolCatalog.require(BuiltinToolIds.BASH).resolvedName(toolOverrides)
-    val currentBash = if (sessionWorkspace?.mode == WorkspaceMode.FREEHAND && runtimeGate != null) {
-        workspaceToolIdentity(sessionWorkspace, BuiltinToolIds.BASH, WorkspaceGateToolRunner(runtimeGate))
+    val currentBash = if (primaryWorkspace?.mode == WorkspaceMode.FREEHAND && runtimeGate != null) {
+        workspaceToolIdentity(
+            workspace = primaryWorkspace,
+            stableId = BuiltinToolIds.BASH,
+            toolRunner = WorkspaceGateToolRunner(runtimeGate),
+            sandboxToken = if (primaryWorkspace.isSandbox) sandboxViewTokens[primaryWorkspace.id] else null,
+        )
     } else null
 
     return WorkspacePendingToolJudge { part, _ ->
         val issued = part.issuedWorkspaceIdentity
+        val argsObj = part.inputAsJson() as? JsonObject
+        val hasExplicitWorkspaceArg = argsObj != null && WORKSPACE_ROUTED_PARAM in argsObj
         if (part.isRetiredWorkspaceCall(retiredNames, globalAliasStableIds[part.toolName])) {
             return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
                 WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_RETIRED",
             )
         }
-        if (WORKSPACE_TOOL_IDENTITY in part.metadata.orEmpty()) {
-            if (issued == null || sessionWorkspace == null || issued.workspaceId != sessionWorkspace.id ||
-                issued.mode != sessionWorkspace.mode.wireName() ||
-                issued.implementationId != sessionWorkspace.toolImplementationId(issued.stableId)
-            ) return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
-                WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_INVALID",
+        if (WORKSPACE_TOOL_BINDING_ID in part.metadata.orEmpty() && effectiveBindingId != null &&
+            part.issuedWorkspaceBindingId != effectiveBindingId
+        ) {
+            return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_CHANGED",
             )
-            if (issued.stableId != BuiltinToolIds.CODEMODE && issued.stableId !in resolvedNames) {
+        }
+        // 显式多区标签在当前已切回单区时绝不可恢复执行
+        if (!isMultiWorkspace && (WORKSPACE_TOOL_LABEL in part.metadata.orEmpty() || hasExplicitWorkspaceArg) &&
+            (WORKSPACE_TOOL_IDENTITY in part.metadata.orEmpty() || globalAliasStableIds.containsKey(part.toolName))
+        ) {
+            return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_STALE_LABEL",
+            )
+        }
+        // 现代非遗留助手的通用子代理（genericWorker）及专家派活通过 COLLABORATION_GRANT 冻结签名，
+        // 不写 WORKSPACE_TOOL_IDENTITY，且在主区 Codemode ONLY 下仍保留顶层暴露。
+        // 须在多区无身份旧卡拦截（WORKSPACE_BINDING_AMBIGUOUS）之前复核，避免误杀合法待审卡。
+        if (WORKSPACE_TOOL_IDENTITY !in part.metadata.orEmpty() &&
+            part.metadata?.get(COLLABORATION_GRANT) != null &&
+            conversation != null &&
+            assistant != null &&
+            part.toolName == dispatchName &&
+            part.toolName !in collidedWireNames
+        ) {
+            val agent = argsObj?.subagentString("agent")
+            val generic = agent == null || agent == WorkspaceSubagentPresets.DEFAULT_AGENT
+            val allowed = if (generic) conversation.allowsGenericSubagent(assistant) else conversation.specialistDispatch(assistant)
+            if (!allowed) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "DISPATCH_DISABLED")
+            }
+            if (generic && isMultiWorkspace) {
+                val requestedLabel = (argsObj?.get(WORKSPACE_ROUTED_PARAM) as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+                if (requestedLabel != null) {
+                    val targetWs = boundLabelToWorkspaceId[requestedLabel]?.let { workspacesById[it] }
+                        ?: return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                            WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_INVALID",
+                        )
+                    if (targetWs.mode == WorkspaceMode.FREEHAND ||
+                        (targetWs.id != primaryWorkspace?.id && (!targetWs.filesReady || !targetWs.isToolEnabled(BuiltinToolIds.SUBAGENT)))
+                    ) {
+                        return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                            WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED",
+                        )
+                    }
+                } else if (primaryWorkspace?.mode == WorkspaceMode.FREEHAND) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                        WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED",
+                    )
+                }
+            }
+            return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
+        }
+        if (WORKSPACE_TOOL_IDENTITY in part.metadata.orEmpty()) {
+            val targetWs = issued?.workspaceId?.let { workspacesById[it] }
+            if (issued == null || targetWs == null ||
+                issued.mode != targetWs.mode.wireName() ||
+                issued.implementationId != targetWs.toolImplementationId(issued.stableId)
+            ) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                    WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_INVALID",
+                )
+            }
+            val isExtraFreehandShell = targetWs.mode == WorkspaceMode.FREEHAND &&
+                issued.stableId == BuiltinToolIds.WORKSPACE_SHELL &&
+                issued.implementationId == EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID
+            val targetAllowed = when {
+                issued.stableId == BuiltinToolIds.CODEMODE -> targetWs.id == primaryWorkspace?.id && codemodeEnabled
+                isExtraFreehandShell -> targetWs.filesReady && targetWs.shellReady && targetWs.isFreehandCommandEnabled()
+                else -> issued.stableId in declaredByWorkspace[targetWs.id].orEmpty()
+            }
+            if (!targetAllowed) {
                 return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED")
             }
+            if (runtimeGate != null) {
+                val liveIdentity = workspaceToolIdentity(
+                    workspace = targetWs,
+                    stableId = issued.stableId,
+                    toolRunner = WorkspaceGateToolRunner(runtimeGate),
+                    sandboxToken = if (targetWs.isSandbox) sandboxViewTokens[targetWs.id] else null,
+                )
+                if (issued.viewFingerprint != null && issued.viewFingerprint != liveIdentity.viewFingerprint) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "VIEW_STALE")
+                }
+                if (issued.activationSession != null && liveIdentity.activationSession != null &&
+                    issued.activationSession != liveIdentity.activationSession
+                ) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "SESSION_MISMATCH")
+                }
+                if (issued.activationEpoch != 0L && issued.activationEpoch != liveIdentity.activationEpoch) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
+                }
+            }
+            if (issued.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID) {
+                if (currentBash != null && currentBash != issued) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
+                }
+                if (part.startedAt != null) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "ALREADY_STARTED")
+                }
+            }
+        } else if (isMultiWorkspace && globalAliasStableIds.containsKey(part.toolName)) {
+            // 升级前遗留的无身份旧待审卡在多区下无法证明归属，拒绝恢复
+            return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_AMBIGUOUS",
+            )
         }
-        if (sessionWorkspace?.mode == WorkspaceMode.FREEHAND &&
+        if (primaryWorkspace?.mode == WorkspaceMode.FREEHAND &&
             (part.toolName == bashName || part.toolName == BuiltinToolIds.BASH || issued?.stableId == BuiltinToolIds.BASH)
         ) {
-            if (issued?.stableId != BuiltinToolIds.BASH) {
+            val isPrimaryFreehandTarget = issued?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID
+            val isRoutedExtraTarget = isMultiWorkspace && issued != null && issued.workspaceId in workspacesById &&
+                (issued.stableId == BuiltinToolIds.WORKSPACE_SHELL || issued.implementationId == EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID)
+            if (!isPrimaryFreehandTarget && !isRoutedExtraTarget) {
                 return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
                     WorkspacePendingToolStatus.UNAVAILABLE, "LEGACY_UNBOUND_IN_FREEHAND",
                 )
             }
-            if (currentBash != null && currentBash != issued) {
-                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
-            }
-            if (part.startedAt != null) {
-                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "ALREADY_STARTED")
+            if (isPrimaryFreehandTarget) {
+                if (currentBash != null && currentBash != issued) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
+                }
+                if (part.startedAt != null) {
+                    return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "ALREADY_STARTED")
+                }
             }
         }
         val cmMeta = part.metadataAs<CodemodeMetadata>()
@@ -325,20 +481,30 @@ internal fun buildWorkspacePendingToolJudge(
             part.toolName == BuiltinToolIds.CODEMODE ||
             part.toolName == codemodeWireName
         if (isCodemodePart) {
-            val snapWs = cmMeta?.pendingSnapshot?.workspaceId ?: cmMeta?.approvalGrant?.workspaceId
+            val snap = cmMeta?.pendingSnapshot
+            val grant = cmMeta?.approvalGrant
+            val snapWs = snap?.workspaceId ?: grant?.workspaceId
+            val snapTargets = snap?.targetWorkspaceIds ?: grant?.targetWorkspaceIds
+            val targetsStillBound = snapTargets == null || snapTargets.all { it in workspacesById }
+            val epochsStillCurrent = snap?.targetPolicyEpochs == null || runtimeGate == null ||
+                snap.targetPolicyEpochs!!.all { (wsId, epoch) -> runtimeGate.currentEpoch(wsId) == epoch }
             return@WorkspacePendingToolJudge when {
                 !codemodeEnabled ->
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "CODEMODE_DISABLED")
-                snapWs != null && snapWs != sessionWorkspace?.id ->
+                snapWs != null && snapWs != primaryWorkspace?.id ->
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_MISMATCH")
+                !targetsStillBound ->
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_MISMATCH")
+                !epochsStillCurrent ->
+                    WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
                 else ->
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
             }
         }
-        if (conversation != null && assistant != null && part.toolName == dispatchName && !codemodeOnly &&
+        if (conversation != null && assistant != null && part.toolName == dispatchName &&
             part.toolName !in collidedWireNames
         ) {
-            val agent = (part.inputAsJson() as? JsonObject)?.subagentString("agent")
+            val agent = argsObj?.subagentString("agent")
             val generic = agent == null || agent == WorkspaceSubagentPresets.DEFAULT_AGENT
             val allowed = if (generic) conversation.allowsGenericSubagent(assistant) else conversation.specialistDispatch(assistant)
             if (!allowed) {
@@ -352,12 +518,23 @@ internal fun buildWorkspacePendingToolJudge(
         when {
             part.toolName in collidedWireNames ->
                 WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, NAME_COLLISION_REASON)
-            part.toolName in sessionWireNames ->
-                if (codemodeOnly) {
+            part.toolName in sessionWireNames -> {
+                val targetWs = issued?.workspaceId?.let { workspacesById[it] } ?: primaryWorkspace
+                val targetCodemodeOnly = targetWs != null && targetWs.filesReady &&
+                    targetWs.effectiveCodemodeMode == CodemodeMode.ONLY
+                val foldedByOnly = when {
+                    issued?.stableId == BuiltinToolIds.SUBAGENT && conversation != null && assistant != null -> false
+                    part.toolName == dispatchName && part.metadata?.get(COLLABORATION_GRANT) != null &&
+                        conversation != null && assistant != null -> false
+                    isMultiWorkspace && targetWs != null -> targetCodemodeOnly
+                    else -> codemodeOnly || targetCodemodeOnly
+                }
+                if (foldedByOnly) {
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "CODEMODE_ONLY_FOLDED")
                 } else {
                     WorkspacePendingToolResolution(WorkspacePendingToolStatus.READY)
                 }
+            }
             sessionForbidden.containsKey(part.toolName) ->
                 WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED")
             globalAliasStableIds.containsKey(part.toolName) ->

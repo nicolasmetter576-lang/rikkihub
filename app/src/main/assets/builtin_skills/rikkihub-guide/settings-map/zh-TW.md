@@ -37,15 +37,17 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 顯示Token和上下文統計 [switch]
   - 顯示思考內容 [switch]
   - 自動折疊思考 [switch]
+  - 思考與工具步驟樣式
   - 摺疊長的使用者訊息 [switch]
   - 超過多少字摺疊
 - 一般
+  - IM 模式
   - 啟動時新建對話
   - 切換助手時新建對話
   - 按 Enter 鍵傳送 [switch]
   - 消息導航按鈕 [switch]
   - 訊息跳轉位置 [switch]
-  - 自動滾動 [switch]
+  - 傳送後捲動
   - 使用 APP 圖示風格的載入指示器 [switch]
   - 啟用模糊效果 [switch]
   - 訊息生成觸覺回饋 [switch]
@@ -130,6 +132,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 自動重試 [switch]
   - 模型連線心跳 [switch]
   - 限流自動重試 [switch]
+  - 強制使用 HTTP/1.1
   - 代理
   - 測試連接
 - MCP

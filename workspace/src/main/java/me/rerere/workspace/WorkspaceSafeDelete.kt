@@ -20,71 +20,56 @@ object WorkspaceSafeDelete {
 
     /** Deletes [target] recursively without following symbolic links; returns true if absent afterwards. */
     fun deleteTreeNoFollow(target: File): Boolean {
-        val rootPath = target.toPath()
+        val absTarget = target.absoluteFile.normalize()
+        val rootPath = absTarget.toPath()
         if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) return true
-        if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
-            return runCatching { Files.deleteIfExists(rootPath) }.getOrDefault(false)
+        val parentFile = absTarget.parentFile ?: return false
+        val nameSeg = try {
+            RawSegment.fromUtf8(absTarget.name)
+        } catch (_: IllegalArgumentException) {
+            return false
         }
-        var allDeleted = true
-        runCatching {
-            Files.walkFileTree(
-                rootPath,
-                object : SimpleFileVisitor<Path>() {
-                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        val f = dir.toFile()
-                        if (!f.canWrite()) f.setWritable(true, true)
-                        if (!f.canRead()) f.setReadable(true, true)
-                        if (!f.canExecute()) f.setExecutable(true, true)
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (!runCatching { Files.deleteIfExists(file) }.getOrDefault(false)) {
-                            allDeleted = false
-                        }
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-                        if (exc !is NoSuchFileException) {
-                            runCatching { Files.deleteIfExists(file) }.onFailure { allDeleted = false }
-                        }
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                        if (!runCatching { Files.deleteIfExists(dir) }.getOrDefault(false)) {
-                            allDeleted = false
-                        }
-                        return FileVisitResult.CONTINUE
-                    }
-                },
-            )
-        }.onFailure { allDeleted = false }
-        return allDeleted && !Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)
+        val canonicalParent = runCatching { parentFile.canonicalFile }.getOrNull() ?: return false
+        return runCatching {
+            val ops = selectRootfsFsOps()
+            ops.openRootDir(canonicalParent).use { parentHandle ->
+                val ok = deleteEntryNoFollow(ops, parentHandle, nameSeg)
+                ok && ops.statAtNoFollow(parentHandle, nameSeg) == null
+            }
+        }.getOrDefault(false)
     }
 
     /** Deletes every child inside [dir] without following symlinks, keeping [dir] itself intact. */
     fun cleanDirectoryContentsNoFollow(dir: File): Boolean {
         val dirPath = dir.toPath()
-        if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) return true
-        var ok = true
-        runCatching {
-            Files.newDirectoryStream(dirPath).use { stream ->
-                for (child in stream) {
-                    if (!deleteTreeNoFollow(child.toFile())) ok = false
+        if (Files.isSymbolicLink(dirPath) || !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) return true
+        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        return runCatching {
+            val ops = selectRootfsFsOps()
+            ops.openRootDir(canonicalDir).use { dirHandle ->
+                var ok = true
+                ops.openDirCursor(dirHandle).use { cursor ->
+                    while (true) {
+                        val batch = cursor.nextBatch(128)
+                        if (batch.isEmpty()) break
+                        for (child in batch) {
+                            if (!runCatching { deleteEntryNoFollow(ops, dirHandle, child) }.getOrDefault(false)) {
+                                ok = false
+                            }
+                        }
+                    }
                 }
+                ok
             }
-        }.onFailure { ok = false }
-        return ok
+        }.getOrDefault(false)
     }
 
     /**
-     * Clones a rootfs tree from [source] to [target] without following symlinks:
-     * - Preserves symlinks verbatim (`readSymbolicLink` + `createSymbolicLink`);
-     * - Preserves basic rwx permission bits on files and directories;
-     * - Skips [skipRelativePrefixes] (e.g. `tmp`, `var/tmp`, package caches) and special files (FIFO/Socket);
-     * - Checks thread interruption for prompt cancellation.
+     * Plain symlink-safe tree copy (used e.g. by conversation undo with `skipRelativePrefixes = emptySet()`).
+     * Shared Linux rootfs cloning uses [WorkspaceManager.cloneSharedRootfs] instead.
+     *
+     * Preserves original signature, target merging, transient [NoSuchFileException] tolerance,
+     * thread-interruption checks, and progress callbacks without loading JNI or writing clone journals.
      */
     fun copyTreeNoFollow(
         source: File,
@@ -99,109 +84,105 @@ object WorkspaceSafeDelete {
         }
         Files.createDirectories(dstRoot)
         var copied = 0
-        val widenedSourceDirs = HashMap<Path, Pair<Boolean, Boolean>>()
-        Files.walkFileTree(
-            srcRoot,
-            object : SimpleFileVisitor<Path>() {
-                private fun relKey(path: Path): String =
-                    srcRoot.relativize(path).toString().replace(File.separatorChar, '/')
 
-                private fun isExcluded(rel: String): Boolean {
-                    if (rel.isEmpty()) return false
-                    return skipRelativePrefixes.any { prefix ->
-                        rel == prefix || rel.startsWith("$prefix/")
-                    }
+        fun isExcluded(rel: String): Boolean {
+            if (rel.isEmpty()) return false
+            return skipRelativePrefixes.any { prefix ->
+                rel == prefix || rel.startsWith("$prefix/")
+            }
+        }
+
+        fun copyDirRecursive(srcDir: Path, dstDir: Path, relPrefix: String) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("Rootfs clone cancelled")
+            val srcFile = srcDir.toFile()
+            val origRead = srcFile.canRead()
+            val origExec = srcFile.canExecute()
+            val widened = !origRead || !origExec
+            if (widened) {
+                if (!origRead) srcFile.setReadable(true, true)
+                if (!origExec) srcFile.setExecutable(true, true)
+            }
+            try {
+                Files.createDirectories(dstDir)
+                dstDir.toFile().setWritable(true, true)
+                val children = try {
+                    Files.newDirectoryStream(srcDir).use { it.toList() }
+                } catch (_: NoSuchFileException) {
+                    return
                 }
-
-                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                for (child in children) {
                     if (Thread.currentThread().isInterrupted) throw InterruptedException("Rootfs clone cancelled")
-                    val rel = relKey(dir)
-                    if (isExcluded(rel)) return FileVisitResult.SKIP_SUBTREE
-                    val srcFile = dir.toFile()
-                    val origRead = srcFile.canRead()
-                    val origExec = srcFile.canExecute()
-                    if (!origRead || !origExec) {
-                        widenedSourceDirs[dir] = origRead to origExec
-                        if (!origRead) srcFile.setReadable(true, true)
-                        if (!origExec) srcFile.setExecutable(true, true)
+                    val name = child.fileName?.toString() ?: continue
+                    val childRel = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+                    if (isExcluded(childRel)) continue
+                    val attrs = try {
+                        Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: NoSuchFileException) {
+                        continue
                     }
-                    val dstDir = if (rel.isEmpty()) dstRoot else dstRoot.resolve(rel)
-                    Files.createDirectories(dstDir)
-                    // Keep destination directory writable until postVisitDirectory so children inside 0555 dirs can be created.
-                    dstDir.toFile().setWritable(true, true)
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException("Rootfs clone cancelled")
-                    val rel = relKey(file)
-                    if (isExcluded(rel)) return FileVisitResult.CONTINUE
-                    val dst = dstRoot.resolve(rel)
-                    dst.parent?.let {
-                        Files.createDirectories(it)
-                        it.toFile().setWritable(true, true)
-                    }
-                    try {
-                        when {
-                            attrs.isSymbolicLink -> {
-                                val linkTarget = Files.readSymbolicLink(file)
-                                Files.deleteIfExists(dst)
-                                Files.createSymbolicLink(dst, linkTarget)
-                            }
-                            attrs.isRegularFile -> {
-                                val srcFile = file.toFile()
-                                val wasReadable = srcFile.canRead()
-                                if (!wasReadable) srcFile.setReadable(true, true)
-                                try {
-                                    Files.copy(file, dst, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
-                                    val dstFile = dst.toFile()
-                                    dstFile.setReadable(wasReadable, false)
-                                    dstFile.setWritable(srcFile.canWrite(), true)
-                                    dstFile.setExecutable(srcFile.canExecute(), false)
-                                } finally {
-                                    if (!wasReadable) srcFile.setReadable(false, false)
-                                }
-                            }
-                            else -> {
-                                // Skip FIFOs, sockets, device nodes, and other special files.
+                    val dstChild = dstDir.resolve(name)
+                    when {
+                        attrs.isSymbolicLink -> {
+                            try {
+                                val linkTarget = Files.readSymbolicLink(child)
+                                Files.deleteIfExists(dstChild)
+                                Files.createSymbolicLink(dstChild, linkTarget)
+                            } catch (_: NoSuchFileException) {
+                                continue
                             }
                         }
-                        copied++
-                        if (onEntry != null && copied % 200 == 0) onEntry(copied)
-                    } catch (_: NoSuchFileException) {
-                        // Tolerate transient vanishing files.
+                        attrs.isDirectory -> {
+                            copyDirRecursive(child, dstChild, childRel)
+                        }
+                        attrs.isRegularFile -> {
+                            try {
+                                val childFile = child.toFile()
+                                val wasReadable = childFile.canRead()
+                                if (!wasReadable) childFile.setReadable(true, true)
+                                try {
+                                    Files.copy(child, dstChild, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
+                                    val dstFile = dstChild.toFile()
+                                    dstFile.setReadable(wasReadable, false)
+                                    dstFile.setWritable(childFile.canWrite(), true)
+                                    dstFile.setExecutable(childFile.canExecute(), false)
+                                } finally {
+                                    if (!wasReadable) childFile.setReadable(false, false)
+                                }
+                            } catch (_: NoSuchFileException) {
+                                continue
+                            }
+                        }
+                        else -> {
+                            // Skip FIFOs, sockets, device nodes, and other special files.
+                        }
                     }
-                    return FileVisitResult.CONTINUE
+                    copied++
+                    if (onEntry != null && copied % 200 == 0) onEntry(copied)
                 }
+            } finally {
+                if (widened) {
+                    srcFile.setReadable(origRead, false)
+                    srcFile.setExecutable(origExec, false)
+                }
+                if (Files.isDirectory(dstDir, LinkOption.NOFOLLOW_LINKS)) {
+                    copyBasicPermissions(srcFile, dstDir.toFile())
+                }
+            }
+        }
 
-                override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                    val rel = relKey(dir)
-                    val dstDir = if (rel.isEmpty()) dstRoot else dstRoot.resolve(rel)
-                    val restored = widenedSourceDirs.remove(dir)
-                    val srcFile = dir.toFile()
-                    if (restored != null) {
-                        srcFile.setReadable(restored.first, false)
-                        srcFile.setExecutable(restored.second, false)
-                    }
-                    if (!isExcluded(rel) && Files.isDirectory(dstDir, LinkOption.NOFOLLOW_LINKS)) {
-                        copyBasicPermissions(srcFile, dstDir.toFile())
-                    }
-                    return FileVisitResult.CONTINUE
-                }
+        copyDirRecursive(srcRoot, dstRoot, "")
 
-                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-                    if (exc is NoSuchFileException) return FileVisitResult.CONTINUE
-                    throw exc
-                }
-            },
-        )
-        // Recreate standard empty mountpoint dirs in cloned rootfs so PRoot binds always succeed.
-        listOf("tmp", "var/tmp", "root").forEach { rel ->
-            val dir = File(target, rel).apply { mkdirs() }
-            if (rel != "root") {
-                dir.setReadable(true, false)
-                dir.setWritable(true, false)
-                dir.setExecutable(true, false)
+        // Recreate excluded rootfs mountpoint dirs only when those prefixes were explicitly excluded,
+        // without creating or modifying directories in plain copies (e.g. skipRelativePrefixes = emptySet()).
+        ROOTFS_TEMP_RELATIVE_PATHS.forEach { rel ->
+            if (rel in skipRelativePrefixes) {
+                resolveVerifiedRootfsTempDir(target, rel, createIfMissing = true)?.let(::applyTempDirStickyMode)
+            }
+        }
+        if ("root" in skipRelativePrefixes || skipRelativePrefixes.any { it.startsWith("root/") }) {
+            val rootDir = File(target, "root")
+            if (!Files.isSymbolicLink(rootDir.toPath())) {
+                rootDir.mkdirs()
             }
         }
     }

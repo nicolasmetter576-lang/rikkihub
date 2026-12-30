@@ -5,10 +5,12 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.workspace.deviceCpuArch
+import me.rerere.rikkihub.data.workspace.multiWorkspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.workspaceAgentsInstructions
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.RootfsEnvironment
 
@@ -32,6 +34,12 @@ class WorkspaceReminderTransformer internal constructor(
     private val rootfsEnvironment: (WorkspaceEntity) -> RootfsEnvironment? = { null },
     /** Lightweight remote_path projection for the legacy (no snapshot) path. */
     private val readRemotePath: suspend (String) -> String? = { null },
+    /** Lightweight cloud sandbox config projection for the legacy (no snapshot) path. */
+    private val readSandboxConfig: suspend (String) -> me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity? = { null },
+    /** Zero-network Plan A public host projection for the legacy (no snapshot) path. */
+    private val readSandboxEffectivePublicHost: suspend (String) -> String? = { null },
+    /** Zero-network Plan A public access enabled (non-LOST) projection for the legacy (no snapshot) path. */
+    private val readSandboxPublicAccessEnabled: suspend (String) -> Boolean = { false },
     /** (workspaceId, guest path, files scope) → text; the scope confines the read. */
     private val readInstructions: suspend (String, String, String?) -> String,
 ) : InputMessageTransformer {
@@ -39,13 +47,18 @@ class WorkspaceReminderTransformer internal constructor(
         loadWorkspace = workspaceRepository::getById,
         rootfsEnvironment = workspaceRepository::rootfsEnvironment,
         readRemotePath = workspaceRepository::remotePath,
+        readSandboxConfig = workspaceRepository::sandboxConfig,
+        readSandboxEffectivePublicHost = workspaceRepository::sandboxEffectivePublicHost,
+        readSandboxPublicAccessEnabled = workspaceRepository::sandboxPublicAccessEnabled,
         readInstructions = workspaceRepository::readAgentsInstructions,
     )
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val workspaceId = ctx.assistant.workspaceId?.toString() ?: return messages
+        val caps = ctx.workspaceCapabilities
+        val workspaceIds = ctx.assistant.workspaceIds.map { it.toString() }
+        val workspaceId = workspaceIds.firstOrNull() ?: return messages
 
         val texts = ctx.settings.promptTexts(ctx.assistant)
         val reminder: String
@@ -53,30 +66,67 @@ class WorkspaceReminderTransformer internal constructor(
         val instructionsCwd: String?
         val effectiveFilesScope: String?
         val includeRootAgents: Boolean
-        val caps = ctx.workspaceCapabilities
         if (caps != null) {
             // Never fall back to a different/old workspace when a request supplied capabilities.
             if (caps.workspaceId != workspaceId) return messages
+            if (caps.boundWorkspaces.isNotEmpty() && caps.boundWorkspaces.map { it.workspaceId } != workspaceIds) {
+                return messages
+            }
             // The snapshot carries overrides from the same settings used to build the wire schema.
             instructionsEligible = caps.instructionsEligible
             instructionsCwd = caps.instructionsCwd
             effectiveFilesScope = caps.filesScope
             includeRootAgents = !caps.remoteEnabled && caps.shellReady
-            reminder = caps.reminderPrompt ?: workspaceReminderPrompt(
-                workspaceName = caps.workspaceName,
-                exposedTargets = caps.exposedTargets,
-                cwd = if (caps.instructionsEligible) caps.instructionsCwd else ctx.workspaceCwd,
-                overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
-                capabilities = caps,
-                texts = texts,
-            )
+            reminder = caps.reminderPrompt ?: if (caps.boundWorkspaces.size >= 2) {
+                multiWorkspaceReminderPrompt(
+                    primary = caps,
+                    boundWorkspaces = caps.boundWorkspaces,
+                    overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
+                    texts = texts,
+                )
+            } else {
+                workspaceReminderPrompt(
+                    workspaceName = caps.workspaceName,
+                    exposedTargets = caps.exposedTargets,
+                    cwd = if (caps.instructionsEligible) caps.instructionsCwd else ctx.workspaceCwd,
+                    overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
+                    capabilities = caps,
+                    texts = texts,
+                )
+            }
         } else {
             // 旧路径（未提供快照的调用方）：查 DB + filesReady 门 + 按模式固定清单。
             val workspace = loadWorkspace(workspaceId) ?: return messages
             if (!workspace.filesReady) return messages
             instructionsCwd = ctx.workspaceCwd
             includeRootAgents = !workspace.remoteEnabled && workspace.shellReady
-            if (workspace.remoteEnabled) {
+            if (workspace.isSandbox) {
+                val sandboxCfg = readSandboxConfig(workspaceId)
+                val publicHost = readSandboxEffectivePublicHost(workspaceId)
+                val publicAccessEnabled = readSandboxPublicAccessEnabled(workspaceId)
+                val scopeResult = if (ctx.workspaceCwdScoped == true) {
+                    runCatching { me.rerere.workspace.WorkspaceFilesScope.normalize(ctx.workspaceCwd) }
+                } else {
+                    Result.success(null)
+                }
+                effectiveFilesScope = scopeResult.getOrNull()
+                instructionsEligible = scopeResult.isSuccess
+                reminder = workspaceReminderPrompt(
+                    workspaceName = workspace.name,
+                    exposedTargets = workspace.exposedMountTargets(),
+                    cwd = ctx.workspaceCwd,
+                    overrides = ctx.settings.toolOverrides,
+                    capabilities = null,
+                    remoteEnabled = true,
+                    texts = texts,
+                    backendKind = workspace.backendKind,
+                    sandboxWorkspaceDir = sandboxCfg?.normalizedWorkspaceDir(),
+                    sandboxEffectivePublicHost = publicHost,
+                    sandboxPublicAccessEnabled = publicAccessEnabled,
+                    sandboxIdleMinutes = sandboxCfg?.effectiveIdleMinutes(),
+                    sandboxAutoPause = sandboxCfg?.autoPause ?: true,
+                )
+            } else if (workspace.isSsh) {
                 val remotePath = readRemotePath(workspaceId)
                 val hideRemotePath: Boolean
                 when (ctx.workspaceCwdScoped) {

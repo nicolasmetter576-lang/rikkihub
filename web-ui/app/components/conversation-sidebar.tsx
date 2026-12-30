@@ -86,6 +86,7 @@ import { ConversationRail } from "~/components/conversation-rail";
 import { AppearanceDialog } from "~/components/appearance-dialog";
 import { AppearanceIcon } from "~/components/appearance-icon";
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
+import { useHorizontalWheelScroll } from "~/hooks/use-horizontal-wheel-scroll";
 import { getAssistantDisplayName } from "~/lib/display";
 import { hasCapability, hasLoadedCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
@@ -741,7 +742,7 @@ function FolderBar({
 }: FolderBarProps) {
   const { t } = useTranslation();
 
-  const strip = React.useRef<HTMLDivElement>(null);
+  const strip = useHorizontalWheelScroll<HTMLDivElement>();
   const [edges, setEdges] = React.useState({ start: false, end: false });
   React.useLayoutEffect(() => {
     const element = strip.current!;

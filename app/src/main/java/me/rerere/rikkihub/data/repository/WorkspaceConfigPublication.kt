@@ -22,7 +22,7 @@ internal fun workspaceConfigChangeSpec(
     val newPresets = if (presetsChanged) WorkspaceSubagentPresets.parse(next.subagentPresets) else null
 
     if (current.root != next.root || current.mode != next.mode ||
-        current.remoteEnabled != next.remoteEnabled ||
+        current.backendKind != next.backendKind ||
         current.shellStatus != next.shellStatus ||
         current.linuxRuntimeId != next.linuxRuntimeId ||
         current.exposedMountTargets() != next.exposedMountTargets() ||

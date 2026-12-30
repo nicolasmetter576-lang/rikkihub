@@ -9,6 +9,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ToolApprovalState
@@ -19,6 +20,7 @@ import me.rerere.rikkihub.data.ai.tools.ToolReview
 import me.rerere.rikkihub.data.ai.tools.matchesApprovalTarget
 import me.rerere.rikkihub.data.ai.tools.review
 import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.service.ToolOutputFile
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.generateUnifiedDiff
@@ -756,9 +758,26 @@ object AcpParts {
 fun UIMessage.displayModelOrNull(providers: List<ProviderSetting>): Model? =
     modelId?.let { providers.findModelById(it) }
         ?: snapshotModel()
-        ?: modelSnapshot?.let { Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL) }
+        ?: modelSnapshot?.let {
+            Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL, avatar = it.avatar)
+        }
 
 fun UIMessage.displayModelOrNull(modelsById: Map<Uuid, Model>): Model? =
     modelId?.let { modelsById[it] }
         ?: snapshotModel()
-        ?: modelSnapshot?.let { Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL) }
+        ?: modelSnapshot?.let {
+            Model(modelId = it.modelId, displayName = it.displayName, id = Uuid.NIL, avatar = it.avatar)
+        }
+
+/**
+ * 解析消息展示用的所属供应商后备头像：
+ * 当前模型仍存在时严格按最新供应商设置（显式清除时不从旧快照复活）；
+ * 仅在模型已删除或无 modelId（CLI 消息）时回退到 [ModelSnapshot.providerAvatar]。
+ */
+fun UIMessage.displayProviderAvatarOrNull(providers: List<ProviderSetting>): AIAvatar? {
+    val liveModel = modelId?.let { providers.findModelById(it) }
+    if (liveModel != null) {
+        return liveModel.findProvider(providers, checkOverwrite = false)?.avatar
+    }
+    return modelSnapshot?.providerAvatar
+}

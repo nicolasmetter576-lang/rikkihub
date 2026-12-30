@@ -85,6 +85,8 @@ fun Route.eventsRoutes(
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     draftHandoffChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
+    backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
+    sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
 ) {
     get("/settings/snapshot") {
         val snapshot = projectSettingsForWeb(settingsStore.settingsFlow.value, call.canUseSiwc())
@@ -180,6 +182,45 @@ fun Route.eventsRoutes(
         val workspaceEvents = workspaceUpdateEvents(workspaceRepository.listFlow()).map { event ->
             EventPayload(event = "workspace_update", json = JsonInstant.encodeToString(event))
         }
+        // 云沙箱配置表变化（如首次懒创建写入 sandbox_id）与内存态变化（uncertainCreate / PAUSED / LOST / RUNNING）
+        // 复用现有 workspace_update 失效通道；Web 端拉取 GET /workspaces/{id} 为零远端唤醒查询，不会触发计费。
+        val sandboxConfigEvents = if (sandboxService == null) emptyFlow() else kotlinx.coroutines.flow.flow {
+            var previous: Map<String, me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity>? = null
+            sandboxService.observeAllConfigs().collect { current ->
+                val prev = previous
+                previous = current
+                if (prev != null) {
+                    val changed = buildSet {
+                        for ((id, entity) in current) if (prev[id] != entity) add(id)
+                        for (id in prev.keys) if (id !in current) add(id)
+                    }
+                    if (changed.isNotEmpty()) {
+                        emit(
+                            EventPayload(
+                                event = "workspace_update",
+                                json = JsonInstant.encodeToString(
+                                    me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
+                                        workspaceIds = changed.toList(),
+                                        timestamp = System.currentTimeMillis(),
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val sandboxRuntimeEvents = sandboxService?.runtimeStateChangedIds?.map { workspaceId ->
+            EventPayload(
+                event = "workspace_update",
+                json = JsonInstant.encodeToString(
+                    me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
+                        workspaceIds = listOf(workspaceId),
+                        timestamp = System.currentTimeMillis(),
+                    ),
+                ),
+            )
+        } ?: emptyFlow()
         // Library-only edits (including unassigned roles) must invalidate every client too.
         val presetEvents = subagentPresetRepository?.libraryFlow()?.map {
             EventPayload(event = "subagent_presets_update", json = "{\"timestamp\":${System.currentTimeMillis()}}")
@@ -265,6 +306,23 @@ fun Route.eventsRoutes(
                 delay(250)
             }
         }
+        val backgroundTasksSyncEvents = if (backgroundShellManager != null) {
+            flowOf(EventPayload(event = "background_tasks_sync", json = "{}"))
+        } else {
+            emptyFlow()
+        }
+        val backgroundTaskEvents = backgroundShellManager?.events?.map { event ->
+            EventPayload(
+                event = "background_tasks",
+                json = JsonInstant.encodeToString(event.toSseDto()),
+            )
+        } ?: emptyFlow()
+        val backgroundKeepAliveEvents = backgroundShellManager?.keepAliveState?.map { state ->
+            EventPayload(
+                event = "background_keep_alive",
+                json = JsonInstant.encodeToString(state.toDto()),
+            )
+        }?.distinctUntilChanged() ?: emptyFlow()
         merge(
             workEvents,
             boardEvents,
@@ -272,10 +330,15 @@ fun Route.eventsRoutes(
             conversationListEvents,
             folderEvents,
             workspaceEvents,
+            sandboxConfigEvents,
+            sandboxRuntimeEvents,
             presetEvents,
             skillEvents,
             cliRuntimeEvents,
             sharedRuntimeEvents,
+            backgroundTasksSyncEvents,
+            backgroundTaskEvents,
+            backgroundKeepAliveEvents,
             draftHandoffChanges?.map { EventPayload("draft_handoffs", "{}") } ?: emptyFlow(),
         ).collect { payload ->
             send(data = payload.json, event = payload.event)

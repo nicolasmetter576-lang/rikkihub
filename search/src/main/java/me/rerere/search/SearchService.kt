@@ -30,6 +30,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 import kotlin.uuid.Uuid
 
+internal const val SEARCH_QUERY_DESCRIPTION =
+    "Concise search keywords, not a full sentence. Write them in the language the best sources on the topic " +
+        "are written in: usually English for technology, science and international topics; the local language " +
+        "for region-specific topics such as local news, policies, communities or products. " +
+        "Keep proper nouns, product names and error messages verbatim."
+
 interface SearchService<T : SearchServiceOptions> {
     val name: String
 
@@ -75,6 +81,8 @@ interface SearchService<T : SearchServiceOptions> {
                 is SearchServiceOptions.TinyfishOptions -> TinyfishSearchService
                 is SearchServiceOptions.SerperOptions -> SerperSearchService
                 is SearchServiceOptions.DeepSeekOptions -> DeepSeekSearchService
+                is SearchServiceOptions.KimiOptions -> KimiSearchService
+                is SearchServiceOptions.AnySearchOptions -> AnySearchService
                 is SearchServiceOptions.CustomJsOptions -> CustomJsSearchService
             } as SearchService<T>
         }
@@ -186,6 +194,8 @@ sealed class SearchServiceOptions {
             TinyfishOptions::class to Type("Tinyfish", ::TinyfishOptions),
             SerperOptions::class to Type("Serper", ::SerperOptions),
             DeepSeekOptions::class to Type("DeepSeek", ::DeepSeekOptions),
+            KimiOptions::class to Type("Kimi", ::KimiOptions),
+            AnySearchOptions::class to Type("AnySearch", ::AnySearchOptions),
             CustomJsOptions::class to Type("Custom JS", ::CustomJsOptions),
         )
     }
@@ -338,6 +348,22 @@ sealed class SearchServiceOptions {
     ) : SearchServiceOptions()
 
     @Serializable
+    @SerialName("kimi")
+    data class KimiOptions(
+        override val id: Uuid = Uuid.random(),
+        val apiKey: String = "",
+        val baseUrl: String = KimiSearchService.DEFAULT_BASE_URL,
+    ) : SearchServiceOptions()
+
+    @Serializable
+    @SerialName("anysearch")
+    data class AnySearchOptions(
+        override val id: Uuid = Uuid.random(),
+        /** 可留空，留空时使用按 IP 限制的匿名额度 */
+        val apiKey: String = "",
+    ) : SearchServiceOptions()
+
+    @Serializable
     @SerialName("custom_js")
     data class CustomJsOptions(
         override val id: Uuid = Uuid.random(),
@@ -444,7 +470,7 @@ private fun splitSearchKeys(keys: String): List<String> = keys
 private class DefaultSearchKeyRoulette : SearchKeyRoulette {
     override fun next(keys: String, providerId: String): String {
         val list = splitSearchKeys(keys)
-        return if (list.isNotEmpty()) list.random() else keys
+        return if (list.isNotEmpty()) list.random() else ""
     }
 }
 
@@ -464,7 +490,7 @@ private class LruSearchKeyRoulette(
 ) : SearchKeyRoulette {
     override fun next(keys: String, providerId: String): String {
         val list = splitSearchKeys(keys)
-        if (list.isEmpty()) return keys
+        if (list.isEmpty()) return ""
 
         synchronized(SearchLruFileLock) {
             val now = System.currentTimeMillis()

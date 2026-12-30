@@ -127,6 +127,9 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ai.ChatModelButton
 import me.rerere.rikkihub.ui.components.ui.AssistChip
@@ -745,7 +748,10 @@ internal fun CliSessionSheet(
 
     val catalogSnapshot by catalogStore.catalogs.collectAsState()
     val agents = remember(settings.customCliAgents, settings.builtInCliEnvOverrides) { CliAgent.all(settings) }
-    val boundFreehand = workspace?.mode == WorkspaceMode.FREEHAND && assistant.workspaceId?.toString() == workspace.id
+    val effectivePrimaryId = conversation.effectivePrimaryWorkspaceId(settings)
+    val isLockedEmpty = conversation.isLockedToEmptyWorkspace
+    val effectiveAssistant = conversation.effectiveAssistant(settings) ?: assistant
+    val boundFreehand = workspace?.mode == WorkspaceMode.FREEHAND && effectivePrimaryId?.toString() == workspace.id
     val freehandPicker = boundFreehand || conversation.cliSession?.isFreehandAgy == true
     var installed by remember(workspaceId, workspace?.shellStatus, remoteWorkspace) { mutableStateOf<Set<String>?>(null) }
     var checkFailed by remember(workspaceId) { mutableStateOf(false) }
@@ -1169,11 +1175,12 @@ internal fun CliSessionSheet(
                         agyProfileStore.resolveEffectiveMode(it, guardConfig, it.usesSharedWorkspace)
                     }
                     val busy = generationBusy || live?.busy == true
-                    if (freehandPicker || assistant.workspaceId == null && workspaceId == null) {
+                    if (freehandPicker || effectivePrimaryId == null && workspaceId == null) {
                         val agy = agents.first { it.id == CliAgent.AGY }
                         val reason = when {
+                            isLockedEmpty -> R.string.cli_error_workspace_locked_empty
                             remoteWorkspace -> R.string.freehand_ssh_agy
-                            assistant.workspaceId == null -> R.string.freehand_bind_phone
+                            effectivePrimaryId == null -> R.string.freehand_bind_phone
                             !workspaceResolved -> R.string.cli_status_checking
                             !boundFreehand -> R.string.freehand_changed
                             !workspace.shellReady -> R.string.freehand_linux_needed
@@ -1194,7 +1201,7 @@ internal fun CliSessionSheet(
                             onExit = onExitCliToOrdinaryChat,
                         )
                         when (reason) {
-                            null, R.string.cli_status_checking, R.string.freehand_bind_phone -> Unit
+                            null, R.string.cli_status_checking, R.string.freehand_bind_phone, R.string.cli_error_workspace_locked_empty -> Unit
                             R.string.freehand_check_failed -> TextButton(onClick = { guardRefreshTick++ }) {
                                 Text(stringResource(R.string.cli_agy_refresh))
                             }
@@ -1207,9 +1214,9 @@ internal fun CliSessionSheet(
                             else -> TextButton(onClick = onOpenWorkspace) { Text(stringResource(R.string.cli_open_workspace)) }
                         }
                         if (reason != null || cli == null) return@Column
-                        if (cli.isFreehandAgy && !cli.belongsToFreehandWorkspace(assistant, workspace)) return@Column
+                        if (cli.isFreehandAgy && !cli.belongsToFreehandWorkspace(effectiveAssistant, workspace)) return@Column
                     } else {
-                        if (assistant.workspaceId == null) {
+                        if (effectivePrimaryId == null && !isLockedEmpty) {
                             Text(stringResource(R.string.freehand_bind_phone), style = MaterialTheme.typography.bodySmall)
                         }
                         if (remoteWorkspace) {
@@ -1226,7 +1233,10 @@ internal fun CliSessionSheet(
 
                         if (workspaceId == null) {
                             CliErrorBanner(
-                                message = stringResource(R.string.cli_error_no_workspace),
+                                message = stringResource(
+                                    if (isLockedEmpty) R.string.cli_error_workspace_locked_empty
+                                    else R.string.cli_error_no_workspace
+                                ),
                                 showExitButton = cli != null,
                                 onExit = {
                                     if (conversation.messageNodes.isNotEmpty() && onExitCliToOrdinaryChat != null) {
@@ -1309,11 +1319,19 @@ internal fun CliSessionSheet(
                                     onClick = { userExpandedOptions = !userExpandedOptions },
                                     modifier = Modifier.testTag("cli_session_summary_row"),
                                     leadingContent = {
+                                        val cliProvider = me.rerere.rikkihub.ui.context.LocalSettings.current.providers
+                                            .filterIsInstance<me.rerere.ai.provider.ProviderSetting.AntigravityCli>()
+                                            .firstOrNull()
+                                        val summaryModel = projection.summaryModelIconKey?.let { key ->
+                                            cliProvider?.models?.firstOrNull { it.modelId == key || it.displayName == key }
+                                        }
                                         ComposerModelIcon(
                                             name = projection.summaryModelIconKey,
                                             modifier = Modifier
                                                 .size(20.dp)
                                                 .clearAndSetSemantics {},
+                                            avatar = summaryModel?.avatar,
+                                            providerAvatar = cliProvider?.avatar,
                                         )
                                     },
                                     supportingContent = projection.summaryOtherLabels
@@ -2269,11 +2287,19 @@ private fun CliModelCell(
             .padding(horizontal = 6.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val cliProvider = me.rerere.rikkihub.ui.context.LocalSettings.current.providers
+            .filterIsInstance<me.rerere.ai.provider.ProviderSetting.AntigravityCli>()
+            .firstOrNull()
+        val choiceModel = cliProvider?.models?.firstOrNull {
+            it.modelId == choice.id || (choice.iconKey != null && it.modelId == choice.iconKey)
+        }
         ComposerModelIcon(
             name = choice.iconKey,
             modifier = Modifier
                 .size(15.dp)
                 .clearAndSetSemantics {},
+            avatar = choiceModel?.avatar,
+            providerAvatar = cliProvider?.avatar,
         )
         Spacer(Modifier.width(4.dp))
         Text(

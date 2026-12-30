@@ -294,6 +294,10 @@ internal fun projectSettingsTree(tree: JsonObject): JsonObject = buildJsonObject
                 put(key, projectOAuthState(value))
             }
 
+            key == "quotaQuery" && value is JsonObject -> {
+                put(key, projectQuotaQuery(value))
+            }
+
             key == "proxyUrl" && value is JsonPrimitive -> {
                 put(key, JsonPrimitive(sanitizeUrlUserinfo(value.content)))
             }
@@ -420,12 +424,16 @@ private fun JsonElement.hasSecretContent(): Boolean =
  * shape are dropped (fail-closed for secrets).
  */
 private fun projectSecretPairList(list: JsonArray, field: String): JsonArray {
-    val nameKey = if (field == "headers") "first" else "name"
-    val valueKey = if (field == "headers") "second" else "value"
     return JsonArray(
         list.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            if (!obj.containsKey(nameKey)) return@mapNotNull null
+            val (nameKey, valueKey) = when {
+                field == "headers" && obj.containsKey("first") -> "first" to "second"
+                field == "headers" && obj.containsKey("name") -> "name" to "value"
+                field == "headers" -> return@mapNotNull null
+                obj.containsKey("name") -> "name" to "value"
+                else -> return@mapNotNull null
+            }
             buildJsonObject {
                 for ((k, v) in obj) {
                     if (k == valueKey) {
@@ -442,6 +450,24 @@ private fun projectSecretPairList(list: JsonArray, field: String): JsonArray {
             }
         }
     )
+}
+
+/** Project `quotaQuery`: mask url, body, and header values so user-entered credentials never reach Web clients. */
+private fun projectQuotaQuery(query: JsonObject): JsonObject = buildJsonObject {
+    for ((k, v) in query) {
+        when {
+            k == "url" || k == "body" -> {
+                put(k, JsonPrimitive(""))
+                put(k + CONFIGURED_SUFFIX, JsonPrimitive(v.hasSecretContent()))
+            }
+
+            k == "headers" && v is JsonArray -> {
+                put(k, projectSecretPairList(v, "customHeaders"))
+            }
+
+            else -> put(k, v)
+        }
+    }
 }
 
 /** Project `[{key, value:JsonElement}]` overrides — values may carry secrets. */

@@ -37,15 +37,17 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Show Token & Context Stats [switch]
   - Show Thinking Content [switch]
   - Auto Collapse Thinking [switch]
+  - Thinking & tool steps style
   - Fold long user messages [switch]
   - Fold after (characters)
 - General
+  - IM mode
   - New chat on launch
   - New chat on assistant switch
   - Send on Enter [switch]
   - Show Message Jumper [switch]
   - Message Jumper Position [switch]
-  - Auto Scroll [switch]
+  - After sending
   - Use App Icon-Style Loading Indicator [switch]
   - Enable Blur Effect [switch]
   - Message Generation Haptic Effect [switch]
@@ -130,6 +132,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Automatic retry [switch]
   - Model connection heartbeat [switch]
   - Retry when rate limited [switch]
+  - Force HTTP/1.1
   - Proxy
   - Test Connection
 - MCP

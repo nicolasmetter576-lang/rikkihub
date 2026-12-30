@@ -18,6 +18,7 @@ import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
+import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.utils.fromAndroid
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
@@ -94,6 +95,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import me.rerere.mediagen.provider.MediaGenerationManager
 import me.rerere.rikkihub.data.remote.RemoteFileStore
+
+const val FORCE_HTTP1_PREFERENCE = "network_force_http1"
+
+internal fun OkHttpClient.Builder.applyForceHttp1(forceHttp1: Boolean): OkHttpClient.Builder = apply {
+    if (forceHttp1) {
+        protocols(listOf(Protocol.HTTP_1_1))
+    }
+}
 
 val dataSourceModule = module {
     single {
@@ -173,6 +182,10 @@ val dataSourceModule = module {
 
     single {
         get<AppDatabase>().workspaceRemoteConfigDao()
+    }
+
+    single {
+        get<AppDatabase>().workspaceSandboxConfigDao()
     }
 
     single {
@@ -370,6 +383,7 @@ val dataSourceModule = module {
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
+            .applyForceHttp1(get<Context>().readBooleanPreference(FORCE_HTTP1_PREFERENCE, false))
             .addInterceptor { chain ->
                 val networkSetting = settingsStore.settingsFlow.value.networkSetting
                 val currentProxySetting = Triple(

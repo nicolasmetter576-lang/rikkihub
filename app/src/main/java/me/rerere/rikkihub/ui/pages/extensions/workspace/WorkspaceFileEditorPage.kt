@@ -104,6 +104,9 @@ import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoCandidate
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.workspaceFileExtension
+import me.rerere.rikkihub.ui.components.webview.WebView
+import me.rerere.rikkihub.ui.components.webview.rememberWebViewState
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -422,8 +425,11 @@ internal fun WorkspaceFileEditorPane(
     }
     val editable = document.editable
     val fileName = document.fileName
+    val extension = workspaceFileExtension(fileName)
+    val supportsWebPreview = extension in setOf("html", "htm", "svg")
     val isMarkdown = isWorkspaceMarkdownFile(fileName)
     val fileKey = document.key
+    var showWebPreview by rememberSaveable(fileKey) { mutableStateOf(supportsWebPreview && reveal.isEmpty()) }
     val draftVm: WorkspaceEditorDraftViewModel = viewModel(key = "workspace-editor:$fileKey") {
         WorkspaceEditorDraftViewModel()
     }.also { it.draftStore = draftStore }
@@ -1198,6 +1204,10 @@ internal fun WorkspaceFileEditorPane(
         toaster.show(revertedMessage, type = ToastType.Info)
     }) else null
     val allowSave = !saving && !mustVerify() && validBaseline && dirtyState.value
+    val onToggleWebPreview: (() -> Unit)? = if (!supportsWebPreview || loading || loadError) null else ({
+        if (!showWebPreview) tableFlush.flushNow()
+        showWebPreview = !showWebPreview
+    })
     val fileActions: (@Composable () -> Unit)? = if (!embeddedActions) null else ({
         WorkspaceEmbeddedFileActions(
             saving = saving,
@@ -1207,6 +1217,8 @@ internal fun WorkspaceFileEditorPane(
             onReader = document.openReader?.let { open -> { openAfterSave(open) } },
             onTypography = { typographyOpen = true },
             onRevert = revert,
+            showingWebPreview = showWebPreview,
+            onToggleWebPreview = onToggleWebPreview,
         )
     })
     Scaffold(
@@ -1226,6 +1238,11 @@ internal fun WorkspaceFileEditorPane(
                         }
                     } else IconButton(onClick = { requestLeave() }) {
                         Icon(HugeIcons.FolderOpen, contentDescription = stringResource(R.string.workspace_reference_files))
+                    }
+                    if (onToggleWebPreview != null) {
+                        AppBarAction(onClick = onToggleWebPreview) {
+                            Text(stringResource(if (showWebPreview) R.string.workspace_editor_source else R.string.workspace_editor_preview))
+                        }
                     }
                     if (!loading && !loadError) {
                         document.openReader?.let { openReader ->
@@ -1309,19 +1326,34 @@ internal fun WorkspaceFileEditorPane(
                             TextButton(onClick = { reloadConfirm = true }) { Text(stringResource(R.string.workspace_editor_reload_discard)) }
                         }
                     }
-                    WorkspaceMarkdownEditor(textState, isMarkdown,
-                        Modifier.weight(1f).widthIn(max = 860.dp), readOnly = !editable || !validBaseline || applyingReply, formatKind = workspaceFormatKind(fileName),
-                        scene = ReadingScene.EDIT,
-                        onViewport = { readingViewport = it },
-                        onTuiqiao = onTuiqiao, onZaizao = onZaizao, onTranslate = onTranslate,
-                        active = active, qubagu = qubagu,
-                        reveal = revealRange, onRevealed = { revealRange = null },
-                        flushController = tableFlush,
-                        position = position,
-                        onQuote = host?.onQuote,
-                        onHistoryStep = if (handle == null) null else ::historyStep,
-                        fileActions = fileActions,
-                    )
+                    if (showWebPreview) {
+                        if (embeddedActions && fileActions != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) { fileActions() }
+                        }
+                        WorkspaceWebPreview(
+                            content = textState.text.toString(),
+                            isSvg = extension == "svg",
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        )
+                    } else {
+                        WorkspaceMarkdownEditor(textState, isMarkdown,
+                            Modifier.weight(1f).widthIn(max = 860.dp), readOnly = !editable || !validBaseline || applyingReply, formatKind = workspaceFormatKind(fileName),
+                            scene = ReadingScene.EDIT,
+                            onViewport = { readingViewport = it },
+                            onTuiqiao = onTuiqiao, onZaizao = onZaizao, onTranslate = onTranslate,
+                            active = active, qubagu = qubagu,
+                            reveal = revealRange, onRevealed = { revealRange = null },
+                            flushController = tableFlush,
+                            position = position,
+                            onQuote = host?.onQuote,
+                            onHistoryStep = if (handle == null) null else ::historyStep,
+                            fileActions = fileActions,
+                        )
+                    }
                 }
             }
             val hiddenTranslation = translation?.takeIf { it.collapsed }
@@ -1545,6 +1577,28 @@ internal suspend fun pollRemoteEditorOnce(
     } else if (after.editable && !after.autoSavePaused) {
         onConflict()
     }
+}
+
+@Composable
+private fun WorkspaceWebPreview(
+    content: String,
+    isSvg: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val state = rememberWebViewState(
+        data = content,
+        baseUrl = "https://workspace-preview.invalid/",
+        mimeType = if (isSvg) "image/svg+xml" else "text/html",
+        settings = {
+            allowFileAccess = false
+            allowContentAccess = false
+            builtInZoomControls = true
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        },
+    )
+    WebView(state = state, modifier = modifier)
 }
 
 internal fun CharSequence.sameTextAs(other: String?): Boolean =

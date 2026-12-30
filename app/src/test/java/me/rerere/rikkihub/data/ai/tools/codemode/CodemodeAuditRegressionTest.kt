@@ -215,9 +215,17 @@ class CodemodeAuditRegressionTest {
             )
             val context = ToolExecutionContext(toolCallId = "call", publishMetadataCallback = {}, messageId = "message", partIndex = 0)
             val method = execution.javaClass.declaredMethods.single { it.name == "verifyRuntimeApproval" }.apply { isAccessible = true }
-            assertNotNull(code, method.invoke(execution, current, workspace, grant, context, old.scriptSha256))
+            val liveWorkspaces = mapOf(workspace.id to workspace)
+            val liveSandboxTokens = emptyMap<String, String>()
+            assertNotNull(
+                code,
+                method.invoke(execution, current, workspace, workspace, true, liveWorkspaces, liveSandboxTokens, grant, context, old.scriptSha256),
+            )
             val fresh = grant.copy(dynamicApprovedCapabilityDigest = execution.analyzeApproval(payload).pendingSnapshot.displayedCapabilityDigest)
-            assertNull(code, method.invoke(execution, current, workspace, fresh, context, old.scriptSha256))
+            assertNull(
+                code,
+                method.invoke(execution, current, workspace, workspace, true, liveWorkspaces, liveSandboxTokens, fresh, context, old.scriptSha256),
+            )
         }
     }
 }

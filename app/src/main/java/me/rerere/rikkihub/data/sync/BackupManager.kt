@@ -21,9 +21,11 @@ import me.rerere.rikkihub.data.cli.AgyPendingTurn
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.datastore.cliModelIdentity
+import me.rerere.rikkihub.data.datastore.collectDedicatedAvatarPaths
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.creator.storage.removeLegacyCreatorData
@@ -64,7 +66,9 @@ import me.rerere.rikkihub.data.distill.DistillWorkEntity
 import me.rerere.rikkihub.data.distill.DistillWorkKind
 import me.rerere.rikkihub.data.distill.allReferencedMaterialFiles
 import me.rerere.rikkihub.data.distill.inspectSelectionDownstreamReceiptsInTx
+import me.rerere.rikkihub.data.files.AIAvatarFiles
 import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.files.ReadingFiles
 import me.rerere.rikkihub.data.model.Conversation
@@ -110,6 +114,11 @@ data class PreparedSnapshotArchive(
     val distillTemplateCount: Int = 0,
 )
 
+data class CreatedBackup(
+    val file: File,
+    val missingAvatarFiles: List<String> = emptyList(),
+)
+
 /** Shared archive format and restore lifecycle for local, WebDAV and S3 backups. */
 class BackupManager(
     private val context: Context,
@@ -139,7 +148,17 @@ class BackupManager(
         includeDatabase: Boolean,
         includeFiles: Boolean,
         encryptPassword: String? = null,
-    ): File = withContext(Dispatchers.IO) {
+    ): File = createBackupWithReport(
+        includeDatabase = includeDatabase,
+        includeFiles = includeFiles,
+        encryptPassword = encryptPassword,
+    ).file
+
+    suspend fun createBackupWithReport(
+        includeDatabase: Boolean,
+        includeFiles: Boolean,
+        encryptPassword: String? = null,
+    ): CreatedBackup = withContext(Dispatchers.IO) {
         activeOperations.incrementAndGet()
         try {
             val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
@@ -154,7 +173,7 @@ class BackupManager(
                     includeDatabase = includeDatabase,
                     includeFiles = includeFiles,
                 )
-                if (!encryptPassword.isNullOrEmpty()) {
+                val outFile = if (!encryptPassword.isNullOrEmpty()) {
                     val encrypted = File.createTempFile(
                         "backup_${timestamp}_",
                         ".${BackupEncryption.EXTENSION}",
@@ -172,6 +191,10 @@ class BackupManager(
                     finishedArchive = archive
                     archive
                 }
+                CreatedBackup(
+                    file = outFile,
+                    missingAvatarFiles = stats.missingAvatarFiles,
+                )
             } catch (e: Throwable) {
                 archive.delete()
                 finishedArchive?.delete()
@@ -239,6 +262,9 @@ class BackupManager(
         var distillCoverPin: DistillCoverPin? = null
         var materialNames = emptySet<String>()
         var materialPin: AutoCloseable? = null
+        val referencedAvatars = linkedSetOf<String>()
+        val backupLeaseOwner = "backup:${Uuid.random()}"
+        val filesManagerForLease = GlobalContext.getOrNull()?.getOrNull<FilesManager>()
 
         try {
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
@@ -300,6 +326,7 @@ class BackupManager(
                                     )
                                     materialNames = copy.distillDao().allReferencedMaterialFiles()
                                     materialPin = distillMaterials.pinForBackup(materialNames)
+                                    referencedAvatars += collectStagedDbAvatarPaths(copy)
                                 }
                                 DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
                             } finally {
@@ -349,7 +376,17 @@ class BackupManager(
                         }
                     }
                 }
+                val missingAvatarFiles = mutableListOf<String>()
                 if (includeFiles) {
+                    referencedAvatars += settings.collectDedicatedAvatarPaths()
+                    if (referencedAvatars.isNotEmpty()) {
+                        filesManagerForLease?.attachmentLeases?.withLeaseLock {
+                            referencedAvatars.forEach { rel ->
+                                filesManagerForLease.attachmentLeases.renew(rel, owner = backupLeaseOwner)
+                            }
+                        }
+                    }
+                    val archivedAvatars = mutableSetOf<String>()
                     attachmentFileCount += backupVault(context.filesDir, zip)
                     for (folder in ATTACHMENT_FOLDERS) {
                         if (folder == WorkVault.DIRECTORY) continue
@@ -376,6 +413,15 @@ class BackupManager(
                             if (folder == FileFolders.MEDIA_CREATION &&
                                 file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
                             ) continue
+                            if (folder == FileFolders.UPLOAD && AIAvatar.isDedicatedAvatarPrefix(file.name)) {
+                                val avatarRelPath = "${FileFolders.UPLOAD}/${file.name}"
+                                if (avatarRelPath !in referencedAvatars) continue
+                                PendingRestore.resolveInside(directory, file.name)
+                                addArchiveFile(zip, file, avatarRelPath, buffer)
+                                archivedAvatars += avatarRelPath
+                                attachmentFileCount++
+                                continue
+                            }
                             val relative = if (folder in NESTED_ATTACHMENT_FOLDERS) {
                                 file.relativeTo(directory).invariantSeparatorsPath
                             } else file.name
@@ -384,6 +430,11 @@ class BackupManager(
                             addArchiveFile(zip, file, "$folder/$relative", buffer)
                             attachmentFileCount++
                         }
+                    }
+                    val missing = (referencedAvatars - archivedAvatars).sorted()
+                    if (missing.isNotEmpty()) {
+                        missingAvatarFiles += missing
+                        android.util.Log.w("BackupManager", "Backup missing ${missing.size} referenced avatar file(s): $missing")
                     }
                 }
 
@@ -395,6 +446,7 @@ class BackupManager(
                     databaseBytes = databaseBytes,
                     distillStyleCount = distillStyleCount,
                     distillTemplateCount = distillTemplateCount,
+                    missingAvatarFiles = missingAvatarFiles,
                 )
                 val manifest = BackupManifest(
                     createdAtUtc = Instant.now().toString(),
@@ -414,8 +466,135 @@ class BackupManager(
                 return stats
             }
         } finally {
+            filesManagerForLease?.attachmentLeases?.releaseExcept(backupLeaseOwner, emptySet())
             distillCoverPin?.close()
             materialPin?.close()
+        }
+    }
+
+    private fun collectStagedDbAvatarPaths(stagedDb: AppDatabase): Set<String> = buildSet {
+        val sqlDb = stagedDb.openHelper.readableDatabase
+        val now = System.currentTimeMillis()
+        val likeDirect = "%${AIAvatar.UPLOAD_PATH_PREFIX}%"
+        val likeEscaped = "%upload\\/${AIAvatar.FILE_PREFIX}%"
+        val pageSize = 32
+        val chunkChars = 262_144
+        val chunkOverlap = 128
+
+        fun extractFromText(raw: String) {
+            val extracted = mutableSetOf<String>()
+            me.rerere.rikkihub.data.repository.extractReferencedUploadPathsInto(raw, emptyMap(), extracted)
+            extracted.filterTo(this) { AIAvatar.isValidImagePath(it) }
+        }
+
+        fun scanOversizedRowByChunks(afterRowId: Long): Long? {
+            var nextRowId: Long? = null
+            var totalLen = 0L
+            sqlDb.query(
+                "SELECT rowid, length(messages) FROM message_node WHERE rowid > ? AND (messages LIKE ? OR messages LIKE ?) ORDER BY rowid ASC LIMIT 1",
+                arrayOf(afterRowId.toString(), likeDirect, likeEscaped),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    nextRowId = cursor.getLong(0)
+                    totalLen = cursor.getLong(1)
+                }
+            }
+            val targetRowId = nextRowId ?: return null
+            var pos = 1L // SQLite substr is 1-indexed
+            while (pos <= totalLen) {
+                sqlDb.query(
+                    "SELECT substr(messages, ?, ?) FROM message_node WHERE rowid = ?",
+                    arrayOf(pos.toString(), chunkChars.toString(), targetRowId.toString()),
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)?.let(::extractFromText)
+                    }
+                }
+                if (pos + chunkChars > totalLen) break
+                pos += (chunkChars - chunkOverlap)
+            }
+            return targetRowId
+        }
+
+        var scanFailed = false
+        try {
+            var afterRowId = 0L
+            while (true) {
+                val batch: List<Pair<Long, String>>? = try {
+                    sqlDb.query(
+                        "SELECT rowid, messages FROM message_node WHERE rowid > ? AND (messages LIKE ? OR messages LIKE ?) ORDER BY rowid ASC LIMIT ?",
+                        arrayOf(afterRowId.toString(), likeDirect, likeEscaped, pageSize.toString()),
+                    ).use { cursor ->
+                        buildList {
+                            while (cursor.moveToNext()) {
+                                add(cursor.getLong(0) to (cursor.getString(1) ?: ""))
+                            }
+                        }
+                    }
+                } catch (_: android.database.sqlite.SQLiteBlobTooBigException) {
+                    null
+                }
+
+                if (batch != null) {
+                    for ((rowId, raw) in batch) {
+                        extractFromText(raw)
+                        afterRowId = rowId
+                    }
+                    if (batch.size < pageSize) break
+                } else {
+                    var exhausted = false
+                    repeat(pageSize) {
+                        val single: Pair<Long, String>? = try {
+                            sqlDb.query(
+                                "SELECT rowid, messages FROM message_node WHERE rowid > ? AND (messages LIKE ? OR messages LIKE ?) ORDER BY rowid ASC LIMIT 1",
+                                arrayOf(afterRowId.toString(), likeDirect, likeEscaped),
+                            ).use { cursor ->
+                                if (cursor.moveToFirst()) cursor.getLong(0) to (cursor.getString(1) ?: "") else null
+                            }
+                        } catch (_: android.database.sqlite.SQLiteBlobTooBigException) {
+                            val chunkedRowId = scanOversizedRowByChunks(afterRowId)
+                            if (chunkedRowId == null) {
+                                exhausted = true
+                            } else {
+                                afterRowId = chunkedRowId
+                            }
+                            return@repeat
+                        }
+                        if (single == null) {
+                            exhausted = true
+                            return@repeat
+                        }
+                        extractFromText(single.second)
+                        afterRowId = single.first
+                    }
+                    if (exhausted) break
+                }
+            }
+        } catch (e: Exception) {
+            scanFailed = true
+            android.util.Log.e("BackupManager", "Failed scanning staged message_node avatars; falling back conservatively", e)
+        }
+
+        try {
+            sqlDb.query(
+                "SELECT relative_path FROM attachment_retention WHERE relative_path LIKE ? AND expires_at > ?",
+                arrayOf("${AIAvatar.UPLOAD_PATH_PREFIX}%", now.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val rel = cursor.getString(0) ?: continue
+                    if (AIAvatar.isValidImagePath(rel)) add(rel)
+                }
+            }
+        } catch (e: Exception) {
+            scanFailed = true
+            android.util.Log.e("BackupManager", "Failed scanning staged attachment_retention avatars; falling back conservatively", e)
+        }
+
+        if (scanFailed) {
+            // 扫描异常时保守兜底：纳入盘上合法专用头像，绝不静默漏打在用历史快照。
+            File(context.filesDir, FileFolders.UPLOAD).listFiles().orEmpty()
+                .filter { it.isFile && AIAvatar.isValidFileName(it.name) }
+                .forEach { add("${FileFolders.UPLOAD}/${it.name}") }
         }
     }
 
@@ -449,6 +628,7 @@ class BackupManager(
                     val seen = mutableSetOf<String>()
                     val readingImages = mutableListOf<File>()
                     var restoredEntries = 0
+                    var skippedAvatarCount = 0
                     ZipFile(archive).use { zip ->
                         for (entry in zip.entries()) {
                             currentCoroutineContext().ensureActive()
@@ -466,6 +646,49 @@ class BackupManager(
                             require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
                             check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
                                 "Cannot create backup staging directory"
+                            }
+                            val isDedicatedAvatar = entry.name.startsWith("${FileFolders.UPLOAD}/${AIAvatar.FILE_PREFIX}")
+                            if (isDedicatedAvatar) {
+                                val fileName = entry.name.removePrefix("${FileFolders.UPLOAD}/")
+                                if (!AIAvatar.isValidFileName(fileName)) {
+                                    skippedAvatarCount++
+                                    android.util.Log.w("BackupManager", "Skipping invalid dedicated avatar name in backup: ${entry.name}")
+                                    continue
+                                }
+                                val ok = runCatching {
+                                    zip.getInputStream(entry).use { input ->
+                                        FileOutputStream(target).use { output ->
+                                            AIAvatarFiles.copyBounded(input, output, AIAvatarFiles.MAX_STORED_PNG_BYTES)
+                                        }
+                                    }
+                                    AIAvatarFiles.verifyRestoredPng(target)
+                                }.getOrDefault(false)
+                                if (!ok) {
+                                    skippedAvatarCount++
+                                    runCatching { target.delete() }
+                                    android.util.Log.w("BackupManager", "Skipping corrupt avatar image in backup: ${entry.name}")
+                                    continue
+                                }
+                                // 仅恢复文件不恢复数据库时，若本机已存在同名但内容不同的在用头像，禁止静默覆盖。
+                                if (!includeDatabase) {
+                                    val existing = File(context.filesDir, entry.name)
+                                    if (existing.isFile) {
+                                        val same = runCatching {
+                                            AIAvatarFiles.sha256Hex(existing) == AIAvatarFiles.sha256Hex(target)
+                                        }.getOrDefault(false)
+                                        if (!same) {
+                                            skippedAvatarCount++
+                                            runCatching { target.delete() }
+                                            android.util.Log.w(
+                                                "BackupManager",
+                                                "Skipping conflicting avatar on files-only restore to keep local file: ${entry.name}",
+                                            )
+                                            continue
+                                        }
+                                    }
+                                }
+                                restoredEntries++
+                                continue
                             }
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(target).use { output ->
@@ -535,10 +758,19 @@ class BackupManager(
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(settingsFile, json.encodeToString(settings))
                     }
-                    if (metadata != null) {
+                    val effectiveMetadata = when {
+                        metadata != null -> metadata.copy(skippedAvatarCount = metadata.skippedAvatarCount + skippedAvatarCount)
+                        skippedAvatarCount > 0 -> RestoreMetadata(
+                            source = RestoreSource.LOCAL,
+                            sourceDisplayName = archive.name,
+                            skippedAvatarCount = skippedAvatarCount,
+                        )
+                        else -> null
+                    }
+                    if (effectiveMetadata != null) {
                         PendingRestore.writeDurably(
                             File(staging, PendingRestore.RESTORE_META_FILE_NAME),
-                            BackupDeviceStateStore.stateJson.encodeToString(metadata),
+                            BackupDeviceStateStore.stateJson.encodeToString(effectiveMetadata),
                         )
                     }
                     currentCoroutineContext().ensureActive()
@@ -1055,7 +1287,7 @@ class BackupManager(
             val db = room.openHelper.writableDatabase
             db.execSQL(
                 """DELETE FROM operation_receipts WHERE domain IN
-                   ('WORKSPACE_BINDING','REPLY','AGY')
+                   ('WORKSPACE_BINDING','WORKSPACE_SELECTION','BACKGROUND_SHELL','REPLY','AGY')
                    OR operation_id LIKE 'agy:%' OR operation_id LIKE 'agy-restore:%'"""
             )
             db.execSQL("DELETE FROM reply_turn")
@@ -1198,8 +1430,35 @@ class BackupManager(
                        SELECT 1 FROM conversationentity WHERE id = substr(operation_receipts.object_key, length('conversation:') + 1)
                    ))"""
             )
+            sanitizeWorkspaceSandboxConfigs(db, validateUrls = source == null)
             // Do not ship retired grants or private pointers from SQLite's freed pages.
             if (source != null) db.execSQL("VACUUM")
+        }
+
+        private fun sanitizeWorkspaceSandboxConfigs(
+            db: androidx.sqlite.db.SupportSQLiteDatabase,
+            validateUrls: Boolean,
+        ) {
+            val tableExists = db.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_sandbox_configs' LIMIT 1",
+            ).use { it.moveToFirst() }
+            if (!tableExists) return
+            db.execSQL(
+                """UPDATE workspace_sandbox_configs
+                   SET sandbox_id = NULL, applied_domain = NULL, secret_ref = NULL
+                   WHERE sandbox_id IS NOT NULL OR applied_domain IS NOT NULL OR secret_ref IS NOT NULL""",
+            )
+            if (validateUrls) {
+                db.query("SELECT workspace_id, service, api_url FROM workspace_sandbox_configs").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val service = cursor.getString(1)?.trim().orEmpty()
+                        val apiUrl = cursor.getString(2)?.trim().orEmpty()
+                        if (apiUrl.isEmpty() && service.equals("custom", ignoreCase = true)) continue
+                        // Fail closed on embedded userinfo, invalid scheme, query, or fragment in restored backups.
+                        me.rerere.workspace.sandbox.parseSandboxApiUrl(apiUrl)
+                    }
+                }
+            }
         }
 
         private const val INLINE_CLI_BYTES = 64 * 1024
@@ -1319,6 +1578,8 @@ class BackupManager(
                 File(context.noBackupFilesDir, "agy-tool-results"),
                 File(context.noBackupFilesDir, "agy-revisions"),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),
+                File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceSandboxSecretStore.SECRETS_DIR_NAME),
+                File(context.noBackupFilesDir, me.rerere.rikkihub.service.BackgroundShellLogStore.DIR_NAME),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.ui.pages.translator.TranslatorDraftStore.DIR_NAME),
             ),
         )
@@ -1407,6 +1668,7 @@ internal fun Settings.portableCliSettings(): Settings = copy(
             enabled = provider.enabled,
             models = provider.models.map { it.cliModelIdentity(keepCapabilities = false) },
             needsBinding = provider.models.isNotEmpty() || provider.hostId != null || provider.needsBinding,
+            avatar = provider.avatar,
         )
     },
 )

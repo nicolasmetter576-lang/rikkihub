@@ -337,10 +337,16 @@ fun AssistantDetailPage(id: String) {
 
                         val cli = assistant.defaultCliAgentId?.takeIf { workspace?.remoteEnabled == false || sharedCliReady }
                         val model = modelName(assistant.chatModelId ?: settings.chatModelId, settings.chatEffort(assistant))
-                        val binding = stringResource(
-                            R.string.assistant_detail_workspace,
-                            workspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
-                        )
+                        val workspaceSummary = when {
+                            workspace == null -> stringResource(R.string.assistant_page_workspace_unbound)
+                            assistant.extraWorkspaceIds.isNotEmpty() -> stringResource(
+                                R.string.workspace_bound_more,
+                                workspace.name,
+                                assistant.extraWorkspaceIds.size,
+                            )
+                            else -> workspace.name
+                        }
+                        val binding = stringResource(R.string.assistant_detail_workspace, workspaceSummary)
                         val basic = if (cli != null) {
                             "CLI ${CliAgent.find(settings, cli)?.name ?: cli} · $binding · $model"
                         } else "$model · $binding"

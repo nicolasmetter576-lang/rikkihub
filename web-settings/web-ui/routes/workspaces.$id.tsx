@@ -28,6 +28,8 @@ import { queueSetting } from "@overlay/hooks/use-settings-draft";
 import { updateToolExecution } from "@overlay/lib/tool-execution";
 import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
+import { WorkspaceSandboxCard } from "@overlay/components/workspace/workspace-sandbox-card";
+import { WorkspaceSandboxDialog } from "@overlay/components/workspace/workspace-sandbox-dialog";
 import {
   WorkspaceLocalTransfer,
   useWorkspaceRemoteStatus,
@@ -49,11 +51,16 @@ import {
   WORKSPACE_MODES,
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
   freehandCommandPolicy,
+  invalidateWorkspaceDetail,
+  isWorkspaceSandbox,
   isWorkspaceSharedRuntime,
   isWorkspaceShellReady,
+  isWorkspaceSsh,
+  isWorkspaceTerminalSupported,
   parseModeChangeConflict,
   remoteHostBadgeText,
   resolveWorkspaceToolWireName,
+  sandboxPresetKey,
   workspaceApi,
   workspaceApiMode,
   workspaceCodemodeApproval,
@@ -69,6 +76,7 @@ import {
 import type {
   CodemodeApprovalPolicy,
   CodemodeMode,
+  Workspace,
   WorkspaceMode,
   WorkspaceModeChangePreflightResponse,
 } from "@overlay/types/workspace";
@@ -106,6 +114,13 @@ function WorkspaceDetail({ id }: { id: string }) {
   const { t } = useTranslation("workspace");
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [id]);
   const requestedTab = searchParams.get("tab");
   React.useEffect(() => {
     if (requestedTab !== "book") return;
@@ -117,6 +132,8 @@ function WorkspaceDetail({ id }: { id: string }) {
   }, [requestedTab, id, setSearchParams, t]);
   const [resetEnablementOpen, setResetEnablementOpen] = React.useState(false);
   const [remoteDialogOpen, setRemoteDialogOpen] = React.useState(false);
+  const [sandboxDialogOpen, setSandboxDialogOpen] = React.useState(false);
+  const [sandboxWakeConfirmed, setSandboxWakeConfirmed] = React.useState(false);
   const [unbindRemoteOpen, setUnbindRemoteOpen] = React.useState(false);
   const [unbindingRemote, setUnbindingRemote] = React.useState(false);
   const remoteStatus = useWorkspaceRemoteStatus(id);
@@ -149,24 +166,31 @@ function WorkspaceDetail({ id }: { id: string }) {
 
   // React Query 承载 detail；workspace_update 事件触发 invalidate，跨 App/Web 修改自动可见。
   // rootfs 安装中每 2s 轮询，装完自动变 READY（终端即可用）。
+  // 透传 AbortSignal：离页时取消无观察者的详情 GET，防止迟到旧响应污染缓存。
   const workspaceQuery = useQuery({
     queryKey: workspaceQueryKeys.detail(id),
-    queryFn: () => workspaceApi.get(id),
+    queryFn: ({ signal }) => workspaceApi.get(id, signal),
     enabled: id.length > 0,
     retry: false,
     refetchInterval: (query) =>
       query.state.data?.shellStatus === "INSTALLING" ? 2000 : false,
   });
   const workspace = workspaceQuery.data ?? null;
+  const isSandbox = workspace ? isWorkspaceSandbox(workspace) : false;
+  const isSsh = workspace ? isWorkspaceSsh(workspace) : false;
   const remoteEnabled = workspace?.remoteEnabled === true;
-  const defaultTab = "files";
+  const defaultTab = isSandbox ? "settings" : "files";
   const tab =
     requestedTab === "files" ||
-    requestedTab === "terminal" ||
+    (requestedTab === "terminal" && !isSandbox) ||
     requestedTab === "settings" ||
     (requestedTab === "device" && !remoteEnabled)
       ? requestedTab
       : defaultTab;
+
+  React.useEffect(() => {
+    setSandboxWakeConfirmed(false);
+  }, [workspace?.sandbox?.sandboxId, workspace?.sandbox?.status]);
 
   const settingsPaneRef = React.useRef<HTMLDivElement | null>(null);
   const filesPaneRef = React.useRef<HTMLDivElement | null>(null);
@@ -194,8 +218,8 @@ function WorkspaceDetail({ id }: { id: string }) {
     if (top !== undefined) node.scrollTop = top;
   }, [locationKey, tab]);
 
-  const terminalKey = workspace && isWorkspaceShellReady(workspace)
-    ? workspaceLinuxBrowserKey(workspace) + (remoteEnabled ? workspaceFileBrowserKey(workspace) : "")
+  const terminalKey = workspace && isWorkspaceTerminalSupported(workspace)
+    ? workspaceLinuxBrowserKey(workspace) + (isSsh ? workspaceFileBrowserKey(workspace) : "")
     : null;
   const [filesVisited, setFilesVisited] = React.useState(false);
   const [deviceVisited, setDeviceVisited] = React.useState(false);
@@ -221,12 +245,21 @@ function WorkspaceDetail({ id }: { id: string }) {
     mutationFn: (patch: Parameters<typeof workspaceApi.update>[1]) =>
       workspaceApi.update(id, patch),
     onSuccess: (next) => {
-      setModeNotice("");
-      // 响应即最新实体：直接回填 detail 缓存，并失效列表（名称/状态可能变化）
-      queryClient.setQueryData(workspaceQueryKeys.detail(id), next);
+      if (mountedRef.current) setModeNotice("");
+      // 云沙箱工作区保留缓存中可能更新的运行态 sandbox 字段并触发详情失效，避免迟到 PUT 覆盖 SSE 状态。
+      if (isWorkspaceSandbox(next)) {
+        queryClient.setQueryData<Workspace>(
+          workspaceQueryKeys.detail(next.id),
+          (prev) => (prev ? { ...next, sandbox: prev.sandbox } : next),
+        );
+        void invalidateWorkspaceDetail(queryClient, next.id);
+      } else {
+        queryClient.setQueryData(workspaceQueryKeys.detail(next.id), next);
+      }
       void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
     },
     onError: (caught) => {
+      if (!mountedRef.current) return;
       if (caught instanceof ApiError && caught.code === 409) return refreshConflict();
       reportSettingsError(caught, t("detail.save_failed"));
     },
@@ -264,6 +297,9 @@ function WorkspaceDetail({ id }: { id: string }) {
   const enablementCorrupt =
     workspace.toolEnablementCorrupt === true || workspace.toolEnablement == null;
   const sshBadge = remoteHostBadgeText(workspace);
+  const sandboxBadge = isSandbox
+    ? t("sandbox.badge", { service: t(`sandbox.preset_${sandboxPresetKey(workspace)}`) })
+    : null;
   const exposedMountRows = remoteEnabled
     ? EXPOSED_MOUNT_ROWS.filter((row) => row.target === "/tool_outputs")
     : EXPOSED_MOUNT_ROWS;
@@ -277,9 +313,14 @@ function WorkspaceDetail({ id }: { id: string }) {
     }
   };
 
+  const invalidateSandboxWorkspace = async (targetId: string) => {
+    await invalidateWorkspaceDetail(queryClient, targetId);
+    await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
+  };
+
   const refreshAfterRemoteChange = async () => {
     clearDeepLinkFile();
-    await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.detail(id) });
+    await invalidateWorkspaceDetail(queryClient, id);
     await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
     await queryClient.invalidateQueries({ queryKey: workspaceRemoteStatusKey(id) });
   };
@@ -311,18 +352,30 @@ function WorkspaceDetail({ id }: { id: string }) {
     patch: Parameters<typeof workspaceApi.update>[1],
     clearDeepLink: boolean,
   ) => {
+    const targetId = workspace.id;
     try {
-      const next = await workspaceApi.update(workspace.id, patch);
+      const next = await workspaceApi.update(targetId, patch);
       if ((freehand || patch.mode === "freehand") && patch.mode && next.mode !== patch.mode) {
-        refreshConflict();
-        setModeNotice(t("freehand.unsupported"));
+        if (mountedRef.current) {
+          refreshConflict();
+          setModeNotice(t("freehand.unsupported"));
+        }
         return;
       }
-      if (clearDeepLink) clearDeepLinkFile();
-      queryClient.setQueryData(workspaceQueryKeys.detail(id), next);
+      if (clearDeepLink && mountedRef.current) clearDeepLinkFile();
+      if (isWorkspaceSandbox(next)) {
+        queryClient.setQueryData<Workspace>(
+          workspaceQueryKeys.detail(targetId),
+          (prev) => (prev ? { ...next, sandbox: prev.sandbox } : next),
+        );
+        void invalidateWorkspaceDetail(queryClient, targetId);
+      } else {
+        queryClient.setQueryData(workspaceQueryKeys.detail(targetId), next);
+      }
       void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
-      setPendingModeConfirm(null);
+      if (mountedRef.current) setPendingModeConfirm(null);
     } catch (error) {
+      if (!mountedRef.current) return;
       const conflict = parseModeChangeConflict(error);
       if (error instanceof ApiError && error.code === 409) {
         if (!conflict?.preflight.requiresConfirmation || patch.confirmModeChange) return refreshConflict();
@@ -418,10 +471,10 @@ function WorkspaceDetail({ id }: { id: string }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {workspaceQuery.isRefetchError && (
+      {(workspaceQuery.isRefetchError || workspaceQuery.isPaused) && (
         <div role="alert" className="flex shrink-0 items-center gap-2 text-sm text-destructive">
           <span>{t("detail.refresh_failed")}</span>
-          <Button type="button" variant="outline" size="sm" disabled={workspaceQuery.isFetching}
+          <Button type="button" variant="outline" size="sm" disabled={workspaceQuery.isFetching && !workspaceQuery.isPaused}
             onClick={() => void workspaceQuery.refetch()}>
             {t("detail.refresh")}
           </Button>
@@ -431,9 +484,12 @@ function WorkspaceDetail({ id }: { id: string }) {
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-lg font-semibold [overflow-wrap:anywhere]">{workspace.name}</h1>
-            <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
-              {sshBadge ?? t(`status.${workspace.shellStatus}`)}
+            <Badge variant={sandboxBadge || sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
+              {sandboxBadge ?? sshBadge ?? t(`status.${workspace.shellStatus}`)}
             </Badge>
+            {isSandbox && workspace.sandbox?.needsConfiguration ? (
+              <Badge variant="destructive">{t("sandbox.badge_needs_config")}</Badge>
+            ) : null}
             {!currentMode || modeConflict || currentMode === "normal" ? null : (
               <Badge variant="outline">{t(`list.mode_badge.${currentMode}`)}</Badge>
             )}
@@ -454,7 +510,7 @@ function WorkspaceDetail({ id }: { id: string }) {
           })}
           options={[
             { value: "files", label: t("detail.files") },
-            { value: "terminal", label: t("detail.terminal") },
+            ...(isSandbox ? [] : [{ value: "terminal" as const, label: t("detail.terminal") }]),
             ...(remoteEnabled ? [] : [{ value: "device" as const, label: t("detail.device") }]),
             { value: "settings", label: t("detail.settings") },
           ]}
@@ -472,8 +528,16 @@ function WorkspaceDetail({ id }: { id: string }) {
             className="rk-workspace-config min-h-0 flex-1 space-y-3 overflow-y-auto"
           >
             <p className="font-mono text-xs text-muted-foreground">{workspace.id}</p>
+            {isSandbox ? (
+              <WorkspaceSandboxCard
+                workspaceId={workspace.id}
+                sandbox={workspace.sandbox}
+                onEdit={() => setSandboxDialogOpen(true)}
+                onChanged={invalidateSandboxWorkspace}
+              />
+            ) : null}
             {remoteEnabled ? null : <WorkspaceRootfsInstall workspace={workspace} />}
-            <WorkspaceRuntimeModeCard workspace={workspace} />
+            {isSandbox ? null : <WorkspaceRuntimeModeCard workspace={workspace} />}
 
             {remoteEnabled ? null : (
               <WorkspaceEnvSetupPanel
@@ -483,53 +547,55 @@ function WorkspaceDetail({ id }: { id: string }) {
               />
             )}
 
-            <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 space-y-1">
-                  <h2 className="text-sm font-medium">{t("remote.card_title")}</h2>
-                  <p className="break-all text-xs text-muted-foreground">
-                    {remoteEnabled && workspace.remote
-                      ? t("remote.card_desc_connected", {
-                          username: workspace.remote.username,
-                          host: workspace.remote.host,
-                          port: workspace.remote.port,
-                          path: workspace.remote.remotePath,
-                        })
-                      : t("remote.card_desc_unconnected")}
-                  </p>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={remoteEnabled ? "outline" : "default"}
-                    onClick={() => setRemoteDialogOpen(true)}
-                    data-testid="workspace-remote-edit-btn"
-                  >
-                    {remoteEnabled ? t("remote.edit_btn") : t("remote.connect_btn")}
-                  </Button>
-                  {remoteEnabled ? (
+            {isSandbox ? null : (
+              <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-remote-card">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-1">
+                    <h2 className="text-sm font-medium">{t("remote.card_title")}</h2>
+                    <p className="break-all text-xs text-muted-foreground">
+                      {isSsh && workspace.remote
+                        ? t("remote.card_desc_connected", {
+                            username: workspace.remote.username,
+                            host: workspace.remote.host,
+                            port: workspace.remote.port,
+                            path: workspace.remote.remotePath,
+                          })
+                        : t("remote.card_desc_unconnected")}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <Button
                       type="button"
                       size="sm"
-                      variant="ghost"
-                      onClick={() => setUnbindRemoteOpen(true)}
-                      data-testid="workspace-remote-unbind-btn"
+                      variant={isSsh ? "outline" : "default"}
+                      onClick={() => setRemoteDialogOpen(true)}
+                      data-testid="workspace-remote-edit-btn"
                     >
-                      {t("remote.unbind_btn")}
+                      {isSsh ? t("remote.edit_btn") : t("remote.connect_btn")}
                     </Button>
-                  ) : null}
+                    {isSsh ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setUnbindRemoteOpen(true)}
+                        data-testid="workspace-remote-unbind-btn"
+                      >
+                        {t("remote.unbind_btn")}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
+                <WorkspaceLocalTransfer
+                  workspaceId={workspace.id}
+                  workspaceName={workspace.name}
+                  remoteEnabled={isSsh}
+                  showLinuxHint={!isWorkspaceShellReady(workspace)}
+                  onChanged={refreshAfterRemoteChange}
+                  onOpenLanSync={() => setSyncTarget(workspace.id)}
+                />
               </div>
-              <WorkspaceLocalTransfer
-                workspaceId={workspace.id}
-                workspaceName={workspace.name}
-                remoteEnabled={remoteEnabled}
-                showLinuxHint={!isWorkspaceShellReady(workspace)}
-                onChanged={refreshAfterRemoteChange}
-                onOpenLanSync={() => setSyncTarget(workspace.id)}
-              />
-            </div>
+            )}
 
             {!remoteEnabled ? (
               <WorkspaceLanSync
@@ -544,7 +610,7 @@ function WorkspaceDetail({ id }: { id: string }) {
             ) : null}
 
             <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
-              {!modeConflict && currentMode && modeSelector}
+              {!isSandbox && !modeConflict && currentMode && modeSelector}
               {freehand && !modeConflict && (
                 <div className="space-y-1 border-t pt-2">
                   <p className="text-sm font-medium wrap-anywhere">
@@ -813,7 +879,9 @@ function WorkspaceDetail({ id }: { id: string }) {
                 <div>
                   <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
                   <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
-                  {remoteEnabled ? (
+                  {isSandbox ? (
+                    <p className="mt-1 text-xs text-muted-foreground">{t("sandbox.approval_hint")}</p>
+                  ) : remoteEnabled ? (
                     <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
                   ) : null}
                 </div>
@@ -869,23 +937,65 @@ function WorkspaceDetail({ id }: { id: string }) {
             onScroll={(e) => recordPaneScroll("files", e.currentTarget)}
             className="min-h-0 flex-1 overflow-y-auto"
           >
-            <WorkspaceFileBrowser
-              workspaceId={workspace.id}
-              remoteEnabled={remoteEnabled}
-              topologyKey={workspaceFileBrowserKey(workspace)}
-              linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
-              shellReady={isWorkspaceShellReady(workspace)}
-              isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
-              initialFile={searchParams.get("file")}
-              scrollContainerRef={filesPaneRef}
-              onInitialFileClosed={() =>
-                setSearchParams((current) => {
-                  current.delete("tab");
-                  current.delete("file");
-                  return current;
-                })
-              }
-            />
+            {isSandbox && workspace.sandbox?.needsConfiguration ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-4 py-12 text-center">
+                <p className="max-w-md text-sm text-destructive">{t("sandbox.needs_config_notice")}</p>
+                <Button type="button" size="sm" onClick={() => setSandboxDialogOpen(true)}>
+                  {t("sandbox.edit_btn")}
+                </Button>
+              </div>
+            ) : isSandbox && workspace.sandbox?.status === "LOST" ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-4 py-12 text-center">
+                <p className="max-w-md text-sm text-destructive">{t("sandbox.lost_files_notice")}</p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    setSearchParams((current) => {
+                      current.set("tab", "settings");
+                      return current;
+                    }, { replace: true })
+                  }
+                >
+                  {t("detail.settings")}
+                </Button>
+              </div>
+            ) : isSandbox && workspace.sandbox?.status === "PAUSED" && !sandboxWakeConfirmed ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed px-4 py-12 text-center">
+                <p className="max-w-md text-sm text-muted-foreground">{t("sandbox.paused_files_notice")}</p>
+                <Button type="button" size="sm" onClick={() => setSandboxWakeConfirmed(true)}>
+                  {t("sandbox.paused_wake_action")}
+                </Button>
+              </div>
+            ) : (
+              <WorkspaceFileBrowser
+                workspaceId={workspace.id}
+                remoteEnabled={remoteEnabled}
+                isSandbox={isSandbox}
+                sandboxWakeAllowed={sandboxWakeConfirmed}
+                onRequestSandboxWake={() => setSandboxWakeConfirmed(true)}
+                onOpenSandboxSettings={() =>
+                  setSearchParams((current) => {
+                    current.set("tab", "settings");
+                    return current;
+                  }, { replace: true })
+                }
+                topologyKey={workspaceFileBrowserKey(workspace)}
+                linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
+                shellReady={isWorkspaceShellReady(workspace)}
+                isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
+                initialFile={searchParams.get("file")}
+                scrollContainerRef={filesPaneRef}
+                onInitialFileClosed={() =>
+                  setSearchParams((current) => {
+                    current.delete("tab");
+                    current.delete("file");
+                    return current;
+                  })
+                }
+              />
+            )}
           </div>
         </React.Activity>
       )}
@@ -902,7 +1012,7 @@ function WorkspaceDetail({ id }: { id: string }) {
         </React.Activity>
       )}
 
-      {(tab === "terminal" || (terminalKey && terminalKey === connectedKey)) && (
+      {!isSandbox && (tab === "terminal" || (terminalKey && terminalKey === connectedKey)) && (
         <div
           ref={terminalPaneRef}
           data-workspace-tab-pane="terminal"
@@ -913,7 +1023,7 @@ function WorkspaceDetail({ id }: { id: string }) {
           <WorkspaceTerminal
             key={terminalKey}
             workspaceId={workspace.id}
-            ready={isWorkspaceShellReady(workspace)}
+            ready={isWorkspaceTerminalSupported(workspace)}
             notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
           />
         </div>
@@ -952,23 +1062,41 @@ function WorkspaceDetail({ id }: { id: string }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <WorkspaceRemoteDialog
-        open={remoteDialogOpen}
-        onOpenChange={setRemoteDialogOpen}
-        workspaceId={workspace.id}
-        initialRemote={workspace.remote}
-        remoteEnabled={remoteEnabled}
-        notice={[
-          !remoteEnabled && remoteStatus.data?.localFiles && t("local_transfer.local_files_notice"),
-          freehand && t("freehand.ssh"),
-        ].filter(Boolean).join(" ")}
-        onSubmit={async (payload) => {
-          await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
-          toast.success(t("remote.saved"));
-          await refreshAfterRemoteChange();
-        }}
-        onUnbind={handleUnbindRemote}
-      />
+      {isSandbox ? (
+        <WorkspaceSandboxDialog
+          open={sandboxDialogOpen}
+          onOpenChange={setSandboxDialogOpen}
+          workspaceId={workspace.id}
+          initialSandbox={workspace.sandbox}
+          onSubmit={async (payload) => {
+            const targetId = workspace.id;
+            await workspaceApi.saveWorkspaceSandbox(targetId, payload);
+            await invalidateSandboxWorkspace(targetId);
+            if (mountedRef.current) {
+              clearDeepLinkFile();
+              toast.success(t("sandbox.saved"));
+            }
+          }}
+        />
+      ) : (
+        <WorkspaceRemoteDialog
+          open={remoteDialogOpen}
+          onOpenChange={setRemoteDialogOpen}
+          workspaceId={workspace.id}
+          initialRemote={workspace.remote}
+          remoteEnabled={isSsh}
+          notice={[
+            !isSsh && remoteStatus.data?.localFiles && t("local_transfer.local_files_notice"),
+            freehand && t("freehand.ssh"),
+          ].filter(Boolean).join(" ")}
+          onSubmit={async (payload) => {
+            await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
+            toast.success(t("remote.saved"));
+            await refreshAfterRemoteChange();
+          }}
+          onUnbind={handleUnbindRemote}
+        />
+      )}
 
       <Dialog open={codemodeApprovalOpen && !paused} onOpenChange={setCodemodeApprovalOpen}>
         <DialogContent>

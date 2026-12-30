@@ -210,7 +210,7 @@ object StewardFeed {
     private fun render(message: UIMessage, next: UIMessage?): String {
         fun isLocalCommand(item: UIMessage?) =
             item != null && item.parts.isNotEmpty() && item.parts.all(AcpParts::isLocalCommand)
-        if (message.isSynthetic || isLocalCommand(message) || isLocalCommand(next)) return ""
+        if (message.isSynthetic || message.isNoticeOnly() || isLocalCommand(message) || isLocalCommand(next)) return ""
         val lines = message.parts.mapNotNullTo(ArrayList(message.parts.size)) { part ->
             if (part.isProjectPart()) return@mapNotNullTo null
             when (part) {
@@ -227,7 +227,7 @@ object StewardFeed {
                 is UIMessagePart.Video -> "[视频：${part.url.substringAfterLast('/')}]"
                 is UIMessagePart.Audio -> "[音频：${part.url.substringAfterLast('/')}]"
                 is UIMessagePart.Document -> "[文件：${part.fileName}]"
-                is UIMessagePart.Reasoning, UIMessagePart.Search -> null
+                is UIMessagePart.Reasoning, UIMessagePart.Search, is UIMessagePart.Notice -> null
             }
         }
         if (message.role == MessageRole.USER) BoardDiceBridge.turnSummary(message)?.let(lines::add)

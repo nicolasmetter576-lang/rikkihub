@@ -25,6 +25,9 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
 import me.rerere.rikkihub.data.mutation.ConversationBusyException
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -117,13 +120,20 @@ private data class CliSource(
     val runtimeGeneration: String?,
     val mode: AgyProfileMode,
 ) {
+    val effectiveAssistant = conversation?.effectiveAssistant(settings) ?: assistant
+    val effectivePrimaryId = if (conversation != null) {
+        conversation.effectivePrimaryWorkspaceId(settings)
+    } else {
+        assistant.workspaceId
+    }
+    val lockedEmpty = conversation?.isLockedToEmptyWorkspace == true
     val remote = workspace?.remoteEnabled == true
     val localFreehand = !remote && workspace?.mode == WorkspaceMode.FREEHAND
-    val shared = assistant.workspaceId == null
+    val shared = !lockedEmpty && effectivePrimaryId == null
     val hasHistory = conversation?.messageNodes?.isNotEmpty() == true
     val initial = resolveInitialCliSession(
         override = null,
-        assistant = assistant,
+        assistant = effectiveAssistant,
         remoteWorkspace = remote,
         sharedCliAvailable = shared && hostId != null,
         workspace = workspace,
@@ -182,10 +192,18 @@ internal fun Route.cliSelectionRoutes(
             if (current.assistantId != assistantId) cliChanged()
             current
         }
-        val workspace = assistant.workspaceId?.let { workspaces.getById(it.toString()) }
-        val hostId = if (assistant.workspaceId == null) {
-            workspaces.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
-        } else workspace?.takeUnless { it.remoteEnabled }?.id
+        val effectivePrimaryId = if (conversation != null) {
+            conversation.effectivePrimaryWorkspaceId(settings)
+        } else {
+            assistant.workspaceId
+        }
+        val lockedEmpty = conversation?.isLockedToEmptyWorkspace == true
+        val workspace = effectivePrimaryId?.let { workspaces.getById(it.toString()) }
+        val hostId = when {
+            lockedEmpty -> null
+            effectivePrimaryId == null -> workspaces.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
+            else -> workspace?.takeUnless { it.remoteEnabled }?.id
+        }
         return CliSource(settings, assistant, conversation, hostId, workspace,
             hostId?.let { workspaces.cliHostGeneration(it) }, chat.agyDefaultMode(workspace))
     }
@@ -195,6 +213,7 @@ internal fun Route.cliSelectionRoutes(
         val query = call.request.queryParameters
         val current = source(query["assistantId"].toAssistantUuid(), query["conversationId"]?.toUuid("conversation id"))
         val reason = when {
+            current.lockedEmpty -> "locked_empty"
             current.remote -> "remote"
             current.hostId == null -> "missing"
             else -> null
@@ -216,7 +235,7 @@ internal fun Route.cliSelectionRoutes(
             else -> current.cli?.profileMode ?: current.mode
         }
         val unavailable = when {
-            current.freehand && current.cli?.belongsToFreehandWorkspace(current.assistant, current.workspace) != true -> FREEHAND_AGY_UNAVAILABLE
+            current.freehand && current.cli?.belongsToFreehandWorkspace(current.effectiveAssistant, current.workspace) != true -> FREEHAND_AGY_UNAVAILABLE
             current.remote -> "这台电脑不支持从这里启动 Antigravity。"
             current.workspace == null -> "使用 Freehand 需要绑定本机工作区。"
             !current.localFreehand -> "当前工作区未开启 Freehand。"

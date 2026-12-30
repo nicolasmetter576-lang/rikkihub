@@ -86,11 +86,18 @@ fun ImportExportTab(
         isExporting = true
         scope.launch {
             try {
-                vm.exportToUri(uri, request)
-                toaster.show(
-                    context.getString(R.string.backup_page_backup_success),
-                    type = ToastType.Success,
-                )
+                val missingAvatars = vm.exportToUri(uri, request)
+                if (missingAvatars.isNotEmpty()) {
+                    toaster.show(
+                        context.getString(R.string.backup_page_backup_success_missing_avatars, missingAvatars.size),
+                        type = ToastType.Warning,
+                    )
+                } else {
+                    toaster.show(
+                        context.getString(R.string.backup_page_backup_success),
+                        type = ToastType.Success,
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

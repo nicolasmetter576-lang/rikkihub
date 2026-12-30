@@ -134,6 +134,8 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val offset: Int,
         val atBottom: Boolean,
         val text: TextAnchor? = null,
+        val pinAnchorNodeId: Uuid? = null,
+        val pinAnchorMessageId: Uuid? = null,
     )
 
     @Serializable
@@ -814,8 +816,89 @@ internal class ChatDraftStore(
 
     fun showingCompanion(chat: Conversation) = chat.draftOwner.chat in role
 
-    fun unsentFor(assistantId: Uuid): List<Pair<Uuid, String>> = kept.mapNotNull { (key, draft) ->
-        if (key.assistant != assistantId || draft.blank == null) null else key.id to draft.summary()
+    data class UnsentDraft(
+        val owner: ChatDraft.Owner,
+        val summary: String,
+        val hasAttachments: Boolean,
+    )
+
+    private val discardingOwners = mutableSetOf<ChatDraft.Owner>()
+
+    fun unsentAll(): List<UnsentDraft> = kept.mapNotNull { (key, draft) ->
+        val blank = draft.blank ?: return@mapNotNull null
+        if (blank.id != key.id || blank.assistantId != key.assistant || !blank.newConversation || blank.revision != 0L) {
+            return@mapNotNull null
+        }
+        UnsentDraft(
+            owner = key,
+            summary = draft.summary(),
+            hasAttachments = draft.attachmentUrls().isNotEmpty(),
+        )
+    }
+
+    fun unsentFor(assistantId: Uuid): List<Pair<Uuid, String>> = unsentAll().mapNotNull { entry ->
+        if (entry.owner.assistant != assistantId) null else entry.owner.id to entry.summary
+    }
+
+    suspend fun discardUnsent(owner: ChatDraft.Owner): Boolean {
+        restored.await()
+        val key = owner.chat
+        val candidate = withContext(Dispatchers.Main.immediate) {
+            if (key in discardingOwners) return@withContext null
+            if (open.keys.any { it.id == key.id }) return@withContext null
+            val draft = kept[key] ?: return@withContext null
+            val blank = draft.blank ?: return@withContext null
+            if (blank.id != key.id || blank.assistantId != key.assistant || !blank.newConversation || blank.revision != 0L) {
+                return@withContext null
+            }
+            if (draft.pending.isNotEmpty() || draft.submissionTail?.isActive == true) return@withContext null
+            discardingOwners.add(key)
+            draft
+        } ?: return false
+        try {
+            candidate.saving?.join()
+            val stillEligible = withContext(Dispatchers.Main.immediate) {
+                kept[key] === candidate &&
+                    open.keys.none { it.id == key.id } &&
+                    candidate.blank?.let { it.id == key.id && it.assistantId == key.assistant && it.newConversation && it.revision == 0L } == true &&
+                    candidate.pending.isEmpty() &&
+                    candidate.submissionTail?.isActive != true
+            }
+            if (!stillEligible || repository.existsConversationById(key.id)) return false
+            val deleted = withContext(disk) {
+                try {
+                    val target = file(key)
+                    if (target.exists() && !target.delete()) return@withContext false
+                    target.parentFile?.let { dir ->
+                        if (dir.isDirectory && dir.listFiles().isNullOrEmpty()) dir.delete()
+                    }
+                    true
+                } catch (e: Exception) {
+                    Log.w("ChatDraft", "Could not delete unsent draft: ${e.javaClass.simpleName}")
+                    false
+                }
+            }
+            if (!deleted) return false
+            return withContext(Dispatchers.Main.immediate) {
+                val reopened = open[key]
+                if (reopened != null) {
+                    persistSnapshot(reopened, reopened.blank)
+                    return@withContext false
+                }
+                if (kept[key] !== candidate || candidate.pending.isNotEmpty() || candidate.submissionTail?.isActive == true) {
+                    return@withContext false
+                }
+                kept.remove(key)
+                role.remove(key)
+                candidate.blank = null
+                candidate.saved = null
+                true
+            }
+        } finally {
+            withContext(Dispatchers.Main.immediate) {
+                discardingOwners.remove(key)
+            }
+        }
     }
 
     suspend fun insertIntoMainDraft(conversationId: Uuid, text: String): Boolean {

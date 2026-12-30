@@ -530,7 +530,7 @@ private fun RecommendProviderItem(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AutoAIIcon(
-            name = provider.name,
+            provider = provider,
             modifier = Modifier.size(40.dp)
         )
         Column(
@@ -847,10 +847,10 @@ private fun ProviderItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val badge = Modifier.size(28.dp).alpha(if (provider.enabled) 1f else .62f)
-                if (LocalIconPack.current.id == "physical" && computeAIIconByName(provider.name) != null) {
-                    ComposerModelIcon(provider.name, badge)
+                if (LocalIconPack.current.id == "physical" && (provider.avatar != null || computeAIIconByName(provider.name) != null)) {
+                    ComposerModelIcon(name = provider.name, modifier = badge, avatar = provider.avatar)
                 } else {
-                    AutoAIIcon(name = provider.name, modifier = badge)
+                    AutoAIIcon(provider = provider, modifier = badge)
                 }
                 Column(
                     modifier = Modifier.weight(1f),

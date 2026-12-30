@@ -297,6 +297,7 @@ object SettingsCollectionInterpreter {
             // Multiple changes in one transaction have only one effective workspace transition.
             val bound = (workspaceBaseline.getAssistantById(current.id) ?: current).withWorkspace(decoded.workspaceId)
             decoded.copy(
+                extraWorkspaceIds = bound.extraWorkspaceIds,
                 collaboration = current.collaboration,
                 subagents = bound.subagents,
                 defaultCliAgentId = bound.defaultCliAgentId,
@@ -425,7 +426,7 @@ object SettingsCollectionInterpreter {
         val destinationChanged = !creating && (type != previousType || "baseUrl" in fields) &&
             changesOrigin(objectJson(ProviderSetting.serializer(), current)["baseUrl"], fields["baseUrl"] ?: raw["baseUrl"])
         if (destinationChanged) {
-            raw.keys.removeAll(providerSecretFields + setOf("customHeaders", "balanceOption", "serviceAccountEmail", "projectId"))
+            raw.keys.removeAll(providerSecretFields + setOf("customHeaders", "balanceOption", "quotaQuery", "serviceAccountEmail", "projectId"))
             raw["models"] = strictJson.encodeToJsonElement(base.models.map { model ->
                 model.copy(customHeaders = emptyList(), customBodies = emptyList())
             })
@@ -434,6 +435,9 @@ object SettingsCollectionInterpreter {
         val unknown = fields.keys.filterNot { it in allowed }
         if (unknown.isNotEmpty()) rejectForbidden("Field(s) $unknown cannot be set on a $type provider; writable fields: ${allowed.sorted()}")
         fields["customHeaders"]?.let { fields["customHeaders"] = mergeHeaders(it, if (destinationChanged) emptyList() else existingHeaders) }
+        if ("balanceOption" in fields) {
+            raw.remove("quotaQuery")
+        }
         if ("apiKey" in fields && "apiKeys" !in fields && type in creatableProviderTypes) {
             fields["apiKeys"] = JsonArray(emptyList())
         }
@@ -488,6 +492,13 @@ object SettingsCollectionInterpreter {
                 require(HTTP_TOKEN.matches(h.name)) { "customHeaders: '${h.name.take(64)}' is not a valid header name" }
                 require(h.value.none { it == '\r' || it == '\n' }) { "customHeaders: '${h.name}' must be a single line" }
             }
+        }
+        check("balanceOption") {
+            val path = p.balanceOption.apiPath.trim()
+            require(
+                !path.startsWith("http://", ignoreCase = true) &&
+                    !path.startsWith("https://", ignoreCase = true)
+            ) { "balanceOption.apiPath must be a relative path" }
         }
         check("baseUrl") {
             val url = when (p) {

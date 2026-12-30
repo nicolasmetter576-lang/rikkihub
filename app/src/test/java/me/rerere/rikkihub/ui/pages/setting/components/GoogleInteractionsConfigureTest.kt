@@ -45,14 +45,14 @@ class GoogleInteractionsConfigureTest {
         val ui = source("app/src/main/java/me/rerere/rikkihub/ui/pages/setting/components/ProviderConfigure.kt")
         val google = ui.substringAfter("private fun ProviderConfigureGoogle(")
         assertTrue(google.contains("checked = provider.useInteractionsApi"))
-        assertTrue(google.contains("enabled = !provider.vertexAI"))
+        assertTrue(google.contains("enabled = !provider.vertexAI || useServiceAccount"))
         assertTrue(google.contains("provider.copy(useInteractionsApi = it)"))
         assertTrue(google.contains("provider.copy(vertexAI = it)"))
         assertFalse(google.contains("useInteractionsApi = false"))
         assertFalse(ui.substringBefore("private fun ProviderConfigureGoogle(").contains("checked = provider.useInteractionsApi"))
         for (locale in listOf("values", "values-zh")) {
             val strings = source("app/src/main/res/$locale/strings.xml")
-            for (key in listOf("use_interactions_api", "interactions_hint", "interactions_vertex_hint")) {
+            for (key in listOf("use_interactions_api", "interactions_hint", "interactions_vertex_hint", "interactions_vertex_sa_hint")) {
                 assertTrue(strings.contains("name=\"setting_provider_page_$key\""))
             }
         }

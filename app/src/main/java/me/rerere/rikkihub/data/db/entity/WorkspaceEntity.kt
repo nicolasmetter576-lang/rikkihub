@@ -10,6 +10,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.workspace.Workspace
 import me.rerere.workspace.WorkspaceShellStatus
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 enum class WorkspaceMode(val id: String) {
     NORMAL("normal"),
@@ -102,8 +103,9 @@ data class WorkspaceEntity(
     val firstMessageFileSnapshotDepth: Int = 1,
     @ColumnInfo("previous_workspace_config")
     val previousWorkspaceConfig: String? = null,
+    // 物理列 remote_enabled (INTEGER NOT NULL DEFAULT 0) 按固定码映射到 WorkspaceBackendKind: 0=LOCAL, 1=SSH_DIRECT, 2=SANDBOX
     @ColumnInfo("remote_enabled", defaultValue = "0")
-    val remoteEnabled: Boolean = false,
+    val backendKind: WorkspaceBackendKind = WorkspaceBackendKind.LOCAL,
     // 脚本编排（Codemode）运行方式：off | hybrid | only（DB50 -> DB51）
     @ColumnInfo("codemode_mode", defaultValue = "off")
     val codemodeMode: String = CodemodeMode.OFF.id,
@@ -116,6 +118,21 @@ data class WorkspaceEntity(
     @ColumnInfo("freehand", defaultValue = "0")
     val freehand: Boolean = false,
 ) {
+    val isLocal: Boolean
+        get() = backendKind == WorkspaceBackendKind.LOCAL
+
+    val isSsh: Boolean
+        get() = backendKind == WorkspaceBackendKind.SSH_DIRECT
+
+    val isSandbox: Boolean
+        get() = backendKind == WorkspaceBackendKind.SANDBOX
+
+    /** 兼容投影：非本地后端（SSH 或云沙箱）均为 true；需区分 SSH 与云沙箱时必须用 [isSsh] / [isSandbox] / [backendKind]。 */
+    val remoteEnabled: Boolean
+        get() = backendKind != WorkspaceBackendKind.LOCAL
+
+    fun withBackendKind(kind: WorkspaceBackendKind): WorkspaceEntity = copy(backendKind = kind)
+
     val mode: WorkspaceMode
         get() = if (freehand) WorkspaceMode.FREEHAND else WorkspaceMode.NORMAL
 
@@ -137,7 +154,7 @@ data class WorkspaceEntity(
 
     /** 本机工作区是否绑定全局共享 Linux 环境。 */
     val isSharedRuntime: Boolean
-        get() = !remoteEnabled && linuxRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
+        get() = isLocal && linuxRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
 
     /** 命令行工具、交互终端与本机 CLI 智能体是否就绪。 */
     val shellReady: Boolean
@@ -154,8 +171,8 @@ data class WorkspaceEntity(
 
     fun exposedMountTargets(): Set<String> = buildSet {
         if (mode == WorkspaceMode.FREEHAND) return emptySet()
-        if (!remoteEnabled && exposeSkills) add("/skills")
-        if (!remoteEnabled && exposeUpload) add("/upload")
+        if (isLocal && exposeSkills) add("/skills")
+        if (isLocal && exposeUpload) add("/upload")
         // /subagent_runs 与 /tool_outputs 共用一个暴露开关, 避免为日志目录新增 DB 列
         if (exposeToolOutputs) {
             add("/tool_outputs")

@@ -118,13 +118,20 @@ internal fun <T : Any> rememberBackupAction(
 internal fun <T : Any> RemoteBackupButton(
     vm: BackupVM,
     selection: () -> T,
-    upload: suspend (T, String?) -> Unit,
+    upload: suspend (T, String?) -> List<String>,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val start = rememberBackupAction(vm, selection) { target, password ->
-        upload(target, password)
-        toaster.show(context.getString(R.string.backup_page_backup_success), type = ToastType.Success)
+        val missingAvatars = upload(target, password)
+        if (missingAvatars.isNotEmpty()) {
+            toaster.show(
+                context.getString(R.string.backup_page_backup_success_missing_avatars, missingAvatars.size),
+                type = ToastType.Warning,
+            )
+        } else {
+            toaster.show(context.getString(R.string.backup_page_backup_success), type = ToastType.Success)
+        }
     }
     Button(
         enabled = start != null,

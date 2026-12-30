@@ -34,7 +34,7 @@ type ImportBatch = {
 
 function catalogKey(provider: ProviderProfile, revision: number) {
   // A display origin omits paths and query strings. Compare the full projected connection in memory.
-  return hashKey([{ ...provider, models: undefined, name: undefined, enabled: undefined, balanceOption: undefined }, revision]);
+  return hashKey([{ ...provider, models: undefined, name: undefined, enabled: undefined, balanceOption: undefined, quotaQuery: undefined }, revision]);
 }
 
 function savedSource(provider: ProviderProfile) {

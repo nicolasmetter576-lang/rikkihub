@@ -1,13 +1,50 @@
 package me.rerere.rikkihub.ui.components.message
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
+import kotlinx.coroutines.delay
 import me.rerere.ai.ui.OpenAIReasoningMetadata
 import me.rerere.ai.ui.ReasoningType
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.local.ChartSpec
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
+import me.rerere.rikkihub.data.board.workContact
+import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.repository.memoryId
+import me.rerere.rikkihub.ui.components.message.tools.ToolUIContext
+import me.rerere.rikkihub.ui.components.message.tools.ToolUIRegistry
+import me.rerere.rikkihub.ui.components.message.tools.localizedTitle
+import me.rerere.rikkihub.ui.components.message.tools.reviewInfo
+import me.rerere.rikkihub.ui.components.ui.chainOfThoughtMutedColor
+import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.modifier.shimmer
 import me.rerere.rikkihub.utils.extractThinkingTitle
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.DurationUnit
 
 private val STANDALONE_EMPTY_HTML_COMMENT = Regex("^<!--\\s*-->$")
 private val ORDERED_LIST_PREFIX = Regex("^\\d+[.)]\\s+")
@@ -37,6 +74,187 @@ sealed interface ThinkingStep {
     data class ServerToolStep(
         val tool: UIMessagePart.ServerTool,
     ) : ThinkingStep
+}
+
+/**
+ * 文本样式下思考链折叠后的一行摘要。
+ *
+ * 流式阶段展示当前思考标题/耗时或正在运行的工具名；完成后汇总思考时长与工具调用次数。
+ */
+@Composable
+fun ThinkingStepsSummary(
+    steps: List<ThinkingStep>,
+    loading: Boolean,
+    modifier: Modifier = Modifier,
+    assistant: Assistant? = null,
+    workspaceCwd: String? = null,
+) {
+    val activeStep = if (loading) steps.lastOrNull { it.isRunning() } else null
+    val settings = LocalSettings.current
+    AnimatedContent(
+        targetState = activeStep,
+        contentKey = { step ->
+            when (step) {
+                is ThinkingStep.ReasoningStep ->
+                    "reasoning:${step.reasoning.createdAt}:${extractStreamingThinkingTitle(step.segments, step.reasoning.reasoning)}"
+
+                is ThinkingStep.ToolStep -> "tool:${step.tool.toolCallId}:${step.tool.toolName}"
+                is ThinkingStep.ServerToolStep -> "server_tool:${step.tool.toolCallId}:${step.tool.toolName}"
+                else -> "finished"
+            }
+        },
+        transitionSpec = {
+            (slideInVertically { height -> height } + fadeIn())
+                .togetherWith(slideOutVertically { height -> -height } + fadeOut())
+                .using(SizeTransform(clip = true))
+        },
+        modifier = modifier,
+    ) { step ->
+        when (step) {
+            is ThinkingStep.ReasoningStep -> ActiveReasoningSummary(step = step)
+
+            is ThinkingStep.ToolStep -> {
+                val tool = step.tool
+                val contact = tool.workContact()
+                val contactLabelRes = when (contact?.action) {
+                    "ask" -> R.string.work_contact_ask
+                    "reply" -> R.string.work_contact_reply
+                    "wait" -> R.string.work_contact_wait
+                    "status" -> R.string.work_contact_status
+                    "wake" -> R.string.work_contact_wake
+                    "message" -> R.string.work_contact_message
+                    else -> null
+                }
+                val reviewTitle = tool.reviewInfo()?.takeUnless { it.isCommand }?.localizedTitle()
+                val title = when {
+                    contactLabelRes != null -> stringResource(contactLabelRes)
+                    reviewTitle != null -> reviewTitle
+                    else -> ToolUIRegistry.resolve(tool, settings.toolOverrides).title(
+                        ToolUIContext(
+                            tool = tool,
+                            arguments = tool.inputAsPartialJson(),
+                            content = null,
+                            loading = true,
+                            memoryId = assistant?.memoryId,
+                            workspaceCwd = workspaceCwd,
+                        )
+                    )
+                }
+                SummaryText(text = title, loading = true)
+            }
+
+            is ThinkingStep.ServerToolStep -> SummaryText(
+                text = stringResource(R.string.chat_message_tool_call_generic, step.tool.toolName),
+                loading = true,
+            )
+
+            else -> SummaryText(text = finishedSummary(steps), loading = false)
+        }
+    }
+}
+
+@Composable
+private fun SummaryText(text: String, loading: Boolean) {
+    Text(
+        text = text,
+        style = summaryTextStyle(),
+        color = chainOfThoughtMutedColor(),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.shimmer(isLoading = loading),
+    )
+}
+
+@Composable
+private fun ActiveReasoningSummary(
+    step: ThinkingStep.ReasoningStep,
+    modifier: Modifier = Modifier,
+) {
+    val reasoning = step.reasoning
+    val duration by produceState(resolveReasoningDuration(reasoning, loading = true), reasoning.createdAt) {
+        while (true) {
+            value = resolveReasoningDuration(reasoning, loading = true, now = Clock.System.now())
+            delay(100)
+        }
+    }
+    val title = if (step.hasVisibleContent) {
+        extractStreamingThinkingTitle(step.segments, reasoning.reasoning)
+    } else {
+        null
+    }
+    val textStyle = summaryTextStyle()
+    val color = chainOfThoughtMutedColor()
+    Row(
+        modifier = modifier.shimmer(isLoading = true),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title ?: if (duration >= 50.milliseconds) {
+                stringResource(
+                    R.string.deep_thinking_seconds,
+                    duration.toDouble(DurationUnit.SECONDS).toFloat(),
+                )
+            } else {
+                stringResource(R.string.deep_thinking)
+            },
+            style = textStyle,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (title != null && duration >= 50.milliseconds) {
+            Text(
+                text = duration.toString(DurationUnit.SECONDS, 1),
+                style = textStyle,
+                color = color,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun summaryTextStyle(): TextStyle =
+    MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalTextStyle.current.fontFamily)
+
+@Composable
+private fun finishedSummary(steps: List<ThinkingStep>): String {
+    val thinkingDuration = steps.fold(Duration.ZERO) { acc, step ->
+        val reasoning = (step as? ThinkingStep.ReasoningStep)?.reasoning ?: return@fold acc
+        acc + resolveReasoningDuration(reasoning, loading = false)
+    }
+    val hasReasoning = steps.any { it is ThinkingStep.ReasoningStep }
+    val toolCount = steps.count { it is ThinkingStep.ToolStep || it is ThinkingStep.ServerToolStep }
+
+    val parts = buildList {
+        if (hasReasoning) {
+            if (thinkingDuration >= 50.milliseconds) {
+                add(
+                    stringResource(
+                        R.string.deep_thinking_seconds,
+                        thinkingDuration.toDouble(DurationUnit.SECONDS).toFloat(),
+                    )
+                )
+            } else {
+                add(stringResource(R.string.deep_thinking))
+            }
+        }
+        if (toolCount > 0) {
+            add(stringResource(R.string.chain_of_thought_summary_tools, toolCount))
+        }
+    }
+    return parts.joinToString(" · ").ifEmpty {
+        stringResource(R.string.chain_of_thought_summary_steps, steps.size)
+    }
+}
+
+/** 步骤是否还在进行中；等待审批的工具不算，它会单独显示出来 */
+private fun ThinkingStep.isRunning(): Boolean = when (this) {
+    is ThinkingStep.ReasoningStep -> reasoning.finishedAt == null
+    is ThinkingStep.ToolStep -> !tool.isExecuted && !tool.isPending
+    is ThinkingStep.ServerToolStep -> !tool.isFinished
 }
 
 /**
@@ -203,6 +421,8 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                 flushReasoningRun()
                 currentThinkingSteps.add(ThinkingStep.ServerToolStep(part))
             }
+
+            is UIMessagePart.Notice -> return@fastForEachIndexed
 
             else -> {
                 flushThinkingSteps()

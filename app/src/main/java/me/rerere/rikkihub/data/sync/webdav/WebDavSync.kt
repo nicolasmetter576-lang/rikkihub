@@ -64,8 +64,17 @@ class WebDavSync(
         Log.i(TAG, "testConnection: Connection successful")
     }
 
-    suspend fun backup(config: WebDavConfig, encryptPassword: String? = null) = withContext(Dispatchers.IO) {
-        val file = prepareBackupFile(config, encryptPassword)
+    suspend fun backup(config: WebDavConfig, encryptPassword: String? = null) {
+        backupWithReport(config, encryptPassword)
+    }
+
+    suspend fun backupWithReport(config: WebDavConfig, encryptPassword: String? = null): List<String> = withContext(Dispatchers.IO) {
+        val created = backupManager.createBackupWithReport(
+            includeDatabase = WebDavConfig.BackupItem.DATABASE in config.items,
+            includeFiles = WebDavConfig.BackupItem.FILES in config.items,
+            encryptPassword = encryptPassword,
+        )
+        val file = created.file
         val client = getClient(config)
         val scope = scopeFor(config)
         val partialName = "${file.name}.partial"
@@ -120,6 +129,7 @@ class WebDavSync(
             )
 
             Log.i(TAG, "backup: Uploaded ${file.name} (${file.length().fileSizeToString()})")
+            created.missingAvatarFiles
         } finally {
             file.delete()
         }

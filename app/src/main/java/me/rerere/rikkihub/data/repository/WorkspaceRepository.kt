@@ -37,11 +37,18 @@ import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
+import me.rerere.rikkihub.data.db.dao.WorkspaceSandboxConfigDAO
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.model.LockedWorkspaceMutation
+import me.rerere.rikkihub.data.model.normalizeWorkspaceIdsWithReport
+import me.rerere.rikkihub.data.model.withWorkspaceIds
+import me.rerere.rikkihub.data.model.withoutWorkspace
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.WorkspaceArchiveResult
 import me.rerere.workspace.WorkspaceCommandResult
@@ -70,7 +77,12 @@ import me.rerere.workspace.WorkspaceTransferItemResult
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
+import me.rerere.workspace.sandbox.SandboxWorkspaceBackend
+import me.rerere.workspace.sandbox.normalizeSandboxWorkspaceDir
 import me.rerere.workspace.ssh.SshWorkspaceBackend
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -78,7 +90,7 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import kotlin.uuid.Uuid
 
-class WorkspaceRepository(
+class WorkspaceRepository internal constructor(
     private val dao: WorkspaceDAO,
     private val manager: WorkspaceBackend,
     private val settingsStore: SettingsStore,
@@ -90,12 +102,24 @@ class WorkspaceRepository(
     private val onDeleted: suspend (workspaceId: String) -> Unit = {},
     private val onBackendTopologyChanged: (WorkspaceEntity) -> Unit = {},
     private val remoteConfigDao: WorkspaceRemoteConfigDAO? = null,
+    private val sandboxConfigDao: WorkspaceSandboxConfigDAO? = null,
+    private val sandboxBackend: SandboxWorkspaceBackend? = null,
+    private val onSandboxDelete: (suspend (workspaceId: String, skipRemoteKill: Boolean, remove: () -> Unit) -> Unit)? = null,
+    private val onSandboxSecretDeleted: (secretRef: String?) -> Unit = {},
     val runtimeCoordinator: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator? = null,
     private val runtimeManagerProvider: (() -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager)? = null,
     private val localWorkspaceManager: WorkspaceManager? = null,
     private val onTopologyDeleted: (root: String) -> Unit = {},
     private val restoreGeneration: () -> String = { "" },
     private val directSsh: SshWorkspaceBackend? = null,
+    private val deleteRowAndCleanReferences: (suspend (workspaceId: String) -> Pair<Int, List<LockedWorkspaceMutation>>)? = null,
+    private val normalizeLockedConversationsAfterLocal: (suspend (workspaceId: String) -> List<LockedWorkspaceMutation>)? = null,
+    private val onWorkspaceBindingsMutated: (suspend (List<LockedWorkspaceMutation>) -> Unit)? = null,
+    private val unavailableDeviceNoteFile: File? = null,
+    private val stopBackgroundTasksForWorkspace: (suspend (workspaceId: String, reason: String) -> Unit)? = null,
+    private val purgeBackgroundTasksForWorkspace: (suspend (workspaceId: String) -> Unit)? = null,
+    private val activeBackgroundTaskCountForWorkspace: ((workspaceId: String) -> Int)? = null,
+    private val hasUnconfirmedBackgroundTaskForWorkspace: ((workspaceId: String) -> Boolean)? = null,
 ) {
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -203,8 +227,130 @@ class WorkspaceRepository(
     internal suspend fun remoteSubagentTarget(workspaceId: String) =
         remoteConfigDao?.getByWorkspaceId(workspaceId)?.toEndpointConfig()
 
-    suspend fun remotePath(workspaceId: String): String? =
-        remoteConfigDao?.getRemotePathByWorkspaceId(workspaceId)?.takeIf { it.isNotBlank() }
+    suspend fun remotePath(workspaceId: String): String? {
+        val workspace = dao.getById(workspaceId) ?: return null
+        if (!workspace.isSsh) return null
+        return remoteConfigDao?.getRemotePathByWorkspaceId(workspaceId)?.takeIf { it.isNotBlank() }
+    }
+
+    /** Zero-network, zero-Keystore cloud sandbox config lookup. */
+    suspend fun sandboxConfig(workspaceId: String): WorkspaceSandboxConfigEntity? =
+        sandboxConfigDao?.getByWorkspaceId(workspaceId)
+
+    /** Normalized POSIX workspace directory for a cloud sandbox workspace; null for non-sandbox workspaces. */
+    suspend fun sandboxWorkspaceDir(workspaceId: String): String? {
+        val workspace = dao.getById(workspaceId) ?: return null
+        if (!workspace.isSandbox) return null
+        return sandboxConfigDao?.getByWorkspaceId(workspaceId)?.normalizedWorkspaceDir()
+    }
+
+    /** Zero-network Plan A effective public host (`<sandboxId>.<domain>`) when live, non-LOST, and public access is enabled. */
+    suspend fun sandboxEffectivePublicHost(workspaceId: String): String? {
+        val workspace = dao.getById(workspaceId) ?: return null
+        if (!workspace.isSandbox) return null
+        val (cfg, projection) = readConsistentSandboxConfigAndProjection(workspaceId) ?: return null
+        val activeSandboxId = cfg.sandboxId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val status = projection?.status?.takeIf { projection.statusSandboxId == activeSandboxId }
+        return me.rerere.rikkihub.data.workspace.computeEffectiveSandboxPublicHost(cfg, projection, status)
+    }
+
+    /**
+     * Zero-network Plan A public port intent/active check (excludes LOST instances).
+     * True when `publicAccess == true` and either the sandbox has not yet been lazily created (`sandboxId == null`)
+     * or the tracked instance is not known to be [me.rerere.workspace.sandbox.SandboxStatus.LOST].
+     */
+    suspend fun sandboxPublicAccessEnabled(workspaceId: String): Boolean {
+        val workspace = dao.getById(workspaceId) ?: return false
+        if (!workspace.isSandbox) return false
+        val (cfg, projection) = readConsistentSandboxConfigAndProjection(workspaceId) ?: return false
+        if (!cfg.publicAccess) return false
+        val activeSandboxId = cfg.sandboxId?.trim()?.takeIf { it.isNotEmpty() }
+        if (
+            activeSandboxId != null &&
+            projection != null &&
+            projection.status == me.rerere.workspace.sandbox.SandboxStatus.LOST &&
+            projection.statusSandboxId == activeSandboxId
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private suspend fun readConsistentSandboxConfigAndProjection(
+        workspaceId: String,
+    ): Pair<WorkspaceSandboxConfigEntity, me.rerere.workspace.sandbox.SandboxSessions.RuntimeProjection?>? {
+        val configDao = sandboxConfigDao ?: return null
+        val backend = sandboxBackend ?: return configDao.getByWorkspaceId(workspaceId)?.let { it to null }
+        var lastEntity: WorkspaceSandboxConfigEntity? = null
+        var lastProjection: me.rerere.workspace.sandbox.SandboxSessions.RuntimeProjection? = null
+        repeat(3) {
+            val before = backend.runtimeProjectionByWorkspaceId(workspaceId)
+            val entity = configDao.getByWorkspaceId(workspaceId) ?: return null
+            val after = backend.runtimeProjectionByWorkspaceId(workspaceId)
+            if (
+                before.entryId == after.entryId &&
+                before.stateVersion == after.stateVersion &&
+                before.generation == after.generation
+            ) {
+                return entity to after
+            }
+            lastEntity = entity
+            lastProjection = after
+        }
+        val entity = lastEntity ?: return null
+        return entity to (lastProjection ?: backend.runtimeProjectionByWorkspaceId(workspaceId))
+    }
+
+    /**
+     * Zero-network, secret-free identity fingerprint for approvals, previews, and read-coverage tracking.
+     * Anchored on [WorkspaceSandboxConfigEntity.revision] (and creation/dir config) rather than `sandboxId`
+     * so first-turn lazy creation (`null -> id` under the same revision) does not invalidate in-flight approvals,
+     * while any config edit, reset, or instance clear atomically rotates `revision` and revokes stale grants.
+     */
+    internal suspend fun sandboxIdentityFingerprint(workspaceId: String): String? {
+        val cfg = sandboxConfigDao?.getByWorkspaceId(workspaceId) ?: return null
+        return listOf(
+            cfg.service,
+            cfg.apiUrl,
+            cfg.domain,
+            cfg.template,
+            cfg.normalizedWorkspaceDir(),
+            cfg.publicAccess,
+            cfg.revision,
+        ).joinToString("\u0000")
+    }
+
+    /**
+     * Short token embedded in [workspaceToolViewFingerprint] to revoke pending tools on sandbox edit/reset.
+     * Anchored strictly on `revision` (rotated atomically on every config edit, reset, or sandbox clear)
+     * so first lazy-create (`null -> created`) in a multi-tool turn never triggers spurious `VIEW_STALE`.
+     */
+    internal suspend fun sandboxViewToken(workspaceId: String): String? {
+        val cfg = sandboxConfigDao?.getByWorkspaceId(workspaceId) ?: return null
+        return cfg.revision.takeIf { it.isNotBlank() }
+    }
+
+    /** Publishes a cloud sandbox config/reset change through [runtimeGate] so pending tools and sessions invalidate. */
+    internal suspend fun notifySandboxConfigChanged(id: String) {
+        var baseline: WorkspaceEntity? = null
+        runtimeGate.publishPrepared(
+            workspaceId = id,
+            prepare = {
+                val current = dao.getById(id)
+                baseline = current
+                if (current == null || !current.isSandbox) null else WorkspaceChangeSpec.structural()
+            },
+            publish = {
+                val current = baseline ?: return@publishPrepared Unit
+                sessionInvalidation.closeWorkspace(current.id, current.root, affectedStableIds = null)
+                val now = maxOf(System.currentTimeMillis(), current.updatedAt + 1L)
+                dao.touchUpdatedAt(id, now)
+                dao.getById(id)?.let { updated ->
+                    runCatching { onBackendTopologyChanged(updated) }
+                }
+            },
+        )
+    }
 
     /** 所有 App/Web 配置写入都在同一发布通道：先封准入并等待受影响操作，再事务写列差分。 */
     suspend fun update(
@@ -257,8 +403,9 @@ class WorkspaceRepository(
                 }
                 val base = baseline
                 if (base != null && next != null) {
-                    if (base.mode != next.mode || base.remoteEnabled != next.remoteEnabled || base.linuxRuntimeId != next.linuxRuntimeId) {
+                    if (base.mode != next.mode || base.backendKind != next.backendKind || base.linuxRuntimeId != next.linuxRuntimeId) {
                         check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再切换。" }
+                        check(!hasUnconfirmedBackgroundTask(id)) { "后台命令尚未确认退出，请检查运行环境后再切换。" }
                     }
                 }
                 if (next == null) null else dao.updateInTransaction(id) { latest ->
@@ -269,7 +416,7 @@ class WorkspaceRepository(
                     check(merged == next) { "Workspace configuration transform must be deterministic" }
                     merged
                 }?.also { updated ->
-                    if (base != null && updated.remoteEnabled != base.remoteEnabled) {
+                    if (base != null && updated.backendKind != base.backendKind) {
                         runCatching { onBackendTopologyChanged(updated) }
                     }
                 }
@@ -358,7 +505,14 @@ class WorkspaceRepository(
         codemodeMode: CodemodeMode = CodemodeMode.OFF,
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
         linuxRuntimeIdOverride: String? = UNSPECIFIED_RUNTIME_OVERRIDE,
+        backendKind: WorkspaceBackendKind = if (remoteEnabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL,
     ): WorkspaceEntity {
+        if (backendKind == WorkspaceBackendKind.SANDBOX) {
+            require(mode == WorkspaceMode.NORMAL) {
+                "Cloud sandbox workspaces do not support Freehand mode"
+            }
+        }
+        val isNonLocal = backendKind != WorkspaceBackendKind.LOCAL
         val exposeSharedFiles = mode != WorkspaceMode.FREEHAND
         val id = Uuid.random().toString()
         val now = System.currentTimeMillis()
@@ -369,13 +523,13 @@ class WorkspaceRepository(
         val rtManager = runtimeManagerProvider?.invoke()
         val buildAndInsert: suspend () -> WorkspaceEntity = {
             val resolvedRuntimeId: String? = when {
-                remoteEnabled -> null
+                isNonLocal -> null
                 linuxRuntimeIdOverride != UNSPECIFIED_RUNTIME_OVERRIDE -> linuxRuntimeIdOverride
                 rtManager != null -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
                 else -> null
             }
             val initialShellStatus = when {
-                remoteEnabled -> WorkspaceShellStatus.DISABLED.name
+                isNonLocal -> WorkspaceShellStatus.DISABLED.name
                 resolvedRuntimeId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED && rtManager != null -> {
                     val maint = runtimeCoordinator?.maintenanceMode(
                         me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED,
@@ -403,13 +557,13 @@ class WorkspaceRepository(
                 exposeToolOutputs = mode != WorkspaceMode.FREEHAND,
                 // 新工作区默认关闭子代理工具（可在「工具启用」里打开）；已有工作区不受影响
                 toolEnablement = WorkspaceToolEnablement.validatedJson(mapOf(BuiltinToolIds.SUBAGENT to false)),
-                remoteEnabled = remoteEnabled,
+                backendKind = backendKind,
                 codemodeMode = codemodeMode.id,
                 codemodeApproval = codemodeApproval.id,
                 linuxRuntimeId = resolvedRuntimeId,
             ).withMode(mode)
             onBackendTopologyChanged(workspace)
-            if (!remoteEnabled) {
+            if (backendKind == WorkspaceBackendKind.LOCAL) {
                 manager.ensureWorkspace(workspace.root)
             }
             dao.insert(workspace)
@@ -440,7 +594,12 @@ class WorkspaceRepository(
 
     /** 原子切换工作区工具模式，同时写入互斥位且保持挂载开关原样不动。 */
     suspend fun setMode(id: String, mode: WorkspaceMode): Boolean =
-        applyConfigPatch(id) { it.withMode(mode) } != null
+        applyConfigPatch(id) { ws ->
+            if (ws.isSandbox && mode == WorkspaceMode.FREEHAND) {
+                throw IllegalArgumentException("Cloud sandbox workspaces do not support Freehand mode")
+            }
+            ws.withMode(mode)
+        } != null
 
     suspend fun setCodemodeMode(id: String, mode: CodemodeMode): Boolean =
         applyConfigPatch(id) { it.copy(codemodeMode = mode.id) } != null
@@ -448,10 +607,13 @@ class WorkspaceRepository(
     suspend fun setCodemodeApproval(id: String, policy: CodemodeApprovalPolicy): Boolean =
         applyConfigPatch(id) { it.copy(codemodeApproval = policy.id) } != null
 
+    /** SSH-only toggle between LOCAL(0) and SSH_DIRECT(1); explicitly rejects cloud sandbox workspaces. */
     suspend fun setRemoteEnabled(id: String, enabled: Boolean): Boolean =
         applyConfigPatch(id) { ws ->
+            require(!ws.isSandbox) { "Cloud sandbox workspaces cannot be toggled via SSH remote settings" }
+            val nextKind = if (enabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL
             val nextShellStatus = if (enabled) ws.shellStatus else projectLocalShellStatus(ws)
-            ws.copy(remoteEnabled = enabled, shellStatus = nextShellStatus)
+            ws.copy(backendKind = nextKind, shellStatus = nextShellStatus)
         }?.also { ws ->
             if (enabled) clearSharedCliWorkspaceIfMatches(id)
         } != null
@@ -462,40 +624,104 @@ class WorkspaceRepository(
      * updates [WorkspaceEntity.remoteEnabled] (and re-projects local shellStatus when unbinding remote),
      * and notifies backend topology listeners before unsealing.
      */
+    internal data class LocalConversionBindingReport(
+        val detachedAssistantCount: Int = 0,
+        val detachedConversationCount: Int = 0,
+        val removedExtraLocalCount: Int = 0,
+    )
+
     suspend fun publishRemoteConfigChange(
         id: String,
         enabled: Boolean,
         applyRemoteChange: suspend (WorkspaceEntity) -> Unit,
-    ): Boolean {
+    ): Boolean = publishRemoteConfigChangeWithReport(id, enabled, applyRemoteChange).first
+
+    internal suspend fun publishRemoteConfigChangeWithReport(
+        id: String,
+        enabled: Boolean,
+        applyRemoteChange: suspend (WorkspaceEntity) -> Unit,
+    ): Pair<Boolean, LocalConversionBindingReport> {
         var baseline: WorkspaceEntity? = null
         val saved = runtimeGate.publishPrepared(
             workspaceId = id,
             prepare = {
                 val current = dao.getById(id)
                 baseline = current
-                if (current == null) null else WorkspaceChangeSpec.structural()
+                if (current == null) {
+                    null
+                } else {
+                    require(!current.isSandbox) { "Cloud sandbox workspaces cannot be modified via SSH remote settings" }
+                    WorkspaceChangeSpec.structural()
+                }
             },
             publish = {
                 val current = baseline ?: return@publishPrepared null
+                require(!current.isSandbox) { "Cloud sandbox workspaces cannot be modified via SSH remote settings" }
                 sessionInvalidation.closeWorkspace(current.id, current.root, affectedStableIds = null)
                 withContext(Dispatchers.IO) {
                     applyRemoteChange(current)
                 }
+                val nextKind = if (enabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL
                 val reprojectedShell = if (enabled) current.shellStatus else withContext(Dispatchers.IO) {
                     projectLocalShellStatus(current)
                 }
                 dao.updateInTransaction(id) { latest ->
                     check(latest == current) { "Workspace changed outside the configuration publication gate" }
-                    latest.copy(remoteEnabled = enabled, shellStatus = reprojectedShell)
+                    latest.copy(backendKind = nextKind, shellStatus = reprojectedShell)
                 }?.also { updated ->
                     runCatching { onBackendTopologyChanged(updated) }
                 }
             },
         )
-        if (saved != null && enabled) {
+        if (saved == null) return false to LocalConversionBindingReport()
+        if (enabled) {
             clearSharedCliWorkspaceIfMatches(id)
+            return true to LocalConversionBindingReport()
         }
-        return saved != null
+        val report = runCatching { normalizeBindingsAfterLocalConversion(id) }
+            .onFailure { Log.w(TAG, "Failed to normalize workspace bindings after local conversion ($id)", it) }
+            .getOrDefault(LocalConversionBindingReport())
+        return true to report
+    }
+
+    /**
+     * 远端工作区转为本地后，规范化全量助手与闭锁会话（含软删除行）：
+     * - 已有本地主区时移除该附加绑定并保留原主区及其数据；
+     * - 无本地主区时将新本地工作区置首并由下游按主区变更清 cwd。
+     */
+    internal suspend fun normalizeBindingsAfterLocalConversion(workspaceId: String): LocalConversionBindingReport {
+        val convertedUuid = Uuid.parseOrNull(workspaceId) ?: return LocalConversionBindingReport()
+        val allById = dao.getAll().associateBy { it.id }
+        var detachedAssistants = 0
+        var removedFromAssistants = 0
+        settingsStore.mutate(workspaceOrigin = WorkspaceOrigin.OTHER) { settings ->
+            var anyChanged = false
+            val nextAssistants = settings.assistants.map { assistant ->
+                val currentIds = assistant.workspaceIds
+                if (convertedUuid !in currentIds) return@map assistant
+                val norm = normalizeWorkspaceIdsWithReport(currentIds, allById, preserveUnknown = true)
+                if (norm.ids == currentIds) return@map assistant
+                anyChanged = true
+                if (norm.removedExtraLocalIds.isNotEmpty()) {
+                    detachedAssistants++
+                    removedFromAssistants += norm.removedExtraLocalIds.size
+                }
+                assistant.withWorkspaceIds(norm.ids)
+            }
+            if (anyChanged) settings.copy(assistants = nextAssistants) else settings
+        }
+        val lockedMutations = normalizeLockedConversationsAfterLocal?.invoke(workspaceId).orEmpty()
+        if (lockedMutations.isNotEmpty()) {
+            runCatching { onWorkspaceBindingsMutated?.invoke(lockedMutations) }
+                .onFailure { Log.w(TAG, "Failed to notify in-memory sessions after local conversion ($workspaceId)", it) }
+        }
+        val detachedConversations = lockedMutations.count { it.removedExtraLocalIds.isNotEmpty() }
+        val removedFromConversations = lockedMutations.sumOf { it.removedExtraLocalIds.size }
+        return LocalConversionBindingReport(
+            detachedAssistantCount = detachedAssistants,
+            detachedConversationCount = detachedConversations,
+            removedExtraLocalCount = removedFromAssistants + removedFromConversations,
+        )
     }
 
     private fun projectLocalShellStatus(ws: WorkspaceEntity): String {
@@ -697,7 +923,7 @@ class WorkspaceRepository(
                         false
                     } else {
                         captured = ws
-                        capturedRemotePath = if (ws.remoteEnabled) remotePath(id) else null
+                        capturedRemotePath = if (ws.isSsh) remotePath(id) else null
                         true
                     }
                 },
@@ -713,7 +939,21 @@ class WorkspaceRepository(
                     return try {
                         runInterruptible(Dispatchers.IO) {
                             requireFilesAvailable(workspace)
-                            if (useScopedRootfsList) {
+                            if (workspace.isSandbox) {
+                                val sb = sandboxBackend ?: return@runInterruptible null
+                                if (!sb.workspaceExists(workspace.root)) return@runInterruptible null
+                                if (useScopedRootfsList) {
+                                    val targetGuest = if (isGuest) dirPath else "/workspace/$dirPath"
+                                    sb.listRootfsWithoutWake(workspace.root, targetGuest, mounts!!)
+                                } else {
+                                    val targetRel = if (isGuest) {
+                                        me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(dirPath)
+                                    } else {
+                                        dirPath
+                                    }
+                                    sb.listFilesWithoutWake(workspace.root, targetRel, WorkspaceStorageArea.FILES)
+                                }
+                            } else if (useScopedRootfsList) {
                                 val targetGuest = if (isGuest) dirPath else "/workspace/$dirPath"
                                 manager.listRootfs(workspace.root, targetGuest, mounts!!)
                             } else {
@@ -736,7 +976,7 @@ class WorkspaceRepository(
                 val rootEntries = listDir(if (useScopedRootfsList) guestPath else relative, isGuest = useScopedRootfsList)
                     ?: return@withOperation null
 
-                val remoteDisplayPath = if (workspace.remoteEnabled && filesScope == null && rawRemotePath != null) {
+                val remoteDisplayPath = if (workspace.isSsh && filesScope == null && rawRemotePath != null) {
                     val fullRemote = if (relative.isEmpty()) {
                         rawRemotePath
                     } else {
@@ -799,8 +1039,13 @@ class WorkspaceRepository(
             me.rerere.rikkihub.data.workspace.RuntimeMaintenanceMode.INSTALLING,
             allowRecoverFromQuarantine = true,
         )
-        updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
+        var keepQuarantined = false
         try {
+            if (runtimeCoordinator != null && !runtimeCoordinator.awaitLeasesDrained(wsKey)) {
+                keepQuarantined = true
+                throw IllegalStateException("Timed out waiting for workspace leases to drain before rootfs installation")
+            }
+            updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
             // runInterruptible 让协程取消转成线程中断, 打断 install 内阻塞的下载/解压循环
             runInterruptible(Dispatchers.IO) {
                 manager.installRootfs(workspace.root, url, onProgress)
@@ -831,7 +1076,7 @@ class WorkspaceRepository(
             }
             throw e
         } finally {
-            token?.release(keepQuarantined = false)
+            token?.release(keepQuarantined = keepQuarantined)
             runtimeManagerProvider?.invoke()?.refreshStorageStatsAsync()
         }
     }
@@ -886,6 +1131,32 @@ class WorkspaceRepository(
         }
     }
 
+    /**
+     * Zero-wakeup variant of [listFiles] for read-only file browsing and `@` file completion.
+     * Cloud sandboxes never lazily create (empty root / [me.rerere.workspace.sandbox.SandboxNotCreatedException])
+     * and never wake a paused instance (cold start checks read-only status first and throws
+     * [me.rerere.workspace.sandbox.SandboxPausedException] if paused).
+     */
+    suspend fun listFilesWithoutWake(
+        id: String,
+        area: WorkspaceStorageArea,
+        path: String,
+    ): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext emptyList()
+        requireFilesAvailable(workspace)
+        if (!workspace.remoteEnabled && area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
+            return@withContext emptyList()
+        }
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            if (workspace.isSandbox) {
+                val sb = requireNotNull(sandboxBackend) { "Cloud sandbox backend is unavailable" }
+                sb.listFilesWithoutWake(workspace.root, path, area)
+            } else {
+                manager.listFiles(workspace.root, path, area)
+            }
+        }
+    }
+
     suspend fun readText(
         id: String,
         path: String,
@@ -893,6 +1164,25 @@ class WorkspaceRepository(
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
         requireFilesAvailable(workspace)
         manager.readText(workspace.root, path)
+    }
+
+    /**
+     * Zero-wakeup variant of [readText] for read-only background helpers such as `@` completion `.gitignore` reads:
+     * - Local / SSH workspaces preserve exact [readText] behavior.
+     * - Cloud sandbox workspaces never lazily create and never wake a paused instance.
+     */
+    suspend fun readTextWithoutWake(
+        id: String,
+        path: String,
+    ): String = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        requireFilesAvailable(workspace)
+        if (workspace.isSandbox) {
+            val sb = requireNotNull(sandboxBackend) { "Cloud sandbox backend is unavailable" }
+            sb.readTextWithoutWake(workspace.root, path)
+        } else {
+            manager.readText(workspace.root, path)
+        }
     }
 
     suspend fun writeText(
@@ -907,7 +1197,7 @@ class WorkspaceRepository(
         manager.writeText(workspace.root, path, text, overwrite)
     }
 
-    /** Manual editor snapshot: resource gate, not model tool/shell enablement. */
+    /** Manual editor snapshot: resource gate, not model tool/shell enablement. Never wakes PAUSED cloud sandboxes. */
     suspend fun readTextSnapshotForPreview(
         id: String,
         area: WorkspaceStorageArea,
@@ -923,7 +1213,12 @@ class WorkspaceRepository(
             val workspace = requireWorkspace(id)
             requireFilesAvailable(workspace)
             withLinuxAreaGuard(workspace, area, requireReady = false) {
-                manager.readTextSnapshot(workspace.root, path, area)
+                if (workspace.isSandbox) {
+                    val sb = requireNotNull(sandboxBackend) { "Cloud sandbox backend is unavailable" }
+                    sb.readTextSnapshotWithoutWake(workspace.root, path, area)
+                } else {
+                    manager.readTextSnapshot(workspace.root, path, area)
+                }
             }
         }
     }
@@ -942,7 +1237,7 @@ class WorkspaceRepository(
 
     private suspend fun <T> previewAccess(
         id: String, path: String, filesScope: String?,
-        read: (backend: WorkspaceBackend, root: String, mounts: WorkspaceMountSelection, source: () -> String) -> T,
+        read: (workspace: WorkspaceEntity, backend: WorkspaceBackend, root: String, mounts: WorkspaceMountSelection, source: () -> String) -> T,
     ): T = runtimeGate.withOperation(
         workspaceId = id,
         kind = WorkspaceOperationKind.FILE_OPERATION,
@@ -954,21 +1249,35 @@ class WorkspaceRepository(
             val workspace = dao.getById(id) ?: throw EditorSourceChanged()
             requireFilesAvailable(workspace)
             val mounts = agentMounts(workspace, filesScope)
-            val remote = if (workspace.remoteEnabled) remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged() else null
+            val sshRemote = if (workspace.isSsh) remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged() else null
+            val sandbox = if (workspace.isSandbox) sandboxConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged() else null
             val location = listOf(
-                restoreGeneration(), id, workspace.root, workspace.createdAt, (workspace.previousMode == "BOOK"), workspace.linuxRuntimeId,
-                path, filesScope, remote?.host, remote?.port, remote?.username, remote?.remotePath, remote?.trustedFingerprint,
-                remote?.updatedAt, if (remote == null) null else editorProcess,
+                restoreGeneration(), id, workspace.root, workspace.createdAt, workspace.backendKind.dbCode,
+                (workspace.previousMode == "BOOK"), workspace.linuxRuntimeId, path, filesScope,
+                sshRemote?.host, sshRemote?.port, sshRemote?.username, sshRemote?.remotePath, sshRemote?.trustedFingerprint,
+                sshRemote?.updatedAt,
+                sandbox?.service, sandbox?.apiUrl, sandbox?.domain, sandbox?.appliedDomain, sandbox?.workspaceDir,
+                sandbox?.sandboxId, sandbox?.revision, sandbox?.updatedAt,
+                if (workspace.isLocal) null else editorProcess,
             ).joinToString("\u0000")
             val reader = manager
-            read(reader, workspace.root, mounts) {
-                val target = if (remote == null) {
-                    val file = manager.resolveRootfsFile(workspace.root, path, mounts) ?: throw EditorSourceChanged()
-                    listOf(file.canonicalPath, fileStamp(file))
-                } else {
-                    val stat = reader.rootfsStat(workspace.root, path, mounts)
-                    if (!stat.isFile) throw EditorSourceChanged()
-                    listOf(stat.path, stat.sizeBytes, stat.updatedAt)
+            read(workspace, reader, workspace.root, mounts) {
+                val target = when {
+                    workspace.isLocal -> {
+                        val file = manager.resolveRootfsFile(workspace.root, path, mounts) ?: throw EditorSourceChanged()
+                        listOf(file.canonicalPath, fileStamp(file))
+                    }
+                    workspace.isSandbox -> {
+                        val stat = sandboxBackend?.rootfsStatWithoutWake(workspace.root, path, mounts)
+                            ?: reader.rootfsStat(workspace.root, path, mounts)
+                        if (!stat.isFile) throw EditorSourceChanged()
+                        listOf(stat.path, stat.sizeBytes, stat.updatedAt)
+                    }
+                    else -> {
+                        val stat = reader.rootfsStat(workspace.root, path, mounts)
+                        if (!stat.isFile) throw EditorSourceChanged()
+                        listOf(stat.path, stat.sizeBytes, stat.updatedAt)
+                    }
                 }
                 sourceDigest((location + target).encodeToByteArray())
             }
@@ -976,15 +1285,19 @@ class WorkspaceRepository(
     }
 
     internal suspend fun matchesPreviewSource(id: String, path: String, filesScope: String?, expected: String): Boolean =
-        previewAccess(id, path, filesScope) { _, _, _, source -> source() == expected.substringBefore(':') }
+        previewAccess(id, path, filesScope) { _, _, _, _, source -> source() == expected.substringBefore(':') }
 
     internal suspend fun readEditorPreview(
         id: String, path: String, filesScope: String?, expectedSource: String? = null,
-    ): Pair<ByteArray, String> = previewAccess(id, path, filesScope) { backend, root, mounts, source ->
+    ): Pair<ByteArray, String> = previewAccess(id, path, filesScope) { workspace, backend, root, mounts, source ->
         val before = source()
         if (expectedSource != null && expectedSource.substringBefore(':') != before) throw EditorSourceChanged()
-        val bytes = backend.readRootfsFileBounded(root, path, 8L * 1024 * 1024, mounts) { it.readBytes() }
-        // An SFTP replacement may have the same size and whole-second timestamp as the displayed file.
+        val bytes = if (workspace.isSandbox && sandboxBackend != null) {
+            sandboxBackend.readRootfsFileBoundedWithoutWake(root, path, 8L * 1024 * 1024, mounts) { it.readBytes() }
+        } else {
+            backend.readRootfsFileBounded(root, path, 8L * 1024 * 1024, mounts) { it.readBytes() }
+        }
+        // An SFTP/sandbox replacement may have the same size and whole-second timestamp as the displayed file.
         val identity = "$before:${sourceDigest(bytes)}"
         if (before != source() || expectedSource != null && identity != expectedSource) throw EditorSourceChanged()
         bytes to identity
@@ -997,7 +1310,12 @@ class WorkspaceRepository(
     /** Editor reads and commits must identify the same backend *after* admission. Never ensure a missing root. */
     internal inner class EditorFile(val id: String, val area: WorkspaceStorageArea, val path: String) {
         private suspend fun <T> access(
-            block: (workspace: WorkspaceEntity, source: () -> String, remote: WorkspaceRemoteConfigEntity?) -> T,
+            block: (
+                workspace: WorkspaceEntity,
+                source: () -> String,
+                remote: WorkspaceRemoteConfigEntity?,
+                sandbox: WorkspaceSandboxConfigEntity?,
+            ) -> T,
         ): T = runtimeGate.withOperation(
             workspaceId = id,
             kind = WorkspaceOperationKind.FILE_OPERATION,
@@ -1008,41 +1326,75 @@ class WorkspaceRepository(
             withContext(Dispatchers.IO) {
                 val workspace = dao.getById(id) ?: throw EditorSourceChanged()
                 requireFilesAvailable(workspace)
-                val remote = if (workspace.remoteEnabled) {
+                if (workspace.remoteEnabled && area == WorkspaceStorageArea.LINUX) {
+                    throw UnsupportedOperationException("Remote workspace has no Linux area")
+                }
+                val remote = if (workspace.isSsh) {
                     remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged()
+                } else null
+                val sandbox = if (workspace.isSandbox) {
+                    sandboxConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged()
                 } else null
                 val root = when (area) {
                     WorkspaceStorageArea.FILES -> manager.filesDir(workspace.root)
                     WorkspaceStorageArea.LINUX -> checkNotNull(localWorkspaceManager).linuxDir(workspace.root)
                 }.canonicalFile
-                val session = if (remote == null) null else "ssh"
-                val location = listOf(
-                    restoreGeneration(), id, workspace.createdAt, workspace.root, root.path,
-                    (workspace.previousMode == "BOOK"), area.name, path, remote?.host, remote?.port, remote?.username,
-                    remote?.remotePath, remote?.trustedFingerprint, remote?.updatedAt, session,
-                ).joinToString("\u0000")
-                fun source(): String {
-                    val file = File(root, path).canonicalFile
-                    if (remote == null && !file.toPath().startsWith(root.toPath())) throw EditorSourceChanged()
-                    val stamp = if (remote == null) fileStamp(file) else null
-                    val digest = sourceDigest(
-                        listOf(location, file.path, null, null).joinToString("\u0000").encodeToByteArray(),
+                val location = when (workspace.backendKind) {
+                    WorkspaceBackendKind.LOCAL, WorkspaceBackendKind.SSH_DIRECT -> listOf(
+                        restoreGeneration(), id, workspace.createdAt, workspace.root, root.path,
+                        (workspace.previousMode == "BOOK"), area.name, path,
+                        remote?.host, remote?.port, remote?.username, remote?.remotePath, remote?.trustedFingerprint, remote?.updatedAt,
+                        if (remote == null) null else "ssh",
                     )
-                    return if (stamp == null) digest else "$digest/$stamp"
+                    WorkspaceBackendKind.SANDBOX -> listOf(
+                        restoreGeneration(), id, workspace.createdAt, workspace.root, workspace.backendKind.dbCode, root.path,
+                        (workspace.previousMode == "BOOK"), area.name, path,
+                        null, null, null, null, null, null,
+                        sandbox?.service, sandbox?.apiUrl, sandbox?.domain, sandbox?.appliedDomain, sandbox?.workspaceDir,
+                        sandbox?.sandboxId, sandbox?.revision, sandbox?.updatedAt,
+                        "sandbox",
+                    )
+                }.joinToString("\u0000")
+                fun source(): String = when (workspace.backendKind) {
+                    WorkspaceBackendKind.LOCAL -> {
+                        val file = File(root, path).canonicalFile
+                        if (!file.toPath().startsWith(root.toPath())) throw EditorSourceChanged()
+                        val stamp = fileStamp(file)
+                        val digest = sourceDigest(
+                            listOf(location, file.path, null, null).joinToString("\u0000").encodeToByteArray(),
+                        )
+                        "$digest/$stamp"
+                    }
+                    WorkspaceBackendKind.SSH_DIRECT -> {
+                        val file = File(root, path).canonicalFile
+                        sourceDigest(
+                            listOf(location, file.path, null, null).joinToString("\u0000").encodeToByteArray(),
+                        )
+                    }
+                    WorkspaceBackendKind.SANDBOX -> {
+                        val virtualPath = File("/", path).normalize().path
+                        sourceDigest(
+                            listOf(location, virtualPath, null, null).joinToString("\u0000").encodeToByteArray(),
+                        )
+                    }
                 }
-                withLinuxAreaGuard(workspace, area, requireReady = false) { block(workspace, ::source, remote) }
+                withLinuxAreaGuard(workspace, area, requireReady = false) { block(workspace, ::source, remote, sandbox) }
             }
         }
 
         private fun matchesSource(expected: String, current: String) =
             current == expected.substringBefore(':')
 
-        suspend fun reviewEndpoint(expected: String): String? = access { _, source, remote ->
+        suspend fun reviewEndpoint(expected: String): String? = access { _, source, remote, sandbox ->
             if (!matchesSource(expected, source())) throw EditorSourceChanged()
-            remote?.let { "${it.username}@${it.host}:${it.port} · ${it.remotePath}" }
+            when {
+                remote != null -> "${remote.username}@${remote.host}:${remote.port} · ${remote.remotePath}"
+                sandbox != null -> "Cloud Sandbox · ${sandbox.service} · ${sandbox.normalizedWorkspaceDir()}"
+                else -> null
+            }
         }
 
-        suspend fun sameTarget(otherArea: WorkspaceStorageArea, otherPath: String): Boolean = access { workspace, _, _ ->
+        suspend fun sameTarget(otherArea: WorkspaceStorageArea, otherPath: String): Boolean = access { workspace, _, _, _ ->
             if (workspace.remoteEnabled) {
                 area == otherArea && File("/", path).normalize() == File("/", otherPath).normalize()
             } else {
@@ -1054,7 +1406,7 @@ class WorkspaceRepository(
             }
         }
 
-        suspend fun read(expected: String?, cleanRevision: String? = null): Pair<WorkspaceTextSnapshot, String> = access { workspace, source, _ ->
+        suspend fun read(expected: String?, cleanRevision: String? = null): Pair<WorkspaceTextSnapshot, String> = access { workspace, source, _, _ ->
             val before = source()
             val changed = expected != null && !matchesSource(expected, before)
             if (expected != null && changed) {
@@ -1069,7 +1421,7 @@ class WorkspaceRepository(
             snapshot to after
         }
 
-        suspend fun poll(revision: String, expected: String?): WorkspaceTextSnapshot? = access { workspace, source, _ ->
+        suspend fun poll(revision: String, expected: String?): WorkspaceTextSnapshot? = access { workspace, source, _, _ ->
             if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
             manager.checkFileChanged(workspace.root, path, revision, area)
         }
@@ -1077,7 +1429,7 @@ class WorkspaceRepository(
         suspend fun write(
             text: String, revision: String, expected: String?, reply: ReplyEdit?,
         ): Pair<String, String> {
-            return access { workspace, source, _ ->
+            return access { workspace, source, _, _ ->
                 if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
                 var committed: String = expected
                 var replacing = false
@@ -1222,7 +1574,15 @@ class WorkspaceRepository(
     }
 
     /** Exclusive empty directory creation. Unlike legacy mkdir, never creates a parent chain. */
-    suspend fun createDirectory(id: String, path: String): WorkspaceFileEntry = runtimeGate.withOperation(
+    suspend fun createDirectory(id: String, path: String): WorkspaceFileEntry =
+        createDirectory(id = id, area = WorkspaceStorageArea.FILES, path = path)
+
+    /** Exclusive empty directory creation in [area] (FILES or LINUX); never creates a parent chain. */
+    suspend fun createDirectory(
+        id: String,
+        area: WorkspaceStorageArea,
+        path: String,
+    ): WorkspaceFileEntry = runtimeGate.withOperation(
         workspaceId = id,
         kind = WorkspaceOperationKind.FILE_OPERATION,
         handleClass = WorkspaceHandleClass.FILE_OPERATION,
@@ -1231,7 +1591,11 @@ class WorkspaceRepository(
     ) {
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(id)
-            manager.createDirectory(workspace.root, path)
+            requireFilesAvailable(workspace)
+            withLinuxAreaGuard(workspace, area, requireReady = true) {
+                if (area == WorkspaceStorageArea.FILES) manager.ensureWorkspace(workspace.root)
+                manager.createDirectory(workspace.root, path, area)
+            }
         }
     }
 
@@ -1325,6 +1689,19 @@ class WorkspaceRepository(
         }
     }
 
+    /** Returns the local host file for thumbnail/preview when stored directly on this device; null for remote workspaces. */
+    suspend fun resolveLocalFile(
+        id: String,
+        area: WorkspaceStorageArea,
+        path: String,
+    ): File? = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext null
+        if (workspace.remoteEnabled || !workspace.filesReady) return@withContext null
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            manager.resolveLocalFile(workspace.root, path, area)
+        }
+    }
+
     suspend fun exportFile(
         id: String,
         area: WorkspaceStorageArea,
@@ -1338,8 +1715,28 @@ class WorkspaceRepository(
         }
     }
 
+    /** Zero-wakeup variant of [exportFile] for read-only previews (never wakes PAUSED cloud sandboxes). */
+    suspend fun exportFileWithoutWake(
+        id: String,
+        area: WorkspaceStorageArea,
+        path: String,
+        outputStream: OutputStream,
+    ) = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        requireFilesAvailable(workspace)
+        withLinuxAreaGuard(workspace, area, requireReady = false) {
+            if (workspace.isSandbox) {
+                val sb = requireNotNull(sandboxBackend) { "Cloud sandbox backend is unavailable" }
+                sb.exportFileWithoutWake(workspace.root, path, area, outputStream)
+            } else {
+                manager.exportFile(workspace.root, path, area, outputStream)
+            }
+        }
+    }
+
     /** Automatic AGENTS IO, not a model tool invocation. Structural changes revoke this read.
      * Uses the existing canonical resolver (not race-proof/no-symlink traversal).
+     * Never lazily creates or wakes a PAUSED cloud sandbox.
      */
     internal suspend fun readAgentsInstructions(id: String, path: String, filesScope: String? = null): String =
         runtimeGate.withOperation(
@@ -1352,9 +1749,25 @@ class WorkspaceRepository(
                 val workspace = requireWorkspace(id)
                 require(workspace.filesReady) { "Workspace is not ready" }
                 val mounts = agentMounts(workspace, filesScope)
-                readBoundedAgentsText(
-                    manager.rootfsFileSize(workspace.root, path, mounts),
-                ) { output -> manager.exportRootfsFile(workspace.root, path, output, mounts) }
+                if (workspace.isSandbox) {
+                    val sb = sandboxBackend ?: throw java.io.FileNotFoundException("Sandbox backend unavailable")
+                    if (!sb.workspaceExists(workspace.root)) {
+                        throw java.io.FileNotFoundException("Sandbox not created yet")
+                    }
+                    val stat = sb.rootfsStatWithoutWake(workspace.root, path, mounts)
+                    if (!stat.exists || !stat.isFile) {
+                        throw java.io.FileNotFoundException("File not found: $path")
+                    }
+                    readBoundedAgentsText(stat.sizeBytes) { output ->
+                        sb.readRootfsFileBoundedWithoutWake(workspace.root, path, maxOf(stat.sizeBytes, 1L), mounts) { input ->
+                            input.copyTo(output)
+                        }
+                    }
+                } else {
+                    readBoundedAgentsText(
+                        manager.rootfsFileSize(workspace.root, path, mounts),
+                    ) { output -> manager.exportRootfsFile(workspace.root, path, output, mounts) }
+                }
             }
         }
 
@@ -1363,9 +1776,17 @@ class WorkspaceRepository(
         id: String,
         path: String,
         filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
     ): Long = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.rootfsFileSize(workspace.root, path, agentMounts(workspace, filesScope))
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).rootfsFileSize(
+                workspace.root, path, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else {
+            manager.rootfsFileSize(workspace.root, path, agentMounts(workspace, filesScope))
+        }
     }
 
     /** 按 Rootfs 内绝对路径导出文件内容, 支持 /workspace、bind mount 与 Rootfs 内部路径 */
@@ -1374,9 +1795,39 @@ class WorkspaceRepository(
         path: String,
         outputStream: OutputStream,
         filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
     ) = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.exportRootfsFile(workspace.root, path, outputStream, agentMounts(workspace, filesScope))
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).exportRootfsFile(
+                workspace.root, path, outputStream, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else {
+            manager.exportRootfsFile(workspace.root, path, outputStream, agentMounts(workspace, filesScope))
+        }
+    }
+
+    /** Zero-wakeup variant of [exportRootfsFile] for chat image & raw previews (never wakes PAUSED cloud sandboxes). */
+    suspend fun exportRootfsFileWithoutWake(
+        id: String,
+        path: String,
+        outputStream: OutputStream,
+        filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
+    ) = withContext(Dispatchers.IO) {
+        val workspace = requireWorkspace(id)
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).exportRootfsFile(
+                workspace.root, path, outputStream, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else if (workspace.isSandbox) {
+            val sb = requireNotNull(sandboxBackend) { "Cloud sandbox backend is unavailable" }
+            sb.exportRootfsFileWithoutWake(workspace.root, path, outputStream, agentMounts(workspace, filesScope))
+        } else {
+            manager.exportRootfsFile(workspace.root, path, outputStream, agentMounts(workspace, filesScope))
+        }
     }
 
     internal suspend fun readRootfsBytesBounded(
@@ -1384,7 +1835,8 @@ class WorkspaceRepository(
         path: String,
         maxBytes: Long,
         filesScope: String?,
-    ): ByteArray = readRootfsBounded(id, path, maxBytes, filesScope) { it.readBytes() }
+        backgroundLogOwnerDir: File? = null,
+    ): ByteArray = readRootfsBounded(id, path, maxBytes, filesScope, backgroundLogOwnerDir) { it.readBytes() }
 
     internal suspend fun readRootfsTextWindow(
         id: String,
@@ -1395,7 +1847,8 @@ class WorkspaceRepository(
         filesScope: String?,
         digest: java.security.MessageDigest? = null,
         observe: ((CharArray, Int) -> Unit)? = null,
-    ): WorkspaceTextWindow = readRootfsBounded(id, path, maxBytes, filesScope) { input ->
+        backgroundLogOwnerDir: File? = null,
+    ): WorkspaceTextWindow = readRootfsBounded(id, path, maxBytes, filesScope, backgroundLogOwnerDir) { input ->
         val source = if (digest == null) input else java.security.DigestInputStream(input, digest)
         val reader = source.bufferedReader(Charsets.UTF_8)
         // Keep one character on either side to align both ends of the page to code points.
@@ -1422,10 +1875,18 @@ class WorkspaceRepository(
         path: String,
         maxBytes: Long,
         filesScope: String?,
+        backgroundLogOwnerDir: File? = null,
         read: (InputStream) -> T,
     ): T = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.readRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope), read)
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).openRootfsFileBounded(
+                workspace.root, path, maxBytes, bgMounts, filesScope, workspace.shellReady,
+            ).use(read)
+        } else {
+            manager.readRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope), read)
+        }
     }
 
     data class RootfsPreviewResult(
@@ -1455,7 +1916,13 @@ class WorkspaceRepository(
             val mounts = agentMounts(workspace, filesScope)
             val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
             try {
-                fun statCandidate(candidate: String) = runCatching { manager.rootfsStat(workspace.root, candidate, mounts) }
+                fun statCandidate(candidate: String) = runCatching {
+                    if (workspace.isSandbox && sandboxBackend != null) {
+                        sandboxBackend.rootfsStatWithoutWake(workspace.root, candidate, mounts)
+                    } else {
+                        manager.rootfsStat(workspace.root, candidate, mounts)
+                    }
+                }
                 val primaryStat = statCandidate(path)
                 val (targetPath, info) = if (
                     fallbackPath != null && fallbackPath != path &&
@@ -1482,7 +1949,11 @@ class WorkspaceRepository(
                     )
                 }
                 val bytes = try {
-                    manager.readRootfsFileBounded(workspace.root, targetPath, maxBytes, mounts) { it.readBytes() }
+                    if (workspace.isSandbox && sandboxBackend != null) {
+                        sandboxBackend.readRootfsFileBoundedWithoutWake(workspace.root, targetPath, maxBytes, mounts) { it.readBytes() }
+                    } else {
+                        manager.readRootfsFileBounded(workspace.root, targetPath, maxBytes, mounts) { it.readBytes() }
+                    }
                 } catch (_: me.rerere.workspace.WorkspaceFileReadLimitExceededException) {
                     return@withContext RootfsPreviewResult(
                         resolvedPath = targetPath,
@@ -1503,9 +1974,66 @@ class WorkspaceRepository(
         }
     }
 
-    suspend fun statRootfs(id: String, path: String, filesScope: String? = null): WorkspacePathInfo = withContext(Dispatchers.IO) {
+    suspend fun statRootfs(
+        id: String,
+        path: String,
+        filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
+    ): WorkspacePathInfo = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.rootfsStat(workspace.root, path, agentMounts(workspace, filesScope))
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).rootfsStat(
+                workspace.root, path, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else {
+            manager.rootfsStat(workspace.root, path, agentMounts(workspace, filesScope))
+        }
+    }
+
+    /** Zero-wakeup variant of [statRootfs] for approval & chat image previews (never wakes PAUSED cloud sandboxes). */
+    suspend fun statRootfsWithoutWake(
+        id: String,
+        path: String,
+        filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
+    ): WorkspacePathInfo = withContext(Dispatchers.IO) {
+        val workspace = requireWorkspace(id)
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).rootfsStat(
+                workspace.root, path, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else if (workspace.isSandbox && sandboxBackend != null) {
+            sandboxBackend.rootfsStatWithoutWake(workspace.root, path, agentMounts(workspace, filesScope))
+        } else {
+            manager.rootfsStat(workspace.root, path, agentMounts(workspace, filesScope))
+        }
+    }
+
+    /** Zero-wakeup variant of [readRootfsBytesBounded] for approval previews. */
+    internal suspend fun readRootfsBytesBoundedWithoutWake(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        filesScope: String?,
+    ): ByteArray = readRootfsBoundedWithoutWake(id, path, maxBytes, filesScope) { it.readBytes() }
+
+    /** Zero-wakeup variant of [readRootfsBounded] for approval previews. */
+    internal suspend fun <T> readRootfsBoundedWithoutWake(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        filesScope: String?,
+        read: (InputStream) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val workspace = requireWorkspace(id)
+        val mounts = agentMounts(workspace, filesScope)
+        if (workspace.isSandbox && sandboxBackend != null) {
+            sandboxBackend.readRootfsFileBoundedWithoutWake(workspace.root, path, maxBytes, mounts, read)
+        } else {
+            manager.readRootfsFileBounded(workspace.root, path, maxBytes, mounts, read)
+        }
     }
 
     /** Unlike preview links, an approval can refer to a directory or a file that has yet to be created. */
@@ -1529,11 +2057,26 @@ class WorkspaceRepository(
      * Host file behind a guest [path], seen exactly as the model sees the workspace (same mounts and
      * [filesScope]). Null when the path is refused, missing or not a regular file.
      */
-    suspend fun resolveRootfsFile(id: String, path: String, filesScope: String? = null): File? = withContext(Dispatchers.IO) {
+    suspend fun resolveRootfsFile(
+        id: String,
+        path: String,
+        filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
+    ): File? = withContext(Dispatchers.IO) {
         if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
             return@withContext runtimeManagerProvider?.invoke()?.resolveSharedTempFile(path)?.takeIf { it.isFile }
         }
         val workspace = dao.getById(id) ?: return@withContext null
+        val bgMounts = runCatching {
+            verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        }.getOrNull()
+        if (bgMounts != null) {
+            return@withContext runCatching {
+                checkNotNull(localWorkspaceManager).resolveRootfsFile(
+                    workspace.root, path, bgMounts, filesScope, workspace.shellReady,
+                )
+            }.getOrNull()?.takeIf { it.isFile }
+        }
         val mounts = try {
             agentMounts(workspace, filesScope)
         } catch (e: CancellationException) {
@@ -1553,11 +2096,21 @@ class WorkspaceRepository(
      */
     suspend fun filesRelativePath(id: String, path: String, filesScope: String? = null): String? = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        if (workspace.remoteEnabled) {
+        if (workspace.isSsh) {
             val remote = remoteConfigDao?.getByWorkspaceId(id) ?: return@withContext null
             return@withContext runCatching {
                 me.rerere.workspace.ssh.SshRemotePaths.resolveRemoteRelativeFromGuestPath(
                     remoteBase = remote.remotePath,
+                    guestPath = path,
+                    filesScope = filesScope,
+                )
+            }.getOrNull()
+        }
+        if (workspace.isSandbox) {
+            val sandbox = sandboxConfigDao?.getByWorkspaceId(id) ?: return@withContext null
+            return@withContext runCatching {
+                me.rerere.workspace.ssh.SshRemotePaths.resolveRemoteRelativeFromGuestPath(
+                    remoteBase = sandbox.normalizedWorkspaceDir(),
                     guestPath = path,
                     filesScope = filesScope,
                 )
@@ -1570,9 +2123,21 @@ class WorkspaceRepository(
         if (target.startsWith(files)) files.relativize(target).joinToString("/") else null
     }
 
-    suspend fun listRootfs(id: String, path: String, filesScope: String? = null): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
+    suspend fun listRootfs(
+        id: String,
+        path: String,
+        filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
+    ): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.listRootfs(workspace.root, path, agentMounts(workspace, filesScope))
+        val bgMounts = verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        if (bgMounts != null) {
+            checkNotNull(localWorkspaceManager).listRootfs(
+                workspace.root, path, bgMounts, filesScope, workspace.shellReady,
+            )
+        } else {
+            manager.listRootfs(workspace.root, path, agentMounts(workspace, filesScope))
+        }
     }
 
     suspend fun writeRootfsText(
@@ -1722,6 +2287,7 @@ class WorkspaceRepository(
         timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
         stdin: ByteArray? = null,
         filesScope: String? = null,
+        backgroundLogOwnerDir: File? = null,
     ): WorkspaceCommandResult {
         if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
             val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
@@ -1738,19 +2304,149 @@ class WorkspaceRepository(
         return try {
             runInterruptible(Dispatchers.IO) {
                 manager.ensureWorkspace(workspace.root)
-                manager.executeCommand(
-                    root = workspace.root,
-                    command = command,
-                    cwd = cwd,
-                    timeoutMillis = timeoutMillis,
-                    stdin = stdin,
-                    mounts = mounts,
-                    shellCompatibilityMode = workspace.shellCompatibilityMode,
-                )
+                val localMgr = localWorkspaceManager
+                if (backgroundLogOwnerDir != null && !workspace.remoteEnabled && localMgr != null) {
+                    val bgMount = localMgr.prepareBackgroundLogBindMount(workspace.root, backgroundLogOwnerDir)
+                    localMgr.executeCommand(
+                        root = workspace.root,
+                        command = command,
+                        cwd = cwd,
+                        timeoutMillis = timeoutMillis,
+                        stdin = stdin,
+                        exposedTargets = mounts.exposedTargets,
+                        shellCompatibilityMode = workspace.shellCompatibilityMode,
+                        deviceMounts = resolveLocalDeviceMounts(mounts),
+                        filesScope = mounts.filesScope,
+                        extraBinds = listOf(bgMount),
+                    )
+                } else {
+                    manager.executeCommand(
+                        root = workspace.root,
+                        command = command,
+                        cwd = cwd,
+                        timeoutMillis = timeoutMillis,
+                        stdin = stdin,
+                        mounts = mounts,
+                        shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    )
+                }
             }
         } finally {
             lease?.close()
         }
+    }
+
+    /**
+     * Starts a local-only PRoot background command through [localWorkspaceManager], verifying inside the
+     * repository that the target workspace is local, NORMAL mode, and shell-ready. Caller owns the
+     * returned [StartedLocalBackgroundCommand.runtimeLease] and must release it only after confirmed exit.
+     */
+    internal suspend fun startBackgroundCommand(
+        id: String,
+        command: String,
+        taskId: String,
+        ownerLogDir: File,
+        cwd: String = "",
+        filesScope: String? = null,
+        maxLogBytes: Long = me.rerere.workspace.WorkspaceBackgroundLog.DEFAULT_MAX_LOG_BYTES,
+    ): StartedLocalBackgroundCommand {
+        require(id != me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
+            "Background shell commands require a bound local workspace"
+        }
+        val workspace = dao.getById(id) ?: throw NoSuchElementException("Workspace not found: $id")
+        require(!workspace.remoteEnabled) {
+            "Background shell commands are only supported on local workspaces"
+        }
+        require(workspace.mode == WorkspaceMode.NORMAL) {
+            "Background shell commands are only supported in normal workspace mode"
+        }
+        require(workspace.shellReady) {
+            "Linux environment is not ready for workspace $id"
+        }
+        val localMgr = requireNotNull(localWorkspaceManager) {
+            "Local workspace manager is unavailable"
+        }
+        val mounts = agentMounts(workspace, filesScope)
+        val runtimeKey = runtimeKeyOf(workspace)
+        val lease = runtimeCoordinator?.acquireLease(runtimeKey)
+        return try {
+            val started = runInterruptible(Dispatchers.IO) {
+                localMgr.ensureWorkspace(workspace.root)
+                localMgr.startBackgroundCommand(
+                    root = workspace.root,
+                    command = command,
+                    taskId = taskId,
+                    ownerLogDir = ownerLogDir,
+                    cwd = cwd,
+                    exposedTargets = mounts.exposedTargets,
+                    shellCompatibilityMode = workspace.shellCompatibilityMode,
+                    deviceMounts = resolveLocalDeviceMounts(mounts),
+                    filesScope = mounts.filesScope,
+                    maxLogBytes = maxLogBytes,
+                )
+            }
+            StartedLocalBackgroundCommand(
+                command = started,
+                runtimeLease = lease,
+                workspaceName = workspace.name,
+                workspaceRoot = workspace.root,
+                runtimeKey = runtimeKey,
+            )
+        } catch (t: Throwable) {
+            lease?.close()
+            throw t
+        }
+    }
+
+    /** Active local background task count for pre-delete / runtime-switch confirmation UI. */
+    fun activeBackgroundTaskCount(workspaceId: String): Int =
+        activeBackgroundTaskCountForWorkspace?.invoke(workspaceId) ?: 0
+
+    /** True when any local background task on [workspaceId] failed to confirm termination. */
+    fun hasUnconfirmedBackgroundTask(workspaceId: String): Boolean =
+        hasUnconfirmedBackgroundTaskForWorkspace?.invoke(workspaceId) == true
+
+    private fun verifiedReadOnlyBackgroundLogMounts(
+        workspace: WorkspaceEntity,
+        guestPath: String,
+        ownerLogDir: File?,
+    ): List<WorkspaceBindMount>? {
+        if (ownerLogDir == null || workspace.remoteEnabled || localWorkspaceManager == null) return null
+        val normalized = guestPath.replace('\\', '/').trim()
+        if (!WorkspaceManager.isReadOnlyFileToolPath(normalized)) return null
+        val verifiedDir = me.rerere.workspace.WorkspaceBackgroundLog.resolveOwnerLogDir(
+            ownerLogDir,
+            createIfMissing = false,
+        )
+        return listOf(
+            WorkspaceBindMount(
+                source = verifiedDir,
+                target = WorkspaceManager.BACKGROUND_LOG_GUEST_DIR,
+                required = true,
+            )
+        )
+    }
+
+    private fun resolveLocalDeviceMounts(mounts: WorkspaceMountSelection): List<me.rerere.workspace.WorkspaceDeviceMount> {
+        if (mounts.deviceMounts.isEmpty() && mounts.unavailableDeviceAliases.isEmpty()) return emptyList()
+        val resolved = mounts.deviceMounts.map { spec ->
+            me.rerere.workspace.WorkspaceDeviceMount(spec.id, spec.alias, File(spec.sourcePath))
+        }
+        val placeholder = unavailableDeviceNoteFile?.takeIf { mounts.unavailableDeviceAliases.isNotEmpty() }?.let { note ->
+            if (!note.isFile) {
+                runCatching {
+                    note.parentFile?.mkdirs()
+                    note.writeText("This device directory is currently unavailable. Re-enable permission in Workspace settings.\n")
+                }
+            }
+            note.takeIf { it.isFile }
+        }
+        val unavailable = if (placeholder != null) {
+            mounts.unavailableDeviceAliases.distinct()
+                .filter { alias -> resolved.none { it.alias == alias } }
+                .map { alias -> me.rerere.workspace.WorkspaceDeviceMount("unavailable:$alias", alias, placeholder) }
+        } else emptyList()
+        return resolved + unavailable
     }
 
     /**
@@ -1814,17 +2510,61 @@ class WorkspaceRepository(
         }
     }
 
-    suspend fun delete(id: String): Boolean {
+    suspend fun delete(id: String, skipRemoteSandboxKill: Boolean = false): Boolean {
         val workspace = dao.getById(id) ?: return false
         check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再删除。" }
+        check(!hasUnconfirmedBackgroundTask(id)) { "后台命令尚未确认退出，请检查运行环境后再删除。" }
+        stopBackgroundTasksForWorkspace?.invoke(id, "WORKSPACE_DELETED")
+        if (workspace.isSandbox) {
+            val deleteHook = onSandboxDelete
+            if (deleteHook != null) {
+                var deleted = false
+                // Recoverable seal: remote kill runs BEFORE runtimeGate.closeWorkspace & DB delete.
+                // If remote kill fails, the workspace row and credentials stay intact for retry.
+                deleteHook.invoke(id, skipRemoteSandboxKill) {
+                    kotlinx.coroutines.runBlocking {
+                        withContext(NonCancellable) {
+                            // Capture secretRef inside lifecycleLock right before deleting the DB row
+                            // so a concurrent saveConfig key rotation cannot leave an orphan secret file.
+                            val latestSecretRef = sandboxConfigDao?.getByWorkspaceId(id)?.secretRef
+                            deleted = finalizeLocalWorkspaceDelete(workspace, latestSecretRef)
+                        }
+                    }
+                }
+                return deleted
+            }
+            val latestSecretRef = sandboxConfigDao?.getByWorkspaceId(id)?.secretRef
+            return finalizeLocalWorkspaceDelete(workspace, latestSecretRef)
+        }
+        return finalizeLocalWorkspaceDelete(workspace, capturedSecretRef = null)
+    }
+
+    private suspend fun finalizeLocalWorkspaceDelete(
+        workspace: WorkspaceEntity,
+        capturedSecretRef: String?,
+    ): Boolean {
+        val id = workspace.id
         runtimeGate.closeWorkspace(id)
         sessionInvalidation.closeWorkspace(workspace.id, workspace.root)
-        val deletedRows = settingsStore.deleteWorkspaceRow(dao, id)
+        val (deletedRows, lockedMutations) = settingsStore.withWorkspaceDeleteLock {
+            if (deleteRowAndCleanReferences != null) {
+                deleteRowAndCleanReferences.invoke(id)
+            } else {
+                dao.deleteById(id) to emptyList()
+            }
+        }
         if (deletedRows <= 0) return false
         val cleanupErrors = mutableListOf<Throwable>()
         runCatching { cleanupAssistantReferences(id) }.onFailure { cleanupErrors += it }
+        if (lockedMutations.isNotEmpty()) {
+            runCatching { onWorkspaceBindingsMutated?.invoke(lockedMutations) }.onFailure { cleanupErrors += it }
+        }
         withContext(Dispatchers.IO) {
+            runCatching { purgeBackgroundTasksForWorkspace?.invoke(id) }.onFailure { cleanupErrors += it }
             runCatching { onDeleted(id) }.onFailure { cleanupErrors += it }
+            if (capturedSecretRef != null) {
+                runCatching { onSandboxSecretDeleted(capturedSecretRef) }.onFailure { cleanupErrors += it }
+            }
             runCatching { onTopologyDeleted(workspace.root) }.onFailure { cleanupErrors += it }
             runCatching { manager.deleteWorkspace(workspace.root) }.onFailure { cleanupErrors += it }
         }
@@ -1908,6 +2648,9 @@ class WorkspaceRepository(
                 }
             }
             val workspace = requireWorkspace(workspaceId)
+            if (workspace.isSandbox) {
+                throw UnsupportedOperationException("Cloud sandbox workspaces do not support interactive PTY terminals")
+            }
             val mounts = agentMounts(workspace, filesScope)
             val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
             val rawPty = try {
@@ -2046,12 +2789,13 @@ class WorkspaceRepository(
     internal suspend fun freehandCommandState(
         workspace: WorkspaceEntity, cwd: String?, filesScope: String?,
     ): CommandState = withContext(Dispatchers.IO) {
+        if (workspace.isSandbox) return@withContext CommandState.DISABLED
         if (!workspace.isFreehandCommandEnabled() ||
             !workspace.remoteEnabled && workspace.shellStatus == WorkspaceShellStatus.DISABLED.name
         ) return@withContext CommandState.DISABLED
         if (!workspace.shellReady) return@withContext CommandState.UNKNOWN
         try {
-            if (workspace.remoteEnabled) {
+            if (workspace.isSsh) {
                 if (filesScope != null || directSsh == null) CommandState.DISABLED
                 else if (remoteSubagentTarget(workspace.id) != null) CommandState.AVAILABLE else CommandState.UNKNOWN
             } else {
@@ -2146,6 +2890,9 @@ class WorkspaceRepository(
                 return@withContext rt.openSharedSubprocess(request)
             }
             val workspace = requireWorkspace(workspaceId)
+            if (workspace.isSandbox) {
+                throw UnsupportedOperationException("Cloud sandbox workspaces do not support local subprocesses")
+            }
             val resolvedMounts = if (request.isolatedEmptyWorkspace) {
                 // Layer 1 isolation: NEVER call agentMounts(workspace, ...) for shared pure-chat containers,
                 // so the shared workspace's device directories, /tool_outputs, and /subagent_runs never leak.
@@ -2294,17 +3041,21 @@ class WorkspaceRepository(
         }
     }
 
-    /** Returns false when a remote SSH workspace uses a non-POSIX shell (e.g. Windows cmd.exe / PowerShell). */
+    /** Returns false for cloud sandbox (no persistent PTY) or a non-POSIX SSH shell (e.g. Windows cmd.exe / PowerShell). */
     suspend fun supportsPersistentPosixShell(workspaceId: String): Boolean =
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(workspaceId)
-            if (!workspace.remoteEnabled) true else manager.supportsPersistentPosixShell(workspace.root)
+            when (workspace.backendKind) {
+                WorkspaceBackendKind.LOCAL -> true
+                WorkspaceBackendKind.SSH_DIRECT -> manager.supportsPersistentPosixShell(workspace.root)
+                WorkspaceBackendKind.SANDBOX -> false
+            }
         }
 
     suspend fun nonPosixRemoteShellLabel(workspaceId: String): String? =
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(workspaceId)
-            if (!workspace.remoteEnabled) null else manager.nonPosixRemoteShellLabel(workspace.root)
+            if (!workspace.isSsh) null else manager.nonPosixRemoteShellLabel(workspace.root)
         }
 
     /**
@@ -2425,12 +3176,13 @@ class WorkspaceRepository(
         } + aliases.map { "${me.rerere.workspace.WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT}/$it" }
 
     private suspend fun cleanupAssistantReferences(workspaceId: String) {
+        val removedUuid = Uuid.parseOrNull(workspaceId)
         settingsStore.mutate(workspaceOrigin = WorkspaceOrigin.DELETE) { settings ->
             settings.copy(
                 sharedCliWorkspaceId = settings.sharedCliWorkspaceId.takeUnless { it == workspaceId },
                 assistants = settings.assistants.map { assistant ->
-                    if (assistant.workspaceId?.toString() == workspaceId) {
-                        assistant.withWorkspace(null)
+                    if (removedUuid != null && removedUuid in assistant.workspaceIds) {
+                        assistant.withoutWorkspace(removedUuid)
                     } else {
                         assistant
                     }
@@ -2530,6 +3282,14 @@ private class LeasedWorkspaceSubprocess(
 
 /** 移动/复制的源或目标工作区不存在（已被删除）。 */
 internal data class WorkspaceTextWindow(val startOffset: Int, val text: String, val totalChars: Int)
+
+internal data class StartedLocalBackgroundCommand(
+    val command: me.rerere.workspace.WorkspaceBackgroundCommand,
+    val runtimeLease: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator.RuntimeLease?,
+    val workspaceName: String,
+    val workspaceRoot: String,
+    val runtimeKey: String,
+)
 
 class WorkspaceTransferWorkspaceNotFoundException(val workspaceId: String) :
     IllegalArgumentException("Workspace not found: $workspaceId")

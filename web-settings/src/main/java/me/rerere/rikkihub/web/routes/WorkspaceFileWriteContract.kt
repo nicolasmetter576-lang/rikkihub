@@ -17,6 +17,19 @@ import me.rerere.rikkihub.web.dto.WriteWorkspaceFileRequest
 import me.rerere.workspace.WorkspaceFileAlreadyExistsException
 import me.rerere.workspace.WorkspaceArchiveException
 import me.rerere.workspace.WorkspaceFileOperationException
+import me.rerere.workspace.sandbox.SandboxAddressException
+import me.rerere.workspace.sandbox.SandboxAuthException
+import me.rerere.workspace.sandbox.SandboxBusyException
+import me.rerere.workspace.sandbox.SandboxConfigMissingException
+import me.rerere.workspace.sandbox.SandboxLostException
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPathEscapeException
+import me.rerere.workspace.sandbox.SandboxPausedException
+import me.rerere.workspace.sandbox.SandboxRedirectException
+import me.rerere.workspace.sandbox.SandboxRequestException
+import me.rerere.workspace.sandbox.SandboxRevisionConflictException
+import me.rerere.workspace.sandbox.SandboxSymlinkException
+import me.rerere.workspace.sandbox.SandboxUncertainCreateException
 import me.rerere.workspace.ssh.SshAuthenticationException
 import me.rerere.workspace.ssh.SshHostKeyChangedException
 import me.rerere.workspace.ssh.SshHostKeyUntrustedException
@@ -134,9 +147,42 @@ internal fun sshApiErrorOrNull(error: Throwable): ApiException? = when (error) {
     else -> null
 }
 
+private fun sandboxApiErrorOrNull(error: Throwable): ApiException? = when (error) {
+    is SandboxConfigMissingException ->
+        fileRequestError("SANDBOX_CONFIG_MISSING", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox is not configured")
+    is SandboxAuthException ->
+        fileRequestError("SANDBOX_AUTH_FAILED", HttpStatusCode.Unauthorized, error.message ?: "Cloud sandbox authentication failed")
+    is SandboxPausedException ->
+        fileRequestError("SANDBOX_PAUSED", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox is paused")
+    is SandboxLostException ->
+        fileRequestError("SANDBOX_LOST", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox expired or was lost; reset it first")
+    is SandboxNotCreatedException ->
+        fileRequestError("SANDBOX_NOT_CREATED", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox has not been created yet")
+    is SandboxBusyException ->
+        fileRequestError("SANDBOX_BUSY", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox is busy")
+    is SandboxUncertainCreateException ->
+        fileRequestError("SANDBOX_UNCERTAIN_CREATE", HttpStatusCode.Conflict, error.message ?: "Cloud sandbox creation state is uncertain")
+    is SandboxAddressException ->
+        fileRequestError("SANDBOX_INVALID_CONFIG", HttpStatusCode.BadRequest, error.message ?: "Invalid cloud sandbox endpoint")
+    is SandboxRedirectException ->
+        fileRequestError("SANDBOX_REDIRECT_BLOCKED", HttpStatusCode.BadGateway, error.message ?: "Cloud sandbox redirect blocked")
+    is SandboxRequestException ->
+        fileRequestError("SANDBOX_REQUEST_FAILED", HttpStatusCode.BadGateway, error.message ?: "Cloud sandbox request failed")
+    is SandboxRevisionConflictException ->
+        fileRequestError("FILE_REVISION_CONFLICT", HttpStatusCode.Conflict, "File changed since it was opened; reload before saving")
+    is SandboxPathEscapeException ->
+        fileRequestError("FILE_INVALID_PATH", HttpStatusCode.BadRequest, "Invalid file path")
+    is SandboxSymlinkException ->
+        fileRequestError("FILE_SYMLINK_NOT_ALLOWED", HttpStatusCode.BadRequest, "Symbolic links are not allowed")
+    is WorkspaceFileOperationException ->
+        if (error.code == WorkspaceFileOperationException.FILE_IO_ERROR) error.cause?.let(::sandboxApiErrorOrNull) else null
+    else -> null
+}
+
 /** Never return an IO exception's message, cause or host path to a Web client. */
 internal fun workspaceFileApiError(error: Throwable): ApiException {
     sshApiErrorOrNull(error)?.let { return it }
+    sandboxApiErrorOrNull(error)?.let { return it }
     return when (error) {
         is ApiException -> error
         is UnsupportedOperationException ->

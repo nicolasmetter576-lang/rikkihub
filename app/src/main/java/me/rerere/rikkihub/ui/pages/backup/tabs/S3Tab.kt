@@ -236,8 +236,9 @@ fun S3Tab(
             }
 
             RemoteBackupButton(vm, { vm.settings.value.s3Config }) { config, password ->
-                vm.backupToS3(config, password)
+                val missing = vm.backupToS3(config, password)
                 vm.reloadS3Backups(config)
+                missing
             }
         }
     }

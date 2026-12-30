@@ -47,6 +47,10 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceStorageArea
+import me.rerere.workspace.sandbox.SandboxConfigMissingException
+import me.rerere.workspace.sandbox.SandboxLostException
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 
@@ -62,17 +66,41 @@ fun WorkspaceCwdPickerSheet(
     var browsePath by remember { mutableStateOf(fromAbsolutePath(currentCwd)) }
     var entries by remember { mutableStateOf<List<WorkspaceFileEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var sandboxPaused by remember { mutableStateOf(false) }
+    var wakeSandbox by remember { mutableStateOf(false) }
+    var sandboxNotice by remember { mutableStateOf<Int?>(null) }
 
-    LaunchedEffect(browsePath) {
+    LaunchedEffect(browsePath, wakeSandbox) {
         loading = true
+        sandboxPaused = false
+        sandboxNotice = null
         try {
             val result = withContext(Dispatchers.IO) {
-                workspaceRepository.listFiles(workspaceId, WorkspaceStorageArea.FILES, browsePath)
+                if (wakeSandbox) {
+                    workspaceRepository.listFiles(workspaceId, WorkspaceStorageArea.FILES, browsePath)
+                } else {
+                    workspaceRepository.listFilesWithoutWake(workspaceId, WorkspaceStorageArea.FILES, browsePath)
+                }
             }
             entries = result.sortedWith(compareByDescending<WorkspaceFileEntry> { it.isDirectory }.thenBy { it.name })
             loading = false
         } catch (e: CancellationException) {
             throw e
+        } catch (_: SandboxNotCreatedException) {
+            entries = emptyList()
+            loading = false
+        } catch (_: SandboxPausedException) {
+            entries = emptyList()
+            sandboxPaused = true
+            loading = false
+        } catch (_: SandboxLostException) {
+            entries = emptyList()
+            sandboxNotice = R.string.workspace_sandbox_lost_files_notice
+            loading = false
+        } catch (_: SandboxConfigMissingException) {
+            entries = emptyList()
+            sandboxNotice = R.string.workspace_sandbox_needs_config_notice
+            loading = false
         } catch (_: Exception) {
             entries = emptyList()
             loading = false
@@ -101,6 +129,33 @@ fun WorkspaceCwdPickerSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            if (sandboxPaused) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.workspace_sandbox_paused_files_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    me.rerere.rikkihub.ui.components.ui.FilledTonalButton(
+                        onClick = { wakeSandbox = true },
+                    ) {
+                        Text(stringResource(R.string.workspace_sandbox_paused_wake_action))
+                    }
+                }
+            } else if (sandboxNotice != null) {
+                Text(
+                    text = stringResource(sandboxNotice!!),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

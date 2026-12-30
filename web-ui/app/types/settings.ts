@@ -4,6 +4,7 @@ import type {
 } from "@overlay/types/settings";
 import type { CliPermissionMode } from "./conversation";
 
+export { resolveChatScrollMode } from "@overlay/types/settings";
 export type {
   AntigravityProviderProfile,
   AssistantAvatar,
@@ -12,6 +13,7 @@ export type {
   BuiltInTool,
   BuiltinToolExecution,
   CacheKeepAliveConfig,
+  ChatScrollMode,
   ClaudePromptCacheTtl,
   ClaudeProviderProfile,
   CodexProviderProfile,

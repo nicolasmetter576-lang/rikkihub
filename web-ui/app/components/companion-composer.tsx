@@ -140,7 +140,7 @@ export function CompanionComposer({ c, assistantId, data, draft, chatDraft, upda
     let active = true;
     setLoadFailed(false);
     setEntries(undefined);
-    workspaceApi.listFiles(data.workspaceId, "FILES", directory)
+    workspaceApi.listFiles(data.workspaceId, "FILES", directory, { noWake: true })
       .then(page => { if (active) setEntries(page.entries); })
       .catch(() => { if (active) setLoadFailed(true); });
     return () => { active = false; };

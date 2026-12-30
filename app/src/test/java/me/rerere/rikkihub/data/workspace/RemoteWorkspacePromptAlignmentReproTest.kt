@@ -49,7 +49,7 @@ class RemoteWorkspacePromptAlignmentReproTest {
         shellStatus = WorkspaceShellStatus.DISABLED.name,
         createdAt = 1L,
         updatedAt = 1L,
-        remoteEnabled = true,
+        backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
     )
 
     private fun paramDescription(schema: InputSchema?, prop: String): String {

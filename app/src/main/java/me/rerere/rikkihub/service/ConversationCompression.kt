@@ -17,6 +17,7 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
+import me.rerere.ai.ui.limitContext
 import me.rerere.rikkihub.data.ai.CarryOriginalsMode
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.CompressionTemplates
@@ -26,6 +27,7 @@ import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
 import me.rerere.rikkihub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkihub.data.ai.prompts.builtInCompressStructure
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.model.lastContextTokens
@@ -235,74 +237,1170 @@ internal fun UIMessagePart.Tool.hasOverflowExecutionResult(allowLegacyResult: Bo
         (approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved) &&
         !hasUnavailableOutcome(Json)
 
+internal fun UIMessage.hasUnfinishedOrStartedTools(): Boolean =
+    getTools().any { !it.isExecuted && (it.isPending || it.canResumeExecution || it.startedAt != null) }
+
+internal fun List<MessageNode>.hasUnfinishedOrStartedSuffixTools(): Boolean =
+    any { node -> node.currentMessage.hasUnfinishedOrStartedTools() }
+
+/**
+ * Only pure text/reasoning (or empty) assistant replies qualify as safely deletable failed pure replies.
+ * Any Tool (including Denied/Answered/unavailable/outcome_unknown), ServerTool, or media/attachment
+ * part is preserved and never deleted as a failed pure reply.
+ */
+internal fun UIMessage.isDeletableFailedPureReply(): Boolean =
+    role == MessageRole.ASSISTANT && parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
+
+/**
+ * Any assistant message containing a settled local Tool (Auto/Approved/Denied/Answered/unavailable/
+ * outcome_unknown with output) or any ServerTool (IN_PROGRESS/COMPLETED/FAILED) must be preserved
+ * on retry rather than regressed to RegenerateUser(U) or deleted as P.
+ * Kept distinct from [hasOverflowExecutionResult], which governs in-turn compression eligibility.
+ */
+internal fun UIMessage.hasProtectedSettledToolOrServerRecord(): Boolean =
+    role == MessageRole.ASSISTANT && !hasUnfinishedOrStartedTools() &&
+        parts.any { (it is UIMessagePart.Tool && it.isExecuted) || it is UIMessagePart.ServerTool }
+
+/**
+ * Retention token estimate for next-request budget checks: matches [estimatedTokens] for regular
+ * text/tool/image messages and adds only the ServerTool input/output delta absent from [estimatedTokens],
+ * without double-counting shared text.
+ */
+internal fun UIMessage.estimatedRetentionTokens(): Long {
+    val base = estimatedTokens().toLong()
+    val serverToolDelta = parts.sumOf { part ->
+        if (part is UIMessagePart.ServerTool) {
+            (part.input?.toString()?.let(TokenCounter::count)?.toLong() ?: 0L) +
+                (part.output?.toString()?.let(TokenCounter::count)?.toLong() ?: 0L)
+        } else 0L
+    }
+    return base + serverToolDelta
+}
+
+internal fun inTurnCheckpointMinimumOverhead(): Int = maxOf(
+    IN_TURN_CHECKPOINT_OVERHEAD,
+    TokenCounter.count("\n\n" + IN_TURN_CONTINUATION_INSTRUCTION) + MESSAGE_OVERHEAD_TOKENS,
+)
+
 internal fun UIMessage.isMidTurnAfterToolExecution(): Boolean =
-    role == MessageRole.ASSISTANT && getTools().none { it.isPending || it.canResumeExecution } &&
+    role == MessageRole.ASSISTANT && !hasUnfinishedOrStartedTools() &&
         parts.asReversed().takeWhile { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool }
             .any { it is UIMessagePart.Tool && it.hasOverflowExecutionResult(allowLegacyResult = true) }
 
+internal fun ContextCheckpointMetadata.isInTurnContinuationCheckpoint(): Boolean =
+    inTurnContinuation && kind in setOf(ContextCheckpointKind.OVERFLOW_RETRY, ContextCheckpointKind.AUTO)
+
 internal fun ContextCheckpointMetadata?.inTurnAnchor(): Uuid? =
-    this?.takeIf { it.kind == ContextCheckpointKind.OVERFLOW_RETRY && it.inTurnContinuation }
+    this?.takeIf { it.isInTurnContinuationCheckpoint() }
         ?.anchorUserMessageId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+
+internal fun UIMessage.isMatchingContinuationCheckpoint(anchorId: Uuid?): Boolean =
+    activeCheckpoint &&
+        !isClearContextCheckpoint &&
+        checkpointMeta?.isInTurnContinuationCheckpoint() == true &&
+        (anchorId == null || checkpointMeta.inTurnAnchor() == null || checkpointMeta.inTurnAnchor() == anchorId)
+
+internal fun computeBranchPathStamp(nodes: List<MessageNode>): String =
+    CliPrompts.hash(nodes.joinToString(";") { "${it.id}/${it.currentMessage.id}" })
+
+internal data class OverflowRetryAnalysis(
+    val plan: OverflowRetryPlan,
+    val cutNodeId: Uuid? = null,
+    val inputEndIndex: Int = -1,
+    val effectiveInputEndIndex: Int = -1,
+    val keptForNextRequestNodeIds: Set<Uuid> = emptySet(),
+    val historicalScopeEndIndex: Int = -1,
+)
+
+internal data class RetryTurn(
+    val anchorId: Uuid,
+    val userIndex: Int?,
+    val continuationIndex: Int?,
+    val minBoundaryIndex: Int,
+    val toolScanStart: Int,
+)
+
+/**
+ * Resolves the active retry turn within `messages[0..upperInclusive]`, strictly bounded by the
+ * latest `CLEAR` and active checkpoint. Manual checkpoints, normal `AUTO`/`OVERFLOW_RETRY`
+ * checkpoints, and `CLEAR` never resurrect an earlier user prompt `U1`.
+ */
+internal fun resolveRetryTurn(messages: List<UIMessage>, upperInclusive: Int): RetryTurn? {
+    if (messages.isEmpty() || upperInclusive < 0) return null
+    val upper = upperInclusive.coerceAtMost(messages.lastIndex)
+    val lastClearIndex = (upper downTo 0).firstOrNull { messages[it].isClearContextCheckpoint } ?: -1
+    val activeCheckpointIndex = (upper downTo lastClearIndex + 1).firstOrNull { messages[it].activeCheckpoint } ?: -1
+    val latestUserIndex = (upper downTo maxOf(lastClearIndex, activeCheckpointIndex) + 1).firstOrNull { i ->
+        messages[i].let {
+            it.role == MessageRole.USER &&
+                !it.isContextCheckpoint &&
+                !it.isNoticeOnly() &&
+                !it.isCancelledUnsent &&
+                !it.isSynthetic
+        }
+    } ?: -1
+    if (latestUserIndex >= 0) {
+        return RetryTurn(
+            anchorId = messages[latestUserIndex].id,
+            userIndex = latestUserIndex,
+            continuationIndex = null,
+            minBoundaryIndex = latestUserIndex + 1,
+            toolScanStart = (latestUserIndex + 1).coerceAtMost(upper + 1),
+        )
+    }
+    val activeCp = messages.getOrNull(activeCheckpointIndex)?.takeIf {
+        !it.isClearContextCheckpoint && it.checkpointMeta?.isInTurnContinuationCheckpoint() == true
+    } ?: return null
+    val anchorId = activeCp.checkpointMeta.inTurnAnchor() ?: activeCp.id
+    return RetryTurn(
+        anchorId = anchorId,
+        userIndex = null,
+        continuationIndex = activeCheckpointIndex,
+        minBoundaryIndex = activeCheckpointIndex,
+        toolScanStart = (activeCheckpointIndex + 1).coerceAtMost(upper + 1),
+    )
+}
+
+internal fun analyzeOverflowRetry(
+    conversation: Conversation,
+    failure: OverflowFailureContext?,
+    chatBudget: Int?,
+    forceInTurn: Boolean,
+    budgetConversation: Conversation = conversation,
+): OverflowRetryAnalysis {
+    val nodes = conversation.messageNodes
+    if (failure != null && !failure.matches(nodes)) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+    if (nodes.isEmpty()) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS))
+    }
+    val historicalCandidate = failure?.historicalCandidate
+    if (historicalCandidate?.parkedNonSelected == true) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+    val historical = failure?.isHistoricalRegenerate == true || historicalCandidate != null
+
+    val historicalOrigEndIdx = if (historicalCandidate != null) {
+        nodes.indexOfLast {
+            it.id == historicalCandidate.originalRangeEndNodeId &&
+                it.currentMessage.id == historicalCandidate.originalRangeEndMessageId
+        }
+    } else -1
+    val historicalScopeEndIdx = if (historicalCandidate != null) {
+        val endNodeId = historicalCandidate.effectiveSuffixEndNodeId ?: historicalCandidate.targetNodeId
+        val endMsgId = historicalCandidate.effectiveSuffixEndMessageId ?: historicalCandidate.targetMessageId
+        nodes.indexOfLast { it.id == endNodeId && it.currentMessage.id == endMsgId }
+    } else -1
+    if (historicalCandidate != null && (historicalOrigEndIdx < 0 || historicalScopeEndIdx <= historicalOrigEndIdx)) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+
+    val inputEndIndex = when {
+        historicalCandidate != null -> historicalScopeEndIdx
+        failure?.inputEndNodeId != null && failure.inputEndMessageId != null -> {
+            nodes.indexOfLast { it.id == failure.inputEndNodeId && it.currentMessage.id == failure.inputEndMessageId }
+        }
+        historical -> nodes.indexOfLast { it.id == failure!!.requestEndNodeId }
+        else -> nodes.lastIndex
+    }
+    if (inputEndIndex < 0) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+    if (!historical && inputEndIndex < nodes.lastIndex) {
+        val trailing = nodes.last()
+        if (inputEndIndex != nodes.lastIndex - 1 || trailing.role != MessageRole.ASSISTANT) {
+            return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+        }
+        if (failure?.continuedDraftId != null && trailing.currentMessage.id != failure.continuedDraftId) {
+            return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+        }
+        if (failure?.failedReplyId != null && trailing.currentMessage.id != failure.failedReplyId) {
+            return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+        }
+    }
+
+    val checkpointSearchUpper = if (historicalCandidate != null) historicalOrigEndIdx else inputEndIndex
+    val checkpointIndex = (checkpointSearchUpper downTo 0).firstOrNull { nodes[it].currentMessage.activeCheckpoint }
+        ?: if (!historical) nodes.indexOfLast { it.currentMessage.activeCheckpoint } else -1
+    var effectiveInputEndIndex = inputEndIndex
+    while (effectiveInputEndIndex >= 0 && nodes[effectiveInputEndIndex].currentMessage.isNoticeOnly()) {
+        effectiveInputEndIndex--
+    }
+    val userSearchUpper = if (historicalCandidate != null) historicalOrigEndIdx else inputEndIndex
+    val lastUserIndex = (userSearchUpper downTo 0).firstOrNull { index ->
+        nodes[index].currentMessage.let {
+            it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isNoticeOnly() && !it.isCancelledUnsent
+        }
+    } ?: -1
+
+    val effectiveTailNode = nodes.getOrNull(effectiveInputEndIndex)
+    val effectiveTailMsg = effectiveTailNode?.currentMessage
+    val canInTurnCompress = !historical &&
+        effectiveInputEndIndex > checkpointIndex &&
+        effectiveTailMsg != null &&
+        effectiveTailMsg.role == MessageRole.ASSISTANT &&
+        !effectiveTailMsg.hasUnfinishedOrStartedTools() &&
+        if (failure != null) {
+            failure.midTurnAfterToolExecution &&
+                effectiveTailMsg.getTools().any { it.hasOverflowExecutionResult(allowLegacyResult = true) }
+        } else {
+            effectiveTailMsg.isMidTurnAfterToolExecution()
+        }
+
+    val unavailable = OverflowRetryAnalysis(
+        plan = OverflowRetryPlan.Rejected(CompressErrorCodes.TURN_NOT_COMPRESSIBLE),
+        inputEndIndex = inputEndIndex,
+        effectiveInputEndIndex = effectiveInputEndIndex,
+        historicalScopeEndIndex = historicalScopeEndIdx,
+    )
+
+    val trailingNode = if (!historical && nodes.lastIndex == inputEndIndex + 1) nodes.last() else null
+    val trailingExcludedFromNextRequest = trailingNode != null && (
+        (failure?.failedReplyId == trailingNode.currentMessage.id &&
+            trailingNode.currentMessage.isDeletableFailedPureReply()) ||
+            (failure?.failedReplyId == null && failure?.continuedDraftId == trailingNode.currentMessage.id) ||
+            (failure?.failedReplyId == null && failure?.inputEndNodeId != null)
+        )
+    val nextRequestEndIndex = when {
+        historicalCandidate != null -> historicalScopeEndIdx
+        historical -> inputEndIndex
+        trailingNode != null && !trailingExcludedFromNextRequest -> nodes.lastIndex
+        else -> inputEndIndex
+    }
+
+    if (lastUserIndex > checkpointIndex) {
+        val task = nodes[lastUserIndex]
+        if (failure != null && task.currentMessage.id != failure.anchorUserMessageId) {
+            return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+        }
+        var turnStart = lastUserIndex
+        while (turnStart - 1 > checkpointIndex && nodes[turnStart - 1].currentMessage.isNoticeOnly()) {
+            turnStart--
+        }
+        val turnExceedsBudget = !historical && canInTurnCompress && chatBudget != null && run {
+            val turnNodeIds = nodes.subList(turnStart, nextRequestEndIndex + 1).mapTo(HashSet()) { it.id }
+            val budgetUpper = budgetConversation.messageNodes.indexOfLast { it.id == nodes[nextRequestEndIndex].id }
+                .takeIf { it >= 0 } ?: budgetConversation.messageNodes.lastIndex
+            val fixed = budgetConversation.fixedContextTokensForRetention(budgetUpper)
+            val turnTokens = budgetConversation.messageNodes
+                .filter { it.id in turnNodeIds }
+                .sumOf { it.currentMessage.estimatedRetentionTokens() }
+            fixed + turnTokens > chatBudget.toLong()
+        }
+        if (turnStart > checkpointIndex + 1 && !forceInTurn && !turnExceedsBudget) {
+            val suffixEnd = when {
+                historicalCandidate != null -> (historicalScopeEndIdx + 1).coerceAtMost(nodes.size)
+                !historical || (inputEndIndex == nodes.lastIndex - 1 && nodes.last().role == MessageRole.ASSISTANT) -> nodes.size
+                else -> (inputEndIndex + 1).coerceAtMost(nodes.size)
+            }
+            if (nodes.subList(turnStart, suffixEnd).hasUnfinishedOrStartedSuffixTools()) {
+                return OverflowRetryAnalysis(
+                    plan = OverflowRetryPlan.Rejected(CompressErrorCodes.PENDING_TOOLS),
+                    inputEndIndex = inputEndIndex,
+                    effectiveInputEndIndex = effectiveInputEndIndex,
+                    historicalScopeEndIndex = historicalScopeEndIdx,
+                )
+            }
+            val keptIds = nodes.subList(turnStart, (nextRequestEndIndex + 1).coerceAtMost(nodes.size))
+                .mapTo(HashSet()) { it.id }
+            return OverflowRetryAnalysis(
+                plan = OverflowRetryPlan.Ready(
+                    OverflowRetryStage.HISTORY_BEFORE_TURN,
+                    nodes.size - turnStart,
+                    task.currentMessage.id,
+                ),
+                cutNodeId = nodes[turnStart - 1].id,
+                inputEndIndex = inputEndIndex,
+                effectiveInputEndIndex = effectiveInputEndIndex,
+                keptForNextRequestNodeIds = keptIds,
+                historicalScopeEndIndex = historicalScopeEndIdx,
+            )
+        }
+        if (historical || !canInTurnCompress || effectiveTailNode == null) return unavailable
+        if (nodes.subList(effectiveInputEndIndex + 1, nodes.size).hasUnfinishedOrStartedSuffixTools()) {
+            return OverflowRetryAnalysis(
+                plan = OverflowRetryPlan.Rejected(CompressErrorCodes.PENDING_TOOLS),
+                inputEndIndex = inputEndIndex,
+                effectiveInputEndIndex = effectiveInputEndIndex,
+            )
+        }
+        val keepRecent = nodes.lastIndex - effectiveInputEndIndex
+        val keptIds = if (nextRequestEndIndex > effectiveInputEndIndex) {
+            nodes.subList(effectiveInputEndIndex + 1, (nextRequestEndIndex + 1).coerceAtMost(nodes.size))
+                .mapTo(HashSet()) { it.id }
+        } else emptySet()
+        return OverflowRetryAnalysis(
+            plan = OverflowRetryPlan.Ready(
+                OverflowRetryStage.IN_TURN_CONTINUATION,
+                keepRecent,
+                task.currentMessage.id,
+                task.id,
+                task.currentMessage.toText(),
+            ),
+            cutNodeId = effectiveTailNode.id,
+            inputEndIndex = inputEndIndex,
+            effectiveInputEndIndex = effectiveInputEndIndex,
+            keptForNextRequestNodeIds = keptIds,
+        )
+    }
+
+    val checkpoint = nodes.getOrNull(checkpointIndex)?.currentMessage
+        ?: return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS))
+    val meta = checkpoint.checkpointMeta
+    if (historical || checkpoint.isClearContextCheckpoint || meta?.isInTurnContinuationCheckpoint() != true ||
+        !canInTurnCompress || effectiveTailNode == null
+    ) return unavailable
+
+    val anchor = meta.inTurnAnchor() ?: checkpoint.id
+    if (failure != null && failure.anchorUserMessageId != anchor) {
+        return OverflowRetryAnalysis(OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+    if (nodes.subList(effectiveInputEndIndex + 1, nodes.size).hasUnfinishedOrStartedSuffixTools()) {
+        return OverflowRetryAnalysis(
+            plan = OverflowRetryPlan.Rejected(CompressErrorCodes.PENDING_TOOLS),
+            inputEndIndex = inputEndIndex,
+            effectiveInputEndIndex = effectiveInputEndIndex,
+        )
+    }
+    val clearIndex = (checkpointIndex downTo 0).firstOrNull { nodes[it].currentMessage.isClearContextCheckpoint } ?: -1
+    val nonContCpIndex = (checkpointIndex - 1 downTo clearIndex + 1).firstOrNull { idx ->
+        val m = nodes[idx].currentMessage
+        m.activeCheckpoint && m.checkpointMeta?.isInTurnContinuationCheckpoint() != true
+    } ?: -1
+    val scanFrom = maxOf(clearIndex, nonContCpIndex) + 1
+    val latestUserBeforeCp = (checkpointIndex - 1 downTo scanFrom).firstOrNull { idx ->
+        nodes[idx].currentMessage.let {
+            it.role == MessageRole.USER &&
+                !it.isContextCheckpoint &&
+                !it.isNoticeOnly() &&
+                !it.isCancelledUnsent &&
+                !it.isSynthetic
+        }
+    }
+    val task = latestUserBeforeCp?.let { idx ->
+        nodes[idx].takeIf { it.currentMessage.id == anchor }
+    }
+    val keepRecent = nodes.lastIndex - effectiveInputEndIndex
+    val keptIds = if (nextRequestEndIndex > effectiveInputEndIndex) {
+        nodes.subList(effectiveInputEndIndex + 1, (nextRequestEndIndex + 1).coerceAtMost(nodes.size))
+            .mapTo(HashSet()) { it.id }
+    } else emptySet()
+    return OverflowRetryAnalysis(
+        plan = OverflowRetryPlan.Ready(
+            OverflowRetryStage.IN_TURN_CONTINUATION,
+            keepRecent,
+            anchor,
+            task?.id,
+            task?.currentMessage?.toText(),
+        ),
+        cutNodeId = effectiveTailNode.id,
+        inputEndIndex = inputEndIndex,
+        effectiveInputEndIndex = effectiveInputEndIndex,
+        keptForNextRequestNodeIds = keptIds,
+    )
+}
 
 internal fun planOverflowRetry(
     conversation: Conversation,
     failure: OverflowFailureContext?,
     chatBudget: Int?,
     forceInTurn: Boolean,
-): OverflowRetryPlan {
-    val nodes = conversation.messageNodes
-    if (failure != null && !failure.matches(nodes)) {
-        return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
-    }
-    val historical = failure?.isHistoricalRegenerate == true
-    val requestEnd = if (failure?.isHistoricalRegenerate == true) {
-        nodes.indexOfLast { it.id == failure.requestEndNodeId }
-    } else nodes.lastIndex
-    val checkpointIndex = nodes.indexOfLast { it.currentMessage.activeCheckpoint }
-    val lastUserIndex = (requestEnd downTo 0).firstOrNull { index ->
-        nodes[index].currentMessage.let { it.role == MessageRole.USER && !it.isContextCheckpoint }
-    } ?: -1
-    val tailReply = nodes.lastOrNull()?.currentMessage?.takeIf { it.role == MessageRole.ASSISTANT }
-    val hasExecutedTools = failure?.midTurnAfterToolExecution ?: (tailReply?.isMidTurnAfterToolExecution() == true)
-    val unavailable = OverflowRetryPlan.Rejected(CompressErrorCodes.TURN_NOT_COMPRESSIBLE)
+): OverflowRetryPlan = analyzeOverflowRetry(conversation, failure, chatBudget, forceInTurn).plan
 
-    if (lastUserIndex > checkpointIndex) {
-        val task = nodes[lastUserIndex]
-        if (failure != null && task.currentMessage.id != failure.anchorUserMessageId) {
-            return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
+/**
+ * Evaluates actual runtime executability of an overflow compression plan (separating structural
+ * eligibility in [analyzeOverflowRetry] from real-budget feasibility in [projectedConversation]).
+ * Shared by failure-time button gating, manual compressAndRetry, automatic overflow scheduling,
+ * and summarizeForCompression.
+ */
+internal fun evaluateExecutableOverflowRetry(
+    rawConversation: Conversation,
+    projectedConversation: Conversation,
+    failure: OverflowFailureContext?,
+    chatBudget: Int?,
+    forceInTurn: Boolean,
+): OverflowRetryAnalysis {
+    val analysis = analyzeOverflowRetry(
+        conversation = rawConversation,
+        failure = failure,
+        chatBudget = chatBudget,
+        forceInTurn = forceInTurn,
+        budgetConversation = projectedConversation,
+    )
+    val ready = analysis.plan as? OverflowRetryPlan.Ready ?: return analysis
+    val cutNodeId = analysis.cutNodeId
+        ?: return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS))
+    val projCutIdx = projectedConversation.messageNodes.indexOfFirst { it.id == cutNodeId }
+    if (projCutIdx < 0) {
+        return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED))
+    }
+    if (ready.stage == OverflowRetryStage.IN_TURN_CONTINUATION) {
+        val projCutMsg = projectedConversation.messageNodes[projCutIdx].currentMessage
+        val validProjectedTool = projCutMsg.role == MessageRole.ASSISTANT &&
+            !projCutMsg.hasUnfinishedOrStartedTools() &&
+            projCutMsg.getTools().any { it.hasOverflowExecutionResult(allowLegacyResult = true) }
+        if (!validProjectedTool) {
+            return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.TURN_NOT_COMPRESSIBLE))
         }
-        val turnExceedsBudget = !historical && hasExecutedTools && chatBudget != null &&
-            conversation.fixedContextTokens().toLong() +
-            nodes.subList(lastUserIndex, nodes.size).sumOf { it.currentMessage.estimatedTokens().toLong() } > chatBudget
-        if (lastUserIndex > checkpointIndex + 1 && !forceInTurn && !turnExceedsBudget) {
-            return OverflowRetryPlan.Ready(
-                OverflowRetryStage.HISTORY_BEFORE_TURN, nodes.size - lastUserIndex, task.currentMessage.id,
+        if (chatBudget != null) {
+            val projKeptNodes = projectedConversation.messageNodes.drop(projCutIdx + 1)
+                .filter { it.id in analysis.keptForNextRequestNodeIds }
+            val keptTokens = projKeptNodes.sumOf { it.currentMessage.estimatedRetentionTokens() }
+            val scopeEndNodeId = rawConversation.messageNodes.getOrNull(analysis.inputEndIndex)?.id
+            val projScopeUpper = scopeEndNodeId?.let { id ->
+                projectedConversation.messageNodes.indexOfLast { it.id == id }
+            }?.takeIf { it >= 0 } ?: projectedConversation.messageNodes.lastIndex
+            val fixedTokens = projectedConversation.fixedContextTokensForRetention(projScopeUpper)
+            val remaining = chatBudget.toLong() - fixedTokens - keptTokens - inTurnCheckpointMinimumOverhead().toLong()
+            if (remaining <= 0L) {
+                return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.TURN_NOT_COMPRESSIBLE))
+            }
+        }
+    }
+    val projectedKeepRecent = projectedConversation.messageNodes.lastIndex - projCutIdx
+    val range = compressionRange(
+        projectedConversation.messageNodes,
+        keepRecent = projectedKeepRecent,
+        fromOriginal = false,
+    ) ?: return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS))
+    if (range.hasUnfinishedToolCalls()) {
+        return analysis.copy(plan = OverflowRetryPlan.Rejected(CompressErrorCodes.PENDING_TOOLS))
+    }
+    return analysis
+}
+
+internal data class RetrySnapshotExpectation(
+    val anchorUserMessageId: Uuid?,
+    val failedReplyId: Uuid? = null,
+    val inputEndNodeId: Uuid? = null,
+    val inputEndMessageId: Uuid? = null,
+    val branchPathStamp: String? = null,
+    val tailSelectedNodeId: Uuid? = null,
+    val tailSelectedMessageId: Uuid? = null,
+    val inputEndParts: List<UIMessagePart>? = null,
+    val tailParts: List<UIMessagePart>? = null,
+    val isHistoricalRegenerate: Boolean = false,
+    val continuedDraftId: Uuid? = null,
+    val historicalCandidate: HistoricalCandidateTarget? = null,
+    val effectiveBoundaryNodeId: Uuid? = null,
+    val effectiveBoundaryMessageId: Uuid? = null,
+    val effectiveBoundaryParts: List<UIMessagePart>? = null,
+    val knownStaleMismatch: Boolean = false,
+)
+
+internal sealed interface ContinuationRetryDecision {
+    data class ContinueDirect(
+        val anchorUserMessageId: Uuid,
+        val expectedPathStamp: String,
+        val expectedTailNodeId: Uuid,
+        val expectedTailMessageId: Uuid,
+        val expectedTailParts: List<UIMessagePart>,
+        val expectedBoundaryNodeId: Uuid? = null,
+        val expectedBoundaryMessageId: Uuid? = null,
+        val expectedBoundaryParts: List<UIMessagePart>? = null,
+    ) : ContinuationRetryDecision
+
+    data class TrimFailedPureReplyAndContinue(
+        val anchorUserMessageId: Uuid,
+        val failedReplyNodeId: Uuid,
+        val failedReplyMessageId: Uuid,
+        val failedReplySelectIndex: Int,
+        val expectedPathStamp: String,
+        val expectedInputEndNodeId: Uuid,
+        val expectedInputEndMessageId: Uuid,
+        val expectedInputEndParts: List<UIMessagePart>,
+        val expectedTailParts: List<UIMessagePart>,
+        val expectedBoundaryNodeId: Uuid? = null,
+        val expectedBoundaryMessageId: Uuid? = null,
+        val expectedBoundaryParts: List<UIMessagePart>? = null,
+    ) : ContinuationRetryDecision
+
+    data class RegenerateContinuationTail(
+        val anchorUserMessageId: Uuid,
+        val tailNodeId: Uuid,
+        val tailMessageId: Uuid,
+        val expectedPathStamp: String,
+        val expectedInputEndNodeId: Uuid,
+        val expectedInputEndMessageId: Uuid,
+        val expectedInputEndParts: List<UIMessagePart>,
+        val expectedTailParts: List<UIMessagePart>,
+        val expectedBoundaryNodeId: Uuid? = null,
+        val expectedBoundaryMessageId: Uuid? = null,
+        val expectedBoundaryParts: List<UIMessagePart>? = null,
+        val continuedDraftId: Uuid? = null,
+    ) : ContinuationRetryDecision
+
+    data class ContinueHistoricalCandidate(
+        val anchorUserMessageId: Uuid,
+        val target: HistoricalCandidateTarget,
+        val expectedPathStamp: String,
+        val endNodeId: Uuid,
+        val endMessageId: Uuid,
+        val endParts: List<UIMessagePart>,
+        val insertBeforeNodeId: Uuid?,
+        val parkedNonSelected: Boolean,
+    ) : ContinuationRetryDecision
+
+    data class RegenerateUser(val anchorUserMessageId: Uuid) : ContinuationRetryDecision
+
+    data class BlockedByTools(val reason: String) : ContinuationRetryDecision
+
+    data object StaleBranchChanged : ContinuationRetryDecision
+}
+
+internal fun isValidContinuationBoundaryAt(
+    messages: List<UIMessage>,
+    index: Int,
+    anchorId: Uuid?,
+    minBoundaryIndex: Int,
+): Boolean {
+    if (messages.isEmpty() || minBoundaryIndex < 0) return false
+    var cursor = index.coerceAtMost(messages.lastIndex)
+    while (cursor >= minBoundaryIndex && cursor >= 0) {
+        while (cursor >= 0 && messages[cursor].isNoticeOnly()) {
+            cursor--
+        }
+        if (cursor < minBoundaryIndex || cursor < 0) return false
+        val msg = messages[cursor]
+        if (msg.isMatchingContinuationCheckpoint(anchorId)) return true
+        if (msg.role != MessageRole.ASSISTANT) return false
+        if (msg.hasUnfinishedOrStartedTools()) return false
+        if (msg.hasProtectedSettledToolOrServerRecord()) return true
+        if (msg.isDeletableFailedPureReply()) return false
+        cursor--
+    }
+    return false
+}
+
+private fun boundaryNodeBeforeNotices(nodes: List<MessageNode>, fromIndex: Int): MessageNode? {
+    var cursor = fromIndex.coerceAtMost(nodes.lastIndex)
+    while (cursor >= 0 && nodes[cursor].currentMessage.isNoticeOnly()) {
+        cursor--
+    }
+    return nodes.getOrNull(cursor)
+}
+
+internal fun resolveContinuationRetryAction(
+    conversation: Conversation,
+    expectation: RetrySnapshotExpectation,
+    insertedCheckpointNodeId: Uuid? = null,
+    insertedCheckpointMessageId: Uuid? = null,
+): ContinuationRetryDecision {
+    if (expectation.knownStaleMismatch) return ContinuationRetryDecision.StaleBranchChanged
+    val nodes = conversation.messageNodes
+    if (nodes.isEmpty()) return ContinuationRetryDecision.StaleBranchChanged
+
+    val insertedCheckpointIdx = if (insertedCheckpointNodeId != null && insertedCheckpointMessageId != null) {
+        nodes.indexOfFirst {
+            it.id == insertedCheckpointNodeId && it.currentMessage.id == insertedCheckpointMessageId
+        }.also { idx ->
+            if (idx < 0) return ContinuationRetryDecision.StaleBranchChanged
+        }
+    } else {
+        -1
+    }
+    val nodesWithoutInserted = if (insertedCheckpointIdx >= 0) {
+        ArrayList<MessageNode>(nodes.size - 1).apply {
+            for (i in nodes.indices) if (i != insertedCheckpointIdx) add(nodes[i])
+        }
+    } else {
+        nodes
+    }
+
+    if (expectation.branchPathStamp != null &&
+        computeBranchPathStamp(nodesWithoutInserted) != expectation.branchPathStamp
+    ) {
+        return ContinuationRetryDecision.StaleBranchChanged
+    }
+    if (expectation.tailSelectedNodeId != null && expectation.tailSelectedMessageId != null) {
+        val tailNoInsert = nodesWithoutInserted.lastOrNull()
+        if (tailNoInsert == null ||
+            tailNoInsert.id != expectation.tailSelectedNodeId ||
+            tailNoInsert.currentMessage.id != expectation.tailSelectedMessageId
+        ) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+    }
+    if (expectation.effectiveBoundaryNodeId != null && expectation.effectiveBoundaryMessageId != null) {
+        val boundaryNode = nodes.lastOrNull {
+            it.id == expectation.effectiveBoundaryNodeId &&
+                it.currentMessage.id == expectation.effectiveBoundaryMessageId
+        } ?: return ContinuationRetryDecision.StaleBranchChanged
+        if (expectation.effectiveBoundaryParts != null &&
+            boundaryNode.currentMessage.parts != expectation.effectiveBoundaryParts
+        ) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+    }
+
+    val messages = conversation.currentMessages
+    val pathStampNow = conversation.replyPathStamp
+
+    // 0) Historical regeneration candidate branch: prove ownership and handle before any RegenerateUser fallback.
+    val histTarget = expectation.historicalCandidate
+    if (histTarget != null) {
+        val origEndIdx = nodes.indexOfLast {
+            it.id == histTarget.originalRangeEndNodeId && it.currentMessage.id == histTarget.originalRangeEndMessageId
+        }
+        val targetNodeIdx = nodes.indexOfFirst { it.id == histTarget.targetNodeId }
+        if (origEndIdx < 0 || targetNodeIdx <= origEndIdx) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+        val targetNode = nodes[targetNodeIdx]
+        val targetMsg = targetNode.messages.firstOrNull { it.id == histTarget.targetMessageId }
+            ?: return ContinuationRetryDecision.StaleBranchChanged
+        if (targetMsg.parts != histTarget.targetParts) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+        val origTurn = resolveRetryTurn(messages, origEndIdx)
+            ?: return ContinuationRetryDecision.StaleBranchChanged
+        val resolvedAnchorId = expectation.anchorUserMessageId ?: origTurn.anchorId
+        if (resolvedAnchorId != origTurn.anchorId) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+        val canRegenerateHistoricalUser = origTurn.userIndex != null
+
+        if (conversation.hasPendingApproval || targetMsg.hasUnfinishedOrStartedTools()) {
+            return ContinuationRetryDecision.BlockedByTools("PENDING_OR_UNFINISHED_TOOLS")
+        }
+        val isSelected = targetNode.currentMessage.id == histTarget.targetMessageId
+        if (!isSelected) {
+            if (!histTarget.parkedNonSelected && histTarget.replyPlanOperation == null) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+            if (histTarget.originalSelectedMessageId != null &&
+                targetNode.currentMessage.id != histTarget.originalSelectedMessageId
+            ) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+            return if (targetMsg.hasProtectedSettledToolOrServerRecord() || !targetMsg.isDeletableFailedPureReply()) {
+                ContinuationRetryDecision.ContinueHistoricalCandidate(
+                    anchorUserMessageId = resolvedAnchorId,
+                    target = histTarget.copy(parkedNonSelected = true),
+                    expectedPathStamp = pathStampNow,
+                    endNodeId = targetNode.id,
+                    endMessageId = targetMsg.id,
+                    endParts = targetMsg.parts,
+                    insertBeforeNodeId = histTarget.nextBoundaryNodeId,
+                    parkedNonSelected = true,
+                )
+            } else if (canRegenerateHistoricalUser) {
+                ContinuationRetryDecision.RegenerateUser(resolvedAnchorId)
+            } else {
+                ContinuationRetryDecision.StaleBranchChanged
+            }
+        }
+
+        val scopeEndIdx = if (histTarget.effectiveSuffixEndNodeId != null && histTarget.effectiveSuffixEndMessageId != null) {
+            nodes.indexOfLast {
+                it.id == histTarget.effectiveSuffixEndNodeId && it.currentMessage.id == histTarget.effectiveSuffixEndMessageId
+            }
+        } else {
+            targetNodeIdx
+        }
+        if (scopeEndIdx < targetNodeIdx) return ContinuationRetryDecision.StaleBranchChanged
+        for (i in (origEndIdx + 1)..scopeEndIdx) {
+            val m = messages[i]
+            if (m.isClearContextCheckpoint ||
+                (m.activeCheckpoint && m.checkpointMeta?.isInTurnContinuationCheckpoint() != true) ||
+                (m.role == MessageRole.USER && !m.isContextCheckpoint && !m.isNoticeOnly() && !m.isCancelledUnsent && !m.isSynthetic)
+            ) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+        }
+        for (i in (targetNodeIdx + 1)..scopeEndIdx) {
+            if (!nodes[i].currentMessage.isNoticeOnly()) return ContinuationRetryDecision.StaleBranchChanged
+        }
+        if (histTarget.protectedInput.isNotEmpty()) {
+            var searchFrom = 0
+            for (expected in histTarget.protectedInput) {
+                val found = (searchFrom..scopeEndIdx).firstOrNull { idx ->
+                    nodes[idx].id == expected.id &&
+                        nodes[idx].currentMessage.id == expected.currentMessage.id &&
+                        nodes[idx].currentMessage.parts == expected.currentMessage.parts
+                } ?: return ContinuationRetryDecision.StaleBranchChanged
+                searchFrom = found + 1
+            }
+        }
+        val expectedNextIdx = if (histTarget.excludedReplyNode != null) {
+            val excl = nodes.getOrNull(scopeEndIdx + 1) ?: return ContinuationRetryDecision.StaleBranchChanged
+            if (!excl.matchesProtectedNode(histTarget.excludedReplyNode)) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+            scopeEndIdx + 2
+        } else {
+            scopeEndIdx + 1
+        }
+        if (histTarget.nextBoundaryNodeId != null) {
+            val nextNode = nodes.getOrNull(expectedNextIdx) ?: return ContinuationRetryDecision.StaleBranchChanged
+            if (nextNode.id != histTarget.nextBoundaryNodeId) return ContinuationRetryDecision.StaleBranchChanged
+            if (histTarget.nextBoundarySelectedMessageId != null &&
+                nextNode.currentMessage.id != histTarget.nextBoundarySelectedMessageId
+            ) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+        } else if (expectedNextIdx <= nodes.lastIndex) {
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+        if (nodes.subList(origEndIdx + 1, scopeEndIdx + 1).hasUnfinishedOrStartedSuffixTools()) {
+            return ContinuationRetryDecision.BlockedByTools("UNFINISHED_TOOLS")
+        }
+        if (targetMsg.hasProtectedSettledToolOrServerRecord() ||
+            !targetMsg.isDeletableFailedPureReply() ||
+            histTarget.excludedReplyNode != null
+        ) {
+            val endNode = nodes[scopeEndIdx]
+            return ContinuationRetryDecision.ContinueHistoricalCandidate(
+                anchorUserMessageId = resolvedAnchorId,
+                target = histTarget.copy(parkedNonSelected = false),
+                expectedPathStamp = pathStampNow,
+                endNodeId = endNode.id,
+                endMessageId = endNode.currentMessage.id,
+                endParts = endNode.currentMessage.parts,
+                insertBeforeNodeId = histTarget.nextBoundaryNodeId,
+                parkedNonSelected = false,
             )
         }
-        if (historical || !hasExecutedTools || tailReply == null) return unavailable
-        return OverflowRetryPlan.Ready(
-            OverflowRetryStage.IN_TURN_CONTINUATION, 0, task.currentMessage.id, task.id, task.currentMessage.toText(),
+        return if (canRegenerateHistoricalUser) {
+            ContinuationRetryDecision.RegenerateUser(resolvedAnchorId)
+        } else {
+            ContinuationRetryDecision.StaleBranchChanged
+        }
+    }
+
+    val hasExplicitInputEnd = expectation.inputEndNodeId != null && expectation.inputEndMessageId != null
+    val rawInputEndIndex = if (hasExplicitInputEnd) {
+        nodes.indexOfLast {
+            it.id == expectation.inputEndNodeId && it.currentMessage.id == expectation.inputEndMessageId
+        }.also { idx ->
+            if (idx < 0) return ContinuationRetryDecision.StaleBranchChanged
+            if (expectation.inputEndParts != null && nodes[idx].currentMessage.parts != expectation.inputEndParts) {
+                return ContinuationRetryDecision.StaleBranchChanged
+            }
+        }
+    } else {
+        -1
+    }
+    if (expectation.tailParts != null && nodesWithoutInserted.lastOrNull()?.currentMessage?.parts != expectation.tailParts) {
+        return ContinuationRetryDecision.StaleBranchChanged
+    }
+
+    val turnUpperInclusive = if (hasExplicitInputEnd && expectation.isHistoricalRegenerate) {
+        rawInputEndIndex
+    } else {
+        nodes.lastIndex
+    }
+    val retryTurn = resolveRetryTurn(messages, turnUpperInclusive)
+        ?: return ContinuationRetryDecision.StaleBranchChanged
+    val currentTurnAnchorId = retryTurn.anchorId
+    val minBoundaryIndex = retryTurn.minBoundaryIndex
+    val anchorId = expectation.anchorUserMessageId ?: currentTurnAnchorId
+    if (anchorId != currentTurnAnchorId) {
+        return ContinuationRetryDecision.StaleBranchChanged
+    }
+    val canRegenerateUser = retryTurn.userIndex != null
+
+    val inputEndIndex = if (hasExplicitInputEnd &&
+        insertedCheckpointIdx >= 0 &&
+        rawInputEndIndex + 1 == insertedCheckpointIdx &&
+        messages[insertedCheckpointIdx].isMatchingContinuationCheckpoint(anchorId)
+    ) {
+        insertedCheckpointIdx
+    } else {
+        rawInputEndIndex
+    }
+
+    if (conversation.hasPendingApproval) {
+        return ContinuationRetryDecision.BlockedByTools("PENDING_APPROVAL")
+    }
+    val currentTurnNodes = nodes.subList(retryTurn.toolScanStart, (turnUpperInclusive + 1).coerceAtMost(nodes.size))
+    if (currentTurnNodes.hasUnfinishedOrStartedSuffixTools()) {
+        return ContinuationRetryDecision.BlockedByTools("UNFINISHED_TOOLS")
+    }
+
+    val tailNode = nodes.last()
+    val tailMsg = tailNode.currentMessage
+
+    if (hasExplicitInputEnd) {
+        if (inputEndIndex == nodes.lastIndex) {
+            return if (isValidContinuationBoundaryAt(messages, nodes.lastIndex, anchorId, minBoundaryIndex)) {
+                val boundary = boundaryNodeBeforeNotices(nodes, nodes.lastIndex)
+                ContinuationRetryDecision.ContinueDirect(
+                    anchorUserMessageId = anchorId,
+                    expectedPathStamp = pathStampNow,
+                    expectedTailNodeId = tailNode.id,
+                    expectedTailMessageId = tailMsg.id,
+                    expectedTailParts = tailMsg.parts,
+                    expectedBoundaryNodeId = boundary?.id,
+                    expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                    expectedBoundaryParts = boundary?.currentMessage?.parts,
+                )
+            } else if (canRegenerateUser) {
+                ContinuationRetryDecision.RegenerateUser(anchorId)
+            } else {
+                ContinuationRetryDecision.StaleBranchChanged
+            }
+        }
+        if (inputEndIndex == nodes.lastIndex - 1 && tailNode.role == MessageRole.ASSISTANT) {
+            val inputEndNode = nodes[inputEndIndex]
+            val boundary = boundaryNodeBeforeNotices(nodes, inputEndIndex)
+            // 1) Auto-continued draft D: keep D as preserved candidate, regenerate from original boundary.
+            if (expectation.continuedDraftId != null) {
+                if (expectation.continuedDraftId != tailMsg.id || expectation.failedReplyId != null) {
+                    return ContinuationRetryDecision.StaleBranchChanged
+                }
+                return if (isValidContinuationBoundaryAt(messages, inputEndIndex, anchorId, minBoundaryIndex)) {
+                    ContinuationRetryDecision.RegenerateContinuationTail(
+                        anchorUserMessageId = anchorId,
+                        tailNodeId = tailNode.id,
+                        tailMessageId = tailMsg.id,
+                        expectedPathStamp = pathStampNow,
+                        expectedInputEndNodeId = inputEndNode.id,
+                        expectedInputEndMessageId = inputEndNode.currentMessage.id,
+                        expectedInputEndParts = inputEndNode.currentMessage.parts,
+                        expectedTailParts = tailMsg.parts,
+                        expectedBoundaryNodeId = boundary?.id,
+                        expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                        expectedBoundaryParts = boundary?.currentMessage?.parts,
+                        continuedDraftId = expectation.continuedDraftId,
+                    )
+                } else if (canRegenerateUser) {
+                    ContinuationRetryDecision.RegenerateUser(anchorId)
+                } else {
+                    ContinuationRetryDecision.StaleBranchChanged
+                }
+            }
+            // 2) This run produced new output in tailNode: check output ownership BEFORE asking if inputEnd had tools.
+            if (expectation.failedReplyId == tailMsg.id) {
+                if (!tailMsg.isDeletableFailedPureReply()) {
+                    return ContinuationRetryDecision.ContinueDirect(
+                        anchorUserMessageId = anchorId,
+                        expectedPathStamp = pathStampNow,
+                        expectedTailNodeId = tailNode.id,
+                        expectedTailMessageId = tailMsg.id,
+                        expectedTailParts = tailMsg.parts,
+                        expectedBoundaryNodeId = tailNode.id,
+                        expectedBoundaryMessageId = tailMsg.id,
+                        expectedBoundaryParts = tailMsg.parts,
+                    )
+                }
+                return if (isValidContinuationBoundaryAt(messages, inputEndIndex, anchorId, minBoundaryIndex)) {
+                    ContinuationRetryDecision.TrimFailedPureReplyAndContinue(
+                        anchorUserMessageId = anchorId,
+                        failedReplyNodeId = tailNode.id,
+                        failedReplyMessageId = tailMsg.id,
+                        failedReplySelectIndex = tailNode.selectIndex,
+                        expectedPathStamp = pathStampNow,
+                        expectedInputEndNodeId = inputEndNode.id,
+                        expectedInputEndMessageId = inputEndNode.currentMessage.id,
+                        expectedInputEndParts = inputEndNode.currentMessage.parts,
+                        expectedTailParts = tailMsg.parts,
+                        expectedBoundaryNodeId = boundary?.id,
+                        expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                        expectedBoundaryParts = boundary?.currentMessage?.parts,
+                    )
+                } else if (canRegenerateUser) {
+                    ContinuationRetryDecision.RegenerateUser(anchorId)
+                } else {
+                    ContinuationRetryDecision.StaleBranchChanged
+                }
+            }
+            // 3) Excluded prior candidate V (failedReplyId == null): append sibling only when inputEnd is a valid boundary.
+            if (expectation.failedReplyId == null) {
+                return if (isValidContinuationBoundaryAt(messages, inputEndIndex, anchorId, minBoundaryIndex)) {
+                    ContinuationRetryDecision.RegenerateContinuationTail(
+                        anchorUserMessageId = anchorId,
+                        tailNodeId = tailNode.id,
+                        tailMessageId = tailMsg.id,
+                        expectedPathStamp = pathStampNow,
+                        expectedInputEndNodeId = inputEndNode.id,
+                        expectedInputEndMessageId = inputEndNode.currentMessage.id,
+                        expectedInputEndParts = inputEndNode.currentMessage.parts,
+                        expectedTailParts = tailMsg.parts,
+                        expectedBoundaryNodeId = boundary?.id,
+                        expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                        expectedBoundaryParts = boundary?.currentMessage?.parts,
+                    )
+                } else if (canRegenerateUser) {
+                    ContinuationRetryDecision.RegenerateUser(anchorId)
+                } else {
+                    ContinuationRetryDecision.StaleBranchChanged
+                }
+            }
+            return ContinuationRetryDecision.StaleBranchChanged
+        }
+        return if (expectation.isHistoricalRegenerate && canRegenerateUser) {
+            ContinuationRetryDecision.RegenerateUser(anchorId)
+        } else {
+            ContinuationRetryDecision.StaleBranchChanged
+        }
+    }
+
+    // Legacy error fallback without explicit inputEnd / branchPathStamp
+    if (tailMsg.isNoticeOnly() || tailMsg.isMatchingContinuationCheckpoint(anchorId)) {
+        return if (isValidContinuationBoundaryAt(messages, nodes.lastIndex, anchorId, minBoundaryIndex)) {
+            val boundary = boundaryNodeBeforeNotices(nodes, nodes.lastIndex)
+            ContinuationRetryDecision.ContinueDirect(
+                anchorUserMessageId = anchorId,
+                expectedPathStamp = pathStampNow,
+                expectedTailNodeId = tailNode.id,
+                expectedTailMessageId = tailMsg.id,
+                expectedTailParts = tailMsg.parts,
+                expectedBoundaryNodeId = boundary?.id,
+                expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                expectedBoundaryParts = boundary?.currentMessage?.parts,
+            )
+        } else if (canRegenerateUser) {
+            ContinuationRetryDecision.RegenerateUser(anchorId)
+        } else {
+            ContinuationRetryDecision.StaleBranchChanged
+        }
+    }
+    if (tailMsg.role == MessageRole.ASSISTANT) {
+        if (tailMsg.hasProtectedSettledToolOrServerRecord()) {
+            return ContinuationRetryDecision.ContinueDirect(
+                anchorUserMessageId = anchorId,
+                expectedPathStamp = pathStampNow,
+                expectedTailNodeId = tailNode.id,
+                expectedTailMessageId = tailMsg.id,
+                expectedTailParts = tailMsg.parts,
+                expectedBoundaryNodeId = tailNode.id,
+                expectedBoundaryMessageId = tailMsg.id,
+                expectedBoundaryParts = tailMsg.parts,
+            )
+        }
+        if (nodes.lastIndex >= 1 && isValidContinuationBoundaryAt(messages, nodes.lastIndex - 1, anchorId, minBoundaryIndex)) {
+            val prevNode = nodes[nodes.lastIndex - 1]
+            val boundary = boundaryNodeBeforeNotices(nodes, nodes.lastIndex - 1)
+            return when {
+                expectation.failedReplyId == tailMsg.id -> {
+                    if (tailMsg.isDeletableFailedPureReply()) {
+                        ContinuationRetryDecision.TrimFailedPureReplyAndContinue(
+                            anchorUserMessageId = anchorId,
+                            failedReplyNodeId = tailNode.id,
+                            failedReplyMessageId = tailMsg.id,
+                            failedReplySelectIndex = tailNode.selectIndex,
+                            expectedPathStamp = pathStampNow,
+                            expectedInputEndNodeId = prevNode.id,
+                            expectedInputEndMessageId = prevNode.currentMessage.id,
+                            expectedInputEndParts = prevNode.currentMessage.parts,
+                            expectedTailParts = tailMsg.parts,
+                            expectedBoundaryNodeId = boundary?.id,
+                            expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                            expectedBoundaryParts = boundary?.currentMessage?.parts,
+                        )
+                    } else {
+                        ContinuationRetryDecision.ContinueDirect(
+                            anchorUserMessageId = anchorId,
+                            expectedPathStamp = pathStampNow,
+                            expectedTailNodeId = tailNode.id,
+                            expectedTailMessageId = tailMsg.id,
+                            expectedTailParts = tailMsg.parts,
+                            expectedBoundaryNodeId = tailNode.id,
+                            expectedBoundaryMessageId = tailMsg.id,
+                            expectedBoundaryParts = tailMsg.parts,
+                        )
+                    }
+                }
+                expectation.failedReplyId == null -> {
+                    if (!tailMsg.isDeletableFailedPureReply() && tailMsg.hasProtectedSettledToolOrServerRecord()) {
+                        ContinuationRetryDecision.ContinueDirect(
+                            anchorUserMessageId = anchorId,
+                            expectedPathStamp = pathStampNow,
+                            expectedTailNodeId = tailNode.id,
+                            expectedTailMessageId = tailMsg.id,
+                            expectedTailParts = tailMsg.parts,
+                            expectedBoundaryNodeId = tailNode.id,
+                            expectedBoundaryMessageId = tailMsg.id,
+                            expectedBoundaryParts = tailMsg.parts,
+                        )
+                    } else {
+                        ContinuationRetryDecision.RegenerateContinuationTail(
+                            anchorUserMessageId = anchorId,
+                            tailNodeId = tailNode.id,
+                            tailMessageId = tailMsg.id,
+                            expectedPathStamp = pathStampNow,
+                            expectedInputEndNodeId = prevNode.id,
+                            expectedInputEndMessageId = prevNode.currentMessage.id,
+                            expectedInputEndParts = prevNode.currentMessage.parts,
+                            expectedTailParts = tailMsg.parts,
+                            expectedBoundaryNodeId = boundary?.id,
+                            expectedBoundaryMessageId = boundary?.currentMessage?.id,
+                            expectedBoundaryParts = boundary?.currentMessage?.parts,
+                        )
+                    }
+                }
+                else -> ContinuationRetryDecision.StaleBranchChanged
+            }
+        }
+    }
+    return if (canRegenerateUser) ContinuationRetryDecision.RegenerateUser(anchorId)
+    else ContinuationRetryDecision.StaleBranchChanged
+}
+
+internal data class OverflowCommitBaseline(
+    val expectedGeneration: Long,
+    val expectedAssistantId: Uuid,
+    val expectedReplyEpoch: Long,
+    val expectedProjected: Conversation,
+    val cutNodeId: Uuid,
+    val expectedRawCutNode: MessageNode,
+    val expectedRawSuffix: List<MessageNode>,
+    val expectedProjectedSuffix: List<MessageNode>,
+    val inspectSuffixForUnfinishedTools: Boolean,
+    val inspectSuffixPrefixCount: Int? = null,
+    val inspectSuffixScopeNodeIds: Set<Uuid>? = null,
+    val keptForNextRequestNodeIds: Set<Uuid>? = null,
+) {
+    val hasProtectedSuffix: Boolean
+        get() = expectedRawSuffix.isNotEmpty() || expectedProjectedSuffix.isNotEmpty()
+}
+
+internal fun MessageNode.matchesProtectedNode(expected: MessageNode): Boolean =
+    id == expected.id &&
+        selectIndex == expected.selectIndex &&
+        messages.size == expected.messages.size &&
+        messages.indices.all { i -> messages[i].id == expected.messages[i].id } &&
+        currentMessage.id == expected.currentMessage.id &&
+        currentMessage.parts == expected.currentMessage.parts
+
+internal fun overflowCompressionCommitError(
+    snapshot: Conversation,
+    latestRaw: Conversation,
+    latestProjected: Conversation,
+    busyReason: String?,
+    requireTailAnchor: Boolean,
+    baseline: OverflowCommitBaseline,
+): String? {
+    if (busyReason != null) return CompressErrorCodes.CONVERSATION_BUSY
+    if (latestRaw.generation != baseline.expectedGeneration ||
+        latestRaw.assistantId != baseline.expectedAssistantId ||
+        latestRaw.replyEpoch != baseline.expectedReplyEpoch
+    ) {
+        return CompressErrorCodes.CONVERSATION_CHANGED
+    }
+    val projectedError = if (baseline.hasProtectedSuffix) {
+        compressionCommitError(
+            snapshot = baseline.expectedProjected,
+            current = latestProjected,
+            busyReason = null,
+            requireTailAnchor = true,
+        )
+    } else {
+        compressionCommitError(
+            snapshot = snapshot,
+            current = latestProjected,
+            busyReason = null,
+            requireTailAnchor = requireTailAnchor,
         )
     }
+    if (projectedError != null) return projectedError
 
-    val checkpoint = nodes.getOrNull(checkpointIndex)?.currentMessage
-        ?: return OverflowRetryPlan.Rejected(CompressErrorCodes.NOTHING_TO_COMPRESS)
-    val meta = checkpoint.checkpointMeta
-    if (historical || meta?.kind != ContextCheckpointKind.OVERFLOW_RETRY || !meta.inTurnContinuation ||
-        !hasExecutedTools || nodes.lastIndex <= checkpointIndex || tailReply == null
-    ) return unavailable
-
-    val anchor = meta.inTurnAnchor() ?: checkpoint.id
-    if (failure != null && failure.anchorUserMessageId != anchor) {
-        return OverflowRetryPlan.Rejected(CompressErrorCodes.CONVERSATION_CHANGED)
+    val projCutIdx = latestProjected.messageNodes.indexOfFirst { it.id == baseline.cutNodeId }
+    if (projCutIdx < 0) return CompressErrorCodes.CONVERSATION_CHANGED
+    val expectedProjCut = baseline.expectedProjected.messageNodes.firstOrNull { it.id == baseline.cutNodeId }
+        ?: return CompressErrorCodes.CONVERSATION_CHANGED
+    if (!latestProjected.messageNodes[projCutIdx].matchesProtectedNode(expectedProjCut)) {
+        return CompressErrorCodes.CONVERSATION_CHANGED
     }
+    val actualProjSuffix = latestProjected.messageNodes.drop(projCutIdx + 1)
+    if (actualProjSuffix.size != baseline.expectedProjectedSuffix.size ||
+        actualProjSuffix.indices.any { i -> !actualProjSuffix[i].matchesProtectedNode(baseline.expectedProjectedSuffix[i]) }
+    ) {
+        return CompressErrorCodes.CONVERSATION_CHANGED
+    }
+
+    val rawCutIdx = latestRaw.messageNodes.indexOfFirst { it.id == baseline.cutNodeId }
+    if (rawCutIdx < 0) return CompressErrorCodes.CONVERSATION_CHANGED
+    if (!latestRaw.messageNodes[rawCutIdx].matchesProtectedNode(baseline.expectedRawCutNode)) {
+        return CompressErrorCodes.CONVERSATION_CHANGED
+    }
+    val actualRawSuffix = latestRaw.messageNodes.drop(rawCutIdx + 1)
+    if (actualRawSuffix.size != baseline.expectedRawSuffix.size ||
+        actualRawSuffix.indices.any { i -> !actualRawSuffix[i].matchesProtectedNode(baseline.expectedRawSuffix[i]) }
+    ) {
+        return CompressErrorCodes.CONVERSATION_CHANGED
+    }
+    if (baseline.inspectSuffixForUnfinishedTools) {
+        val rawToInspect = when {
+            baseline.inspectSuffixScopeNodeIds != null -> actualRawSuffix.filter { it.id in baseline.inspectSuffixScopeNodeIds }
+            baseline.inspectSuffixPrefixCount != null -> actualRawSuffix.take(baseline.inspectSuffixPrefixCount)
+            else -> actualRawSuffix
+        }
+        val projToInspect = when {
+            baseline.inspectSuffixScopeNodeIds != null -> actualProjSuffix.filter { it.id in baseline.inspectSuffixScopeNodeIds }
+            baseline.inspectSuffixPrefixCount != null -> actualProjSuffix.take(baseline.inspectSuffixPrefixCount)
+            else -> actualProjSuffix
+        }
+        if (rawToInspect.hasUnfinishedOrStartedSuffixTools() || projToInspect.hasUnfinishedOrStartedSuffixTools()) {
+            return CompressErrorCodes.PENDING_TOOLS
+        }
+    }
+    return null
+}
+
+internal const val MAX_MID_TURN_COMPRESSIONS_PER_TURN = 2
+
+internal fun countCommittedMidTurnCheckpoints(
+    nodes: List<MessageNode>,
+    anchorUserMessageId: Uuid,
+): Int {
     val clearIndex = nodes.indexOfLast { it.currentMessage.isClearContextCheckpoint }
-    val task = nodes.subList(clearIndex + 1, checkpointIndex).firstOrNull {
-        it.currentMessage.id == anchor && it.currentMessage.role == MessageRole.USER && !it.currentMessage.isContextCheckpoint
+    var count = 0
+    for (i in (clearIndex + 1) until nodes.size) {
+        val message = nodes[i].currentMessage
+        if (message.activeCheckpoint &&
+            message.checkpointMeta?.isInTurnContinuationCheckpoint() == true &&
+            message.checkpointMeta.inTurnAnchor() == anchorUserMessageId
+        ) {
+            count++
+        }
     }
-    return OverflowRetryPlan.Ready(
-        OverflowRetryStage.IN_TURN_CONTINUATION, 0, anchor, task?.id, task?.currentMessage?.toText(),
+    return count
+}
+
+/**
+ * 轮中工具批次完成后的上下文占用估算（Long 防溢出）：
+ * - 尾助手有有效服务端 `contextTokens()` 时，在临时估算副本中清空其所有 `UIMessagePart.Tool.output`
+ *   求工具回执增量并叠加，覆盖审批前已完成的部分工具且不改动真实消息；
+ * - 缺真实用量时按投影并 `limitContext` 后的有效历史加固定部分估算，排除下一条排队文本。
+ */
+internal fun estimateMidTurnContextTokens(
+    projectedConversation: Conversation,
+    contextLimit: Int,
+): Long {
+    val tail = projectedConversation.messageNodes.lastOrNull()?.currentMessage
+    if (tail != null && tail.role == MessageRole.ASSISTANT) {
+        val reported = tail.contextTokens()
+        if (reported != null) {
+            val stripped = tail.copy(
+                parts = tail.parts.map { part ->
+                    if (part is UIMessagePart.Tool && part.output.isNotEmpty()) part.copy(output = emptyList())
+                    else part
+                },
+            )
+            val toolOutputDelta = (tail.estimatedTokens().toLong() - stripped.estimatedTokens().toLong())
+                .coerceAtLeast(0L)
+            return reported.toLong() + toolOutputDelta
+        }
+    }
+    val activeMessages = projectedConversation.activeHistory().limitContext(contextLimit)
+    val fixed = projectedConversation.fixedContextTokens().toLong()
+    return fixed + activeMessages.sumOf { it.estimatedTokens().toLong() }
+}
+
+internal fun exceedsMidTurnCompressionThreshold(
+    estimatedTokens: Long,
+    chatBudget: Int?,
+    triggerPercent: Int,
+): Boolean {
+    if (chatBudget == null || chatBudget <= 0) return false
+    val clampedPercent = triggerPercent.coerceIn(
+        CompressionConfig.MIN_TRIGGER_PERCENT,
+        CompressionConfig.MAX_TRIGGER_PERCENT,
     )
+    return estimatedTokens * 100L >= chatBudget.toLong() * clampedPercent.toLong()
 }
 
 internal fun overflowCompressionRetrySolution(
@@ -504,6 +1602,12 @@ private object MessageTokenCache {
                 is UIMessagePart.Search -> stamp = 31 * stamp + 9
                 is UIMessagePart.ToolCall -> stamp = 31 * stamp + 10
                 is UIMessagePart.ToolResult -> stamp = 31 * stamp + 11
+                is UIMessagePart.Notice -> {
+                    totalChars += part.text.length
+                    stamp = 31 * stamp + 12
+                    stamp = 31 * stamp + part.text.length
+                    stamp = 31 * stamp + part.text.hashCode()
+                }
             }
         }
         return Key(
@@ -527,6 +1631,7 @@ private object MessageTokenCache {
         val computed = MESSAGE_OVERHEAD_TOKENS + message.parts.sumOf { part ->
             when (part) {
                 is UIMessagePart.Text -> TokenCounter.count(part.text)
+                is UIMessagePart.Notice -> TokenCounter.count(part.text)
                 is UIMessagePart.Tool -> TokenCounter.count(part.input) +
                     part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
                 is UIMessagePart.Image -> IMAGE_TOKEN_ESTIMATE
@@ -554,6 +1659,7 @@ private object MessageTokenCache {
         val computed = MESSAGE_OVERHEAD_TOKENS + message.parts.sumOf { part ->
             when (part) {
                 is UIMessagePart.Text -> TokenCounter.count(part.text)
+                is UIMessagePart.Notice -> TokenCounter.count(part.text)
                 is UIMessagePart.Tool -> TokenCounter.count(part.input) +
                     part.output.sumOf { (it as? UIMessagePart.Text)?.let { text -> TokenCounter.count(text.text) } ?: 0 }
                 is UIMessagePart.ServerTool -> (part.input?.toString()?.let(TokenCounter::count) ?: 0) +
@@ -631,6 +1737,29 @@ internal fun Conversation.contextUsage(pendingText: String = ""): ContextUsage {
  */
 internal fun Conversation.fixedContextTokens(): Int =
     lastContextTokens()?.let { (it - activeHistory().sumOf { message -> message.estimatedTokens() }).coerceAtLeast(0) } ?: 0
+
+/**
+ * Fixed context overhead using the same [estimatedRetentionTokens] scale as kept-message retention
+ * (including `ServerTool` input/output), bounded to `[0..scopeUpperInclusive]` and subtracting only
+ * active history up to the reporting assistant so later notices or unsent messages do not shrink `fixed`.
+ */
+internal fun Conversation.fixedContextTokensForRetention(
+    scopeUpperInclusive: Int = messageNodes.lastIndex,
+): Long {
+    if (scopeUpperInclusive < 0 || messageNodes.isEmpty()) return 0L
+    val clampedUpper = scopeUpperInclusive.coerceAtMost(messageNodes.lastIndex)
+    val scoped = if (clampedUpper < messageNodes.lastIndex) {
+        copy(messageNodes = messageNodes.subList(0, clampedUpper + 1))
+    } else {
+        this
+    }
+    val active = scoped.activeHistory()
+    val reportIdx = active.indexOfLast { it.role == MessageRole.ASSISTANT && it.contextTokens() != null }
+    if (reportIdx < 0) return 0L
+    val reported = active[reportIdx].contextTokens() ?: return 0L
+    val accounted = active.subList(0, reportIdx + 1)
+    return (reported.toLong() - accounted.sumOf { it.estimatedRetentionTokens() }).coerceAtLeast(0L)
+}
 
 internal val UIMessage.activeCheckpoint: Boolean
     get() = isContextCheckpoint && cliHistoryStatus != "stale"
@@ -723,7 +1852,7 @@ internal fun planCarriedOriginals(
     for (i in range.indices) {
         val node = range[i]
         val message = node.currentMessage
-        if (message.isContextCheckpoint || message.role != MessageRole.USER) continue
+        if (message.isContextCheckpoint || message.isNoticeOnly() || message.role != MessageRole.USER) continue
         val rawUser = message.toText().trim()
         val edit = edits[node.id]
         val userText = edit?.userText?.trim()?.takeIf { it.isNotEmpty() } ?: rawUser
@@ -734,7 +1863,7 @@ internal fun planCarriedOriginals(
                 var j = i + 1
                 while (j < range.size) {
                     val nextMsg = range[j].currentMessage
-                    if (!nextMsg.isContextCheckpoint && nextMsg.role == MessageRole.USER) break
+                    if (!nextMsg.isContextCheckpoint && !nextMsg.isNoticeOnly() && nextMsg.role == MessageRole.USER) break
                     if (nextMsg.role == MessageRole.ASSISTANT) {
                         val visible = nextMsg.toText().trim()
                         if (visible.isNotEmpty()) add(visible)
@@ -1425,7 +2554,7 @@ internal fun listContextRecords(nodes: List<MessageNode>): List<ContextCheckpoin
         val previews = range.mapNotNull { idx ->
             val node = nodes[idx]
             val msg = node.currentMessage
-            if (msg.isContextCheckpoint) return@mapNotNull null
+            if (msg.isContextCheckpoint || msg.isNoticeOnly()) return@mapNotNull null
             previewByIndex[idx] ?: ContextRecordMessagePreview(
                 nodeId = node.id,
                 messageId = msg.id,

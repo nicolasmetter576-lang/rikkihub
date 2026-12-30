@@ -28,6 +28,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.BoundWorkspacePromptInfo
 import me.rerere.rikkihub.data.workspace.deviceCpuArch
 import me.rerere.rikkihub.data.workspace.isSafePromptPath
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
@@ -154,12 +155,42 @@ internal class FreehandBashExecutor private constructor(
     private var touched = false
     private var created = false
 
-    fun prompt(name: String?, tools: List<Tool>, texts: PromptTexts): String {
+    fun prompt(
+        name: String?,
+        tools: List<Tool>,
+        texts: PromptTexts,
+        boundWorkspaces: List<BoundWorkspacePromptInfo> = emptyList(),
+    ): String {
+        val multiWorkspaceBlock = if (boundWorkspaces.size >= 2 && name != null) {
+            buildString {
+                appendLine("<workspaces>")
+                appendLine("Multiple workspaces are bound to this Freehand conversation (${boundWorkspaces.size} total).")
+                appendLine("Every `$name` call MUST pass the required `workspace` parameter with the exact identifier below:")
+                for (ws in boundWorkspaces) {
+                    val roleTag = if (ws.isPrimary) "primary · Freehand" else if (ws.freehandMode) "extra · Freehand" else "extra · shell"
+                    val kindTag = when {
+                        ws.isSandbox -> "cloud sandbox"
+                        ws.isSsh -> "SSH remote"
+                        else -> "local"
+                    }
+                    val status = when {
+                        ws.unavailableReason != null -> "unavailable (${ws.unavailableReason})"
+                        !ws.shellReady -> "command backend not ready"
+                        ws.availableToolNames.isEmpty() -> "command tool disabled"
+                        ws.isPrimary -> "ready (supports transcript & commands)"
+                        else -> "ready (isolated command execution only; does not share primary process or transcript)"
+                    }
+                    appendLine("- `${ws.label}` ($roleTag · $kindTag): $status")
+                }
+                append("</workspaces>")
+            }
+        } else null
         if (name != null) return listOfNotNull(
             FreehandPrompts.render(
                 "$promptDirectory/transcript.json", name, tools.map { it.name }.filterNot { it == name }, texts,
             ),
             environmentLine(texts),
+            multiWorkspaceBlock,
         ).joinToString("\n\n")
         val reason = when {
             !workspace.isFreehandCommandEnabled() -> "off"
@@ -192,21 +223,22 @@ internal class FreehandBashExecutor private constructor(
 
     private suspend fun verifyAuthorization() {
         val live = repo.getById(workspace.id)
-        check(isCurrent() && live?.mode == WorkspaceMode.FREEHAND && live.isFreehandCommandEnabled() &&
+        check(isCurrent() && live?.mode == WorkspaceMode.FREEHAND && !live.isSandbox && live.isFreehandCommandEnabled() &&
             live.root == workspace.root && live.linuxRuntimeId == workspace.linuxRuntimeId &&
-            live.remoteEnabled == (endpoint != null) && repo.freehandMounts(live, mounts.filesScope) == mounts &&
+            live.isSsh == (endpoint != null) && repo.freehandMounts(live, mounts.filesScope) == mounts &&
             (endpoint == null || repo.remoteSubagentTarget(live.id) == endpoint)) {
             "Freehand 目标或目录权限已变化，请重新发送。"
         }
     }
 
     suspend fun preflight() = withContext(Dispatchers.IO) {
+        check(!workspace.isSandbox) { "云沙箱工作区不支持 Freehand 模式。" }
         check(nativeContext || ModelAbility.TOOL in model.abilities) { "当前模型不能运行命令。" }
         check(workspace.isFreehandCommandEnabled()) { "工作区的命令工具已禁用，请先启用 Bash 和工作区命令。" }
         check(workspace.filesReady && isCurrent()) { "工作区或目录授权已变化，请重新发送。" }
         verifyAuthorization()
         check(root.isDirectory && root.canWrite()) { "无法使用 Freehand 临时存储。" }
-        if (workspace.remoteEnabled && remote == null) {
+        if (workspace.isSsh && remote == null) {
             remoteTarget?.getOrThrow()
             error("当前 SSH 目标未就绪或限制在子目录，无法运行命令。")
         }
@@ -543,10 +575,11 @@ internal class FreehandBashExecutor private constructor(
             nativeContext: Boolean = false,
             isCurrent: () -> Boolean = { true },
         ): FreehandBashExecutor = withContext(Dispatchers.IO) {
+            require(!workspace.isSandbox) { "云沙箱工作区不支持 Freehand 模式。" }
             val cwd = WorkspaceFilesScope.normalize(conversation.workspaceCwd)
             val scope = cwd.takeIf { conversation.workspaceCwdScoped }
             val mounts = repo.freehandMounts(workspace, scope)
-            val endpoint = if (workspace.remoteEnabled) repo.remoteSubagentTarget(workspace.id) else null
+            val endpoint = if (workspace.isSsh) repo.remoteSubagentTarget(workspace.id) else null
             val host = freehandDigest(listOf(workspace.id, workspace.root, workspace.linuxRuntimeId, endpoint).toString())
             val policy = ContextJournal.policy(conversation.id, role)
             val stamp = freehandDigest(listOf(host, cwd, scope, mounts, assistant.id, model.id, model.modelId,
@@ -554,7 +587,7 @@ internal class FreehandBashExecutor private constructor(
                 conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id, JsonInstant.encodeToString(policy)).toString())
             val owner = if (workerId == null) conversation.id.toString() else "${conversation.id}.task-$workerId"
             FreehandBashExecutor(root.canonicalFile, upload.canonicalFile, repo, workspace, owner, model, cwd, mounts,
-                if (!workspace.remoteEnabled) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp,
+                if (workspace.isLocal) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp,
                 if (workerId == null) assistant.contextMessageLimit else 0, nativeContext,
                 repo.rootfsEnvironment(workspace)?.distro ?: "Linux", repo.freehandContextUsage,
                 { isCurrent() && ContextJournal.policy(conversation.id, role) == policy })

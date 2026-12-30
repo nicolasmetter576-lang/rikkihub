@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WORKSPACE_TEXT_EXTENSIONS
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
 import me.rerere.rikkihub.data.workspace.workspaceFileExtension
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceFileEntry
@@ -252,7 +253,7 @@ internal class WorkFiles(
             profiles: AgyProfileStore?,
             guardStore: AgyGuardConfigStore,
         ): Boolean {
-            val id = route.assistant.workspaceId?.toString() ?: return false
+            val id = route.conversation.effectivePrimaryWorkspaceId(route.settings)?.toString() ?: return false
             val workspace = workspaces.getById(id)?.takeIf { it.filesReady } ?: return false
             if (workspace.mode == WorkspaceMode.FREEHAND) return false
             val gate = workspaces.runtimeGate.snapshot(id)

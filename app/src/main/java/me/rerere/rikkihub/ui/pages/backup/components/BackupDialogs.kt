@@ -54,8 +54,13 @@ import me.rerere.rikkihub.data.sync.CompatibilityLevel
 import me.rerere.rikkihub.data.sync.RestoreOutcome
 import me.rerere.rikkihub.data.sync.RestoreReceipt
 import me.rerere.rikkihub.data.sync.RestoreSource
+import me.rerere.rikkihub.data.workspace.ActiveSandboxInstanceInfo
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.pages.backup.RestoreStage
+import me.rerere.rikkihub.ui.pages.extensions.workspace.labelRes
+import me.rerere.rikkihub.ui.pages.extensions.workspace.sandboxStatusLabel
 import me.rerere.rikkihub.utils.toLocalDateTime
 import java.time.Instant
 
@@ -303,11 +308,17 @@ internal fun BackupFileName(
 fun RestorePrecheckDialog(
     displayName: String,
     report: BackupCompatibilityReport,
+    activeSandboxes: List<ActiveSandboxInstanceInfo> = emptyList(),
+    sandboxActionBusy: Boolean = false,
+    sandboxActionNotice: String? = null,
+    onPauseAllSandboxes: (() -> Unit)? = null,
+    onKillAllSandboxes: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     val context = LocalContext.current
     var consentChecked by remember(displayName, report.level) { mutableStateOf(false) }
+    var sandboxAckChecked by remember(displayName, activeSandboxes.size) { mutableStateOf(false) }
 
     val restoreParts = buildList {
         if (report.willRestoreSettings) add(context.getString(R.string.backup_precheck_part_settings))
@@ -488,6 +499,93 @@ fun RestorePrecheckDialog(
                     CompatibilityLevel.COMPATIBLE -> Unit
                 }
 
+                if (!report.isBlocked && activeSandboxes.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.backup_precheck_active_sandboxes_title,
+                                    activeSandboxes.size,
+                                ),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                text = stringResource(R.string.backup_precheck_active_sandboxes_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            activeSandboxes.forEach { info ->
+                                val presetLabel = stringResource(info.service.labelRes())
+                                val statusLabel = sandboxStatusLabel(info.cachedStatus, hasSandboxId = true)
+                                Text(
+                                    text = "• ${info.workspaceName} ($presetLabel · ${info.sandboxId.take(12)} · $statusLabel)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (!sandboxActionNotice.isNullOrBlank()) {
+                                Text(
+                                    text = sandboxActionNotice,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (onPauseAllSandboxes != null) {
+                                    FilledTonalButton(
+                                        onClick = onPauseAllSandboxes,
+                                        enabled = !sandboxActionBusy,
+                                        contentPadding = ButtonDefaults.SmallContentPadding,
+                                    ) {
+                                        Text(stringResource(R.string.backup_precheck_active_sandboxes_pause_all))
+                                    }
+                                }
+                                if (onKillAllSandboxes != null) {
+                                    OutlinedButton(
+                                        onClick = onKillAllSandboxes,
+                                        enabled = !sandboxActionBusy,
+                                        contentPadding = ButtonDefaults.SmallContentPadding,
+                                    ) {
+                                        Text(stringResource(R.string.backup_precheck_active_sandboxes_kill_all))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !sandboxActionBusy) { sandboxAckChecked = !sandboxAckChecked },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = sandboxAckChecked,
+                            onCheckedChange = { sandboxAckChecked = it },
+                            enabled = !sandboxActionBusy,
+                        )
+                        Text(
+                            text = stringResource(R.string.backup_precheck_active_sandboxes_ack),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                } else if (!report.isBlocked && !sandboxActionNotice.isNullOrBlank()) {
+                    Text(
+                        text = sandboxActionNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
                 if (!report.isBlocked) {
                     Text(
                         text = stringResource(
@@ -505,9 +603,11 @@ fun RestorePrecheckDialog(
         },
         confirmButton = {
             if (!report.isBlocked) {
+                val consentOk = !report.requiresExplicitConsent || consentChecked
+                val sandboxOk = activeSandboxes.isEmpty() || sandboxAckChecked
                 Button(
                     onClick = onConfirm,
-                    enabled = !report.requiresExplicitConsent || consentChecked,
+                    enabled = !sandboxActionBusy && consentOk && sandboxOk,
                     shape = MaterialTheme.shapes.medium,
                 ) {
                     Text(stringResource(R.string.backup_precheck_restore_confirm))
@@ -604,6 +704,19 @@ fun RestoreReceiptDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    if (receipt.skippedAvatarCount > 0) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.backup_receipt_skipped_avatars, receipt.skippedAvatarCount),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
                     }
                 }
             }

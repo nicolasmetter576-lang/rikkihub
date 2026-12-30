@@ -113,7 +113,7 @@ class WebWorkspaceTerminalConcurrencyTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
+            override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) = 1
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (wsMap.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
@@ -155,11 +155,11 @@ class WebWorkspaceTerminalConcurrencyTest {
             val releaseSlowOpen = CountDownLatch(1)
             val wsSlow = WorkspaceEntity(
                 id = "ws-slow", name = "SlowRemote", root = "ws-slow",
-                shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = 1L, updatedAt = 1L, remoteEnabled = true,
+                shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
             )
             val wsFast = WorkspaceEntity(
                 id = "ws-fast", name = "FastLocal", root = "ws-fast",
-                shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+                shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
             )
             val (manager, _) = buildManager(listOf(wsSlow, wsFast)) { root ->
                 if (root == "ws-slow") {
@@ -194,7 +194,7 @@ class WebWorkspaceTerminalConcurrencyTest {
         withTimeout(10_000L) {
             val ws = WorkspaceEntity(
                 id = "ws-1", name = "Local", root = "ws-1",
-                shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+                shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
             )
             val slowPty = FakeWebPty(failFirstAwaitClosed = true)
             val (manager, _) = buildManager(listOf(ws)) { slowPty }

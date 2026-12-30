@@ -205,6 +205,8 @@
       "workspace_search": "搜索文件内容",
       "workspace_read_file": "读取文件",
       "workspace_edit_file": "编辑文件",
+      "workspace_shell_output": "读取后台命令输出",
+      "workspace_shell_kill": "停止后台命令",
       "use_skill": "使用技能",
       "chart_display": "显示图表",
       "eval_javascript": "执行 JavaScript",
@@ -330,6 +332,8 @@
     "command_exit": "退出码 {{code}}",
     "agy_approval": {
       "allow_once": "仅允许这次",
+      "run_in_background": "后台运行",
+      "stop_background": "终止后台命令",
       "target_changed": "目标在等待期间已变化，请重新核对后再批准。",
       "recipient": "接收方：{{recipient}}",
       "path": "路径：{{path}}",
@@ -498,5 +502,35 @@
       "plain": "说人话",
       "plain_content": "这里太绕了，用大白话重说一遍。"
     }
+  },
+  "background_tasks": {
+    "title": "后台命令",
+    "empty": "本聊天暂无后台命令。",
+    "running_chip": "{{count}} 个运行中",
+    "summary_chip": "后台命令 ({{count}})",
+    "stop": "停止",
+    "stopping": "正在停止…",
+    "retry_stop": "重新检查 / 停止",
+    "stopped_short": "已停止",
+    "interrupted_short": "已中断",
+    "status_starting": "启动中 · {{duration}}",
+    "status_running": "运行中 · {{duration}}",
+    "status_stopping": "正在停止 · {{duration}}",
+    "status_exited": "已退出 ({{code}}) · {{duration}}",
+    "status_stopped": "已停止 · {{duration}}",
+    "status_interrupted": "执行中断（结果未知）· {{duration}}",
+    "status_unconfirmed": "尚未确认退出 · {{duration}}",
+    "status_unconfirmed_pid": "尚未确认退出 (PID {{pid}}) · {{duration}}",
+    "duration_seconds": "{{count}}秒",
+    "duration_minutes": "{{minutes}}分{{seconds}}秒",
+    "duration_hours": "{{hours}}时{{minutes}}分",
+    "log_truncated": "仅显示日志尾部 · 完整日志位于 {{path}}",
+    "log_size_truncated": "日志已达上限并截断 ({{path}})",
+    "no_output_yet": "暂无输出…",
+    "no_output": "无输出",
+    "log_load_failed": "日志加载失败",
+    "retry": "重试",
+    "keep_alive_restricted": "系统未允许后台保活（退到后台可能被系统回收）",
+    "unconfirmed_exit_blocked": "仍有 {{count}} 个后台命令尚未确认退出，请检查任务状态后再继续。"
   }
 }

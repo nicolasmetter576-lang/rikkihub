@@ -14,6 +14,7 @@ import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FileFolders
@@ -95,8 +96,9 @@ fun Route.storageRoutes(
                 runCatching { settingsStore.settingsSnapshot() }
             }
             val now = System.currentTimeMillis()
-            // upload 登记全集（DAO 按 createdAt DESC）；内存过滤+分页，limit 有界保护响应体。
+            // upload 登记全集（DAO 按 createdAt DESC）；过滤专用头像，避免污染普通聊天附件列表。
             val all = filesManager.list(FileFolders.UPLOAD)
+                .filterNot { AIAvatar.isDedicatedAvatarPrefix(it.relativePath) }
             val filtered = filterStorageFiles(all, query, olderThanDays, now)
             val pageEntities = filtered.drop(offset).take(limit)
 
@@ -175,6 +177,7 @@ fun Route.storageRoutes(
             if (settingsStore.settingsFlow.value.init) settingsStore.settingsSnapshot()
             val now = System.currentTimeMillis()
             val all = filesManager.list(FileFolders.UPLOAD)
+                .filterNot { AIAvatar.isDedicatedAvatarPrefix(it.relativePath) }
             val ranges = STORAGE_CLEANUP_ALLOWED_DAYS.associateWith { days ->
                 filterStorageFiles(all, null, days, now)
             }
@@ -246,10 +249,15 @@ fun Route.storageRoutes(
             }
 
             val unknownIds = byId.filter { it.second == null }.map { it.first }
+            val protectedAvatarIds = byId.mapNotNull { (id, pair) ->
+                id.takeIf { pair != null && AIAvatar.isDedicatedAvatarPrefix(pair.first.relativePath) }
+            }
             var candidates = byId.mapNotNull { it.second?.first }
+                .filterNot { AIAvatar.isDedicatedAvatarPrefix(it.relativePath) }
             if (ids.isEmpty()) {
-                // 未指定 ids：候选 = upload 中满足 olderThanDays 的全部实体
+                // 未指定 ids：候选 = upload 中满足 olderThanDays 的全部普通附件（排除专用头像）
                 candidates = filesManager.list(FileFolders.UPLOAD)
+                    .filterNot { AIAvatar.isDedicatedAvatarPrefix(it.relativePath) }
             }
             if (olderThanDays != null) {
                 candidates = filterStorageFiles(candidates, null, olderThanDays, now)
@@ -262,6 +270,13 @@ fun Route.storageRoutes(
                     status = "failed",
                     id = id,
                     error = "unknown_id",
+                )
+            }
+            protectedAvatarIds.forEach { id ->
+                items += StorageDeleteResult(
+                    status = "skipped",
+                    id = id,
+                    reasons = listOf("dedicated_avatar"),
                 )
             }
             var deletedBytes = 0L
@@ -331,6 +346,17 @@ fun Route.storageRoutes(
                 when (val resolved = deleter.resolve(id)) {
                     is StorageDeleter.Resolve.NotFound -> throw NotFoundException("File not found")
                     is StorageDeleter.Resolve.Found -> {
+                        if (AIAvatar.isDedicatedAvatarPrefix(resolved.entity.relativePath)) {
+                            call.respond(
+                                HttpStatusCode.Conflict,
+                                StorageDeleteResult(
+                                    status = "skipped",
+                                    id = id,
+                                    reasons = listOf("dedicated_avatar"),
+                                )
+                            )
+                            return@delete
+                        }
                         when (val outcome = deleter.deleteResolved(resolved.entity, resolved.file)) {
                             is StorageDeleteOutcome.Protected -> call.respond(
                                 HttpStatusCode.Conflict,

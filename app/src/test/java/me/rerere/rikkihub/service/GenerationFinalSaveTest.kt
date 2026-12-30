@@ -25,7 +25,7 @@ class GenerationFinalSaveTest {
             var reported: Exception? = null
             val result = runCatching {
                 flow<Unit> { throw original }.onCompletion { cause ->
-                    session.finishGenerationAfterStream(cause, { throw saveError }, { reported = it })
+                    session.finishGenerationAfterStream(cause, save = { throw saveError }, onSaveFailure = { reported = it })
                 }.collect {}
             }
             assertSame(original, result.exceptionOrNull())
@@ -41,7 +41,7 @@ class GenerationFinalSaveTest {
         val session = ConversationSession(id, Conversation.ofId(id), this, {})
         val saveError = IOException("disk full")
         val result = runCatching {
-            session.finishGenerationAfterStream(null, { throw saveError }, { fail("must propagate") })
+            session.finishGenerationAfterStream(null, save = { throw saveError }, onSaveFailure = { fail("must propagate") })
         }
         assertTrue(generateSequence(result.exceptionOrNull()) { it.cause }.any { it === saveError })
         session.cleanup()
@@ -60,7 +60,7 @@ class GenerationFinalSaveTest {
             ToolStreamProtocolException("conflicting_arguments", "fixture"), id, base.id, 0, base,
         )
         var writes = 0
-        session.finishGenerationAfterStream(failure, { writes++ }, { fail("unexpected save") })
+        session.finishGenerationAfterStream(failure, save = { writes++ }, onSaveFailure = { fail("unexpected save") })
         assertEquals(0, writes)
         assertTrue(session.rollbackProtocolFailedAttempt(failure))
         // Match ChatService's no-GC protocol persistence path, not the normal attachment-replacing save.
@@ -88,7 +88,7 @@ class GenerationFinalSaveTest {
         val failure = GenerationAttemptProtocolException(
             ToolStreamProtocolException("google_stream_upstream_error", "fixture"), id, stepOne.id, 0, stepOne,
         )
-        session.finishGenerationAfterStream(failure, { fail("final save must skip protocol failures") }, { fail() })
+        session.finishGenerationAfterStream(failure, save = { fail("final save must skip protocol failures") }, onSaveFailure = { fail() })
         val persisted = mutableListOf<Conversation>()
         session.recoverProtocolFailedAttempt(failure) { persisted += it }
         assertEquals(listOf(user, stepOne), persisted.single().currentMessages)

@@ -21,6 +21,8 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.automaticCollaboration
 import me.rerere.rikkihub.data.model.specialistDispatch
@@ -235,7 +237,9 @@ internal class CompanionRoute(
 
     private fun identityOf(cli: ConversationCliSession?): String =
         digest(listOf(
-            key, assistant.id, conversation.generation, automatic, board?.id, assistant.workspaceId, conversation.workspaceCwd,
+            key, assistant.id, conversation.generation, automatic, board?.id,
+            conversation.effectiveWorkspaceIds(settings), conversation.effectiveWorkspaceBindingId(settings),
+            conversation.workspaceSelection, conversation.workspaceCwd,
             assistant.subagents, conversation.subagents,
             conversation.workspaceCwdScoped, assistant.chatModelId, cli?.agentId, cli?.modelId, cli?.modeId,
             usesAgy, fixedModelId ?: apiModelId, apiModel?.modelId, apiProvider?.id,

@@ -15,7 +15,8 @@ project("workspace")
 # In order to load a library into your app from Java/Kotlin, you must call
 # System.loadLibrary() and pass the name of the library defined here.
 add_library(workspace_pty SHARED
-        workspace_pty.cpp)
+        workspace_pty.cpp
+        workspace_rootfs.cpp)
 
 target_link_libraries(workspace_pty
         log)

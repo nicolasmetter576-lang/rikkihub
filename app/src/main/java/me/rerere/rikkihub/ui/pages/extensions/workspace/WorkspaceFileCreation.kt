@@ -25,7 +25,9 @@ data class WorkspaceNewFileTarget(
         name: String = DEFAULT_NEW_FILE_NAME,
         extension: String = DEFAULT_NEW_FILE_EXTENSION,
     ): WorkspaceNewFileRequest {
-        require(area == WorkspaceStorageArea.FILES) { "Creation is only available in FILES" }
+        require(area == WorkspaceStorageArea.FILES || extension.isEmpty()) {
+            "File creation is only available in FILES"
+        }
         WorkspaceFileNames.creationName(name, extension) // Never trim or normalize either field.
         return WorkspaceNewFileRequest(this, name, extension)
     }

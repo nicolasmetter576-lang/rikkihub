@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import me.rerere.common.http.await
 import me.rerere.oauth.OAuthCallback
 import me.rerere.rikkihub.data.oauth.randomUrlSafe
+import me.rerere.rikkihub.di.applyForceHttp1
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -147,10 +148,20 @@ internal fun siwcTokens(body: JsonObject, previous: SiwcTokens? = null, now: Lon
 }
 
 internal class SiwcProtocol(
-    val client: OkHttpClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.MINUTES).writeTimeout(120, TimeUnit.SECONDS).build(),
+    val client: OkHttpClient = defaultClient(),
 ) {
+    companion object {
+        fun defaultClient(forceHttp1: Boolean = false): OkHttpClient =
+            OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.MINUTES)
+                .writeTimeout(120, TimeUnit.SECONDS)
+                .applyForceHttp1(forceHttp1)
+                .build()
+    }
     val auth = client.newBuilder().callTimeout(25, TimeUnit.SECONDS).build()
 
     private suspend fun get(url: String): JsonObject =

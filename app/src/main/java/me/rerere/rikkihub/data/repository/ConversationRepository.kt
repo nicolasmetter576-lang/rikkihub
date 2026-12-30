@@ -69,10 +69,19 @@ import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.ai.ui.decodeStoredMessages
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTurnEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.model.ChatWorkspaceSelection
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.LockedWorkspaceMutation
+import me.rerere.rikkihub.data.model.decodeWorkspaceSelectionColumn
+import me.rerere.rikkihub.data.model.encodeWorkspaceSelectionColumn
+import me.rerere.rikkihub.data.model.isWorkspaceLocked
+import me.rerere.rikkihub.data.model.isWorkspaceSelectionCorrupted
+import me.rerere.rikkihub.data.model.normalizeWorkspaceIdsWithReport
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.model.Folder
 import me.rerere.rikkihub.data.model.localFileUrls
@@ -82,11 +91,13 @@ import me.rerere.rikkihub.data.model.ReplyPoint
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.sync.detachedForImport
+import me.rerere.rikkihub.data.sync.detachedForWorkspaceChange
 import me.rerere.rikkihub.data.sync.refreshReplyPolicies
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.HistoryRef
 import me.rerere.rikkihub.service.agyQuestion
 import me.rerere.rikkihub.service.isAgyLocalCommand
+import me.rerere.rikkihub.service.workspaceTarget
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
 import java.lang.ref.WeakReference
@@ -105,6 +116,8 @@ class ConversationRepository(
     private val agyProfiles: AgyProfileStore? = null,
     private val settingsFlow: StateFlow<Settings>? = null,
     private val clearFreehand: (String) -> Unit = {},
+    private val stopBackgroundTasksForConversation: (suspend (Uuid) -> Unit)? = null,
+    private val purgeBackgroundTasksForConversation: (suspend (String) -> Unit)? = null,
 ) {
     private val revisions = noBackupDir?.let(::AgyRevisionStore)
     private val localChatRoot = noBackupDir
@@ -356,6 +369,12 @@ class ConversationRepository(
         val workspaceId: Uuid?,
         @kotlinx.serialization.Transient val pendingSource: Boolean = false,
         val protectCwd: Boolean = false,
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val extraWorkspaceIds: List<Uuid> = emptyList(),
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val locked: Boolean = false,
     )
 
     internal suspend fun workspaceBinding(chat: Conversation): WorkspaceBinding? {
@@ -365,6 +384,10 @@ class ConversationRepository(
             .copy(pendingSource = receipt.phase == "PENDING_SOURCE")
     }
 
+    internal suspend fun workspaceSelectionReceipt(conversationId: Uuid, operation: Uuid): OperationReceiptEntity? =
+        database.operationReceiptDao().get("workspace-selection:$conversationId:$operation")
+            ?.takeIf { it.domain == "WORKSPACE_SELECTION" }
+
     private suspend fun writeWorkspaceBinding(id: String, assistant: Uuid, generation: Long, binding: WorkspaceBinding) {
         writeReceipt(
             "workspace-binding:$id", id, if (binding.pendingSource) "PENDING_SOURCE" else "CURRENT",
@@ -372,10 +395,95 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun adoptWorkspaceBinding(id: String, assistantId: Uuid, generation: Long) {
+    private suspend fun adoptWorkspaceBinding(
+        id: String,
+        assistantId: Uuid,
+        generation: Long,
+        conversation: Conversation? = null,
+    ) {
         val settings = settingsFlow?.value?.takeUnless { it.init } ?: return
-        val assistant = settings.getAssistantById(assistantId) ?: return
-        writeWorkspaceBinding(id, assistantId, generation, WorkspaceBinding(settings.workspaceBinding(assistantId), assistant.workspaceId))
+        if (conversation != null) {
+            if (conversation.isWorkspaceSelectionCorrupted) return
+            val target = conversation.workspaceTarget(settings) ?: return
+            writeWorkspaceBinding(
+                id,
+                assistantId,
+                generation,
+                WorkspaceBinding(
+                    bindingId = target.bindingId,
+                    workspaceId = target.workspaceId,
+                    extraWorkspaceIds = target.extraWorkspaceIds,
+                    locked = target.locked,
+                ),
+            )
+            return
+        }
+        val storedRow = conversationDAO.getConversationById(id)
+        when (val selection = decodeWorkspaceSelectionColumn(storedRow?.workspaceSelection)) {
+            is ChatWorkspaceSelection.Corrupted -> return
+            is ChatWorkspaceSelection.Locked -> {
+                val ids = selection.ids.distinct()
+                writeWorkspaceBinding(
+                    id,
+                    assistantId,
+                    generation,
+                    WorkspaceBinding(
+                        bindingId = "lock:${selection.changeId}",
+                        workspaceId = ids.firstOrNull(),
+                        extraWorkspaceIds = ids.drop(1),
+                        locked = true,
+                    ),
+                )
+            }
+            is ChatWorkspaceSelection.Unlocked -> {
+                val assistant = settings.getAssistantById(assistantId) ?: return
+                val ids = assistant.workspaceIds
+                val assistantBinding = settings.workspaceBinding(assistantId)
+                val bindingId = if (selection.changeId == null) assistantBinding else "unlock:${selection.changeId}:$assistantBinding"
+                writeWorkspaceBinding(
+                    id,
+                    assistantId,
+                    generation,
+                    WorkspaceBinding(
+                        bindingId = bindingId,
+                        workspaceId = ids.firstOrNull(),
+                        extraWorkspaceIds = ids.drop(1),
+                        locked = false,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 首发前原子物化带会话锁的空会话，连同绑定回执与幂等操作回执一次提交。 */
+    internal suspend fun insertConversationWithWorkspaceBinding(
+        conversation: Conversation,
+        binding: WorkspaceBinding,
+        operationKey: String? = null,
+        requestFingerprint: String = "",
+        committedTargetJson: String = "",
+    ): ConversationVersion = database.withTransaction {
+        val id = conversation.id.toString()
+        if (conversationDAO.existsByIdIncludingDeleted(id)) {
+            throw MutationConflictException("Conversation $id already exists")
+        }
+        val entity = conversationToConversationEntity(conversation).copy(
+            revision = 1L,
+            generation = conversation.generation,
+        )
+        conversationDAO.insert(entity)
+        writeWorkspaceBinding(id, conversation.assistantId, conversation.generation, binding)
+        if (operationKey != null) {
+            writeReceipt(
+                operationId = operationKey,
+                conversationId = id,
+                phase = "APPLIED",
+                before = requestFingerprint,
+                after = committedTargetJson,
+                domain = "WORKSPACE_SELECTION",
+            )
+        }
+        ConversationVersion(0, conversation.generation, 1L)
     }
 
     internal suspend fun commitWorkspaceBinding(
@@ -386,18 +494,29 @@ class ConversationRepository(
         pendingSource: Boolean = false,
         protectCwd: Boolean = false,
         freezeUnwrittenSends: Boolean = false,
+        extraWorkspaceIds: List<Uuid> = emptyList(),
+        locked: Boolean = next.isWorkspaceLocked,
+        operationKey: String? = null,
+        requestFingerprint: String = "",
+        committedTargetJson: String = "",
     ): ConversationVersion = database.withTransaction {
         val id = current.id.toString()
         val assistant = current.assistantId.toString()
         val cliChanged = current.cliSession != next.cliSession
-        val changed = cliChanged || current.workspaceCwd != next.workspaceCwd || current.workspaceCwdScoped != next.workspaceCwdScoped
+        val selectionChanged = current.workspaceSelection != next.workspaceSelection
+        val changed = cliChanged || selectionChanged ||
+            current.workspaceCwd != next.workspaceCwd || current.workspaceCwdScoped != next.workspaceCwdScoped
         val revision = if (changed) current.revision + 1 else current.revision
         val matched = if (changed) {
             // Only these columns belong to the binding. A partial chat load must never rewrite message data.
-            val values = ContentValues(4).apply {
+            val values = ContentValues(5).apply {
                 put("workspace_cwd", next.workspaceCwd.orEmpty())
                 put("workspace_cwd_scoped", next.workspaceCwdScoped)
                 if (cliChanged) put("cli_session", next.cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty())
+                if (selectionChanged) {
+                    val encoded = encodeWorkspaceSelectionColumn(next.workspaceSelection)
+                    if (encoded == null) putNull("workspace_selection") else put("workspace_selection", encoded)
+                }
                 put("revision", revision)
             }
             database.openHelper.writableDatabase.update(
@@ -412,8 +531,18 @@ class ConversationRepository(
         if (!matched) throw MutationConflictException("Conversation $id changed or was deleted")
         writeWorkspaceBinding(
             id, current.assistantId, current.generation,
-            WorkspaceBinding(bindingId, workspaceId, pendingSource, protectCwd),
+            WorkspaceBinding(bindingId, workspaceId, pendingSource, protectCwd, extraWorkspaceIds, locked),
         )
+        if (operationKey != null) {
+            writeReceipt(
+                operationId = operationKey,
+                conversationId = id,
+                phase = "APPLIED",
+                before = requestFingerprint,
+                after = committedTargetJson,
+                domain = "WORKSPACE_SELECTION",
+            )
+        }
         if (freezeUnwrittenSends) {
             for (row in database.operationReceiptDao().inputs(id)) {
                 if (row.phase !in listOf("QUEUED", "PREPARING", "HELD", "EDITING", "ATTACHED")) continue
@@ -421,12 +550,190 @@ class ConversationRepository(
                 val prior = target.workspace
                 if (prior?.assistantId == current.assistantId && prior.generation == current.generation &&
                     prior.bindingId == bindingId && prior.workspaceId == workspaceId &&
+                    prior.extraWorkspaceIds == extraWorkspaceIds && prior.locked == locked &&
                     prior.workspaceCwd == next.workspaceCwd && prior.workspaceCwdScoped == next.workspaceCwdScoped
                 ) continue
                 chatSends.hold(current.id, target, "WORKSPACE_CHANGED")
             }
         }
         ConversationVersion(0, current.generation, revision)
+    }
+
+    /**
+     * 在同一 Room 事务内删除工作区行并清理全部引用该工作区的闭锁会话（含软删除行），
+     * 防止回收站撤销删除复活已删工作区引用。
+     */
+    internal suspend fun deleteWorkspaceAndCleanLockedConversations(
+        workspaceId: String,
+    ): Pair<Int, List<LockedWorkspaceMutation>> = database.withTransaction {
+        val deletedRows = database.workspaceDao().deleteById(workspaceId)
+        if (deletedRows <= 0) return@withTransaction 0 to emptyList()
+        val removedUuid = Uuid.parseOrNull(workspaceId) ?: return@withTransaction deletedRows to emptyList()
+        val remainingById = database.workspaceDao().getAll().associateBy { it.id }
+        val mutations = mutableListOf<LockedWorkspaceMutation>()
+        for (row in conversationDAO.listWorkspaceSelectionRowsIncludingDeleted()) {
+            val selection = decodeWorkspaceSelectionColumn(row.workspaceSelection)
+            if (selection !is ChatWorkspaceSelection.Locked || removedUuid !in selection.ids) continue
+            val nextIds = selection.ids.filterNot { it == removedUuid }
+            val primaryChanged = selection.ids.firstOrNull() != nextIds.firstOrNull()
+            val nextPrimary = nextIds.firstOrNull()
+            val nextExtras = if (nextIds.size > 1) nextIds.drop(1) else emptyList()
+            val nextSelection = ChatWorkspaceSelection.Locked(Uuid.random(), nextIds)
+            val nextBindingId = "lock:${nextSelection.changeId}"
+            val nextCwd = if (primaryChanged) null else row.workspaceCwd.ifEmpty { null }
+            val nextScoped = if (primaryChanged) true else row.workspaceCwdScoped
+            val nextCli = if (primaryChanged) {
+                val full = conversationDAO.getConversationByIdIncludingDeleted(row.id)
+                val oldCli = full?.cliSession?.ifEmpty { null }?.let {
+                    runCatching { JsonInstant.decodeFromString<ConversationCliSession>(it) }.getOrNull()
+                }
+                val nextPrimaryRemote = nextPrimary?.let { remainingById[it.toString()]?.remoteEnabled == true } == true
+                resolveLockedCliAfterPrimaryChange(oldCli, nextPrimary, nextPrimaryRemote)
+            } else null
+            val nextRevision = row.revision + 1
+            val values = ContentValues(5).apply {
+                put("workspace_selection", encodeWorkspaceSelectionColumn(nextSelection))
+                if (primaryChanged) {
+                    put("workspace_cwd", "")
+                    put("workspace_cwd_scoped", true)
+                    put("cli_session", nextCli?.let { JsonInstant.encodeToString(it) }.orEmpty())
+                }
+                put("revision", nextRevision)
+            }
+            val updated = database.openHelper.writableDatabase.update(
+                "conversationentity",
+                SQLiteDatabase.CONFLICT_ABORT,
+                values,
+                "id=? AND revision=?",
+                arrayOf<Any>(row.id, row.revision),
+            )
+            if (updated != 1) continue
+            val chatId = Uuid.parse(row.id)
+            if (row.deletedAt == null) {
+                writeWorkspaceBinding(
+                    row.id,
+                    Uuid.parse(row.assistantId),
+                    row.generation,
+                    WorkspaceBinding(
+                        bindingId = nextBindingId,
+                        workspaceId = nextPrimary,
+                        extraWorkspaceIds = nextExtras,
+                        locked = true,
+                    ),
+                )
+                freezeActiveInputsForWorkspaceChange(chatId, row.id)
+            }
+            mutations += LockedWorkspaceMutation(
+                conversationId = chatId,
+                primaryChanged = primaryChanged,
+                nextSelection = nextSelection,
+                nextWorkspaceCwd = nextCwd,
+                nextWorkspaceCwdScoped = nextScoped,
+                nextCliSession = nextCli,
+                nextRevision = nextRevision,
+                isActiveRow = row.deletedAt == null,
+            )
+        }
+        deletedRows to mutations
+    }
+
+    /**
+     * SSH 转本地提交 `remoteEnabled = false` 后，在同一 Room 事务内规范化全部闭锁会话（含软删除行）：
+     * - 已有本地主区时保留原主区并移除重复本地的附加绑定；
+     * - 无本地主区时将转为本地的工作区置首并视主区变化清 cwd / 分离 CLI。
+     */
+    internal suspend fun normalizeLockedConversationsAfterLocalConversion(
+        convertedWorkspaceId: String,
+    ): List<LockedWorkspaceMutation> = database.withTransaction {
+        val convertedUuid = Uuid.parseOrNull(convertedWorkspaceId) ?: return@withTransaction emptyList()
+        val allById = database.workspaceDao().getAll().associateBy { it.id }
+        val mutations = mutableListOf<LockedWorkspaceMutation>()
+        for (row in conversationDAO.listWorkspaceSelectionRowsIncludingDeleted()) {
+            val selection = decodeWorkspaceSelectionColumn(row.workspaceSelection)
+            if (selection !is ChatWorkspaceSelection.Locked || convertedUuid !in selection.ids) continue
+            val normalized = normalizeWorkspaceIdsWithReport(selection.ids, allById, preserveUnknown = true)
+            if (normalized.ids == selection.ids) continue
+            val primaryChanged = selection.ids.firstOrNull() != normalized.ids.firstOrNull()
+            val nextPrimary = normalized.ids.firstOrNull()
+            val nextExtras = if (normalized.ids.size > 1) normalized.ids.drop(1) else emptyList()
+            val nextSelection = ChatWorkspaceSelection.Locked(Uuid.random(), normalized.ids)
+            val nextBindingId = "lock:${nextSelection.changeId}"
+            val nextCwd = if (primaryChanged) null else row.workspaceCwd.ifEmpty { null }
+            val nextScoped = if (primaryChanged) true else row.workspaceCwdScoped
+            val nextCli = if (primaryChanged) {
+                val full = conversationDAO.getConversationByIdIncludingDeleted(row.id)
+                val oldCli = full?.cliSession?.ifEmpty { null }?.let {
+                    runCatching { JsonInstant.decodeFromString<ConversationCliSession>(it) }.getOrNull()
+                }
+                val nextPrimaryRemote = nextPrimary?.let { allById[it.toString()]?.remoteEnabled == true } == true
+                resolveLockedCliAfterPrimaryChange(oldCli, nextPrimary, nextPrimaryRemote)
+            } else null
+            val nextRevision = row.revision + 1
+            val values = ContentValues(5).apply {
+                put("workspace_selection", encodeWorkspaceSelectionColumn(nextSelection))
+                if (primaryChanged) {
+                    put("workspace_cwd", "")
+                    put("workspace_cwd_scoped", true)
+                    put("cli_session", nextCli?.let { JsonInstant.encodeToString(it) }.orEmpty())
+                }
+                put("revision", nextRevision)
+            }
+            val updated = database.openHelper.writableDatabase.update(
+                "conversationentity",
+                SQLiteDatabase.CONFLICT_ABORT,
+                values,
+                "id=? AND revision=?",
+                arrayOf<Any>(row.id, row.revision),
+            )
+            if (updated != 1) continue
+            val chatId = Uuid.parse(row.id)
+            if (row.deletedAt == null) {
+                writeWorkspaceBinding(
+                    row.id,
+                    Uuid.parse(row.assistantId),
+                    row.generation,
+                    WorkspaceBinding(
+                        bindingId = nextBindingId,
+                        workspaceId = nextPrimary,
+                        extraWorkspaceIds = nextExtras,
+                        locked = true,
+                    ),
+                )
+                freezeActiveInputsForWorkspaceChange(chatId, row.id)
+            }
+            mutations += LockedWorkspaceMutation(
+                conversationId = chatId,
+                primaryChanged = primaryChanged,
+                nextSelection = nextSelection,
+                nextWorkspaceCwd = nextCwd,
+                nextWorkspaceCwdScoped = nextScoped,
+                nextCliSession = nextCli,
+                nextRevision = nextRevision,
+                isActiveRow = row.deletedAt == null,
+                removedExtraLocalIds = normalized.removedExtraLocalIds,
+            )
+        }
+        mutations
+    }
+
+    private fun resolveLockedCliAfterPrimaryChange(
+        current: ConversationCliSession?,
+        nextPrimary: Uuid?,
+        nextPrimaryRemote: Boolean,
+    ): ConversationCliSession? = when {
+        current == null -> null
+        current.isFreehandAgy -> null
+        nextPrimary == null || nextPrimaryRemote -> null
+        current.agentId == CliAgent.AGY -> current.detachedForWorkspaceChange()
+        else -> current.reset()
+    }
+
+    private suspend fun freezeActiveInputsForWorkspaceChange(chatId: Uuid, id: String) {
+        for (input in database.operationReceiptDao().inputs(id)) {
+            if (input.phase !in listOf("QUEUED", "PREPARING", "HELD", "EDITING", "ATTACHED")) continue
+            val target = JsonInstant.decodeFromString<ChatSendStore.Target>(input.target)
+            chatSends.hold(chatId, target, "WORKSPACE_CHANGED")
+        }
     }
 
     /**
@@ -642,6 +949,43 @@ class ConversationRepository(
         }
     }
 
+    fun getHomeConversationsPaging(
+        searchText: String = "",
+        sortOrder: ConversationSortOrder = ConversationSortOrder.UPDATE_TIME,
+    ): Flow<PagingData<Conversation>> = Pager(
+        config = PagingConfig(
+            pageSize = PAGE_SIZE,
+            initialLoadSize = INITIAL_LOAD_SIZE,
+            enablePlaceholders = false
+        ),
+        pagingSourceFactory = {
+            conversationDAO.homePaging(
+                text = searchText,
+                sortByCreateTime = sortOrder == ConversationSortOrder.CREATE_TIME,
+            )
+        }
+    ).flow.map { pagingData ->
+        pagingData.map { entity ->
+            conversationSummaryToConversation(entity)
+        }
+    }
+
+    suspend fun getLatestActivePreviewRows(
+        conversationIds: List<Uuid>,
+        limitPerConversation: Int = 8,
+    ): Map<Uuid, List<MessageNodeDAO.NodeRow>> {
+        if (conversationIds.isEmpty()) return emptyMap()
+        val raw = messageNodeDAO.latestActiveNodeRowsByConversations(
+            conversationIds = conversationIds.map { it.toString() },
+            limitPerConversation = limitPerConversation,
+        )
+        return buildMap(raw.size) {
+            for ((id, rows) in raw) {
+                Uuid.parseOrNull(id)?.let { put(it, rows) }
+            }
+        }
+    }
+
     suspend fun getConversationsOfAssistantPage(
         assistantId: Uuid,
         offset: Int,
@@ -770,8 +1114,30 @@ class ConversationRepository(
     }
 
     /** Returns the durable version after the write (callers holding memory state must adopt it). */
-    suspend fun insertConversation(conversation: Conversation): ConversationVersion =
-        ConversationVersion(0, conversation.generation, persistConversation(conversation).revision)
+    suspend fun insertConversation(
+        conversation: Conversation,
+        expectedExisting: Boolean? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
+    ): ConversationVersion =
+        ConversationVersion(
+            0,
+            conversation.generation,
+            persistConversation(
+                conversation,
+                expectedExisting = expectedExisting,
+                onTransactionCommit = onTransactionCommit,
+            ).revision,
+        )
+
+    internal suspend fun insertConversationReturning(
+        conversation: Conversation,
+        expectedExisting: Boolean? = false,
+        onTransactionCommit: (suspend () -> Unit)? = null,
+    ): Conversation = persistConversation(
+        conversation,
+        expectedExisting = expectedExisting,
+        onTransactionCommit = onTransactionCommit,
+    )
 
     /** Returns the durable version after the write (callers holding memory state must adopt it). */
     suspend fun updateConversation(
@@ -805,6 +1171,8 @@ class ConversationRepository(
         replyPlan: ReplyPlan? = null,
         deletion: Deletion? = null,
         undo: Deletion? = null,
+        expectedExisting: Boolean? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
     ): ConversationVersion =
         ConversationVersion(0, conversation.generation, persistConversation(
             conversation,
@@ -815,12 +1183,46 @@ class ConversationRepository(
             freezeUnwrittenSends = freezeUnwrittenSends,
             invalidatedAttachedIds = invalidatedAttachedIds,
             cancelConflictingAttached = cancelConflictingAttached,
+            expectedExisting = expectedExisting,
             history = when {
                 replyPlan != null -> HistoryWrite.Reply(replyPlan, checkpoint = true)
                 deletion != null || undo != null -> HistoryWrite.Edit(deletion, undo)
                 else -> null
             },
+            onTransactionCommit = onTransactionCommit,
         ).revision)
+
+    internal suspend fun updateConversationWithSendReturning(
+        conversation: Conversation,
+        deletedMessageIds: Set<Uuid> = emptySet(),
+        retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
+        agyOperations: Map<Uuid, Uuid> = emptyMap(),
+        confirmedSend: ChatSendStore.Confirmation? = null,
+        freezeUnwrittenSends: Boolean = false,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+        cancelConflictingAttached: Boolean = false,
+        replyPlan: ReplyPlan? = null,
+        deletion: Deletion? = null,
+        undo: Deletion? = null,
+        expectedExisting: Boolean? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
+    ): Conversation = persistConversation(
+        conversation,
+        deletedMessageIds = deletedMessageIds,
+        retainedFiles = retainedFiles,
+        agyOperations = agyOperations,
+        confirmedSend = confirmedSend,
+        freezeUnwrittenSends = freezeUnwrittenSends,
+        invalidatedAttachedIds = invalidatedAttachedIds,
+        cancelConflictingAttached = cancelConflictingAttached,
+        expectedExisting = expectedExisting,
+        history = when {
+            replyPlan != null -> HistoryWrite.Reply(replyPlan, checkpoint = true)
+            deletion != null || undo != null -> HistoryWrite.Edit(deletion, undo)
+            else -> null
+        },
+        onTransactionCommit = onTransactionCommit,
+    )
 
     internal suspend fun cancelAttachedAndExclude(
         conversation: Conversation,
@@ -832,8 +1234,18 @@ class ConversationRepository(
             requireAttachedCancel = messageId to expectedRunId,
         ).revision)
 
-    internal suspend fun attachQueuedMessage(chat: Conversation, target: ChatSendStore.Target): Long =
-        persistConversation(chat, queued = target).revision
+    internal suspend fun attachQueuedMessage(
+        chat: Conversation,
+        target: ChatSendStore.Target,
+        expectedExisting: Boolean? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
+    ): Long =
+        persistConversation(
+            chat,
+            queued = target,
+            expectedExisting = expectedExisting,
+            onTransactionCommit = onTransactionCommit,
+        ).revision
 
     internal suspend fun commitRecoveredAgyTurn(chat: Conversation, pending: AgyPendingTurn): ConversationVersion =
         ConversationVersion(0, chat.generation, persistConversation(chat, agyOperations = pending.operations, recovered = pending).revision)
@@ -992,7 +1404,7 @@ class ConversationRepository(
         val question = chat.messageNodes[position]
         val anchor = chat.messageNodes.drop(position + 1).firstOrNull { node ->
             val message = node.currentMessage
-            !message.isSynthetic && !message.isContextCheckpoint && !chat.isAgyLocalCommand(message.id)
+            !message.isSynthetic && !message.isContextCheckpoint && !message.isNoticeOnly() && !chat.isAgyLocalCommand(message.id)
         } ?: return null
         if (anchor.currentMessage.role != MessageRole.ASSISTANT ||
             chat.agyQuestion(anchor.currentMessage)?.id != pending.question
@@ -1143,6 +1555,47 @@ class ConversationRepository(
         return receipt
     }
 
+    internal suspend fun verifyReplyPlanStaged(
+        plan: ReplyPlan,
+        staged: Conversation,
+        expectedAttempts: Map<Uuid, UIMessage>,
+    ): Conversation? = database.withTransaction {
+        val id = plan.point.chatId.toString()
+        val existing = conversationDAO.getConversationByIdIncludingDeleted(id) ?: return@withTransaction null
+        if (existing.deletedAt != null ||
+            existing.generation != plan.current.generation ||
+            existing.replyEpoch != plan.point.epoch ||
+            existing.assistantId != plan.current.assistantId.toString() ||
+            existing.revision <= staged.revision
+        ) return@withTransaction null
+        val receipt = runCatching { validateReplyTurn(plan) }.getOrNull() ?: return@withTransaction null
+        val expectedAttemptsJson = JsonInstant.encodeToString(plan.attempts)
+        if (receipt.phase != "DISPATCHING" ||
+            receipt.afterToken != expectedAttemptsJson ||
+            (receipt.domain != "REPLY" && plan.attempts.size != 1)
+        ) return@withTransaction null
+        val durable = readConversation(id) ?: return@withTransaction null
+        val anchorNode = durable.messageNodes.firstOrNull { it.id == plan.point.anchor } ?: return@withTransaction null
+        if (anchorNode.currentMessage.id != plan.point.from) return@withTransaction null
+        if (plan.point.questionNode != null && durable.messageNodes.none { it.id == plan.point.questionNode }) {
+            return@withTransaction null
+        }
+        fun UIMessage.normalizedForStagedDiff(): UIMessage = copy(
+            translation = null,
+            isSynthetic = false,
+            sourceSlots = null,
+            referenceSlots = emptySet(),
+            partSourceIndexes = null,
+        )
+        for ((attemptId, expectedMsg) in expectedAttempts) {
+            val storedMsg = anchorNode.messages.firstOrNull { it.id == attemptId } ?: return@withTransaction null
+            if (storedMsg.normalizedForStagedDiff() != expectedMsg.normalizedForStagedDiff()) {
+                return@withTransaction null
+            }
+        }
+        durable
+    }
+
     internal suspend fun commitReplyChange(
         plan: ReplyPlan,
         prepared: Conversation,
@@ -1226,6 +1679,10 @@ class ConversationRepository(
                     }.map { it.operationId }
                     (stale + listOf("workspace-binding:$id", "agy-restore:$id", "agy-search:$id"))
                         .chunked(SQL_IN_CHUNK).forEach { receipts.deleteByIds(it) }
+                    receipts.deleteByDomainAndObject(
+                        me.rerere.rikkihub.service.BACKGROUND_SHELL_RECEIPT_DOMAIN,
+                        id,
+                    )
                     database.codexDialogDao().remove(id)
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
@@ -1253,6 +1710,7 @@ class ConversationRepository(
             if (replaced) {
                 clearFreehand(id)
                 me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
+                runCatching { purgeBackgroundTasksForConversation?.invoke(id) }
                 forgetLocalChatData(id)
             }
         } finally {
@@ -1347,15 +1805,21 @@ class ConversationRepository(
     suspend fun persistConversationCas(
         conversation: Conversation,
         operationId: String = "",
+        operationBeforeToken: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
         freezeUnwrittenSends: Boolean = false,
         cancelConflictingAttached: Boolean = false,
+        expectedExisting: Boolean? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
     ) = persistConversation(
         conversation,
         operationId,
-        retainedFiles,
+        operationBeforeToken = operationBeforeToken,
+        retainedFiles = retainedFiles,
         freezeUnwrittenSends = freezeUnwrittenSends,
         cancelConflictingAttached = cancelConflictingAttached,
+        expectedExisting = expectedExisting,
+        onTransactionCommit = onTransactionCommit,
     ).revision
 
     private sealed interface HistoryWrite {
@@ -1381,6 +1845,7 @@ class ConversationRepository(
     private suspend fun persistConversation(
         prepared: Conversation,
         operationId: String = "",
+        operationBeforeToken: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
         deletedMessageIds: Set<Uuid> = emptySet(),
         agyOperations: Map<Uuid, Uuid> = emptyMap(),
@@ -1391,7 +1856,9 @@ class ConversationRepository(
         invalidatedAttachedIds: Set<Uuid> = emptySet(),
         cancelConflictingAttached: Boolean = false,
         requireAttachedCancel: Pair<Uuid, Uuid>? = null,
+        expectedExisting: Boolean? = null,
         history: HistoryWrite? = null,
+        onTransactionCommit: (suspend () -> Unit)? = null,
         writeRelated: (suspend () -> Unit)? = null,
     ): Conversation {
         val conversationId = prepared.id.toString()
@@ -1424,6 +1891,17 @@ class ConversationRepository(
                     }
                 }
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
+                when (expectedExisting) {
+                    true -> if (existing == null || existing.deletedAt != null || existing.generation != prepared.generation) {
+                        throw MutationConflictException(
+                            "Expected existing live conversation $conversationId for generation ${prepared.generation}"
+                        )
+                    }
+                    false -> if (existing != null) {
+                        throw MutationConflictException("Conversation $conversationId already exists")
+                    }
+                    null -> Unit
+                }
                 val durableGeneration: Long
                 val newRevision: Long
                 var conversation = prepared
@@ -1568,6 +2046,7 @@ class ConversationRepository(
                         collaborationOverride = entity.collaborationOverride,
                         expectedReplyEpoch = prepared.replyEpoch,
                         replyEpoch = conversation.replyEpoch,
+                        workspaceSelection = entity.workspaceSelection,
                     )
                     if (updated == 0) {
                         throw MutationConflictException(
@@ -1579,7 +2058,7 @@ class ConversationRepository(
                     durableGeneration = existing.generation
                 }
                 if (existing?.assistantId != conversation.assistantId.toString()) {
-                    adoptWorkspaceBinding(conversationId, conversation.assistantId, durableGeneration)
+                    adoptWorkspaceBinding(conversationId, conversation.assistantId, durableGeneration, conversation)
                 }
                 if (dirty) {
                     // 增量写回——签名基线内未变节点跳过；不删除库内已有节点。
@@ -1758,10 +2237,12 @@ class ConversationRepository(
                         operationId = operationId,
                         conversationId = conversationId,
                         phase = "APPLIED",
+                        before = operationBeforeToken,
                         after = "${conversation.generation}:$newRevision",
                     )
                 }
                 writeRelated?.invoke()
+                onTransactionCommit?.invoke()
                 saved = conversation.copy(revision = newRevision)
             }
             committed = true
@@ -1911,6 +2392,7 @@ class ConversationRepository(
         val prior = plan.current
         if (prior.id != prepared.id || prior.generation != prepared.generation || prior.assistantId != prepared.assistantId ||
             prior.workspaceCwd != current.workspaceCwd || prior.workspaceCwdScoped != current.workspaceCwdScoped ||
+            prior.workspaceSelection != current.workspaceSelection ||
             prior.customSystemPrompt != current.customSystemPrompt || prior.tavernMetadata != current.tavernMetadata ||
             prior.modeInjectionIds != current.modeInjectionIds || prior.lorebookIds != current.lorebookIds ||
             prior.diceIds != current.diceIds || prior.characterId != current.characterId ||
@@ -2049,7 +2531,7 @@ class ConversationRepository(
     }
 
     private fun ConversationEntity.deletionStamp() = CliPrompts.hash(
-        listOf(id, assistantId, createAt, generation, revision, checkNotNull(deletedAt), workspaceCwd, workspaceCwdScoped, cliSession)
+        listOf(id, assistantId, createAt, generation, revision, checkNotNull(deletedAt), workspaceCwd, workspaceCwdScoped, workspaceSelection.orEmpty(), cliSession)
             .joinToString("\u0000")
     )
 
@@ -2118,6 +2600,9 @@ class ConversationRepository(
         canDelete: ((Conversation) -> Boolean)? = null,
     ): Conversation = run {
         require(!discardDocuments || expected != null) { "Deleting documents requires a versioned conversation" }
+        // Stop any running local background tasks and require confirmed exit before soft-deleting.
+        // Terminal receipts and log files are intentionally retained until physical purge so undo preserves them.
+        stopBackgroundTasksForConversation?.invoke(conversationId)
         val id = conversationId.toString()
         val (_, mySeq) = beginBaselineWrite(id)
         var restored: Conversation? = null
@@ -2148,7 +2633,7 @@ class ConversationRepository(
                     for (row in page) {
                         if (FileFolders.UPLOAD !in row.messages) continue
                         extractReferencedUploadPathsFromMessages(row.messages).mapNotNullTo(paths, ::extractUploadRelativePath)
-                        for (message in decodeStoredMessages(row.messages)) urls.addLocalFileUrls(message.parts)
+                        for (message in decodeStoredMessages(row.messages)) urls.addLocalFileUrls(message)
                     }
                     if (page.size < 16) break
                     offset += page.size
@@ -2258,9 +2743,28 @@ class ConversationRepository(
                     "restore CAS lost the row for $id"
                 }
                 restored = checkNotNull(readConversation(id))
-                // Undo retains the old choice, even if the assistant changed workspace while this chat was in trash.
-                workspaceBinding(restored.copy(generation = existing.generation - 1))?.let { binding ->
-                    writeWorkspaceBinding(id, restored.assistantId, restored.generation, binding)
+                // Undo retains the old choice; locked rows derive from their already-cleaned DB selection so deleted workspaces never resurrect.
+                when (val sel = restored.workspaceSelection) {
+                    is ChatWorkspaceSelection.Locked -> {
+                        val ids = sel.ids.distinct()
+                        writeWorkspaceBinding(
+                            id,
+                            restored.assistantId,
+                            restored.generation,
+                            WorkspaceBinding(
+                                bindingId = "lock:${sel.changeId}",
+                                workspaceId = ids.firstOrNull(),
+                                extraWorkspaceIds = ids.drop(1),
+                                locked = true,
+                            ),
+                        )
+                    }
+                    is ChatWorkspaceSelection.Unlocked -> {
+                        workspaceBinding(restored.copy(generation = existing.generation - 1))?.let { binding ->
+                            writeWorkspaceBinding(id, restored.assistantId, restored.generation, binding)
+                        }
+                    }
+                    is ChatWorkspaceSelection.Corrupted -> Unit
                 }
                 if (restored.cliSession?.agentId == CliAgent.AGY) markPendingIndex(id, restored.generation, restored.revision)
                 else messageFtsManager.indexConversationSync(restored)
@@ -2310,7 +2814,7 @@ class ConversationRepository(
                             for (row in page) {
                                 if (rows[offset].nodeId != row.id || rows[offset].ordinal != offset) replyConflict()
                                 for (message in decodeStoredMessages(row.messages)) {
-                                    urls.addLocalFileUrls(message.parts)
+                                    urls.addLocalFileUrls(message)
                                     deleted.add(message.id)
                                 }
                                 logs.addAll(extractSubagentLogNamesFromMessages(row.messages))
@@ -2392,6 +2896,12 @@ class ConversationRepository(
                     candidateCodemodeLogs = collectCodemodeLogNames(expiredIds)
                     expiredIds.flatMap { listOf("workspace-binding:$it", "agy-restore:$it") }
                         .chunked(SQL_IN_CHUNK).forEach { database.operationReceiptDao().deleteByIds(it) }
+                    expiredIds.chunked(SQL_IN_CHUNK).forEach {
+                        database.operationReceiptDao().deleteByDomainAndObjects(
+                            me.rerere.rikkihub.service.BACKGROUND_SHELL_RECEIPT_DOMAIN,
+                            it,
+                        )
+                    }
                 }
                 purged = conversationDAO.purgeDeletedBefore(cutoff)
                 favoriteDAO.deleteOrphanNodeFavorites()
@@ -2407,7 +2917,10 @@ class ConversationRepository(
         }
         if (!database.inTransaction()) {
             me.rerere.rikkihub.service.ContextJournal.purge(expiredIds)
-            expiredIds.forEach(::forgetLocalChatData)
+            expiredIds.forEach { id ->
+                forgetLocalChatData(id)
+                runCatching { purgeBackgroundTasksForConversation?.invoke(id) }
+            }
             cleanupCompanionMaterials(expiredIds)
             for (id in expiredIds) clearAgyData(id)
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
@@ -2430,6 +2943,10 @@ class ConversationRepository(
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     workLedger.forgetConversation(id)
                     database.operationReceiptDao().deleteByIds(listOf("workspace-binding:$id", "agy-restore:$id"))
+                    database.operationReceiptDao().deleteByDomainAndObject(
+                        me.rerere.rikkihub.service.BACKGROUND_SHELL_RECEIPT_DOMAIN,
+                        id,
+                    )
                     conversationDAO.delete(entity)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -2444,6 +2961,7 @@ class ConversationRepository(
             if (conversationDAO.getConversationByIdIncludingDeleted(id) == null) {
                 me.rerere.rikkihub.service.ContextJournal.purge(listOf(id))
                 forgetLocalChatData(id)
+                runCatching { purgeBackgroundTasksForConversation?.invoke(id) }
                 clearAgyData(id)
             }
             cleanupCompanionMaterials(listOf(id))
@@ -2732,13 +3250,17 @@ class ConversationRepository(
 
     // The index covers every readable version. Model results must be rebuilt from the live selection.
     internal suspend fun modelSearchHits(
-        hits: List<MessageSearchResult>, query: String = "", prefix: Conversation? = null,
+        hits: List<MessageSearchResult>,
+        query: String = "",
+        prefix: Conversation? = null,
+        assistants: Set<Uuid>? = null,
     ): List<MessageSearchResult> {
         val terms = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
         val found = mutableMapOf<MessageSearchResult, String>()
         for ((id, group) in hits.groupBy { it.conversationId }) {
             val chat = readConversation(id) ?: continue
             if (isDirtyConversation(chat.id)) continue
+            if (assistants != null && chat.assistantId !in assistants) continue
             val limit = prefix?.takeIf { it.id == chat.id }
             if (limit != null && (limit.assistantId != chat.assistantId || limit.generation != chat.generation ||
                     limit.replyEpoch != chat.replyEpoch)) continue
@@ -2938,6 +3460,7 @@ class ConversationRepository(
             compression = conversation.compression?.takeUnless { it.isEmpty }?.let { JsonInstant.encodeToString(it) }.orEmpty(),
             collaborationOverride = encodeCollaboration(conversation.collaborationOverride, conversation.subagents),
             replyEpoch = conversation.replyEpoch,
+            workspaceSelection = encodeWorkspaceSelectionColumn(conversation.workspaceSelection),
         )
     }
 
@@ -2961,6 +3484,7 @@ class ConversationRepository(
             diceIds = JsonInstant.decodeFromString(conversationEntity.diceIds),
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             workspaceCwdScoped = conversationEntity.workspaceCwdScoped,
+            workspaceSelection = decodeWorkspaceSelectionColumn(conversationEntity.workspaceSelection),
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
             tavernMetadata = decodeTavernMetadata(conversationEntity.tavernMetadata),
             characterId = conversationEntity.characterId.ifEmpty { null }?.let { runCatching { Uuid.parse(it) }.getOrNull() },

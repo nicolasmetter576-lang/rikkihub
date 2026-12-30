@@ -127,6 +127,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkihub.data.ai.UsageRecorder
@@ -360,7 +361,7 @@ class CompanionEngine(
             emptyList()
         }
         val snapshot = settings ?: settingsStore.settingsFlow.value
-        val assistant = snapshot.getAssistantById(conversation.assistantId) ?: return null
+        val assistant = conversation.effectiveAssistant(snapshot) ?: return null
         return CompanionRoute(conversation, assistant, board, presets, snapshot)
     }
 
@@ -372,7 +373,7 @@ class CompanionEngine(
         settings: Settings,
         presets: List<WorkspaceSubagentPreset> = emptyList(),
     ): StewardBackend {
-        val assistant = settings.getAssistantById(conversation.assistantId) ?: return StewardBackend.Unavailable(collaborationStatus.assistantMissing, "missing")
+        val assistant = conversation.effectiveAssistant(settings) ?: return StewardBackend.Unavailable(collaborationStatus.assistantMissing, "missing")
         return resolveBackend(CompanionRoute(conversation, assistant, board, presets, settings))
     }
 
@@ -1688,7 +1689,8 @@ class CompanionEngine(
         limit: Int,
     ): String {
         val assistant = stripWorkerAssistant(route.assistant, "先整理本段证据和未完成的工作。保持原要求和资料的受众，不执行外部操作。").copy(
-            workspaceId = null, chatModelId = model.id, maxTokens = minOf(route.assistant.maxTokens ?: limit, limit),
+            workspaceId = null, extraWorkspaceIds = emptyList(), chatModelId = model.id,
+            maxTokens = minOf(route.assistant.maxTokens ?: limit, limit),
             tavernMode = false, contextMessageLimit = 0,
         )
         // Intermediate summaries have no tools and must not become the owning task's reply or replay checkpoint.
@@ -1746,6 +1748,7 @@ class CompanionEngine(
             chatModelId = apiModel.id,
             chatCliEffort = if (route.fixedModelId != null) route.config.stewardCliEffort else route.settings.chatEffort(assistant),
             workspaceId = null,
+            extraWorkspaceIds = emptyList(),
             tavernMode = false,
             streamOutput = true,
             contextMessageLimit = 0,
@@ -1769,8 +1772,8 @@ class CompanionEngine(
             )
             val rows = if (prepared == null) projectRows(dao.getMessages(key).filter { it.seq != replySeq }, tools.policy) else emptyList()
             val work = currentCoroutineContext()[WorkRun]
-            val saved = work?.takeIf { it.resuming && prepared == null }?.let { it.ledger.history(it.task) }
-            val base = prepared ?: saved?.let { JsonInstant.decodeFromString<List<UIMessage>>(it) }
+            val saved = work?.takeIf { it.resuming && prepared == null }?.let { it.ledger.historyMessages(it.task) }
+            val base = prepared ?: saved
                 ?: assemble(rows, Modality.IMAGE in apiModel.inputModalities, turnSeq)
             val assembled = if (work?.resuming == true) work.withResults(base) else base
             val last = assembled.lastOrNull()
@@ -1807,6 +1810,7 @@ class CompanionEngine(
                 when (chunk) {
                     is GenerationChunk.StepFinished -> lastStep = chunk
                     is GenerationChunk.GenerationEnd -> end = chunk
+                    is GenerationChunk.ToolBatchCompleted -> chunk.decision.complete(null)
                     is GenerationChunk.Messages -> {
                         val output = if (saved != null && chunk.messages.size == history.size) {
                             val original = history.last()
@@ -3148,6 +3152,7 @@ class CompanionEngine(
                                 promptPreset = AssistantPresets.withSystemPrompt(policy.instructions(systemPrompt(route, settings))),
                                 chatModelId = backend.model.id,
                                 workspaceId = null,
+                                extraWorkspaceIds = emptyList(),
                                 tavernMode = false,
                                 reasoningLevel = ReasoningLevel.AUTO,
                                 streamOutput = true,

@@ -211,6 +211,13 @@ const api = {
       return handleError(error);
     }
   },
+  async putMultipart<T>(url: string, formData: FormData, options?: Options): Promise<T> {
+    try {
+      return await kyInstance.put(url, { ...options, body: formData, timeout: options?.timeout ?? 120_000 }).json<T>();
+    } catch (error) {
+      return handleError(error);
+    }
+  },
   async put<T>(url: string, data?: unknown, options?: Options): Promise<T> {
     try {
       return await kyInstance

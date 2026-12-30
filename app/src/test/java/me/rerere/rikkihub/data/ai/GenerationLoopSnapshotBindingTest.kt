@@ -268,17 +268,17 @@ class GenerationLoopSnapshotBindingTest {
     // ---------------------------------------------------------------
     @Test
     fun `execution uses the latest snapshot tool for the requested name`() = runBlocking {
-        val idA = wsIdentity(workspaceId = "ws-A")
-        val idB = wsIdentity(workspaceId = "ws-B")
+        val id = wsIdentity(workspaceId = "ws-A")
         var executedB = false
-        val toolB = wsTool("ws_tool", idB) { executedB = true; listOf(UIMessagePart.Text("{}")) }
+        val toolA = wsTool("ws_tool", id) { fail("must not execute stale request snapshot tool"); emptyList() }
+        val toolB = wsTool("ws_tool", id) { executedB = true; listOf(UIMessagePart.Text("{}")) }
         val h = harness(listOf(toolStepScript("c1", "ws_tool", "{}"), textStepScript("done")))
         val chunks = h.loop.collectAll(
             h.settings,
             model = h.model,
             snapshotProvider = snapshotQueue(
-                snapshotOf(wsTool("ws_tool", idA)), // 请求
-                snapshotOf(toolB),                  // 审批前/执行前：最新表
+                snapshotOf(toolA), // 请求
+                snapshotOf(toolB), // 审批前/执行前：最新表
             ),
         )
         val part = chunks.transcript().first { it.getTools().isNotEmpty() }.getTools().first()
@@ -433,7 +433,8 @@ class GenerationLoopSnapshotBindingTest {
         )
         val part = chunks.transcript().first { it.getTools().isNotEmpty() }.getTools().first()
         assertTrue(part.isExecuted)
-        assertTrue(part.firstOutputJson()?.get("error")?.jsonPrimitive?.content.orEmpty().contains("not found"))
+        assertEquals("unavailable", statusOf(part))
+        assertEquals("WORKSPACE_BINDING_INVALID", reasonOf(part))
         assertTrue(!executed)
         assertEquals(GenerationChunk.GenerationEnd.Reason.COMPLETED, chunks.endReason())
     }

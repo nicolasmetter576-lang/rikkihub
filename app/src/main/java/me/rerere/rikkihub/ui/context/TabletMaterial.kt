@@ -2,7 +2,9 @@ package me.rerere.rikkihub.ui.context
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,12 +23,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.CommandLine
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.model.ChatWorkspaceSelection
+import me.rerere.rikkihub.data.model.decodeWorkspaceSelectionColumn
+import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
 import me.rerere.rikkihub.service.ChatService
@@ -285,6 +292,19 @@ internal fun Unavailable(retry: () -> Unit) {
 @Composable
 private fun TabletFiles(tablet: TabletState, folder: MaterialPage.Folder) {
     val id = folder.workspace
+    val nav = LocalNavController.current
+    val workspaces = koinInject<WorkspaceRepository>()
+    val allWorkspaces by remember(workspaces) { workspaces.listFlow() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val workspacesById = remember(allWorkspaces) { allWorkspaces.associateBy { it.id } }
+    val switcherIds = tablet.workspaceIds.takeIf { it.size > 1 && id in it }.orEmpty()
+    LaunchedEffect(tablet.workspaceIds, id) {
+        if (tablet.activeChatId == tablet.session.materialOwner && tablet.workspaceIds.isNotEmpty() && id !in tablet.workspaceIds) {
+            tablet.open(MaterialPage.Folder(tablet.workspaceIds.first()))
+        } else if (tablet.activeChatId == tablet.session.materialOwner && tablet.workspaceIds.isEmpty()) {
+            tablet.close()
+        }
+    }
     CompositionLocalProvider(LocalViewModelStoreOwner provides rememberViewModelStoreOwner()) {
         val vm: WorkspaceDetailVM = koinViewModel(parameters = { parametersOf(id) })
         val state by vm.state.collectAsStateWithLifecycle()
@@ -298,7 +318,38 @@ private fun TabletFiles(tablet: TabletState, folder: MaterialPage.Folder) {
             if (vm.state.value.path.isNotBlank()) vm.goUp() else tablet.close()
         }
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (switcherIds.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        switcherIds.forEachIndexed { index, wsId ->
+                            val name = workspacesById[wsId]?.name ?: wsId.take(8)
+                            val label = if (index == 0) {
+                                "$name · ${stringResource(R.string.workspace_primary_badge)}"
+                            } else name
+                            FilterChip(
+                                selected = wsId == id,
+                                onClick = { if (wsId != id) tablet.open(MaterialPage.Folder(wsId)) },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                val activeWorkspace = state.workspace ?: workspacesById[id]
+                if (activeWorkspace?.shellReady == true && !activeWorkspace.isSandbox) {
+                    IconButton(onClick = { nav.navigate(Screen.WorkspaceTerminal(id)) }) {
+                        Icon(HugeIcons.CommandLine, stringResource(R.string.workspace_terminal), Modifier.size(18.dp))
+                    }
+                }
                 IconButton(onClick = vm::refresh) {
                     Icon(HugeIcons.Refresh01, stringResource(R.string.workspace_editor_retry))
                 }
@@ -338,11 +389,13 @@ private fun Preview(
     suspend fun owner(): String? {
         if (assistantId == null || chatId == null || (!chatLinkOnly && messageId == null)) return null
         val previous = readIdentity?.substringBefore('/')
+        var selectionColumn: String? = null
         val current = database.withTransaction {
             val chat = database.conversationDao().getConversationById(item.chat) ?: return@withTransaction null
             if (chat.assistantId != item.assistant || chat.workspaceCwd != item.cwd.orEmpty() ||
                 chat.workspaceCwdScoped != item.scoped
             ) return@withTransaction null
+            selectionColumn = chat.workspaceSelection
             if (chatLinkOnly) {
                 return@withTransaction "${chat.generation}:"
             }
@@ -357,8 +410,14 @@ private fun Preview(
             } ?: return@withTransaction null
             "${chat.generation}:${node.id}"
         } ?: return null
-        if (previous != null && previous != current || settings.settingsFlow.value.getAssistantById(assistantId)
-                ?.workspaceId?.toString() != item.workspace || (!chatLinkOnly && tablet.activeChatId == chatId && messageId !in tablet.messagePath)
+        val effectiveWorkspaceIds = when (val sel = decodeWorkspaceSelectionColumn(selectionColumn)) {
+            is ChatWorkspaceSelection.Unlocked -> settings.settingsFlow.value.getAssistantById(assistantId)
+                ?.workspaceIds?.map { it.toString() }.orEmpty()
+            is ChatWorkspaceSelection.Locked -> sel.ids.map { it.toString() }
+            is ChatWorkspaceSelection.Corrupted -> emptyList()
+        }
+        if (previous != null && previous != current || item.workspace !in effectiveWorkspaceIds ||
+            (!chatLinkOnly && tablet.activeChatId == chatId && messageId !in tablet.messagePath)
         ) return null
         return current
     }
@@ -366,11 +425,11 @@ private fun Preview(
         available = false
         onSource(null)
     }
-    LaunchedEffect(item, assistant?.workspaceId, sameBranch, origin, epochs.viewEpoch, tablet.rightVisible) {
+    LaunchedEffect(item, assistant?.workspaceIds, sameBranch, origin, epochs.viewEpoch, tablet.rightVisible) {
         if (!tablet.rightVisible) return@LaunchedEffect
         try {
             val source = readIdentity?.substringAfter('/')
-            if (origin == null || !sameBranch || assistant?.workspaceId?.toString() != item.workspace ||
+            if (origin == null || !sameBranch ||
                 source != null && !workspace.matchesPreviewSource(item.workspace, resolvedPath, scope.getOrThrow(), source)
             ) return@LaunchedEffect unavailable()
             // Selecting a different reply may only change message_node.select_index.
@@ -388,12 +447,12 @@ private fun Preview(
             val filesScope = scope.getOrThrow()
             var targetPath = resolvedPath
             if (readIdentity == null) {
-                val primaryStat = runCatching { workspace.statRootfs(item.workspace, targetPath, filesScope) }
+                val primaryStat = runCatching { workspace.statRootfsWithoutWake(item.workspace, targetPath, filesScope) }
                 if (
                     item.fallbackPath != null && targetPath == item.path &&
                     (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
                 ) {
-                    val altStat = runCatching { workspace.statRootfs(item.workspace, item.fallbackPath, filesScope) }
+                    val altStat = runCatching { workspace.statRootfsWithoutWake(item.workspace, item.fallbackPath, filesScope) }
                     if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
                         targetPath = item.fallbackPath
                         resolvedPath = targetPath

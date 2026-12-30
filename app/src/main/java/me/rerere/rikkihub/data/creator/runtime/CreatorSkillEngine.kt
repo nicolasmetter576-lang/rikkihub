@@ -77,7 +77,7 @@ internal object CreatorSkillEngine {
     internal fun redactCredentials(text: String): String = credentialPattern.replace(text, "[hidden]")
 
     private val protectedFields = (SettingsCollectionInterpreter.providerSecretFields + setOf(
-        "customHeaders", "customBodies", "providerOverwrite", "balanceOption", "accessToken", "refreshToken",
+        "customHeaders", "customBodies", "providerOverwrite", "balanceOption", "quotaQuery", "accessToken", "refreshToken",
         "password", "authorization", "credentials", "headers", "clientSecret", "cookie",
     )).mapTo(mutableSetOf()) { it.lowercase() }
 

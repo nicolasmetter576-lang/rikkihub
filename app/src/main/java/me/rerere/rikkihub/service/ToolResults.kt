@@ -22,6 +22,7 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
 import me.rerere.rikkihub.data.ai.tools.ToolReview
 import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.review
@@ -40,6 +41,9 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.sync.restoreGeneration
@@ -228,8 +232,10 @@ internal class ToolResults(
         chat: Conversation, workspace: String, sid: String?, access: Access, create: Boolean,
     ): String? {
         val config = settings.settingsFlow.value
-        val assistant = config.getAssistantById(chat.assistantId) ?: return null
-        if (chat.deletedAt != null || assistant.workspaceId?.toString() != workspace) return null
+        val assistant = chat.effectiveAssistant(config) ?: return null
+        val effectiveIds = chat.effectiveWorkspaceIds(config).map { it.toString() }
+        if (chat.deletedAt != null || workspace !in effectiveIds) return null
+        val isPrimary = effectiveIds.firstOrNull() == workspace
         val entity = repository.getById(workspace) ?: return null
         val state = repository.runtimeGate.snapshot(workspace)
         if (state.closed || state.sealed || state.quarantined || !entity.filesReady ||
@@ -238,14 +244,21 @@ internal class ToolResults(
         val policy = ContextJournal.policy(chat.id)
         val enabled = declaredWorkspaceToolIds(entity)
         val command = if (entity.freehand) BuiltinToolIds.BASH else BuiltinToolIds.WORKSPACE_SHELL
-        if (command != access.command || command !in enabled || access.reader != null && access.reader !in enabled ||
+        val isExtraFreehandShell = !isPrimary && entity.freehand &&
+            access.command == BuiltinToolIds.WORKSPACE_SHELL && entity.shellReady && entity.isFreehandCommandEnabled()
+        if ((!isExtraFreehandShell && (command != access.command || command !in enabled)) ||
+            access.reader != null && access.reader !in enabled ||
             access.tools.any { it in policy.disabledTools }
         ) return null
-        val host = if (entity.remoteEnabled) repository.remoteSubagentTarget(workspace) ?: return null else null
+        val host: Any? = when {
+            entity.isSsh -> repository.remoteSubagentTarget(workspace) ?: return null
+            entity.isSandbox -> repository.sandboxIdentityFingerprint(workspace) ?: return null
+            else -> null
+        }
         val cli = chat.cliSession
-        val binding = config.workspaceBinding(chat.assistantId)
+        val binding = chat.effectiveWorkspaceBindingId(config)
         val native = if (sid != null) {
-            if (cli == null || cli.agentId != CliAgent.AGY || cli.usesSharedWorkspace || cli.hostKey != workspace ||
+            if (!isPrimary || cli == null || cli.agentId != CliAgent.AGY || cli.usesSharedWorkspace || cli.hostKey != workspace ||
                 cli.acpSessionId != sid || cli.localBinding.isNullOrBlank() || cli.agyBindingId != binding ||
                 cli.profileMode == AgyProfileMode.RAW_AGY || cli.isFreehandAgy != entity.freehand || entity.remoteEnabled ||
                 cli.runtimeGeneration != repository.cliHostGeneration(workspace) ||
@@ -288,7 +301,7 @@ internal class ToolResults(
         return CliPrompts.hash(listOf(
             restoreGeneration(context.noBackupFilesDir), grants, chat.id, chat.generation,
             chat.assistantId, binding, chat.workspaceCwd, chat.workspaceCwdScoped, entity.id, entity.createdAt,
-            entity.root, entity.mode, entity.linuxRuntimeId, entity.exposeToolOutputs, host, native,
+            entity.root, entity.backendKind.dbCode, entity.mode, entity.linuxRuntimeId, entity.exposeToolOutputs, host, native,
             approvals, access.reader, command,
         ).joinToString("\u0000"))
     }

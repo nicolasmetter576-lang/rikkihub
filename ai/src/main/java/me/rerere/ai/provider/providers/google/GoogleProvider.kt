@@ -46,7 +46,10 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.runQuotaQuery
+import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.VertexServiceAccount
@@ -57,6 +60,7 @@ import me.rerere.ai.provider.providers.google.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.provider.resolvedLocation
 import me.rerere.ai.provider.rotationStrategyOrDefault
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.registry.ModelRegistry
@@ -87,6 +91,8 @@ import me.rerere.ai.util.removeElements
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.vertexServiceAccountCandidates
 import me.rerere.common.http.await
+import me.rerere.common.http.jsonObjectOrNull
+import me.rerere.common.http.jsonPrimitiveOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.io.IOException
 import okhttp3.Call
@@ -162,9 +168,11 @@ class GoogleProvider(
     private val credentialPool: CredentialPool = CredentialPool(),
     private val generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.Google> {
-    private val interactionsApi by lazy { InteractionsAPI(generationCalls, credentialPool) }
     private val serviceAccountTokenProvider by lazy {
         ServiceAccountTokenProvider(client)
+    }
+    private val interactionsApi by lazy {
+        InteractionsAPI(generationCalls, credentialPool, ::verifyServiceAccountToken)
     }
 
     private val stickyStreamedArgumentsSkips: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -303,28 +311,62 @@ class GoogleProvider(
                     check(bodyObject["models"] !is JsonNull) { "Google models must be an array, received null" }
                     val models = bodyObject["models"]?.jsonArray ?: return@use emptyList()
 
+                    val hasAnySupportedMethods = models.any {
+                        it.jsonObjectOrNull?.containsKey("supportedGenerationMethods") == true
+                    }
+
                     models.mapIndexedNotNull { index, model ->
-                        val modelObject = model.jsonObject
-                        check(modelObject["supportedGenerationMethods"] !is JsonNull) {
+                        val modelObject = model.jsonObjectOrNull ?: return@mapIndexedNotNull null
+                        val rawSupportedMethods = modelObject["supportedGenerationMethods"]
+                        check(rawSupportedMethods !is JsonNull) {
                             "Google models[$index].supportedGenerationMethods must be an array, received null"
                         }
 
-                        // 忽略非chat/embedding模型
-                        val supportedGenerationMethods =
-                            modelObject["supportedGenerationMethods"]!!.jsonArray
-                                .map { method -> method.jsonPrimitive.content }
-                        if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
+                        // 忽略非chat/embedding模型；官方接口部分模型省略 supportedGenerationMethods 时直接跳过；
+                        // 若整页均未返回该字段（极简第三方中转），按 CHAT 兼容列出避免列表全空。
+                        val type = if (rawSupportedMethods != null) {
+                            val supportedGenerationMethods = (rawSupportedMethods as? JsonArray)
+                                ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                                ?: return@mapIndexedNotNull null
+                            if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
+                                return@mapIndexedNotNull null
+                            }
+                            if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING
+                        } else if (hasAnySupportedMethods) {
                             return@mapIndexedNotNull null
+                        } else {
+                            ModelType.CHAT
                         }
 
+                        val modelId = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                            ?.substringAfter("/")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: return@mapIndexedNotNull null
+                        val displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
+                            ?.takeIf { it.isNotBlank() }
+                            ?: modelId
+
                         Model(
-                            modelId = modelObject["name"]!!.jsonPrimitive.content.substringAfter("/"),
-                            displayName = modelObject["displayName"]!!.jsonPrimitive.content,
-                            type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
+                            modelId = modelId,
+                            displayName = displayName,
+                            type = type,
                         )
                     }
                 }
             }
+        }
+
+    override suspend fun getBalance(providerSetting: ProviderSetting.Google): String =
+        client.runQuotaQuery(
+            setting = providerSetting,
+            baseUrl = providerSetting.baseUrl,
+        )
+
+    override suspend fun getQuota(providerSetting: ProviderSetting.Google): ProviderQuota? =
+        if (providerSetting.supportsQuota) {
+            ProviderQuota.Balance(getBalance(providerSetting))
+        } else {
+            null
         }
 
     override suspend fun generateText(
@@ -332,7 +374,7 @@ class GoogleProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        if (providerSetting.useInteractionsApi && !providerSetting.vertexAI) {
+        if (providerSetting.usesInteractionsApi()) {
             return@withContext interactionsApi.generateText(providerSetting, messages, params)
         }
         val requestBody = json.streamingJsonObjectBody(buildCompletionRequestBody(messages, params))
@@ -411,7 +453,7 @@ class GoogleProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> {
-        if (providerSetting.useInteractionsApi && !providerSetting.vertexAI) {
+        if (providerSetting.usesInteractionsApi()) {
             return interactionsApi.streamText(providerSetting, messages, params)
         }
         val streamedArgumentsKey = "${providerSetting.id}/${params.model.modelId}"
@@ -617,28 +659,25 @@ class GoogleProvider(
                         ModelRegistry.GEMINI_3_SERIES.match(params.model.modelId) ||
                             ModelRegistry.GEMINI_4.match(params.model.modelId)
 
-                    when (params.reasoningLevel) {
-                        ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
-
-                        ReasoningLevel.OFF -> {
-                            if (useThinkingLevel) {
-                                put("thinkingLevel", "minimal")
-                            } else if (!isGeminiPro) {
-                                put("thinkingBudget", 0)
-                                put("includeThoughts", false)
-                            }
+                    if (useThinkingLevel) {
+                        when (params.reasoningLevel) {
+                            ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
+                            ReasoningLevel.OFF -> put("thinkingLevel", "minimal")
+                            ReasoningLevel.LOW -> put("thinkingLevel", "low")
+                            ReasoningLevel.MEDIUM -> put("thinkingLevel", "medium")
+                            ReasoningLevel.HIGH -> put("thinkingLevel", "high")
+                            ReasoningLevel.XHIGH, ReasoningLevel.MAX -> put("thinkingLevel", "xhigh")
                         }
-
-                        else -> {
-                            if (useThinkingLevel) {
-                                when (params.reasoningLevel) {
-                                    ReasoningLevel.LOW -> put("thinkingLevel", "low")
-                                    ReasoningLevel.MEDIUM -> put("thinkingLevel", "medium")
-                                    else -> put("thinkingLevel", "high") // HIGH, XHIGH
+                    } else {
+                        when (params.reasoningLevel) {
+                            ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
+                            ReasoningLevel.OFF -> {
+                                if (!isGeminiPro) {
+                                    put("thinkingBudget", 0)
+                                    put("includeThoughts", false)
                                 }
-                            } else {
-                                put("thinkingBudget", params.reasoningLevel.budgetTokens)
                             }
+                            else -> put("thinkingBudget", params.reasoningLevel.budgetTokens)
                         }
                     }
                 })
@@ -779,12 +818,12 @@ class GoogleProvider(
         }
     }
 
-    private fun googleRoleToCommonRole(role: String): MessageRole {
-        return when (role) {
+    private fun googleRoleToCommonRole(role: String?): MessageRole {
+        return when (role?.trim()?.lowercase()) {
             "user" -> MessageRole.USER
             "system" -> MessageRole.SYSTEM
-            "model" -> MessageRole.ASSISTANT
-            else -> error("Unknown Google message role")
+            "model", "assistant" -> MessageRole.ASSISTANT
+            else -> MessageRole.ASSISTANT
         }
     }
 
@@ -793,7 +832,7 @@ class GoogleProvider(
         block: JsonElement?,
         upstreamError: JsonElement?,
     ): Pair<UIMessage, String?> {
-        val role = googleRoleToCommonRole(message["role"]?.jsonPrimitive?.contentOrNull ?: "model")
+        val role = googleRoleToCommonRole(message["role"]?.jsonPrimitiveOrNull?.contentOrNull)
         val content = message["content"]?.jsonObject ?: error("No content")
         val grounding = message["groundingMetadata"]?.jsonObject
         var reason = message["finishReason"]?.jsonPrimitive?.contentOrNull
@@ -973,21 +1012,23 @@ class GoogleProvider(
     }
 
     private fun buildContents(messages: List<UIMessage>): JsonArray {
-        return buildJsonArray {
-            val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }.fitImages(ImageLimits.GOOGLE)
-            if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER))
-            sendable
-                .forEach { message ->
-                    if (message.role == MessageRole.ASSISTANT) {
-                        addModelMessage(message)
-                    } else {
-                        addUserMessage(message)
-                    }
-                }
+        val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }.fitImages(ImageLimits.GOOGLE)
+        val built = mutableListOf<JsonObject>()
+        if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) {
+            built.addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER))
         }
+        sendable
+            .forEach { message ->
+                if (message.role == MessageRole.ASSISTANT) {
+                    built.addModelMessage(message)
+                } else {
+                    built.addUserMessage(message)
+                }
+            }
+        return JsonArray(built)
     }
 
-    private fun JsonArrayBuilder.addModelMessage(message: UIMessage) {
+    private fun MutableList<JsonObject>.addModelMessage(message: UIMessage) {
         val groups = groupPartsByToolBoundary(message.parts)
         val partsBuffer = mutableListOf<JsonObject>()
 
@@ -1028,11 +1069,22 @@ class GoogleProvider(
         }
     }
 
-    private fun JsonArrayBuilder.addUserMessage(message: UIMessage) {
+    private fun MutableList<JsonObject>.addUserMessage(message: UIMessage) {
+        val role = commonRoleToGoogleRole(message.role)
+        val parts = message.parts.flatMap { it.toGoogleParts() }
+        if (parts.isEmpty()) return
+        val last = lastOrNull()
+        if (role == "user" && last?.get("role")?.jsonPrimitive?.contentOrNull == "user") {
+            val prevParts = last["parts"]?.jsonArray.orEmpty()
+            this[lastIndex] = JsonObject(
+                last + mapOf("parts" to JsonArray(prevParts + parts))
+            )
+            return
+        }
         add(buildJsonObject {
-            put("role", commonRoleToGoogleRole(message.role))
+            put("role", role)
             putJsonArray("parts") {
-                message.parts.flatMap { it.toGoogleParts() }.forEach { add(it) }
+                parts.forEach { add(it) }
             }
         })
     }

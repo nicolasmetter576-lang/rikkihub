@@ -75,7 +75,7 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings, target: WorkspaceTa
 
     val start: () -> Unit = {
         val blocked = when {
-            target == null || WorkspaceSelection.pendingFor(target.assistantId) != null ->
+            target == null || WorkspaceSelection.pendingFor(target, vm.conversation.value.id) != null ->
                 context.getString(R.string.workspace_binding_busy)
             provider == null -> context.getString(R.string.chat_page_voice_configure_asr)
             !provider.supportsServerVadVoiceMode -> context.getString(R.string.chat_page_voice_unsupported_asr)

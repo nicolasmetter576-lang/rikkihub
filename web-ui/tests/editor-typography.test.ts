@@ -103,7 +103,11 @@ const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8"
 test("focus mode keeps the editor mounted and portals only the file list", () => {
   const page = read("../app/routes/conversations.tsx");
   // Same element, same key in both modes: switching only resizes panels.
-  assert.match(page, /<WorkspaceChatPanel\s+key=\{workspaceId\}\s+workspaceId=\{workspaceId\}\s+focus=\{focusActive\}/);
+  const panelTags = page.match(/<WorkspaceChatPanel\b[\s\S]*?\/>/g) ?? [];
+  assert.equal(panelTags.length, 1, "single WorkspaceChatPanel element shared across modes");
+  assert.match(panelTags[0], /\bkey=\{workspaceId\}/);
+  assert.match(panelTags[0], /\bworkspaceId=\{workspaceId\}/);
+  assert.match(panelTags[0], /\bfocus=\{focusActive\}/);
   assert.match(page, /id="focus-list"/);
   assert.match(page, /const FOCUS_LAYOUT = \{ chat: 28, workspace: 50, "focus-list": 22 \}/);
   assert.match(page, /applyPanelLayout\(workspaceSplitRef\.current \? FOCUS_SPLIT_LAYOUT : FOCUS_LAYOUT\)/);

@@ -188,10 +188,10 @@ class WorkspaceDaoUpdateTest {
                 publish()
                 1
             }
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long): Int =
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
+                rows[id] = row.copy(backendKind = backendKind, updatedAt = updatedAt)
                 publish()
                 1
             }

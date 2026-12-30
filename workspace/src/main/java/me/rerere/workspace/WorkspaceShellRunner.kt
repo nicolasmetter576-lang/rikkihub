@@ -9,6 +9,14 @@ import java.util.concurrent.TimeUnit
 
 interface WorkspaceShellRunner {
     fun execute(context: WorkspaceShellContext): WorkspaceCommandResult
+
+    fun startBackground(
+        context: WorkspaceShellContext,
+        logFile: File,
+        taskId: String = WorkspaceBackgroundLog.taskIdFromLogFile(logFile),
+        maxLogBytes: Long = WorkspaceBackgroundLog.DEFAULT_MAX_LOG_BYTES,
+    ): WorkspaceBackgroundCommand =
+        throw UnsupportedOperationException("Background shell execution is only supported by local PRoot workspaces")
 }
 
 data class WorkspaceShellContext(

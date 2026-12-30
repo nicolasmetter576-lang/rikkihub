@@ -201,7 +201,7 @@ class WorkspaceRemoteFeatureTest {
         val wsRow = WorkspaceEntity(
             id = "ws-io", name = "RemoteIO", root = "ws-io",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+            createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
         )
         val wsMap = java.util.concurrent.ConcurrentHashMap<String, WorkspaceEntity>().apply { put("ws-io", wsRow) }
         val wsDao = object : WorkspaceDAO {
@@ -224,8 +224,8 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int {
-                wsMap[id]?.let { wsMap[id] = it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
+            override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long): Int {
+                wsMap[id]?.let { wsMap[id] = it.copy(backendKind = backendKind, updatedAt = updatedAt) }
                 return 1
             }
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int {
@@ -347,13 +347,13 @@ class WorkspaceRemoteFeatureTest {
         val localWs = WorkspaceEntity(
             id = "w-local", name = "Local", root = "w-local",
             shellStatus = WorkspaceShellStatus.READY.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+            createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
         )
         val remoteNormalWs = localWs.copy(
             id = "w-remote",
             root = "w-remote",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            remoteEnabled = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
         )
         val allMounts = remoteNormalWs.copy(exposeUpload = true, exposeSkills = true, exposeToolOutputs = true)
 
@@ -391,7 +391,7 @@ class WorkspaceRemoteFeatureTest {
         val wsRow = WorkspaceEntity(
             id = "ws-remote-cli", name = "RemoteCli", root = "ws-remote-cli",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = true,
+            createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
         )
         val wsMap = java.util.concurrent.ConcurrentHashMap<String, WorkspaceEntity>().apply { put(wsRow.id, wsRow) }
         val wsDao = object : WorkspaceDAO {
@@ -414,7 +414,7 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
+            override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) = 1
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (wsMap.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
@@ -497,12 +497,12 @@ class WorkspaceRemoteFeatureTest {
         val before = WorkspaceEntity(
             id = "w1", name = "Test", root = "w1",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+            createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
         )
-        val after = before.copy(remoteEnabled = true)
+        val after = before.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT)
         val patch = WorkspaceConfigPatch.diff(before, after)
         assertTrue(patch.hasChanges)
-        assertEquals(true, patch.remoteEnabled)
+        assertEquals(me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, patch.backendKind)
 
         val spec = workspaceConfigChangeSpec(before, after)
         assertNotNull(spec)
@@ -515,7 +515,7 @@ class WorkspaceRemoteFeatureTest {
         val wsRow = WorkspaceEntity(
             id = "ws-sync-clear", name = "RemoteBook", root = "ws-sync-clear",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = true, previousWorkspaceConfig = """{"mode":"BOOK"}""",
+            createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, previousWorkspaceConfig = """{"mode":"BOOK"}""",
         )
         val wsMap = java.util.concurrent.ConcurrentHashMap<String, WorkspaceEntity>().apply { put(wsRow.id, wsRow) }
         val wsDao = object : WorkspaceDAO {
@@ -538,8 +538,8 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int {
-                wsMap[id]?.let { wsMap[id] = it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
+            override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long): Int {
+                wsMap[id]?.let { wsMap[id] = it.copy(backendKind = backendKind, updatedAt = updatedAt) }
                 return 1
             }
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int {

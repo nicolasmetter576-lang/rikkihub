@@ -21,6 +21,8 @@ interface Provider<T : ProviderSetting> {
         return "TODO"
     }
 
+    suspend fun getQuota(providerSetting: T): ProviderQuota? = null
+
     suspend fun generateText(
         providerSetting: T,
         messages: List<UIMessage>,
@@ -138,11 +140,24 @@ data class TextGenerationParams(
         if (sessionId == defaultSessionId &&
             (customHeaders + provider.customHeaders).any { it.isSessionHeader() }
         ) null else sessionId
+
+    /** 仅当仍使用自动生成的随机默认会话号且无手工会话头时，回退到宿主提供的稳定会话号（如 Codex WebSocket 会话）。 */
+    fun withFallbackSessionId(provider: ProviderSetting, fallback: String?): TextGenerationParams =
+        if (sessionId == defaultSessionId &&
+            resolvedSessionId(provider) != null &&
+            !fallback.isNullOrBlank()
+        ) {
+            copy(sessionId = fallback)
+        } else {
+            this
+        }
 }
 
 private fun CustomHeader.isSessionHeader(): Boolean =
     name.equals("X-Session-ID", ignoreCase = true) ||
-        name.equals("x-opencode-session", ignoreCase = true)
+        name.equals("x-opencode-session", ignoreCase = true) ||
+        name.equals("session-id", ignoreCase = true) ||
+        name.equals("session_id", ignoreCase = true)
 
 /** Keep standalone manual session headers as-is; otherwise allocate one request identity. */
 fun defaultTextSessionId(customHeaders: List<CustomHeader> = emptyList()): String? =

@@ -87,6 +87,7 @@ import {
 import type { TextPart as UITextPart, ToolPart as UIToolPart, UIMessagePart, WorkspaceTarget } from "~/types";
 import { ToolResultPanel } from "./tool-result-panel";
 
+import { InlineBackgroundTaskBlock } from "~/components/background-tasks-panel";
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
 import {
@@ -239,11 +240,100 @@ function getToolIcon(toolName: string, action?: string) {
   if (toolName === TOOL_NAMES.ASK_USER) return MessageCircleQuestion;
   if (toolName === TOOL_NAMES.SUBAGENT) return Bot;
   if (toolName === TOOL_NAMES.WRITE_FILE) return FilePlus;
+  if (
+    toolName === "workspace_shell" ||
+    toolName === "workspace_shell_output" ||
+    toolName === "workspace_shell_kill"
+  ) {
+    return Terminal;
+  }
 
   return Wrench;
 }
 
-function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
+const SHELL_TITLE_MAX_CHARS = 40;
+
+function isWorkspaceShellTool(tool: UIToolPart): boolean {
+  const issuedIdentity = isRecord(tool.metadata) ? tool.metadata.workspaceToolIdentity : undefined;
+  const stableId = isRecord(issuedIdentity) && typeof issuedIdentity.stableId === "string"
+    ? issuedIdentity.stableId
+    : undefined;
+  const implId = isRecord(issuedIdentity) && typeof issuedIdentity.implementationId === "string"
+    ? issuedIdentity.implementationId
+    : undefined;
+  return (
+    tool.toolName === "workspace_shell" ||
+    tool.localBinding?.identity.implementationId === "workspace_shell" ||
+    stableId === "workspace_shell" ||
+    implId === "extra_freehand_shell"
+  );
+}
+
+const WORKSPACE_AND_SUBAGENT_TOOL_NAMES = new Set([
+  "workspace_list_files",
+  "workspace_search",
+  "workspace_read_file",
+  "workspace_write_file",
+  "workspace_edit_file",
+  "workspace_shell",
+  "workspace_shell_output",
+  "workspace_shell_kill",
+  "bash",
+  "freehand_bash",
+  "codemode",
+  "subagent",
+]);
+
+function isRoutedWorkspaceLabel(label: string): boolean {
+  const idx = label.lastIndexOf("#");
+  if (idx <= 0) return false;
+  const suffix = label.slice(idx + 1);
+  return suffix.length >= 6 && /^[0-9a-fA-F-]+$/.test(suffix);
+}
+
+function extractWorkspaceDisplayName(label: string): string {
+  if (!isRoutedWorkspaceLabel(label)) return label.trim();
+  const idx = label.lastIndexOf("#");
+  return label.slice(0, idx).trim() || label.trim();
+}
+
+function getMultiWorkspaceName(tool: UIToolPart, args: unknown): string | undefined {
+  const metaLabel =
+    isRecord(tool.metadata) && typeof tool.metadata.workspaceToolLabel === "string"
+      ? tool.metadata.workspaceToolLabel.trim()
+      : "";
+  if (metaLabel) {
+    const name = extractWorkspaceDisplayName(metaLabel);
+    return name || undefined;
+  }
+  const hasWorkspaceIdentity =
+    (isRecord(tool.metadata) && isRecord(tool.metadata.workspaceToolIdentity)) ||
+    Boolean(tool.localBinding?.identity);
+  const isWorkspaceOrSubagent =
+    hasWorkspaceIdentity || WORKSPACE_AND_SUBAGENT_TOOL_NAMES.has(tool.toolName);
+  if (!isWorkspaceOrSubagent) return undefined;
+  const argLabel = getStringField(args, "workspace")?.trim() ?? "";
+  if (!argLabel || !isRoutedWorkspaceLabel(argLabel)) return undefined;
+  const name = extractWorkspaceDisplayName(argLabel);
+  return name || undefined;
+}
+
+function withWorkspacePrefix(text: string, workspaceName?: string): string {
+  return workspaceName ? `${workspaceName} · ${text}` : text;
+}
+
+function getShellDescription(isWorkspaceShell: boolean, args: unknown): string | undefined {
+  if (!isWorkspaceShell) return undefined;
+  const raw = getStringField(args, "description")?.replace(/[\r\n]+/g, " ").trim();
+  return raw ? raw : undefined;
+}
+
+function getToolTitle(
+  toolName: string,
+  args: unknown,
+  t: TFunction,
+  isWorkspaceShell = toolName === "workspace_shell",
+): string {
   const action = getStringField(args, "action");
 
   if (toolName === MEMORY_FILE_TOOLS.READ) return t("tool_part.memory_read");
@@ -267,7 +357,17 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 
   if (toolName === TOOL_NAMES.SCRAPE_WEB) return t("tool_part.scrape_web");
   if (toolName === TOOL_NAMES.GET_TIME_INFO) return t("tool_part.get_time_info");
-  if (toolName === "workspace_shell") return t("tool_part.command");
+  if (isWorkspaceShell) {
+    const description = getShellDescription(true, args);
+    if (description) return description;
+    const command = getStringField(args, "command")?.replace(/[\r\n]+/g, " ").trim();
+    if (command) {
+      return command.length > SHELL_TITLE_MAX_CHARS
+        ? `${command.slice(0, SHELL_TITLE_MAX_CHARS)}…`
+        : command;
+    }
+    return t("tool_part.command");
+  }
   switch (toolName) {
     case "text_to_speech":
     case "recent_chats":
@@ -279,6 +379,8 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
     case "workspace_search":
     case "workspace_read_file":
     case "workspace_edit_file":
+    case "workspace_shell_output":
+    case "workspace_shell_kill":
     case "use_skill":
     case "chart_display":
     case "eval_javascript":
@@ -333,6 +435,7 @@ interface ToolReviewMeta {
   refreshed: boolean;
   verified: boolean;
   changeId?: string;
+  runInBackground?: boolean;
 }
 
 interface ToolChangeResult {
@@ -358,6 +461,7 @@ function parseToolReview(tool: UIToolPart): ToolReviewMeta | null {
     refreshed: raw.refreshed === true,
     verified: raw.verified === true,
     changeId: typeof raw.changeId === "string" && raw.changeId ? raw.changeId : undefined,
+    runInBackground: raw.runInBackground === true,
   };
 }
 
@@ -396,6 +500,16 @@ function ToolReviewMetaBlock({
   const { t } = useTranslation("message");
   return (
     <div className="space-y-0.5 text-xs select-text wrap-anywhere">
+      {review.runInBackground && (
+        <div className="font-medium text-primary">
+          {t("tool_part.agy_approval.run_in_background")}
+        </div>
+      )}
+      {review.operation === "stop_background" && (
+        <div className="font-medium text-primary">
+          {t("tool_part.agy_approval.stop_background")}
+        </div>
+      )}
       {isPending && review.refreshed && (
         <div className="font-medium text-destructive">
           {t("tool_part.agy_approval.target_changed")}
@@ -1555,11 +1669,33 @@ export function ToolPart({
   const toolReview = React.useMemo(() => parseToolReview(tool), [tool]);
   const isReviewWriting = toolReview !== null && WRITING_OPERATIONS.has(toolReview.operation);
   const isAcp = isAcpToolPart(tool);
-  const isBash = tool.localBinding?.identity.implementationId === "freehand_bash" || tool.toolName === "freehand_bash";
+  const isBash = tool.localBinding?.identity.implementationId === "freehand_bash" ||
+    (isRecord(tool.metadata) && isRecord(tool.metadata.workspaceToolIdentity) && tool.metadata.workspaceToolIdentity.implementationId === "freehand_bash") ||
+    tool.toolName === "freehand_bash";
+  const isWorkspaceShell = isWorkspaceShellTool(tool);
+  const multiWorkspaceName = React.useMemo(
+    () => getMultiWorkspaceName(tool, args),
+    [tool, args],
+  );
   const result = tool.metadata?.tool_result;
   const receipt = isRecord(result) && result.v === 1 && typeof result.receiptId === "string" ? result : null;
   const isCommand = isBash || tool.toolName === "acp_run_command" || acpMeta?.name === "run_command" || receipt?.kind === "command";
   const command = isCommand && (getStringField(args, "CommandLine") ?? getStringField(args, "command"));
+  const shellDescription = React.useMemo(
+    () => getShellDescription(isWorkspaceShell, args),
+    [isWorkspaceShell, args],
+  );
+  const shellCommand = React.useMemo(() => {
+    if (!isWorkspaceShell) return undefined;
+    const raw = getStringField(args, "command")?.trim();
+    return raw ? raw : undefined;
+  }, [isWorkspaceShell, args]);
+  const shellBackgroundTaskId = React.useMemo(() => {
+    if (!isWorkspaceShell) return undefined;
+    const id = getStringField(outputContent, "taskId")?.trim();
+    return id || undefined;
+  }, [isWorkspaceShell, outputContent]);
+  const shellCommandPreview = shellDescription ? shellCommand : undefined;
   const commandStatus = isCommand ? (acpMeta?.status ?? getStringField(outputContent, "status")) : undefined;
   const readFailed = acpMeta?.status === "failed" &&
     (acpMeta.name === "read_file" || acpMeta.name === "view_file" || tool.toolName === "acp_read_file" || tool.toolName === "acp_view_file");
@@ -1575,38 +1711,42 @@ export function ToolPart({
   );
   const title = React.useMemo(() => {
     if (contact) return workLabel("contact." + contact.action);
-    if (isCommand) return command || acpMeta?.title || t("tool_part.command");
-    if (toolReview) {
-      const reviewedTitle = toolReviewTitle(toolReview, t);
-      if (reviewedTitle) return reviewedTitle;
-    }
-    if (!isAcp) return getToolTitle(tool.toolName, args, t);
-    if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
-      const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
-      const name = getStringField(args, "ToolName") ?? getStringField(args, "toolName") ?? getStringField(args, "tool_name");
-      if (server === "rikkihub-mcp" || server?.startsWith("rikkihub-steward-") ||
-          server?.startsWith("rikkihub-board-") || server?.startsWith("rikkihub-specialist-")) {
-        if (name === "rk__wait_for_task") return t("tool_part.acp_task_wait");
-        if (name === "rk__tool_info" || name === "rk__read_result") {
-          const input = args as Record<string, unknown>;
-          const params = input.Arguments ?? input.arguments;
-          if (name === "rk__read_result") {
-            const page = (params as Record<string, unknown> | undefined)?.page;
-            if (typeof page === "number" && Number.isInteger(page)) return t("tool_part.acp_read_result", { page });
-          } else {
-            const target = getStringField(params, "name");
-            if (target) return t("tool_part.acp_tool_info", { name: target });
+    const base = (() => {
+      if (isCommand) return shellDescription || command || acpMeta?.title || t("tool_part.command");
+      if (isWorkspaceShell && shellDescription) return shellDescription;
+      if (toolReview) {
+        const reviewedTitle = toolReviewTitle(toolReview, t);
+        if (reviewedTitle) return reviewedTitle;
+      }
+      if (!isAcp) return getToolTitle(tool.toolName, args, t, isWorkspaceShell);
+      if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
+        const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
+        const name = getStringField(args, "ToolName") ?? getStringField(args, "toolName") ?? getStringField(args, "tool_name");
+        if (server === "rikkihub-mcp" || server?.startsWith("rikkihub-steward-") ||
+            server?.startsWith("rikkihub-board-") || server?.startsWith("rikkihub-specialist-")) {
+          if (name === "rk__wait_for_task") return t("tool_part.acp_task_wait");
+          if (name === "rk__tool_info" || name === "rk__read_result") {
+            const input = args as Record<string, unknown>;
+            const params = input.Arguments ?? input.arguments;
+            if (name === "rk__read_result") {
+              const page = (params as Record<string, unknown> | undefined)?.page;
+              if (typeof page === "number" && Number.isInteger(page)) return t("tool_part.acp_read_result", { page });
+            } else {
+              const target = getStringField(params, "name");
+              if (target) return t("tool_part.acp_tool_info", { name: target });
+            }
           }
         }
       }
-    }
-    const hasMetaTitle =
-      typeof acpMeta?.title === "string" && acpMeta.title.replace(/[\r\n]+/g, " ").trim().length > 0;
-    if (hasMetaTitle) return getAcpToolTitle(tool, acpMeta);
-    if (tool.toolName === TOOL_NAMES.ACP_PLAN) return t("tool_part.acp_plan");
-    if (tool.toolName === TOOL_NAMES.ACP_ASK_QUESTION) return t("tool_part.acp_ask_question");
-    return getAcpToolTitle(tool, acpMeta);
-  }, [acpMeta, args, command, isAcp, isCommand, t, tool, toolReview, contact, workLabel]);
+      const hasMetaTitle =
+        typeof acpMeta?.title === "string" && acpMeta.title.replace(/[\r\n]+/g, " ").trim().length > 0;
+      if (hasMetaTitle) return getAcpToolTitle(tool, acpMeta);
+      if (tool.toolName === TOOL_NAMES.ACP_PLAN) return t("tool_part.acp_plan");
+      if (tool.toolName === TOOL_NAMES.ACP_ASK_QUESTION) return t("tool_part.acp_ask_question");
+      return getAcpToolTitle(tool, acpMeta);
+    })();
+    return withWorkspacePrefix(base, multiWorkspaceName);
+  }, [acpMeta, args, command, isAcp, isCommand, isWorkspaceShell, multiWorkspaceName, shellDescription, t, tool, toolReview, contact, workLabel]);
   const approvalDecisionId = toolReview?.decisionId || tool.toolCallId;
   const received = !isExecuted && submittedDecision === approvalDecisionId &&
     (tool.approvalState.type === "pending" || (loading && tool.approvalState.type === "approved"));
@@ -1727,13 +1867,14 @@ export function ToolPart({
   const subagentTitle = React.useMemo(() => {
     if (!isSubagent) return title;
     const metaTitle = subagentMeta?.title?.trim();
-    if (metaTitle) return metaTitle;
+    if (metaTitle) return withWorkspacePrefix(metaTitle, multiWorkspaceName);
     const argTitle = (getStringField(args, "description") ?? getStringField(args, "prompt"))
       ?.replace(/\n/g, " ")
       .trim();
-    return argTitle || t("tool_part.subagent");
-  }, [isSubagent, subagentMeta, args, title, t]);
+    return withWorkspacePrefix(argTitle || t("tool_part.subagent"), multiWorkspaceName);
+  }, [isSubagent, multiWorkspaceName, subagentMeta, args, title, t]);
 
+  const showPendingShellCommand = isWorkspaceShell && isPending && !isCommand;
   const hasExtraContent =
     !!waitReason || received || readFailed ||
     !!contact?.text || !!contact?.error ||
@@ -1744,6 +1885,8 @@ export function ToolPart({
       (Boolean(getStringField(outputContent, "answer")) ||
         getArrayField(outputContent, "items").length > 0)) ||
     (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
+    showPendingShellCommand ||
+    Boolean(shellCommandPreview && !(isPending && (isCommand || isWorkspaceShell))) ||
     fileText !== undefined ||
     toolReview !== null ||
     (isAcp && (effectiveAcpDiffs.length > 0 || acpVisibleOutput.length > 0)) ||
@@ -1756,7 +1899,7 @@ export function ToolPart({
 
   // Running subagents and Codemode cards expose live progress / script review.
   const canOpenDrawer = receipt !== null || isCommand || isPending || isExecuted || isSubagent || isCodemode || nativeAgent || toolReview !== null || (isAcp && effectiveAcpDiffs.length > 0);
-  const Icon = isCodemode || isCommand
+  const Icon = isCodemode || isCommand || isWorkspaceShell
     ? Terminal
     : isAcp
       ? getAcpToolIcon(tool.toolName, acpMeta)
@@ -1804,6 +1947,7 @@ export function ToolPart({
       <ControlledChainOfThoughtStep
         expanded={expanded}
         onExpandedChange={setExpanded}
+        contentVisible={isPending && (isCommand || isWorkspaceShell) ? true : undefined}
         isFirst={isFirst}
         isLast={isLast}
         icon={
@@ -1910,6 +2054,23 @@ export function ToolPart({
                   </Button>
                 </div>}
               </>
+            )}
+            {showPendingShellCommand && (
+              <pre className="max-h-48 select-text overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 font-mono text-xs wrap-anywhere">
+                {shellCommand || tool.input}
+              </pre>
+            )}
+            {shellCommandPreview && !(isPending && (isCommand || isWorkspaceShell)) && (
+              <pre className="line-clamp-3 select-text overflow-hidden whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
+                {shellCommandPreview}
+              </pre>
+            )}
+            {shellBackgroundTaskId && conversationId && !isPending && !isDenied && (
+              <InlineBackgroundTaskBlock
+                conversationId={conversationId}
+                taskId={shellBackgroundTaskId}
+                expanded={expanded && !drawerOpen}
+              />
             )}
             {contact && <div className="space-y-1 whitespace-pre-wrap break-words select-text">
               {contact.text && <p>{contact.text}</p>}
@@ -2113,7 +2274,13 @@ export function ToolPart({
         <DrawerContent>
           <DrawerHeader>
             <DrawerTitle>
-              {isCodemode ? t("tool_part.codemode_title") : isCommand ? t("tool_part.command") : isSubagent ? subagentTitle : title}
+              {isCodemode
+                ? t("tool_part.codemode_title")
+                : isCommand
+                  ? withWorkspacePrefix(shellDescription || t("tool_part.command"), multiWorkspaceName)
+                  : isSubagent
+                    ? subagentTitle
+                    : title}
             </DrawerTitle>
             <DrawerDescription>
               {isAcpLocal ? `${t("tool_part.acp_local_tag")} · ` : ""}
@@ -2166,6 +2333,13 @@ export function ToolPart({
                   />
                 )}
               </div>
+            )}
+            {shellBackgroundTaskId && conversationId && !isPending && !isDenied && (
+              <InlineBackgroundTaskBlock
+                conversationId={conversationId}
+                taskId={shellBackgroundTaskId}
+                expanded={drawerOpen}
+              />
             )}
             {isCommand && (
               <div className="space-y-2">

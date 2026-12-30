@@ -92,8 +92,12 @@ internal suspend fun runAgySpecialist(
     }
     val user = UIMessage.user(prompt)
     val checkpoint = work?.takeIf { it.resuming }?.let { it.ledger.history(it.task) }?.let { saved ->
-        if (saved.startsWith("[")) SpecialistCheckpoint("", JsonInstant.decodeFromString<List<UIMessage>>(saved))
-        else JsonInstant.decodeFromString<SpecialistCheckpoint>(saved)
+        if (saved.startsWith("[")) {
+            SpecialistCheckpoint("", WorkRun.restoreMarkedPrivateDeliveries(JsonInstant.decodeFromString<List<UIMessage>>(saved)))
+        } else {
+            val decoded = JsonInstant.decodeFromString<SpecialistCheckpoint>(saved)
+            decoded.copy(messages = WorkRun.restoreMarkedPrivateDeliveries(decoded.messages))
+        }
     }
     var prior: List<UIMessage> = emptyList()
     var sessionBinding: String? = null

@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.provider.AIAvatar
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isTemporaryImagePreview
@@ -215,6 +216,9 @@ class FilesManager(
             val entity = repository.getById(id)
                 ?.takeIf { it.folder == FileFolders.UPLOAD }
                 ?: return@withContext false
+            if (AIAvatar.isDedicatedAvatarPrefix(entity.relativePath)) {
+                return@withContext false
+            }
             // canonical 复核必须在锁内：拒绝 symlink/越界 alias（即使它指回 upload 内）
             val file = resolveUploadFile(entity) ?: return@withContext false
             runCatching { if (file.exists()) file.delete() }
@@ -284,6 +288,87 @@ class FilesManager(
             throw failure
         }
     }
+
+    /**
+     * 原子写入供应商/模型专用头像 PNG：`upload/ai-avatar-<uuid>.png`。
+     * 临时文件位于 `upload/` 目录之外，同盘原子移入，旧文件永不覆盖；
+     * 复用受管文件建行与交接租约，失败/取消时完整回滚。
+     */
+    internal suspend fun saveDedicatedAvatarFromTempPng(tempPng: File): ManagedFileEntity =
+        withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val dir = uploadDir()
+            if (!dir.exists()) dir.mkdirs()
+            val fileName = "${AIAvatar.FILE_PREFIX}${Uuid.random()}.png"
+            val target = File(dir, fileName)
+            try {
+                try {
+                    Files.move(tempPng.toPath(), target.toPath(), ATOMIC_MOVE)
+                } catch (_: Exception) {
+                    check(tempPng.renameTo(target)) { "Failed to move avatar file into upload dir" }
+                }
+            } catch (failure: Throwable) {
+                runCatching { target.delete() }
+                throw failure
+            }
+            val callerContext = currentCoroutineContext()
+            if (!callerContext.isActive) {
+                runCatching { target.delete() }
+                callerContext.ensureActive()
+            }
+            var inserted: ManagedFileEntity? = null
+            try {
+                val entity = withContext(NonCancellable) {
+                    val created = createManagedFileEntity(
+                        folder = FileFolders.UPLOAD,
+                        file = target,
+                        displayName = AIAvatarFiles.DISPLAY_NAME,
+                        mimeType = AIAvatarFiles.MIME_TYPE,
+                    )
+                    inserted = created
+                    trackUploadLeaseIfNeeded(FileFolders.UPLOAD, created.relativePath)
+                    created
+                }
+                callerContext.ensureActive()
+                entity
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    inserted?.let { entity ->
+                        runCatching { attachmentLeases.release(entity.relativePath) }
+                        runCatching { repository.deleteById(entity.id) }
+                    }
+                    runCatching { target.delete() }
+                }
+                throw failure
+            }
+        }
+
+    /**
+     * 登记被配置/消息释放的专用头像路径进入延迟清理队列（与聊天附件一致的 24h 保留窗口），
+     * 绝不在此处直接删盘。无 retentionDao（仅脱离环境的单测）时不做盲删。
+     */
+    fun releaseDedicatedAvatarPaths(relativePaths: Collection<String>, reason: String = "released") {
+        val valid = relativePaths.filter { AIAvatar.isValidImagePath(it) }.distinct()
+        if (valid.isEmpty() || retentionDao == null) return
+        val now = System.currentTimeMillis()
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                retentionDao.upsertAll(valid.map { rel ->
+                    me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity(
+                        relativePath = rel,
+                        conversationId = "",
+                        sourceUrl = "file://" + File(context.filesDir, rel).absolutePath,
+                        reason = reason,
+                        createdAt = now,
+                        expiresAt = now + RELEASE_RETENTION_MILLIS,
+                    )
+                })
+            }.onFailure { Log.w(TAG, "dedicated avatar retention record failed; files kept", it) }
+        }
+    }
+
+    suspend fun saveDedicatedAvatarFromRawBytes(rawBytes: ByteArray): ManagedFileEntity =
+        AIAvatarFiles.saveFromRawBytes(context, this, rawBytes)
 
     suspend fun saveManagedFromBytes(
         folder: String,
@@ -970,24 +1055,32 @@ class FilesManager(
             return@withContext false
         }
 
-        var allDeletedFromDisk = true
+        var allTargetDeleted = true
+        var skippedProtected = false
         entries.orEmpty().forEach { entry ->
+            if (folder == FileFolders.UPLOAD && AIAvatar.isDedicatedAvatarPrefix(entry.name)) {
+                skippedProtected = true
+                return@forEach
+            }
             if (!runCatching { entry.deleteRecursively() }.getOrDefault(false)) {
-                allDeletedFromDisk = false
+                allTargetDeleted = false
             }
         }
 
-        if (allDeletedFromDisk) {
+        if (allTargetDeleted && !skippedProtected) {
             repository.deleteByFolder(folder)
             return@withContext true
         }
 
         repository.listByFolder(folder).first().forEach { entity ->
+            if (folder == FileFolders.UPLOAD && AIAvatar.isDedicatedAvatarPrefix(entity.relativePath)) {
+                return@forEach
+            }
             if (!getFile(entity).exists()) {
                 repository.deleteById(entity.id)
             }
         }
-        false
+        allTargetDeleted
     }
 
     suspend fun deleteOlderThan(
@@ -996,7 +1089,10 @@ class FilesManager(
     ): Boolean = withContext(Dispatchers.IO) {
         var allDeleted = true
         repository.listByFolder(folder).first()
-            .filter { it.createdAt < cutoffMillis }
+            .filter {
+                it.createdAt < cutoffMillis &&
+                    !(folder == FileFolders.UPLOAD && AIAvatar.isDedicatedAvatarPrefix(it.relativePath))
+            }
             .forEach { entity ->
                 val file = getFile(entity)
                 val deletedFromDisk = !file.exists() || runCatching {

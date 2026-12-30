@@ -219,6 +219,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 if (collection == SettingsCollectionInterpreter.PROVIDERS) {
                     fields.remove("customHeaders")
                     fields.remove("balanceOption")
+                    fields.remove("quotaQuery")
                 }
                 val naming = if (collection == "settings.quickMessages") "title" else if (collection.endsWith(".models")) "displayName" else "name"
                 fields[naming] = JsonPrimitive(action.name)

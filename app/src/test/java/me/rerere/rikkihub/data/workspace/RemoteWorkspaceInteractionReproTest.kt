@@ -140,7 +140,7 @@ class RemoteWorkspaceInteractionReproTest {
             shellStatus = WorkspaceShellStatus.READY.name,
             createdAt = 1L,
             updatedAt = 1L,
-            remoteEnabled = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
         )
         val execCount = AtomicInteger(0)
         val (repo, _, _) = newRepoEnv(ws, executeCounter = execCount)
@@ -174,7 +174,7 @@ class RemoteWorkspaceInteractionReproTest {
             shellStatus = WorkspaceShellStatus.DISABLED.name,
             createdAt = 1L,
             updatedAt = 1L,
-            remoteEnabled = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT,
             exposeToolOutputs = true,
         )
         val normalSnap = createWorkspaceToolSnapshot(
@@ -243,12 +243,12 @@ class RemoteWorkspaceInteractionReproTest {
             shellStatus = WorkspaceShellStatus.DISABLED.name,
             createdAt = 1L,
             updatedAt = 1L,
-            remoteEnabled = false,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
         )
         val topologyEvents = mutableListOf<WorkspaceEntity>()
         val (repo, dao, remoteDao) = newRepoEnv(ws, onTopologyChanged = { topologyEvents += it })
 
-        val patched = repo.applyConfigPatch(ws.id) { it.copy(remoteEnabled = true) }
+        val patched = repo.applyConfigPatch(ws.id) { it.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT) }
         assertTrue(patched?.remoteEnabled == true)
         assertEquals(
             "applyConfigPatch changing remoteEnabled must synchronously invoke onBackendTopologyChanged",
@@ -299,9 +299,9 @@ class RemoteWorkspaceInteractionReproTest {
     fun `1B-11 browser topology resolver resets LINUX area on remote bind, preserves initial dir, and refuses remote rootfs install`() = runBlocking {
         val localReady = WorkspaceEntity(
             id = "ws-local", name = "Local", root = "ws-local",
-            shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, remoteEnabled = false,
+            shellStatus = WorkspaceShellStatus.READY.name, createdAt = 1L, updatedAt = 1L, backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL,
         )
-        val remoteReady = localReady.copy(remoteEnabled = true)
+        val remoteReady = localReady.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT)
         assertTrue(shouldCheckWorkspaceEnv(localReady, setupRunning = false))
         assertFalse(shouldCheckWorkspaceEnv(localReady, setupRunning = true))
         assertFalse(shouldCheckWorkspaceEnv(remoteReady, setupRunning = false))
@@ -356,7 +356,7 @@ class RemoteWorkspaceInteractionReproTest {
         val remoteWs = WorkspaceEntity(
             id = "ws-remote-err", name = "Remote", root = "ws-remote-err",
             shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = 1L, updatedAt = 1L,
-            remoteEnabled = true, exposeToolOutputs = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, exposeToolOutputs = true,
         )
         val phoneLocalErr = oversizedFileReadMessage(remoteWs, "/tool_outputs/huge.txt", 20L * 1024 * 1024)
         assertFalse("Must not recommend remote shell for phone-local /tool_outputs: $phoneLocalErr", phoneLocalErr.contains("workspace_shell"))
@@ -408,7 +408,7 @@ class RemoteWorkspaceInteractionReproTest {
         val remoteFreehand = WorkspaceEntity(
             id = "ws-remote-book", name = "Novel", root = "ws-remote-book",
             shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = 1L, updatedAt = 1L,
-            remoteEnabled = true, freehand = true,
+            backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, freehand = true,
         )
         val remoteLabel = formatWorkspaceStatusLabel(
             workspace = remoteFreehand,
@@ -429,7 +429,7 @@ class RemoteWorkspaceInteractionReproTest {
         assertEquals("SSH · PC", fallbackHostLabel)
 
         val localLabel = formatWorkspaceStatusLabel(
-            workspace = remoteFreehand.copy(remoteEnabled = false, freehand = false),
+            workspace = remoteFreehand.copy(backendKind = me.rerere.workspace.ssh.WorkspaceBackendKind.LOCAL, freehand = false),
             remoteHost = "192.168.1.9",
             formatRemoteBadge = { "SSH · $it" },
             formatShellStatus = { "未安装 Rootfs" },
@@ -463,7 +463,7 @@ class RemoteWorkspaceInteractionReproTest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(shellCompatibilityMode = enabled) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(firstMessageFileSnapshot = enabled) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = update(id, updatedAt) { it.copy(firstMessageFileSnapshotDepth = depth) }
-        override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(remoteEnabled = enabled) }
+        override suspend fun setBackendKind(id: String, backendKind: me.rerere.workspace.ssh.WorkspaceBackendKind, updatedAt: Long) = update(id, updatedAt) { it.copy(backendKind = backendKind) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeApproval = approval) }

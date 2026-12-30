@@ -126,10 +126,18 @@ interface QueueEditDialogProps {
   conversationId: string;
   message: QueuedMessageDto;
   editToken?: string | null;
+  onQueueRunUpdated?: (operationId: string, newRunId: string) => void;
   onClose: () => void;
 }
 
-function QueueEditDialog({ draftKey, conversationId, message, editToken, onClose }: QueueEditDialogProps) {
+function QueueEditDialog({
+  draftKey,
+  conversationId,
+  message,
+  editToken,
+  onQueueRunUpdated,
+  onClose,
+}: QueueEditDialogProps) {
   const { t } = useTranslation("page");
   const initialText = React.useMemo(
     () =>
@@ -167,10 +175,18 @@ function QueueEditDialog({ draftKey, conversationId, message, editToken, onClose
       unlockedRef.current = true;
       try {
         const payload = token ? { parts, editToken: token } : { parts };
-        await api.post(
+        const response = await api.post<MessageQueueDto | undefined>(
           `conversations/${conversationId}/queue/${message.id}/finish-edit`,
           payload,
         );
+        if (parts !== null) {
+          const updatedRunId =
+            response?.updatedRunId ??
+            response?.messages?.find((item) => item.id === message.id)?.runId;
+          if (typeof updatedRunId === "string" && updatedRunId.length > 0) {
+            return updatedRunId;
+          }
+        }
         return true;
       } catch (unlockError) {
         // Allow a later save attempt or the unmount fallback to retry the unlock.
@@ -236,9 +252,12 @@ function QueueEditDialog({ draftKey, conversationId, message, editToken, onClose
     setError(null);
     const activeToken = tokenRef.current;
     const originSession = panelSession();
-    void unlock(parts, activeToken).then((ok) => {
+    void unlock(parts, activeToken).then((result) => {
       setSaving(false);
-      if (ok) {
+      if (result) {
+        if (typeof result === "string") {
+          onQueueRunUpdated?.(message.operationId ?? message.id, result);
+        }
         saved.current = text;
         updatePendingQueueLocks(conversationId, originSession, (current) => {
           if (!(message.id in current)) return current;
@@ -407,6 +426,7 @@ export interface ConversationQueuePanelProps {
   queuePaused: boolean;
   target?: WorkspaceTarget;
   onContinue?: (message: QueuedMessageDto) => Promise<void>;
+  onQueueRunUpdated?: (operationId: string, newRunId: string) => void;
   disabled?: boolean;
   className?: string;
 }
@@ -419,6 +439,7 @@ export function ConversationQueuePanel({
   queuePaused,
   target,
   onContinue,
+  onQueueRunUpdated,
   disabled = false,
   className,
 }: ConversationQueuePanelProps) {
@@ -859,6 +880,7 @@ export function ConversationQueuePanel({
           conversationId={conversationId}
           message={editingSession.message}
           editToken={editingSession.editToken}
+          onQueueRunUpdated={onQueueRunUpdated}
           onClose={() => setEditingSession(null)}
         />
       ) : null}

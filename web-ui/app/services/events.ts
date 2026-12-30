@@ -31,6 +31,9 @@ export const EVENT_CONFIGURATION_RESULTS = "configuration_results";
 export const EVENT_BOARD_CHANGED = "board_changed";
 export interface BoardChangedEvent { revision: number; }
 export const EVENT_DRAFT_HANDOFFS = "draft_handoffs";
+export const EVENT_BACKGROUND_TASKS = "background_tasks";
+export const EVENT_BACKGROUND_TASKS_SYNC = "background_tasks_sync";
+export const EVENT_BACKGROUND_KEEP_ALIVE = "background_keep_alive";
 
 type EventListener = (data: unknown) => void;
 

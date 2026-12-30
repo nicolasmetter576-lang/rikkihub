@@ -260,7 +260,7 @@ object PseudoIo {
     }
 
     private fun UIMessage.carriesUserInput(): Boolean =
-        role == MessageRole.USER && !isSynthetic && !isContextCheckpoint && isValidToUpload() &&
+        role == MessageRole.USER && !isSynthetic && !isContextCheckpoint && !isNoticeOnly() && isValidToUpload() &&
             parts.all { it is UIMessagePart.Text || it is UIMessagePart.Image }
 
     private fun UIMessage.mapNewParts(from: Int, transform: (UIMessagePart) -> UIMessagePart): UIMessage {

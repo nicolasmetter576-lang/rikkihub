@@ -59,7 +59,24 @@ data class WorkspaceToolWirePolicy(
     val toolOverridesFingerprint: String? = null,
     val freehandCommandName: String? = null,
     val freehandToolNames: Set<String>? = null,
+    /** 多区 Freehand 时 bash 工具 `workspace` 参数允许的精确枚举标签集合；单区为 null 保持旧严检。 */
+    val freehandWorkspaceLabels: Set<String>? = null,
+    /** 多区普通模式下各 wire 名对应的 `workspace` 必填枚举标签集合；单区为空保持旧兼容。 */
+    val requiredWorkspaceEnumByWireName: Map<String, Set<String>> = emptyMap(),
+    /** 多工作区有序绑定 ID 列表（本地上下文，不进 wire；空时回退单区 workspaceId） */
+    val workspaceIds: List<String> = emptyList(),
+    /** 多工作区各区 policyEpoch 快照（本地上下文，不进 wire；空时回退单区 workspaceId -> policyEpoch） */
+    val policyEpochs: Map<String, Long> = emptyMap(),
 ) {
+    /** 当前策略捕获的有序工作区列表（兼容旧单区仅填 workspaceId 的情况）。 */
+    fun effectiveWorkspaceIds(): List<String> =
+        if (workspaceIds.isNotEmpty()) workspaceIds else listOfNotNull(workspaceId)
+
+    /** 当前策略捕获的各区 policyEpoch 映射（兼容旧单区仅填 workspaceId/policyEpoch 的情况）。 */
+    fun effectivePolicyEpochs(): Map<String, Long> =
+        if (policyEpochs.isNotEmpty()) policyEpochs
+        else if (workspaceId != null && policyEpoch != null) mapOf(workspaceId to policyEpoch)
+        else emptyMap()
 
     // ============================ 通用收口 ============================
 
@@ -101,6 +118,7 @@ data class WorkspaceToolWirePolicy(
      */
     fun enforceChatCompletionsBody(body: JsonObject) {
         enforceFreehandTools(body, PROTOCOL_CHAT_COMPLETIONS)
+        enforceRequiredWorkspaceParams(body, PROTOCOL_CHAT_COMPLETIONS)
         val names = LinkedHashSet<String>()
         collectOpenAiToolEntryNames(body["tools"], names)
         collectOpenAiToolChoiceNames(body["tool_choice"], names)
@@ -120,6 +138,7 @@ data class WorkspaceToolWirePolicy(
      */
     fun enforceResponsesApiBody(body: JsonObject) {
         enforceFreehandTools(body, PROTOCOL_RESPONSES_API)
+        enforceRequiredWorkspaceParams(body, PROTOCOL_RESPONSES_API)
         val names = LinkedHashSet<String>()
         collectOpenAiToolEntryNames(body["tools"], names)
         collectOpenAiToolChoiceNames(body["tool_choice"], names)
@@ -135,6 +154,7 @@ data class WorkspaceToolWirePolicy(
      */
     fun enforceClaudeMessagesBody(body: JsonObject) {
         enforceFreehandTools(body, PROTOCOL_CLAUDE_MESSAGES)
+        enforceRequiredWorkspaceParams(body, PROTOCOL_CLAUDE_MESSAGES)
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val obj = entry as? JsonObject ?: return@forEach
@@ -165,6 +185,7 @@ data class WorkspaceToolWirePolicy(
      */
     fun enforceGoogleGenerateContentBody(body: JsonObject) {
         enforceFreehandTools(body, PROTOCOL_GOOGLE_GENERATE_CONTENT)
+        enforceRequiredWorkspaceParams(body, PROTOCOL_GOOGLE_GENERATE_CONTENT)
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val obj = entry as? JsonObject ?: return@forEach
@@ -185,6 +206,7 @@ data class WorkspaceToolWirePolicy(
      * literals (including generateContent's unrelated toolConfig) are not scanned. */
     fun enforceGoogleInteractionsBody(body: JsonObject) {
         enforceFreehandTools(body, "google_interactions")
+        enforceRequiredWorkspaceParams(body, "google_interactions")
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val tool = entry as? JsonObject ?: return@forEach
@@ -244,11 +266,31 @@ data class WorkspaceToolWirePolicy(
             if (schema != null) {
                 val properties = schema["properties"] as? JsonObject
                 val timeout = properties?.get("timeout_s") as? JsonObject
-                if (properties?.keys != setOf("command", "timeout_s") ||
+                val expectedWorkspaceLabels = freehandWorkspaceLabels
+                val expectedPropKeys = if (expectedWorkspaceLabels != null) {
+                    setOf("command", "timeout_s", "workspace")
+                } else {
+                    setOf("command", "timeout_s")
+                }
+                val requiredKeys = (schema["required"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                    ?.toSet()
+                val expectedRequired = if (expectedWorkspaceLabels != null) {
+                    setOf("command", "workspace")
+                } else {
+                    setOf("command")
+                }
+                val workspaceValid = if (expectedWorkspaceLabels == null) {
+                    true
+                } else {
+                    matchesRequiredWorkspaceProperty(properties?.get("workspace") as? JsonObject, expectedWorkspaceLabels)
+                }
+                if (properties?.keys != expectedPropKeys ||
                     (properties["command"] as? JsonObject)?.stringField("type")?.lowercase() != "string" ||
                     timeout?.stringField("type")?.lowercase() != "integer" ||
                     timeout["minimum"] != JsonPrimitive(1) || timeout["maximum"] != JsonPrimitive(86400) ||
-                    schema["required"] != JsonArray(listOf(JsonPrimitive("command"))) ||
+                    requiredKeys != expectedRequired ||
+                    !workspaceValid ||
                     schema["additionalProperties"] == JsonPrimitive(true)
                 ) conflict(protocol, "tools.parameters")
             }
@@ -288,6 +330,71 @@ data class WorkspaceToolWirePolicy(
                 }
             }
         }
+    }
+
+    /**
+     * 多工作区普通模式下校验最终请求体中的客户端工具声明，阻止 customBody 破坏必填 `workspace` 路由约束。
+     * 单区时 `requiredWorkspaceEnumByWireName` 为空，完全 no-op。
+     */
+    private fun enforceRequiredWorkspaceParams(body: JsonObject, protocol: String) {
+        if (requiredWorkspaceEnumByWireName.isEmpty()) return
+        val entries = body["tools"] as? JsonArray ?: return
+        val declarations = entries.flatMap { element ->
+            val entry = element as? JsonObject ?: return@flatMap emptyList()
+            when (protocol) {
+                PROTOCOL_CHAT_COMPLETIONS -> {
+                    val type = entry.stringField("type")
+                    if (type != null && type !in OPENAI_CLIENT_TOOL_TYPES) emptyList()
+                    else listOfNotNull((entry["function"] ?: entry["custom"]) as? JsonObject)
+                }
+                PROTOCOL_GOOGLE_GENERATE_CONTENT -> {
+                    val decls = (entry["functionDeclarations"] ?: entry["function_declarations"]) as? JsonArray
+                    decls?.mapNotNull { it as? JsonObject }.orEmpty()
+                }
+                PROTOCOL_CLAUDE_MESSAGES -> {
+                    val type = entry.stringField("type")
+                    if (type == null || type == "custom") listOf(entry) else emptyList()
+                }
+                else -> {
+                    val type = entry.stringField("type")
+                    if (type in OPENAI_CLIENT_TOOL_TYPES) listOf(entry) else emptyList()
+                }
+            }
+        }
+        for (decl in declarations) {
+            val name = decl.stringField("name") ?: continue
+            val allowedLabels = requiredWorkspaceEnumByWireName[name] ?: continue
+            val schema = (decl["parameters"] ?: decl["input_schema"] ?: decl["parametersJsonSchema"]) as? JsonObject
+                ?: throw WorkspaceToolPolicyConflictException(
+                    setOf(name), protocol,
+                    "Multi-workspace [$protocol] tool '$name' is missing required workspace parameter schema.",
+                )
+            val properties = schema["properties"] as? JsonObject
+            val required = (schema["required"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                ?.toSet()
+                .orEmpty()
+            val workspaceProp = properties?.get("workspace") as? JsonObject
+            if ("workspace" !in required || !matchesRequiredWorkspaceProperty(workspaceProp, allowedLabels)) {
+                throw WorkspaceToolPolicyConflictException(
+                    setOf(name), protocol,
+                    "Multi-workspace [$protocol] tool '$name' overrides or removes required workspace routing constraint.",
+                )
+            }
+        }
+    }
+
+    private fun matchesRequiredWorkspaceProperty(
+        workspaceProp: JsonObject?,
+        allowedLabels: Set<String>,
+    ): Boolean {
+        if (workspaceProp == null || allowedLabels.isEmpty()) return false
+        if (workspaceProp.stringField("type")?.lowercase() != "string") return false
+        val enumValues = (workspaceProp["enum"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            ?.toSet()
+            ?: return false
+        return enumValues.isNotEmpty() && enumValues.all { it in allowedLabels }
     }
 
     private companion object {

@@ -47,6 +47,8 @@ object BuiltinToolIds {
     const val WORKSPACE_WRITE_FILE = "workspace_write_file"
     const val WORKSPACE_EDIT_FILE = "workspace_edit_file"
     const val WORKSPACE_SHELL = "workspace_shell"
+    const val WORKSPACE_SHELL_OUTPUT = "workspace_shell_output"
+    const val WORKSPACE_SHELL_KILL = "workspace_shell_kill"
     const val BASH = "bash"
     const val STR_REPLACE_EDITOR = "str_replace_editor"
     const val SUBAGENT = "subagent"
@@ -290,6 +292,18 @@ object BuiltinToolCatalog {
             defaultName = BuiltinToolIds.WORKSPACE_SHELL,
             defaultDescription = "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. Use cwd for a path relative to the workspace files root.{{cwd_clause}} Each command runs in a new process, and any background processes it starts end when the command finishes. For longer commands, raise timeout, up to 600 seconds.",
             placeholders = listOf("cwd_clause"),
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
+            category = BuiltinToolCategory.WORKSPACE,
+            defaultName = BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
+            defaultDescription = "Read incremental stdout and stderr output from a local background command started by workspace_shell with run_in_background=true. You are notified automatically when a background command finishes, so only call this when you need output earlier (for example, checking that a server started).",
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.WORKSPACE_SHELL_KILL,
+            category = BuiltinToolCategory.WORKSPACE,
+            defaultName = BuiltinToolIds.WORKSPACE_SHELL_KILL,
+            defaultDescription = "Stop a local background command started by workspace_shell with run_in_background=true, along with its child processes.",
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.BASH,
@@ -757,12 +771,13 @@ private val reservedCoordinateName = Regex("[^a-zA-Z0-9-]*${BuiltinToolIds.COORD
 fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String {
     val fallback = defaultName.ifBlank { id }
     val alias = if (renamable) overrides[id]?.name?.trim() else null
-    if (id in WorkspaceToolEnablement.discoveryIds && overrides.isNotEmpty()) {
-        // A pre-upgrade alias takes precedence over the default name of a newly added reader.
+    val derivedIds = WorkspaceToolEnablement.discoveryIds + WorkspaceToolEnablement.backgroundShellIds
+    if (id in derivedIds && overrides.isNotEmpty()) {
+        // A pre-upgrade alias takes precedence over the default name of a newly added derived tool.
         val occupied = BuiltinToolCatalog.all.mapNotNullTo(hashSetOf()) { other ->
             when {
                 !other.isTool || other.id == id -> null
-                other.id in WorkspaceToolEnablement.discoveryIds -> overrides[other.id]?.name?.trim()
+                other.id in derivedIds -> overrides[other.id]?.name?.trim()
                     ?.takeIf { it.isNotBlank() && !reservedCoordinateName.matches(it) && !CreatorToolNamespace.isCreatorWireName(it) }
                     ?: other.defaultName
                 else -> other.resolvedName(overrides)

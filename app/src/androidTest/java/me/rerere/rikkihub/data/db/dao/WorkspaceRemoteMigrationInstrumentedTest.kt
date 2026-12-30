@@ -99,7 +99,7 @@ class WorkspaceRemoteMigrationInstrumentedTest {
                     updatedAt = 200L,
                 ),
             )
-            wsDao.setRemoteEnabled("ws-local", true, 200L)
+            wsDao.setBackendKind("ws-local", me.rerere.workspace.ssh.WorkspaceBackendKind.SSH_DIRECT, 200L)
 
             val savedConfig = remoteDao.getByWorkspaceId("ws-local")
             assertNotNull(savedConfig)

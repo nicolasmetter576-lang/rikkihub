@@ -316,6 +316,8 @@ class WebServerManager(
     private val draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
     private val distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
+    private val sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
+    private val backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
 ) {
     companion object {
         @Volatile
@@ -395,6 +397,8 @@ class WebServerManager(
                                 draftHandoffs = draftHandoffs,
                                 creatorSkill = creatorSkill,
                                 distillServices = distillServices,
+                                sandboxService = sandboxService,
+                                backgroundShellManager = backgroundShellManager,
                             )
                         }.start(wait = false)
                     }

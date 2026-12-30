@@ -14,6 +14,7 @@ import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.builtinToolPlaceholders
 import me.rerere.rikkihub.data.ai.tools.interpolateToolText
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
+import me.rerere.workspace.ssh.WorkspaceBackendKind
 
 /**
  * 工作区提示/输出截断的纯函数辅助（无 Android 依赖，可 JVM 单测）。
@@ -96,6 +97,97 @@ internal fun remoteEnvironmentPromptLines(
     )
 }
 
+/**
+ * 云沙箱环境提示行（方案 A）：
+ * - [effectivePublicHost] 非空（活实例且非 LOST 且公网开启）：输出具体主机与 `$SANDBOX_HOST` 预览指引与安全警示；
+ * - [effectivePublicHost] 为空但 [publicAccessEnabled] 为 true（首轮尚未懒创建）：输出 `$SANDBOX_HOST` 模板与无鉴权安全警示；
+ * - 关闭公网或实例处于 `LOST` 态：不输出公网访问指引。
+ */
+internal fun sandboxEnvironmentPromptLines(
+    workspaceDir: String?,
+    effectivePublicHost: String?,
+    idleMinutes: Int?,
+    autoPause: Boolean,
+    publicAccessEnabled: Boolean = !effectivePublicHost.isNullOrBlank(),
+): String = buildString {
+    val dir = workspaceDir?.takeIf(::isSafePromptPath) ?: me.rerere.workspace.sandbox.SandboxConnectionConfig.DEFAULT_WORKSPACE_DIR
+    appendLine("- Workspace runs inside an isolated cloud Linux sandbox (POSIX shell). `/workspace` maps to `$dir` inside the sandbox.")
+    if (idleMinutes != null) {
+        val behavior = if (autoPause) {
+            "pauses automatically after $idleMinutes minutes of inactivity (preserving files)"
+        } else {
+            "terminates automatically after $idleMinutes minutes of inactivity (deleting all files)"
+        }
+        appendLine("- Lifecycle: the sandbox $behavior.")
+    }
+    if (!effectivePublicHost.isNullOrBlank()) {
+        appendLine(sandboxPortsLine(effectivePublicHost, idleMinutes, autoPause))
+    } else if (publicAccessEnabled) {
+        appendLine(sandboxPendingPortsLine(idleMinutes, autoPause))
+    }
+}
+
+private fun sandboxPortExpiryNote(idleMinutes: Int?, autoPause: Boolean): String =
+    if (idleMinutes != null) {
+        if (autoPause) {
+            "The link stops working when the sandbox pauses after $idleMinutes minutes of inactivity."
+        } else {
+            "The link stops working and the sandbox is destroyed after $idleMinutes minutes of inactivity."
+        }
+    } else {
+        "The link stops working once the sandbox pauses or expires."
+    }
+
+/** 方案 A 公网访问端口指引与风险提示：活实例非 LOST 且实际开启 `publicAccess` 时输出。 */
+internal fun sandboxPortsLine(
+    effectivePublicHost: String,
+    idleMinutes: Int?,
+    autoPause: Boolean,
+): String {
+    val expiryNote = sandboxPortExpiryNote(idleMinutes, autoPause)
+    return "- Public port access is enabled for this sandbox (`SANDBOX_HOST=$effectivePublicHost` is injected into shell commands). " +
+        "To share a running HTTP server on port `<port>`, give the user `https://<port>-$effectivePublicHost` (or `https://<port>-\$SANDBOX_HOST`). " +
+        "Security warning: public sandbox ports have NO authentication—anyone with the URL can access them. Never expose secrets, private data, or admin interfaces. $expiryNote"
+}
+
+/** 方案 A 首轮尚未懒创建但已开启 `publicAccess` 时的公网端口模板指引与风险提示。 */
+internal fun sandboxPendingPortsLine(
+    idleMinutes: Int?,
+    autoPause: Boolean,
+): String {
+    val expiryNote = sandboxPortExpiryNote(idleMinutes, autoPause)
+    return "- Public port access is enabled for this sandbox (once the sandbox starts on your first command/write, `SANDBOX_HOST` will be injected into shell commands). " +
+        "To share a running HTTP server on port `<port>`, read `\$SANDBOX_HOST` in the shell and give the user `https://<port>-\$SANDBOX_HOST`. " +
+        "Security warning: public sandbox ports have NO authentication—anyone with the URL can access them. Never expose secrets, private data, or admin interfaces. $expiryNote"
+}
+
+/** 云沙箱专用工具说明（独立于 SSH 远程电脑与 Windows 路径推断）。 */
+internal fun sandboxWorkspaceToolDescription(
+    stableId: String,
+    workspaceDir: String?,
+    effectivePublicHost: String?,
+    publicAccessEnabled: Boolean = !effectivePublicHost.isNullOrBlank(),
+): String? {
+    val dir = workspaceDir?.takeIf(::isSafePromptPath) ?: me.rerere.workspace.sandbox.SandboxConnectionConfig.DEFAULT_WORKSPACE_DIR
+    return when (stableId) {
+        BuiltinToolIds.WORKSPACE_READ_FILE ->
+            "Read a file inside the cloud sandbox. Use `/workspace/...` for files in the sandbox workspace directory (`$dir`), or an absolute POSIX path inside the sandbox."
+        BuiltinToolIds.WORKSPACE_WRITE_FILE ->
+            "Create or overwrite a file inside the cloud sandbox (writes atomically). Use `/workspace/...` for files in `$dir`, or an absolute POSIX path inside the sandbox."
+        BuiltinToolIds.WORKSPACE_EDIT_FILE ->
+            "Apply targeted text replacements to an existing file inside the cloud sandbox. Use `/workspace/...` or an absolute POSIX path."
+        BuiltinToolIds.WORKSPACE_SHELL -> buildString {
+            append("Run a POSIX shell command inside the cloud Linux sandbox (starts in `$dir` unless `cwd` is set). ")
+            append("Does not support background tasks (`run_in_background` is unavailable on cloud sandboxes). ")
+            if (!effectivePublicHost.isNullOrBlank() || publicAccessEnabled) {
+                append("Public port access is enabled (`SANDBOX_HOST` is set; preview URL format: `https://<port>-\$SANDBOX_HOST`). ")
+            }
+            append("{{cwd_clause}}")
+        }
+        else -> null
+    }
+}
+
 /** SSH 工作区专用的工具说明；null 表示沿用当前模板里的通用说明。`{{cwd_clause}}` 留给覆写流程填。 */
 internal fun remoteWorkspaceToolDescription(
     stableId: String,
@@ -143,6 +235,8 @@ private fun toolLine(
         BuiltinToolIds.WORKSPACE_WRITE_FILE -> "write_file"
         BuiltinToolIds.WORKSPACE_EDIT_FILE -> "edit_file"
         BuiltinToolIds.WORKSPACE_SHELL -> "shell"
+        BuiltinToolIds.WORKSPACE_SHELL_OUTPUT -> return "  - `$wireName`: Read incremental stdout/stderr from a local background shell command."
+        BuiltinToolIds.WORKSPACE_SHELL_KILL -> return "  - `$wireName`: Stop a running local background shell command and its child processes."
         BuiltinToolIds.SUBAGENT -> "subagent"
         BuiltinToolIds.CODEMODE -> return texts.text("prompt.workspace_line_codemode", "name" to wireName)
         else -> return "  - `$wireName`"
@@ -198,12 +292,13 @@ internal fun availableWorkspaceToolsBlock(
     shellReadyOverride: Boolean? = null,
     texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): String {
-    val remoteContext = remoteContextOverride ?: if (capabilities?.remoteEnabled == true) {
+    val isSandbox = capabilities?.isSandbox == true
+    val remoteContext = remoteContextOverride ?: if (capabilities?.isSsh == true) {
         buildRemotePromptContext(capabilities.remotePath, capabilities.filesScope)
     } else {
         null
     }
-    val shellReady = remoteContext != null || (shellReadyOverride ?: capabilities?.shellReady ?: true)
+    val shellReady = remoteContext != null || isSandbox || (shellReadyOverride ?: capabilities?.shellReady ?: true)
     val names = capabilities?.availableToolNames
         ?: LEGACY_TOOL_IDS.filter { shellReady || it != BuiltinToolIds.WORKSPACE_SHELL }.associateWith { it }
     val ordered = LinkedHashSet<String>().apply {
@@ -397,12 +492,22 @@ fun workspaceReminderPrompt(
     hideRemotePath: Boolean = false,
     texts: PromptTexts = PromptTexts.ORIGINAL_EN,
     shellReady: Boolean = capabilities?.shellReady ?: true,
+    backendKind: WorkspaceBackendKind = capabilities?.backendKind
+        ?: if (remoteEnabled) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL,
+    sandboxWorkspaceDir: String? = capabilities?.sandboxWorkspaceDir,
+    sandboxEffectivePublicHost: String? = capabilities?.sandboxEffectivePublicHost,
+    sandboxPublicAccessEnabled: Boolean = capabilities?.sandboxPublicAccessEnabled ?: !sandboxEffectivePublicHost.isNullOrBlank(),
+    sandboxIdleMinutes: Int? = capabilities?.sandboxIdleMinutes,
+    sandboxAutoPause: Boolean = capabilities?.sandboxAutoPause ?: true,
 ): String {
-    val effectiveShellReady = if (remoteEnabled) true else (capabilities?.shellReady ?: shellReady)
+    val isSandbox = backendKind == WorkspaceBackendKind.SANDBOX
+    val isSsh = backendKind == WorkspaceBackendKind.SSH_DIRECT
+    val isNonLocal = backendKind != WorkspaceBackendKind.LOCAL
+    val effectiveShellReady = if (isNonLocal) true else (capabilities?.shellReady ?: shellReady)
     val spec = BuiltinToolCatalog.require(
         BuiltinToolIds.WORKSPACE_REMINDER,
     )
-    val remoteContext = if (remoteEnabled) {
+    val remoteContext = if (isSsh) {
         buildRemotePromptContext(
             rawRemotePath = remotePath,
             filesScope = capabilities?.filesScope,
@@ -411,8 +516,72 @@ fun workspaceReminderPrompt(
     } else {
         null
     }
+    val codemodeBlock = capabilities?.codemodeCatalogBlock
+        ?.takeIf { capabilities.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
+    val rawExtraMounts = if (capabilities == null) {
+        workspaceMountPromptLines(exposedTargets, canReadFiles = true, remoteEnabled = isNonLocal, texts = texts)
+    } else {
+        capabilities.filesScope?.let { workspaceScopePromptLine(it, isNonLocal, texts) }.orEmpty() +
+            workspaceMountPromptLines(
+                exposedTargets = capabilities.exposedTargets,
+                canReadFiles = capabilities.hasReadbackTool,
+                capabilities = capabilities,
+                remoteEnabled = isNonLocal,
+                texts = texts,
+            )
+    }
+    if (isSandbox) {
+        val customTemplate = overrides[spec.id]?.systemPrompt?.takeIf { it.isNotBlank() }
+        val sandboxEnv = sandboxEnvironmentPromptLines(
+            workspaceDir = sandboxWorkspaceDir,
+            effectivePublicHost = sandboxEffectivePublicHost,
+            idleMinutes = sandboxIdleMinutes,
+            autoPause = sandboxAutoPause,
+            publicAccessEnabled = sandboxPublicAccessEnabled,
+        )
+        val toolsBlock = availableWorkspaceToolsBlock(capabilities, remoteContextOverride = null, shellReadyOverride = true, texts = texts)
+        if (customTemplate != null) {
+            val templateHasExtraMounts = "{{extra_mounts}}" in customTemplate
+            val extraMounts = if (codemodeBlock != null && templateHasExtraMounts) {
+                codemodeBlock.trimEnd() + "\n" + rawExtraMounts
+            } else {
+                rawExtraMounts
+            }
+            val placeholders = builtinToolPlaceholders(
+                cwd = cwd,
+                workspaceName = workspaceName,
+                extraMounts = extraMounts,
+                shellReady = true,
+                texts = texts,
+            ) + mapOf(
+                WORKSPACE_TOOLS_PLACEHOLDER to toolsBlock,
+                ROOTFS_ENVIRONMENT_PLACEHOLDER to sandboxEnv,
+            )
+            val rendered = interpolateToolText(text = customTemplate, placeholders = placeholders).trim()
+            if (codemodeBlock != null && !templateHasExtraMounts) {
+                val endTag = "</workspace>"
+                return if (rendered.endsWith(endTag)) {
+                    rendered.removeSuffix(endTag).trimEnd() + "\n" + codemodeBlock.trim() + "\n" + endTag
+                } else {
+                    rendered + "\n" + codemodeBlock.trim()
+                }
+            }
+            return rendered
+        }
+        return buildString {
+            appendLine("<workspace>")
+            appendLine("You have access to a cloud sandbox workspace named \"$workspaceName\".")
+            append(sandboxEnv)
+            if (toolsBlock.isNotBlank()) appendLine(toolsBlock)
+            if (codemodeBlock != null) appendLine(codemodeBlock.trim())
+            if (rawExtraMounts.isNotBlank()) append(rawExtraMounts)
+            val cwdLine = builtinToolPlaceholders(cwd = cwd, workspaceName = workspaceName, shellReady = true, texts = texts)["cwd_line"].orEmpty()
+            if (cwdLine.isNotBlank()) append(cwdLine)
+            append("</workspace>")
+        }.trim()
+    }
     val templateKey = when {
-        remoteEnabled -> "prompt.workspace_reminder_remote"
+        isSsh -> "prompt.workspace_reminder_remote"
         !effectiveShellReady -> "prompt.workspace_reminder_light"
         else -> "tool.${spec.id}.system_prompt"
     }
@@ -421,19 +590,6 @@ fun workspaceReminderPrompt(
         remoteContext != null -> remoteEnvironmentPromptLines(remoteContext, texts)
         !effectiveShellReady -> ""
         else -> rootfsEnvironment
-    }
-    val codemodeBlock = capabilities?.codemodeCatalogBlock
-        ?.takeIf { capabilities.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
-    val rawExtraMounts = if (capabilities == null) {
-        workspaceMountPromptLines(exposedTargets, canReadFiles = true, remoteEnabled = remoteEnabled, texts = texts)
-    } else {
-        capabilities.filesScope?.let { workspaceScopePromptLine(it, remoteEnabled, texts) }.orEmpty() +
-            workspaceMountPromptLines(
-                exposedTargets = capabilities.exposedTargets,
-                canReadFiles = capabilities.hasReadbackTool,
-                capabilities = capabilities,
-                texts = texts,
-            )
     }
     val templateHasExtraMounts = "{{extra_mounts}}" in (customTemplate ?: texts.raw(templateKey).orEmpty())
     val extraMounts = if (codemodeBlock != null && templateHasExtraMounts) {
@@ -466,6 +622,116 @@ fun workspaceReminderPrompt(
         }
     }
     return rendered
+}
+
+/**
+ * 多工作区总览提示词：单区绝不调用本函数（继续走旧 [workspaceReminderPrompt]）。
+ * 逐区列出真实类型、精确路由标识 `${name}#${idPrefix}`、目录/范围、可用工具及不可用原因，
+ * 明确指引调用文件/发现/命令工具时必须传入精确的 `workspace` 参数；主区保留原 cwd/filesScope/mounts，
+ * 附加区从自身根开始，不借主区 `/device`、`/tool_outputs`、`/subagent_runs` 或密钥。
+ */
+fun multiWorkspaceReminderPrompt(
+    primary: WorkspaceRequestCapabilities,
+    boundWorkspaces: List<BoundWorkspacePromptInfo>,
+    overrides: Map<String, ToolOverride>,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
+): String {
+    if (boundWorkspaces.size < 2) {
+        return workspaceReminderPrompt(
+            workspaceName = primary.workspaceName,
+            exposedTargets = primary.exposedTargets,
+            cwd = primary.instructionsCwd,
+            overrides = overrides,
+            capabilities = primary,
+            texts = texts,
+        )
+    }
+    return buildString {
+        appendLine("<workspaces>")
+        appendLine("Multiple workspaces are bound to this conversation (${boundWorkspaces.size} total).")
+        appendLine("Every workspace tool call MUST include the required `workspace` parameter set to the exact identifier shown below (do not strip or alter the `#...` suffix).")
+        appendLine()
+        for (ws in boundWorkspaces) {
+            val roleTag = if (ws.isPrimary) "primary" else "extra"
+            val kindTag = when {
+                ws.isSandbox -> "cloud sandbox"
+                ws.isSsh -> "SSH remote"
+                ws.freehandMode -> "local (Freehand command-only)"
+                !ws.shellReady -> "local (files only, no Linux shell)"
+                else -> "local"
+            }
+            appendLine("## `${ws.label}` ($roleTag · $kindTag)")
+            if (ws.unavailableReason != null) {
+                appendLine("- Status: unavailable (${ws.unavailableReason}). Do not target this workspace until it is ready.")
+            } else {
+                if (ws.isPrimary) {
+                    if (ws.filesScope != null) {
+                        append(workspaceScopePromptLine(ws.filesScope, ws.remoteEnabled, texts))
+                    } else if (!ws.cwd.isNullOrBlank()) {
+                        appendLine("- Working directory: `${ws.cwd}`")
+                    }
+                } else {
+                    appendLine("- Root: starts from this workspace's own root (does not inherit primary workspace cwd, `/device`, `/tool_outputs`, or `/subagent_runs`).")
+                }
+                when {
+                    ws.isSandbox -> append(
+                        sandboxEnvironmentPromptLines(
+                            workspaceDir = ws.sandboxWorkspaceDir,
+                            effectivePublicHost = ws.sandboxEffectivePublicHost,
+                            idleMinutes = ws.sandboxIdleMinutes,
+                            autoPause = ws.sandboxAutoPause,
+                            publicAccessEnabled = ws.sandboxPublicAccessEnabled,
+                        ),
+                    )
+                    ws.isSsh -> {
+                        val rc = buildRemotePromptContext(ws.remotePath, ws.filesScope)
+                        append(remoteEnvironmentPromptLines(rc, texts))
+                    }
+                    ws.rootfsEnvironment.isNotBlank() -> append(ws.rootfsEnvironment)
+                }
+                if (ws.freehandMode && !ws.isPrimary) {
+                    appendLine("- Mode: Freehand (command execution only via shell tool; file tools are not enabled for this workspace).")
+                }
+                if (ws.exposedTargets.isNotEmpty()) {
+                    append(
+                        workspaceMountPromptLines(
+                            exposedTargets = ws.exposedTargets,
+                            canReadFiles = ws.availableToolNames.keys.any {
+                                it in WorkspaceRequestCapabilities.READBACK_TOOL_IDS
+                            } || (ws.codemodeMode == me.rerere.rikkihub.data.db.entity.CodemodeMode.ONLY &&
+                                ws.codemodeCallableTools.keys.any { it in WorkspaceRequestCapabilities.READBACK_TOOL_IDS }),
+                            capabilities = if (ws.isPrimary) primary else null,
+                            remoteEnabled = ws.remoteEnabled,
+                            texts = texts,
+                        ),
+                    )
+                }
+                val directTools = ws.availableToolNames.values.distinct().sorted()
+                val codemodeTools = ws.codemodeCallableTools.values.distinct().sorted()
+                when {
+                    directTools.isNotEmpty() -> {
+                        appendLine("- Available tools: ${directTools.joinToString(", ") { "`$it`" }}")
+                        if (codemodeTools.isNotEmpty()) {
+                            appendLine("- Available via codemode: ${codemodeTools.joinToString(", ") { "`tools.$it`" }}")
+                        }
+                    }
+                    ws.codemodeMode == me.rerere.rikkihub.data.db.entity.CodemodeMode.ONLY && codemodeTools.isNotEmpty() ->
+                        appendLine("- Available via codemode only: ${codemodeTools.joinToString(", ") { "`tools.$it`" }}")
+                    codemodeTools.isNotEmpty() ->
+                        appendLine("- Available via codemode: ${codemodeTools.joinToString(", ") { "`tools.$it`" }}")
+                    else ->
+                        appendLine("- Available tools: none (all tools disabled or backend not ready).")
+                }
+            }
+            appendLine()
+        }
+        val codemodeBlock = primary.codemodeCatalogBlock
+            .takeIf { primary.codemodeMode != me.rerere.rikkihub.data.db.entity.CodemodeMode.OFF && it.isNotBlank() }
+        if (codemodeBlock != null) {
+            appendLine(codemodeBlock.trim())
+        }
+        append("</workspaces>")
+    }.trim()
 }
 
 

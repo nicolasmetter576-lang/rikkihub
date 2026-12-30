@@ -43,7 +43,8 @@ class RenderingWiringTest {
         val chain = source("ui/ChainOfThought.kt")
         assertTrue(chain.contains("chainOfThoughtHeaderSegments(size.height, 10.dp.toPx(), isFirst, isLast)"))
         assertTrue(chain.contains("val isFirst = index == 0"))
-        assertTrue(chain.contains("val isLast = index == visibleSteps.lastIndex"))
+        assertTrue(chain.contains("val isLast = index == items.lastIndex"))
+        assertTrue(chain.contains("ChainOfThoughtStyle.CARD -> stepList(visibleSteps)"))
         assertTrue(chain.contains("if (!isLast)"))
         assertFalse(chain.contains("LocalCardColor"))
         assertFalse(chain.contains("BlendMode.Clear"))
@@ -52,8 +53,10 @@ class RenderingWiringTest {
 
     @Test fun `controlled content and adaptive collapse retain fork contracts`() {
         val chain = source("ui/ChainOfThought.kt")
-        assertTrue(chain.contains("val shouldFillCollapseControlWidth = expanded || !collapsedAdaptiveWidth"))
-        assertTrue(chain.contains("visibleSteps.fastForEachIndexed"))
+        assertTrue(chain.contains("fillMaxWidth = style == ChainOfThoughtStyle.TEXT || expanded || !collapsedAdaptiveWidth"))
+        assertTrue(chain.contains("val shouldFillMaxWidth = !collapsedAdaptiveWidth || contentVisible"))
+        assertTrue(chain.contains("items.fastForEachIndexed"))
+        assertTrue(chain.contains("ChainOfThoughtStyle.CARD -> stepList(visibleSteps)"))
         assertTrue(chain.contains("contentVisible = expanded"))
         assertTrue(chain.contains("if (contentVisible && hasContent)"))
         assertTrue(chain.contains("onExpandedChange(!expanded)"))
@@ -94,8 +97,20 @@ class RenderingWiringTest {
         assertTrue(avatarHook.contains("rotatedAndroidPath.transform(matrix)"))
 
         val uiAvatar = source("ui/UIAvatar.kt")
-        assertTrue(uiAvatar.contains("shape = if (rotationState == null) CircleShape else RectangleShape"))
-        assertTrue(uiAvatar.contains("avatarOutlineClip(rotationState)"))
+        val uiAvatarBody = uiAvatar.substringAfter("fun UIAvatar(")
+            .substringBefore("private fun ProceduralAvatar(")
+        assertTrue(uiAvatarBody.contains("val rotationState = rememberAvatarRotation(loading)"))
+        assertTrue(uiAvatarBody.contains("val surfaceShape = if (rotationState == null) CircleShape else RectangleShape"))
+        val surfaceModifierBlock = uiAvatarBody.substringAfter("val surfaceModifier = if (rotationState == null) {")
+            .substringBefore("val interactive =")
+        assertFalse(surfaceModifierBlock.substringBefore("} else {").contains("avatarOutlineClip"))
+        assertTrue(surfaceModifierBlock.substringAfter("} else {").contains("Modifier.fillMaxSize().avatarOutlineClip(rotationState)"))
+        val surfaceBranches = uiAvatarBody.substringAfter("if (interactive) {")
+            .substringBefore("// Show edit icon")
+        val interactiveBranch = surfaceBranches.substringBefore("} else {")
+        val staticBranch = surfaceBranches.substringAfter("} else {")
+        assertTrue(interactiveBranch.contains("Surface(") && interactiveBranch.contains("shape = surfaceShape") && interactiveBranch.contains("modifier = surfaceModifier"))
+        assertTrue(staticBranch.contains("Surface(") && staticBranch.contains("shape = surfaceShape") && staticBranch.contains("modifier = surfaceModifier"))
     }
 
     @Test fun `reasoning and server tool steps gate on parent loading and preserve exact finished duration`() {

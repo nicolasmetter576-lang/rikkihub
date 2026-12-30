@@ -63,6 +63,8 @@ import me.rerere.rikkihub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkihub.data.sync.webdav.WebDavSync
 import me.rerere.rikkihub.data.sync.webdav.isConfigured
 import me.rerere.rikkihub.data.sync.webdav.remote
+import me.rerere.rikkihub.data.workspace.ActiveSandboxInstanceInfo
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxService
 import me.rerere.rikkihub.utils.UiState
 import java.io.File
 
@@ -91,7 +93,13 @@ sealed interface RestoreFlowState {
     data object Idle : RestoreFlowState
     data class Busy(val stage: RestoreStage) : RestoreFlowState
     data class NeedPassword(val session: RestoreSession, val errorMessage: String? = null) : RestoreFlowState
-    data class ReadyToConfirm(val session: RestoreSession, val report: BackupCompatibilityReport) : RestoreFlowState
+    data class ReadyToConfirm(
+        val session: RestoreSession,
+        val report: BackupCompatibilityReport,
+        val activeSandboxes: List<ActiveSandboxInstanceInfo> = emptyList(),
+        val sandboxActionBusy: Boolean = false,
+        val sandboxActionNotice: String? = null,
+    ) : RestoreFlowState
     data object StagedNeedRestart : RestoreFlowState
 }
 
@@ -112,6 +120,7 @@ class BackupVM(
     private val deviceStateStore: BackupDeviceStateStore,
     private val passwordStore: BackupPasswordStore,
     private val localSnapshotService: LocalSnapshotService,
+    private val workspaceSandboxService: WorkspaceSandboxService,
 ) : ViewModel() {
     val settings = settingsStore.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -546,7 +555,63 @@ class BackupVM(
                 currentAppVersionCode = BuildConfig.VERSION_CODE.toIntOrNull() ?: 0,
             )
         }
-        _restoreFlow.value = RestoreFlowState.ReadyToConfirm(session, report)
+        val activeSandboxes = if (!report.isBlocked && report.willRestoreDatabase) {
+            runCatching { workspaceSandboxService.listActiveSandboxInstances() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        _restoreFlow.value = RestoreFlowState.ReadyToConfirm(
+            session = session,
+            report = report,
+            activeSandboxes = activeSandboxes,
+        )
+    }
+
+    suspend fun pauseAllActiveSandboxesForRestore() {
+        runPreRestoreSandboxAction { workspaceSandboxService.pauseAllActiveSandboxes() }
+    }
+
+    suspend fun killAllActiveSandboxesForRestore() {
+        runPreRestoreSandboxAction { workspaceSandboxService.killAllActiveSandboxes() }
+    }
+
+    private suspend fun runPreRestoreSandboxAction(
+        action: suspend () -> Map<String, Result<Unit>>,
+    ) {
+        val current = _restoreFlow.value as? RestoreFlowState.ReadyToConfirm ?: return
+        if (current.sandboxActionBusy || current.activeSandboxes.isEmpty()) return
+        _restoreFlow.value = current.copy(sandboxActionBusy = true, sandboxActionNotice = null)
+        try {
+            val results = action()
+            val succeeded = results.values.count { it.isSuccess }
+            val failedDetail = results.values.firstNotNullOfOrNull { it.exceptionOrNull()?.message?.takeIf(String::isNotBlank) }
+            val refreshed = runCatching { workspaceSandboxService.listActiveSandboxInstances() }
+                .getOrDefault(current.activeSandboxes)
+            val baseNotice = context.getString(
+                R.string.backup_precheck_active_sandboxes_done,
+                succeeded,
+                results.size,
+            )
+            val notice = if (failedDetail != null && succeeded < results.size) {
+                "$baseNotice · $failedDetail"
+            } else {
+                baseNotice
+            }
+            val latest = _restoreFlow.value as? RestoreFlowState.ReadyToConfirm ?: return
+            _restoreFlow.value = latest.copy(
+                activeSandboxes = refreshed,
+                sandboxActionBusy = false,
+                sandboxActionNotice = notice,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            val latest = _restoreFlow.value as? RestoreFlowState.ReadyToConfirm ?: return
+            _restoreFlow.value = latest.copy(
+                sandboxActionBusy = false,
+                sandboxActionNotice = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName,
+            )
+        }
     }
 
     private fun ensureNoPendingRestore() {
@@ -632,12 +697,13 @@ class BackupVM(
 
     // ---------- 导出与第三方导入 ----------
 
-    internal suspend fun exportToUri(targetUri: Uri, request: LocalExport) {
-        val exportFile = backupManager.createBackup(
+    internal suspend fun exportToUri(targetUri: Uri, request: LocalExport): List<String> {
+        val created = backupManager.createBackupWithReport(
             includeDatabase = WebDavConfig.BackupItem.DATABASE in request.items,
             includeFiles = WebDavConfig.BackupItem.FILES in request.items,
             encryptPassword = request.password,
         )
+        val exportFile = created.file
         try {
             withContext(Dispatchers.IO) {
                 val output = context.contentResolver.openOutputStream(targetUri)
@@ -647,6 +713,7 @@ class BackupVM(
                 }
             }
             recordBackupTime()
+            return created.missingAvatarFiles
         } finally {
             exportFile.delete()
         }
@@ -770,9 +837,10 @@ class BackupVM(
         webDavSync.testConnection(settings.value.webDavConfig)
     }
 
-    suspend fun backup(config: WebDavConfig, encryptPassword: String?) {
-        webDavSync.backup(config, encryptPassword)
+    suspend fun backup(config: WebDavConfig, encryptPassword: String?): List<String> {
+        val missing = webDavSync.backupWithReport(config, encryptPassword)
         recordBackupTime()
+        return missing
     }
 
     fun deleteWebDavBackupFile(source: WebDavConfig, item: WebDavBackupItem) =
@@ -806,9 +874,10 @@ class BackupVM(
         s3Sync.testS3(settings.value.s3Config)
     }
 
-    suspend fun backupToS3(config: S3Config, encryptPassword: String?) {
-        s3Sync.backupToS3(config, encryptPassword)
+    suspend fun backupToS3(config: S3Config, encryptPassword: String?): List<String> {
+        val missing = s3Sync.backupToS3WithReport(config, encryptPassword)
         recordBackupTime()
+        return missing
     }
 
     fun deleteS3BackupFile(source: S3Config, item: S3BackupItem) =

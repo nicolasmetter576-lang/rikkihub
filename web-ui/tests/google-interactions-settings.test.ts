@@ -46,7 +46,7 @@ test("Google-only UI keeps saved checked flag disabled with Vertex and explanato
   const block = source.slice(source.indexOf('{type === "google" ? (', source.indexOf('providers.fields.enabled')),
     source.indexOf('{type === "google" && draft.vertexAI ? ('));
   assert.ok(block.includes("checked={draft.useInteractionsApi}"));
-  assert.ok(block.includes("disabled={draft.vertexAI || saving}"));
+  assert.ok(block.includes("disabled={(draft.vertexAI && !draft.useServiceAccount) || saving}"));
   assert.ok(block.includes("updateDraft({ vertexAI: checked })"));
   assert.ok(block.includes("updateDraft({ useInteractionsApi: checked })"));
   assert.doesNotMatch(block, /useInteractionsApi: false/);
@@ -54,6 +54,7 @@ test("Google-only UI keeps saved checked flag disabled with Vertex and explanato
     assert.ok(locale.providers.fields.use_interactions_api);
     assert.ok(locale.providers.interactions_hint);
     assert.ok(locale.providers.interactions_vertex_hint);
+    assert.ok(locale.providers.interactions_vertex_sa_hint);
   }
   assert.match(en.providers.interactions_hint, /Off by default/);
   assert.match(en.providers.interactions_vertex_hint, /retained/);

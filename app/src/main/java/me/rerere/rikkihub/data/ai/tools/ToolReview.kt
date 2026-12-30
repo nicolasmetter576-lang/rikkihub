@@ -19,6 +19,8 @@ import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate.WriteTarget
 import me.rerere.rikkihub.utils.workspaceEditDiff
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.sandbox.SandboxNotCreatedException
+import me.rerere.workspace.sandbox.SandboxPausedException
 import me.rerere.workspace.ssh.SshRemotePaths
 import java.io.File
 import java.io.IOException
@@ -125,7 +127,11 @@ internal class ToolReview(
             scope: String?,
             cwd: String?,
         ): List<WriteTarget> = withContext(Dispatchers.IO) {
-            if (workspace.remoteEnabled) {
+            if (workspace.isSandbox) {
+                // Serialize writes within the same cloud sandbox workspace without probing the cloud.
+                return@withContext listOf(WriteTarget("sandbox:${workspace.id}", tree = true))
+            }
+            if (workspace.isSsh) {
                 // Without a remote inode, serialize potentially aliased writes within this endpoint/root.
                 val remote = repository.remoteSubagentTarget(workspace.id) ?: return@withContext emptyList()
                 val base = SshRemotePaths.toSftpPath(SshRemotePaths.normalizeRemoteBase(remote.remotePath))
@@ -170,6 +176,22 @@ internal class ToolReview(
             scope: String?,
             cwd: String?,
         ): ToolReview? = withContext(Dispatchers.IO) {
+            if (tool == BuiltinToolIds.WORKSPACE_SHELL_KILL) {
+                val taskId = args.str("task_id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
+                val owner = CliPrompts.hash(
+                    listOf(workspace.id, workspace.createdAt, workspace.root, workspace.linuxRuntimeId, scope, tool, taskId)
+                        .joinToString("\u0000"),
+                )
+                val display = buildJsonObject {
+                    put("recipient", workspace.name)
+                    put("operation", "stop_background")
+                    put("path", taskId)
+                    put("taskId", taskId)
+                    if (scope != null) put("scope", scope)
+                    put("target", owner)
+                }
+                return@withContext ToolReview(display)
+            }
             val native = tool in setOf("run_command", "write_file", "edit_file", "read_file", "view_file")
             val operation = when (tool) {
                 "run_command", BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH -> "command"
@@ -190,32 +212,69 @@ internal class ToolReview(
                         else AgyGuardEvaluator.normalizeGuestPath(requested ?: base, root)
                     }
                     native -> AgyGuardEvaluator.normalizeGuestPath(AgyGuardEvaluator.argPath(args) ?: return@withContext null, base)
-                    operation == "read" -> repository.readPath(workspace, args, scope)
-                    else -> args.absolutePath("path", workspace.remoteEnabled, exactName = true)
+                    operation == "read" -> repository.readPath(workspace, args, scope, withoutWake = true)
+                    else -> args.absolutePath("path", remoteEnabled = workspace.isSsh, exactName = true)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 return@withContext null
             }
-            val remote = if (workspace.remoteEnabled) repository.remoteSubagentTarget(workspace.id) else null
-            val recipient = if (remote != null) "${workspace.name} · SSH · ${remote.host}:${remote.port}" else workspace.name
+            val remote = if (workspace.isSsh) repository.remoteSubagentTarget(workspace.id) else null
+            val sandboxIdentity = if (workspace.isSandbox) repository.sandboxIdentityFingerprint(workspace.id) else null
+            val recipient = when {
+                remote != null -> "${workspace.name} · SSH · ${remote.host}:${remote.port}"
+                workspace.isSandbox -> "${workspace.name} · Cloud Sandbox"
+                else -> workspace.name
+            }
+            val runInBackground = tool == BuiltinToolIds.WORKSPACE_SHELL &&
+                (args["run_in_background"] as? JsonPrimitive)?.content?.equals("true", ignoreCase = true) == true
             fun description(action: String, target: String? = null) = buildJsonObject {
                 put("recipient", recipient)
                 put("operation", action)
                 put("path", path)
+                if (runInBackground) put("runInBackground", true)
                 if (scope != null) put("scope", scope)
                 if (target != null) put("target", target)
             }
             try {
+                if (workspace.isSandbox && operation == "command") {
+                    // Cloud sandbox command approvals depend on workspace/sandbox revision & args,
+                    // not transient sandbox lifecycle (uncreated/paused/running), so first lazy-create
+                    // or first wakeup in a multi-card turn does not invalidate subsequent approved commands.
+                    val relative = repository.filesRelativePath(workspace.id, path, scope)
+                    val location = listOf(
+                        workspace.id, workspace.createdAt, workspace.root, workspace.backendKind.dbCode,
+                        workspace.linuxRuntimeId, sandboxIdentity, scope, path, relative,
+                    ).joinToString("\u0000")
+                    val owner = CliPrompts.hash("$location\u0000$tool\u0000$args")
+                    return@withContext ToolReview(description(operation, owner))
+                }
                 val file = if (workspace.remoteEnabled) null else repository.approvalFile(workspace, path, scope)
-                val stat = repository.statRootfs(workspace.id, path, scope)
+                val stat = try {
+                    if (workspace.isSandbox) {
+                        repository.statRootfsWithoutWake(workspace.id, path, scope)
+                    } else {
+                        repository.statRootfs(workspace.id, path, scope)
+                    }
+                } catch (_: SandboxNotCreatedException) {
+                    me.rerere.workspace.WorkspacePathInfo(path, exists = false, isDirectory = false, isFile = false, sizeBytes = 0L, updatedAt = 0L)
+                } catch (_: SandboxPausedException) {
+                    val pausedOwner = CliPrompts.hash(
+                        listOf(
+                            workspace.id, workspace.createdAt, workspace.root, workspace.backendKind.dbCode,
+                            sandboxIdentity, scope, path, "paused", tool, args,
+                        ).joinToString("\u0000"),
+                    )
+                    return@withContext ToolReview(description(operation, pausedOwner))
+                }
                 val attrs = file?.takeIf { stat.exists }?.let {
                     Files.readAttributes(it.toPath(), BasicFileAttributes::class.java)
                 }
                 val relative = repository.filesRelativePath(workspace.id, path, scope)
                 val location = listOf(
-                    workspace.id, workspace.createdAt, workspace.root, workspace.linuxRuntimeId, remote, scope, path, relative,
+                    workspace.id, workspace.createdAt, workspace.root, workspace.backendKind.dbCode,
+                    workspace.linuxRuntimeId, remote, sandboxIdentity, scope, path, relative,
                     file?.canonicalPath, attrs?.fileKey() ?: attrs?.creationTime(), stat.exists, stat.isDirectory,
                 ).joinToString("\u0000")
                 val owner = CliPrompts.hash("$location\u0000$tool\u0000$args")
@@ -226,19 +285,32 @@ internal class ToolReview(
                     return@withContext ToolReview(description(operation, target))
                 }
                 val action = if (operation == "write" && !stat.exists) "create" else operation
-                // Resolve through the tool's own mounts. An unbounded file is fingerprinted as a stream.
+                // Resolve through the tool's own mounts. Never wake a PAUSED cloud sandbox for previews.
                 val content = if (stat.isFile && stat.sizeBytes <= AgyGuardEvaluator.MAX_LOCK_PREVIEW_BYTES) {
-                    repository.readRootfsBytesBounded(workspace.id, path, AgyGuardEvaluator.MAX_LOCK_PREVIEW_BYTES, scope)
+                    if (workspace.isSandbox) {
+                        repository.readRootfsBytesBoundedWithoutWake(workspace.id, path, AgyGuardEvaluator.MAX_LOCK_PREVIEW_BYTES, scope)
+                    } else {
+                        repository.readRootfsBytesBounded(workspace.id, path, AgyGuardEvaluator.MAX_LOCK_PREVIEW_BYTES, scope)
+                    }
                 } else null
                 val revision = if (stat.isFile) {
                     val digest = MessageDigest.getInstance("SHA-256")
                     if (content != null) digest.update(content)
-                    else repository.readRootfsBounded(workspace.id, path, Long.MAX_VALUE, scope) { input ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            digest.update(buffer, 0, n)
+                    else {
+                        val readFn: suspend ((java.io.InputStream) -> Unit) -> Unit = { consume ->
+                            if (workspace.isSandbox) {
+                                repository.readRootfsBoundedWithoutWake(workspace.id, path, Long.MAX_VALUE, scope, consume)
+                            } else {
+                                repository.readRootfsBounded(workspace.id, path, Long.MAX_VALUE, scope, read = consume)
+                            }
+                        }
+                        readFn { input ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                digest.update(buffer, 0, n)
+                            }
                         }
                     }
                     digest.digest().toHexString()

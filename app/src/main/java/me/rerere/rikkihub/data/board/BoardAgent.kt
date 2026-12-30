@@ -485,6 +485,7 @@ class BoardAgent(private val generationLoop: GenerationLoop) {
             promptPreset = AssistantPresets.withSystemPrompt(system),
             chatModelId = model.id,
             workspaceId = null,
+            extraWorkspaceIds = emptyList(),
             tavernMode = false,
             reasoningLevel = ReasoningLevel.AUTO,
             streamOutput = true,
@@ -513,6 +514,7 @@ class BoardAgent(private val generationLoop: GenerationLoop) {
                 is GenerationChunk.Messages -> transcript = chunk.messages
                 is GenerationChunk.StepFinished -> lastStep = chunk
                 is GenerationChunk.GenerationEnd -> end = chunk
+                is GenerationChunk.ToolBatchCompleted -> chunk.decision.complete(null)
             }
         }
         check(transcript.lastOrNull()?.let { completedApiTurn(end, lastStep, it) } == true) {

@@ -26,6 +26,12 @@ export interface TextPart extends BaseMessagePart {
   text: string;
 }
 
+export interface NoticePart extends BaseMessagePart {
+  type: "notice";
+  title: string;
+  text: string;
+}
+
 export type ImageStage = "pending" | "preview";
 
 export interface ImagePartMetadata {
@@ -150,6 +156,7 @@ export interface ServerToolPart extends BaseMessagePart {
  */
 export type UIMessagePart =
   | TextPart
+  | NoticePart
   | ImagePart
   | VideoPart
   | AudioPart

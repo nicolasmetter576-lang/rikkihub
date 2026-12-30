@@ -50,6 +50,8 @@ data class RootfsPatchOptionsSpec(
 /** A running interactive shell inside the workspace rootfs. */
 interface WorkspacePty : AutoCloseable {
     val exitCode: Int?
+    /** True when the remote transport dropped unexpectedly without an explicit local close or exit status. */
+    val connectionLost: Boolean get() = false
     suspend fun write(bytes: ByteArray)
     fun available(): Int
     fun read(buffer: ByteArray): Int
@@ -111,6 +113,8 @@ interface WorkspaceBackend {
     fun mkdir(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspaceFileEntry
     fun createFile(root: String, path: String, text: String = ""): WorkspaceFileEntry
     fun createDirectory(root: String, path: String): WorkspaceFileEntry
+    fun createDirectory(root: String, path: String, area: WorkspaceStorageArea): WorkspaceFileEntry =
+        if (area == WorkspaceStorageArea.FILES) createDirectory(root, path) else mkdir(root, path, area)
     fun writeText(root: String, path: String, text: String, overwrite: Boolean = true): WorkspaceFileEntry
     fun importFile(root: String, destinationPath: String, area: WorkspaceStorageArea, fileName: String, inputStream: InputStream): WorkspaceFileEntry
     suspend fun importFolder(root: String, destinationPath: String, area: WorkspaceStorageArea, treeRoot: WorkspaceImportNode): WorkspaceImportResult
@@ -124,6 +128,8 @@ interface WorkspaceBackend {
         onProgress: (WorkspaceExtractProgress) -> Unit,
     ): WorkspaceExtractResult
     fun fileSize(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): Long
+    /** Local host file behind a workspace entry when stored directly on this device; null for remote backends. */
+    fun resolveLocalFile(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): File? = null
     fun exportFile(root: String, path: String, area: WorkspaceStorageArea, outputStream: OutputStream)
 
     fun rootfsFileSize(root: String, path: String, mounts: WorkspaceMountSelection): Long

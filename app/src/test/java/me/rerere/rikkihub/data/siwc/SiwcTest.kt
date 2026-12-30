@@ -210,7 +210,7 @@ class SiwcTest {
         assertNull(request.header("ChatGPT-Account-ID"))
         assertNull(request.header("X-Key"))
         val body = request.payload().jsonObject()
-        assertEquals(setOf("input","model","stream","store"), body.keys)
+        assertEquals(setOf("input", "model", "stream", "store", "include", "prompt_cache_key"), body.keys)
         assertEquals(JsonPrimitive(true), body["stream"])
         assertEquals(JsonPrimitive(false), body["store"])
         val oldSetting = setting

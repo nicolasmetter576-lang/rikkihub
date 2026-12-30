@@ -8,6 +8,11 @@ import { useReading } from "~/components/reading-controller";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Switch } from "~/components/ui/switch";
+import api from "~/services/api";
+import { useSettingsStore } from "~/stores";
+import { resolveChatScrollMode, type ChatScrollMode } from "~/types/settings";
+
+const CHAT_SCROLL_MODES: readonly ChatScrollMode[] = ["FOLLOW_REPLY", "PIN_MESSAGE", "MANUAL"];
 
 async function readIcon(file: File) {
   if (file.size > 4 * 1024 * 1024 || !["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
@@ -38,6 +43,13 @@ export function AppearanceDialog({ open, onOpenChange }: { open: boolean; onOpen
   const { t: settings } = useTranslation("settings");
   const { appearance, setAppearance } = useTheme();
   const reading = useReading();
+  const hasSettings = useSettingsStore((state) => state.settings != null);
+  const enableLatex = useSettingsStore((state) => state.settings?.displaySetting?.enableLatexRendering ?? true);
+  const chatScrollMode = useSettingsStore((state) => resolveChatScrollMode(state.settings?.displaySetting));
+  const [savingLatex, setSavingLatex] = useState(false);
+  const latexRequest = useRef(0);
+  const [savingScrollMode, setSavingScrollMode] = useState(false);
+  const scrollModeRequest = useRef(0);
   const [slot, setSlot] = useState<IconSlot>("tool/image");
   const [preview, setPreview] = useState<string>();
   const request = useRef(0);
@@ -85,6 +97,106 @@ export function AppearanceDialog({ open, onOpenChange }: { open: boolean; onOpen
           {t("appearance.amoled")}
           <Switch checked={appearance.amoled} onCheckedChange={(amoled) => apply({ amoled })} />
         </label>
+        {hasSettings && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span>{t("appearance.chat_scroll_mode")}</span>
+            <div className="rk-segments inline-flex gap-1 p-0.5" role="group" aria-label={t("appearance.chat_scroll_mode")}>
+              {CHAT_SCROLL_MODES.map((mode) => (
+                <Button
+                  key={mode}
+                  size="sm"
+                  className="px-2"
+                  disabled={savingScrollMode}
+                  variant={chatScrollMode === mode ? "default" : "ghost"}
+                  aria-pressed={chatScrollMode === mode}
+                  onClick={async () => {
+                    if (chatScrollMode === mode) return;
+                    const store = useSettingsStore.getState();
+                    const currentSettings = store.settings;
+                    if (!currentSettings) return;
+                    const previousMode = currentSettings.displaySetting?.chatScrollMode;
+                    const previousAutoScroll = currentSettings.displaySetting?.enableAutoScroll;
+                    const token = ++scrollModeRequest.current;
+                    store.setSettings({
+                      ...currentSettings,
+                      displaySetting: {
+                        ...currentSettings.displaySetting,
+                        chatScrollMode: mode,
+                        enableAutoScroll: mode === "FOLLOW_REPLY",
+                      },
+                    });
+                    setSavingScrollMode(true);
+                    try {
+                      await api.post("settings/display/scroll-mode", { mode });
+                    } catch {
+                      if (token === scrollModeRequest.current) {
+                        const latest = useSettingsStore.getState();
+                        if (latest.settings) {
+                          latest.setSettings({
+                            ...latest.settings,
+                            displaySetting: {
+                              ...latest.settings.displaySetting,
+                              chatScrollMode: previousMode,
+                              enableAutoScroll: previousAutoScroll,
+                            },
+                          });
+                        }
+                      }
+                      toast.error(t("appearance.chat_scroll_mode_save_error"));
+                    } finally {
+                      setSavingScrollMode(false);
+                    }
+                  }}
+                >
+                  {t(`appearance.chat_scroll_mode_${mode.toLowerCase()}`)}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+        {hasSettings && (
+          <label className="flex items-center justify-between text-sm">
+            {t("appearance.enable_latex")}
+            <Switch
+              checked={enableLatex}
+              disabled={savingLatex}
+              onCheckedChange={async (enabled) => {
+                const store = useSettingsStore.getState();
+                const currentSettings = store.settings;
+                if (!currentSettings) return;
+                const previous = currentSettings.displaySetting?.enableLatexRendering;
+                const token = ++latexRequest.current;
+                store.setSettings({
+                  ...currentSettings,
+                  displaySetting: {
+                    ...currentSettings.displaySetting,
+                    enableLatexRendering: enabled,
+                  },
+                });
+                setSavingLatex(true);
+                try {
+                  await api.post("settings/display/latex", { enabled });
+                } catch {
+                  if (token === latexRequest.current) {
+                    const latest = useSettingsStore.getState();
+                    if (latest.settings) {
+                      latest.setSettings({
+                        ...latest.settings,
+                        displaySetting: {
+                          ...latest.settings.displaySetting,
+                          enableLatexRendering: previous,
+                        },
+                      });
+                    }
+                  }
+                  toast.error(t("appearance.latex_save_error"));
+                } finally {
+                  setSavingLatex(false);
+                }
+              }}
+            />
+          </label>
+        )}
         {reading.library && (
           <Button variant="outline" className="h-auto justify-start py-2" onClick={() => {
             request.current++;

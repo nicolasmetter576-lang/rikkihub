@@ -81,6 +81,11 @@ class WorkspaceRuntimeCoordinator {
         slots[runtimeKey]?.quarantined = false
     }
 
+    /** Isolates only [runtimeKey] without affecting unrelated workspaces or clearing other quarantines. */
+    fun quarantine(runtimeKey: String) = synchronized(stateLock) {
+        slots.getOrPut(runtimeKey) { RuntimeSlot() }.quarantined = true
+    }
+
     /**
      * Acquires a non-blocking read lease on [runtimeKey]. Throws [WorkspaceRuntimeBusyException] if
      * a maintenance window or quarantine is active. Releasing the lease NEVER touches Gate or suspends.

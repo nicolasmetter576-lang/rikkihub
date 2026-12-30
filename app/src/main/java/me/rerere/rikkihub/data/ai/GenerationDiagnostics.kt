@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.ai
 import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.GenerationTrace.Failure
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.ai.provider.providers.devin.DevinApiException
 import me.rerere.ai.provider.providers.devin.DevinStreamTruncatedException
 import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
@@ -25,8 +26,9 @@ internal class GenerationDiagnostics(
     private val api = when (provider) {
         is ProviderSetting.OpenAI -> if (provider.useResponseApi) "Responses" else "Chat Completions"
         is ProviderSetting.Google -> when {
+            provider.vertexAI && provider.usesInteractionsApi() -> "Vertex Interactions"
             provider.vertexAI -> "Vertex"
-            provider.useInteractionsApi -> "Interactions"
+            provider.usesInteractionsApi() -> "Interactions"
             else -> "Gemini"
         }
         is ProviderSetting.Claude -> "Claude"

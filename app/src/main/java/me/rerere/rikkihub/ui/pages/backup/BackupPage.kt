@@ -161,6 +161,15 @@ fun BackupPage(vm: BackupVM = koinViewModel()) {
             RestorePrecheckDialog(
                 displayName = state.session.displayName,
                 report = state.report,
+                activeSandboxes = state.activeSandboxes,
+                sandboxActionBusy = state.sandboxActionBusy,
+                sandboxActionNotice = state.sandboxActionNotice,
+                onPauseAllSandboxes = {
+                    scope.launch { vm.pauseAllActiveSandboxesForRestore() }
+                },
+                onKillAllSandboxes = {
+                    scope.launch { vm.killAllActiveSandboxesForRestore() }
+                },
                 onDismiss = { vm.cancelRestoreFlow() },
                 onConfirm = {
                     scope.launch {

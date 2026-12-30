@@ -2,6 +2,8 @@ package me.rerere.rikkihub.data.sync
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.rerere.ai.provider.AIAvatar
+import me.rerere.rikkihub.data.files.AIAvatarFiles
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.ReadingFiles
 import me.rerere.workspace.WorkspaceSafeDelete
@@ -107,6 +109,7 @@ internal class PendingRestore(
             it.install && it.path.startsWith("files/") && !isCharacterBookSource(it.path.removePrefix("files/"))
         }
 
+        var installSkippedAvatars = 0
         try {
             // File replacement invalidates pinned sources even on rollback. A settings-only restore
             // rotates assistant bindings in SettingsStore without breaking unrelated file links.
@@ -130,6 +133,15 @@ internal class PendingRestore(
                 val source = File(pending, "payload/${entry.path}")
                 if (entry.install && entry.path.startsWith("files/${FileFolders.READING_BACKGROUNDS}/")) {
                     require(ReadingFiles.matches(if (source.exists()) source else target)) { "Invalid reading background" }
+                }
+                if (entry.install && entry.path.startsWith("files/${FileFolders.UPLOAD}/${AIAvatar.FILE_PREFIX}")) {
+                    val candidate = if (source.exists()) source else target
+                    if (!AIAvatarFiles.verifyRestoredPngStructure(candidate)) {
+                        installSkippedAvatars++
+                        runCatching { if (source.exists()) source.delete() }
+                        android.util.Log.w("PendingRestore", "Skipping invalid avatar during install: ${entry.path}")
+                        return@forEach
+                    }
                 }
                 if (entry.install && !source.exists()) {
                     // A previous process already moved this source into place.
@@ -173,8 +185,9 @@ internal class PendingRestore(
             metadata = metadata,
             restoredSettings = hasSettings,
             restoredDatabase = restoredDatabase,
-            restoredFilesCount = restoredFilesCount,
+            restoredFilesCount = (restoredFilesCount - installSkippedAvatars).coerceAtLeast(0),
             errorMessage = null,
+            skippedAvatarCount = (metadata?.skippedAvatarCount ?: 0) + installSkippedAvatars,
         )
         WorkspaceSafeDelete.deleteTreeNoFollow(completed)
         return true
@@ -195,6 +208,7 @@ internal class PendingRestore(
         restoredDatabase: Boolean,
         restoredFilesCount: Int,
         errorMessage: String?,
+        skippedAvatarCount: Int = 0,
     ) {
         val target = receiptFile ?: return
         runCatching {
@@ -212,6 +226,7 @@ internal class PendingRestore(
                 preRestoreSnapshotId = metadata?.preRestoreSnapshotId,
                 errorMessage = errorMessage,
                 acknowledged = false,
+                skippedAvatarCount = skippedAvatarCount,
             )
             writeDurably(target, BackupDeviceStateStore.stateJson.encodeToString(receipt))
         }

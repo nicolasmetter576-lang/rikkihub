@@ -328,15 +328,18 @@ internal object FileReadCoverage {
     suspend fun identity(
         repository: WorkspaceRepository, workspace: WorkspaceEntity, path: String, scope: String?, chat: String?,
     ): String? {
-        val target = try {
-            if (workspace.remoteEnabled) repository.remoteSubagentTarget(workspace.id)
-            else repository.approvalFile(workspace, path, scope)?.canonicalFile?.let(::stamp)
+        val target: Any? = try {
+            when {
+                workspace.isSsh -> repository.remoteSubagentTarget(workspace.id)
+                workspace.isSandbox -> repository.sandboxIdentityFingerprint(workspace.id)
+                else -> repository.approvalFile(workspace, path, scope)?.canonicalFile?.let(::stamp)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             null
         } ?: return null
-        return listOf(workspace.id, workspace.createdAt, workspace.root, workspace.linuxRuntimeId,
+        return listOf(workspace.id, workspace.createdAt, workspace.root, workspace.backendKind.dbCode, workspace.linuxRuntimeId,
             scope, path, target, chat,
             repository.runtimeGate.currentToolEpoch(workspace.id, BuiltinToolIds.WORKSPACE_READ_FILE),
         ).joinToString("\u0000")

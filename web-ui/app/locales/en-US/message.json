@@ -205,6 +205,8 @@
       "workspace_search": "Search file contents",
       "workspace_read_file": "Read file",
       "workspace_edit_file": "Edit file",
+      "workspace_shell_output": "Read background output",
+      "workspace_shell_kill": "Stop background command",
       "use_skill": "Use skill",
       "chart_display": "Display chart",
       "eval_javascript": "Run JavaScript",
@@ -330,6 +332,8 @@
     "command_exit": "Exit code {{code}}",
     "agy_approval": {
       "allow_once": "Allow once",
+      "run_in_background": "Runs in background",
+      "stop_background": "Stop background command",
       "target_changed": "The target changed while waiting. Review the updated details before approving.",
       "recipient": "Target: {{recipient}}",
       "path": "Path: {{path}}",
@@ -498,5 +502,35 @@
       "plain": "Plain words",
       "plain_content": "This is hard to follow. Say it again in plain words."
     }
+  },
+  "background_tasks": {
+    "title": "Background commands",
+    "empty": "No background commands in this chat.",
+    "running_chip": "{{count}} running",
+    "summary_chip": "Background ({{count}})",
+    "stop": "Stop",
+    "stopping": "Stopping…",
+    "retry_stop": "Recheck / Stop",
+    "stopped_short": "stopped",
+    "interrupted_short": "interrupted",
+    "status_starting": "Starting · {{duration}}",
+    "status_running": "Running · {{duration}}",
+    "status_stopping": "Stopping · {{duration}}",
+    "status_exited": "Exited ({{code}}) · {{duration}}",
+    "status_stopped": "Stopped · {{duration}}",
+    "status_interrupted": "Interrupted (unknown) · {{duration}}",
+    "status_unconfirmed": "Exit unconfirmed · {{duration}}",
+    "status_unconfirmed_pid": "Exit unconfirmed (PID {{pid}}) · {{duration}}",
+    "duration_seconds": "{{count}}s",
+    "duration_minutes": "{{minutes}}m {{seconds}}s",
+    "duration_hours": "{{hours}}h {{minutes}}m",
+    "log_truncated": "Showing log tail · full log at {{path}}",
+    "log_size_truncated": "Log exceeded size limit ({{path}})",
+    "no_output_yet": "No output yet…",
+    "no_output": "No output",
+    "log_load_failed": "Failed to load log",
+    "retry": "Retry",
+    "keep_alive_restricted": "Background keep-alive was not allowed by the system (tasks may be stopped in background)",
+    "unconfirmed_exit_blocked": "{{count}} background command(s) have not confirmed exit yet. Check running tasks before continuing."
   }
 }

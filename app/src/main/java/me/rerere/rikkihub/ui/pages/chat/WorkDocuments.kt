@@ -618,21 +618,45 @@ internal fun ConfirmChatRemoval(
     onDismiss: () -> Unit,
     onConfirm: (Boolean) -> Unit,
 ) {
-    val work = koinInject<ChatService>().work
+    val chatService = koinInject<ChatService>()
+    val work = chatService.work
+    val backgroundShellManager = koinInject<me.rerere.rikkihub.service.BackgroundShellManager>()
     val owners = remember(targets) { targets.mapTo(hashSetOf()) { it.id.toString() } }
+    val activeBgCount = remember(targets, chatService) {
+        targets.sumOf { chatService.activeBackgroundTaskCount(it.id) }
+    }
+    val hasUnconfirmedBg = remember(targets, backgroundShellManager) {
+        targets.any { backgroundShellManager.hasUnconfirmedTasksForConversation(it.id) }
+    }
     var hasDocuments by remember(targets) { mutableStateOf<Boolean?>(null) }
     var remove by remember(targets) { mutableStateOf(false) }
-    LaunchedEffect(owners, work) {
+    LaunchedEffect(owners, work, activeBgCount, hasUnconfirmedBg) {
         val found = work?.ledger?.versions()?.any { it.conversationId in owners } == true
-        if (!found && !alwaysConfirm) onConfirm(false) else hasDocuments = found
+        if (!found && !alwaysConfirm && activeBgCount == 0 && !hasUnconfirmedBg) {
+            onConfirm(false)
+        } else {
+            hasDocuments = found
+        }
     }
     if (hasDocuments == null) return
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.chat_page_delete)) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(stringResource(R.string.chat_batch_delete_confirm, targets.size))
+                if (activeBgCount > 0) {
+                    Text(
+                        text = stringResource(R.string.background_tasks_confirm_delete_chat, activeBgCount),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (hasUnconfirmedBg) {
+                    Text(
+                        text = stringResource(R.string.background_shell_unconfirmed_exit_blocked, activeBgCount.coerceAtLeast(1)),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (hasDocuments == true) {
                     me.rerere.rikkihub.ui.components.ui.FormSwitch(stringResource(R.string.work_remove), remove) { remove = it }
                     if (remove) Hint(stringResource(R.string.work_remove_warning), true)
@@ -640,7 +664,7 @@ internal fun ConfirmChatRemoval(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(remove) }, enabled = targets.isNotEmpty()) {
+            TextButton(onClick = { onConfirm(remove) }, enabled = targets.isNotEmpty() && !hasUnconfirmedBg) {
                 Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
             }
         },

@@ -19,6 +19,7 @@ function OriginalParts({ parts }: { parts: UIMessagePart[] }) {
       case "text":
         return <p key={index} className="select-text whitespace-pre-wrap wrap-anywhere">{part.text}</p>;
       case "reasoning":
+      case "notice":
         return null;
       case "tool":
         return <div key={index} className="pl-2">

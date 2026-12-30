@@ -340,7 +340,8 @@ class CodexProvider internal constructor(
         }
         reportUsageAccount("codex:${account.id}")
         val headers = providerSetting.mergeCustomHeaders(params.customHeaders)
-        val sessionId = params.resolvedSessionId(providerSetting)
+        val effectiveParams = params.withFallbackSessionId(providerSetting, task?.session)
+        val sessionId = effectiveParams.resolvedSessionId(providerSetting)
         val capture = params.requestCapture?.takeUnless { params.sensitiveContent }
         for (attempt in 0..1) {
             val capability = account.models.find { it.slug == model }
@@ -351,7 +352,7 @@ class CodexProvider internal constructor(
                 providerSetting = providerSetting,
                 account = account,
                 messages = messages,
-                params = params,
+                params = effectiveParams,
                 fast = fast,
                 imagePolicy = imagePolicy,
                 imageGenerationDisabled = imageGenerationDisabled,
@@ -632,6 +633,14 @@ class CodexProvider internal constructor(
         body["model"] = JsonPrimitive(params.model.modelId)
         body["stream"] = JsonPrimitive(true)
         body["store"] = JsonPrimitive(false)
+        if (params.customBody.none { it.key == "prompt_cache_key" }) {
+            val mergedHeaders = providerSetting.mergeCustomHeaders(params.customHeaders)
+            val manualSession = mergedHeaders["session-id"] ?: mergedHeaders["session_id"]
+            if (manualSession != null) {
+                if (manualSession.isNotBlank()) body["prompt_cache_key"] = JsonPrimitive(manualSession)
+                else body.remove("prompt_cache_key")
+            }
+        }
         body.keys.removeAll(setOf("temperature", "top_p", "max_tokens", "max_completion_tokens",
             "previous_response_id", "prompt_cache_retention", "user", "truncation"))
         if (fast) body["service_tier"] = JsonPrimitive("priority")

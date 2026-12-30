@@ -3,6 +3,7 @@ package me.rerere.rikkihub.ui.pages.chat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.datetime.toJavaLocalDateTime
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -17,6 +18,7 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.ui.components.message.normalizeReasoningSegment
 import me.rerere.rikkihub.utils.JsonInstantPretty
+import me.rerere.rikkihub.utils.toLocalString
 
 // Keep the original public name and first positional argument for fork callers.
 data class ImageExportOptions(
@@ -26,7 +28,11 @@ data class ImageExportOptions(
 
 /** A view-only projection. Never edits messages, tool output, bindings or approval state. */
 internal fun exportedMessageParts(parts: List<UIMessagePart>, options: ImageExportOptions): List<UIMessagePart> =
-    if (options.includeReasoning) parts else parts.filterNot { it is UIMessagePart.Reasoning }
+    if (parts.none { it is UIMessagePart.Notice || (!options.includeReasoning && it is UIMessagePart.Reasoning) }) {
+        parts
+    } else {
+        parts.filterNot { it is UIMessagePart.Notice || (!options.includeReasoning && it is UIMessagePart.Reasoning) }
+    }
 
 private val EMPTY_DATA_IMAGE_URL_REGEX = Regex("^data:image/[^;]*;base64,\\s*$")
 
@@ -49,6 +55,10 @@ private fun formatExportedMarkdownImage(
     return if (encoded != null) "![$alt]($encoded)" else unavailableImagePlaceholder
 }
 
+private fun defaultExportMessageTime(message: UIMessage): String? = runCatching {
+    message.createdAt.toJavaLocalDateTime().toLocalString()
+}.getOrNull()?.takeIf { it.isNotBlank() }
+
 internal fun buildConversationMarkdown(
     title: String,
     exportedAt: String,
@@ -57,12 +67,19 @@ internal fun buildConversationMarkdown(
     imageData: (UIMessagePart.Image) -> String? = { it.encodeBase64().getOrNull()?.base64 },
     incompleteImagePlaceholder: String = "[Image not completed]",
     unavailableImagePlaceholder: String = "[Failed to export image]",
+    formatMessageTime: (UIMessage) -> String? = ::defaultExportMessageTime,
 ): String = buildString {
     append("# $title\n\n")
     append("*Exported on $exportedAt*\n\n")
     messages.forEach { message ->
+        if (message.isNoticeOnly()) return@forEach
         val role = if (message.role == MessageRole.USER) "**User**" else "**Assistant**"
-        append("$role:\n\n")
+        val timestamp = formatMessageTime(message)?.trim()?.takeIf { it.isNotEmpty() }
+        if (timestamp != null) {
+            append("$role · *$timestamp*:\n\n")
+        } else {
+            append("$role:\n\n")
+        }
         exportedMessageParts(message.parts, options).forEach { part ->
             when (part) {
                 is UIMessagePart.Text -> appendLine(message.displayTextOf(part))

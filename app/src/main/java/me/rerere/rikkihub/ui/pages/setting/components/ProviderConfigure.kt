@@ -15,6 +15,10 @@ import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.effectiveServiceAccounts
+import me.rerere.ai.provider.isVertexInteractionsLocation
+import me.rerere.ai.provider.resolvedLocation
+import me.rerere.ai.provider.usesInteractionsApi
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.BuiltInDescription
 import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
@@ -287,6 +291,18 @@ private fun ProviderConfigureGoogle(
         )
     }
 
+    val useServiceAccount = provider.vertexAI && provider.useServiceAccount
+    val enabledServiceAccounts = if (useServiceAccount) {
+        provider.effectiveServiceAccounts().filter { it.enabled }
+    } else {
+        emptyList()
+    }
+    val interactionsActive = provider.usesInteractionsApi()
+    val unsupportedEnabledCount = enabledServiceAccounts.count {
+        !isVertexInteractionsLocation(it.resolvedLocation(provider.location))
+    }
+    val supportedEnabledCount = enabledServiceAccounts.size - unsupportedEnabledCount
+
     Column {
         FormSwitch(stringResource(R.string.setting_provider_page_enable), provider.enabled) {
             onEdit(provider.copy(enabled = it))
@@ -297,11 +313,19 @@ private fun ProviderConfigureGoogle(
         FormSwitch(
             label = stringResource(R.string.setting_provider_page_use_interactions_api),
             checked = provider.useInteractionsApi,
-            description = stringResource(
-                if (provider.vertexAI) R.string.setting_provider_page_interactions_vertex_hint
-                else R.string.setting_provider_page_interactions_hint
-            ),
-            enabled = !provider.vertexAI,
+            description = when {
+                useServiceAccount && provider.useInteractionsApi && interactionsActive && unsupportedEnabledCount > 0 ->
+                    stringResource(
+                        R.string.setting_provider_page_interactions_vertex_sa_skipped_hint,
+                        unsupportedEnabledCount,
+                    )
+                useServiceAccount && provider.useInteractionsApi && !interactionsActive && supportedEnabledCount > 0 ->
+                    stringResource(R.string.setting_provider_page_interactions_vertex_sa_mixed_fallback_hint)
+                useServiceAccount -> stringResource(R.string.setting_provider_page_interactions_vertex_sa_hint)
+                provider.vertexAI -> stringResource(R.string.setting_provider_page_interactions_vertex_hint)
+                else -> stringResource(R.string.setting_provider_page_interactions_hint)
+            },
+            enabled = !provider.vertexAI || useServiceAccount,
         ) { onEdit(provider.copy(useInteractionsApi = it)) }
         if (provider.vertexAI) {
             FormSwitch(

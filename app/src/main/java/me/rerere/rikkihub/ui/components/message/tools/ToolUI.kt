@@ -61,6 +61,7 @@ data class ToolUIContext(
     /** 可选打开详情抽屉回调（供摘要卡“完整脚本”按钮直达 85% BottomSheet） */
     val onOpenPreview: (() -> Unit)? = null,
     val workspaceCwd: String? = null,
+    val conversationId: kotlin.uuid.Uuid? = null,
 )
 
 /**
@@ -138,6 +139,8 @@ object ToolUIRegistry {
         ReadFileToolUI,
         WriteFileToolUI,
         ShellToolUI,
+        ShellOutputToolUI,
+        ShellKillToolUI,
         PersistentBashToolUI,
         StrReplaceEditorToolUI,
         SubagentToolUI,

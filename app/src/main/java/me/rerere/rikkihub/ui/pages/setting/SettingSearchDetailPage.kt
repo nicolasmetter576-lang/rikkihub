@@ -57,6 +57,7 @@ import me.rerere.rikkihub.ui.theme.LocalDarkMode
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.replaceByKey
 import me.rerere.search.DoubaoSearchMode
+import me.rerere.search.KimiSearchService
 import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchResult
 import me.rerere.search.SearchService
@@ -219,6 +220,12 @@ private fun SearchServiceOptionsEditor(
         }
         is SearchServiceOptions.DeepSeekOptions -> {
             DeepSeekOptions(options) { onUpdateOptions(it) }
+        }
+        is SearchServiceOptions.KimiOptions -> {
+            KimiOptions(options) { onUpdateOptions(it) }
+        }
+        is SearchServiceOptions.AnySearchOptions -> {
+            AnySearchOptions(options) { onUpdateOptions(it) }
         }
         is SearchServiceOptions.CustomJsOptions -> {
             CustomJsOptions(options) { onUpdateOptions(it) }
@@ -652,6 +659,87 @@ internal fun DeepSeekOptions(
                 onUpdateOptions(options.copy(apiKey = it))
             },
             modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+internal fun KimiOptions(
+    options: SearchServiceOptions.KimiOptions,
+    onUpdateOptions: (SearchServiceOptions.KimiOptions) -> Unit
+) {
+    FormItem(
+        label = {
+            Text(stringResource(R.string.search_detail_api_key))
+        }
+    ) {
+        OutlinedTextField(
+            value = options.apiKey,
+            onValueChange = {
+                onUpdateOptions(options.copy(apiKey = it))
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    FormItem(
+        label = {
+            Text(stringResource(R.string.search_detail_api_url))
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val presets = listOf(
+                KimiSearchService.DEFAULT_BASE_URL to stringResource(R.string.search_detail_kimi_region_cn),
+                KimiSearchService.GLOBAL_BASE_URL to stringResource(R.string.search_detail_kimi_region_global),
+            )
+            val normalizedUrl = options.baseUrl.trim().trimEnd('/').ifEmpty { KimiSearchService.DEFAULT_BASE_URL }
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                presets.forEachIndexed { index, (url, label) ->
+                    SegmentedButton(
+                        shape = segmentShape(index, presets.size),
+                        onClick = { onUpdateOptions(options.copy(baseUrl = url)) },
+                        selected = normalizedUrl.equals(url, ignoreCase = true),
+                    ) {
+                        Text(label)
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = options.baseUrl,
+                onValueChange = {
+                    onUpdateOptions(options.copy(baseUrl = it.trim()))
+                },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = {
+                    Text(KimiSearchService.DEFAULT_BASE_URL)
+                },
+                supportingText = {
+                    Text("${KimiSearchService.DEFAULT_BASE_URL} / ${KimiSearchService.GLOBAL_BASE_URL}")
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AnySearchOptions(
+    options: SearchServiceOptions.AnySearchOptions,
+    onUpdateOptions: (SearchServiceOptions.AnySearchOptions) -> Unit
+) {
+    FormItem(
+        label = {
+            Text(stringResource(R.string.search_detail_api_key))
+        }
+    ) {
+        OutlinedTextField(
+            value = options.apiKey,
+            onValueChange = {
+                onUpdateOptions(options.copy(apiKey = it))
+            },
+            modifier = Modifier.fillMaxWidth(),
+            supportingText = {
+                Text(stringResource(R.string.search_detail_anysearch_api_key_hint))
+            },
         )
     }
 }

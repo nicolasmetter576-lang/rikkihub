@@ -28,6 +28,10 @@ import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.effectiveAssistant
+import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceBindingId
+import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.utils.workspaceEditDiff
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
@@ -47,6 +51,7 @@ internal class ToolChanges(
     private val settings: SettingsStore,
     private val guards: AgyGuardConfigStore,
     val results: ToolResults,
+    private val liveConversation: (Uuid) -> Conversation? = { null },
     private val conversation: suspend (Uuid) -> Conversation?,
 ) {
     private class Change(
@@ -109,7 +114,8 @@ internal class ToolChanges(
             } else null
             val change = Change(
                 conversationId, chat.generation, messageId, callId, chat.assistantId,
-                settings.settingsFlow.value.workspaceBinding(chat.assistantId), workspace, scope, tool,
+                chat.effectiveWorkspaceBindingId(settings.settingsFlow.value)
+                    ?: settings.settingsFlow.value.workspaceBinding(chat.assistantId), workspace, scope, tool,
                 gate.currentToolEpoch(workspace, tool), config, chat.cliSession?.localBinding, chat.cliSession?.agyLoginSource,
                 settings.settingsFlow.value.agyAuthGeneration, path, relative, original, source, disk.revision,
             )
@@ -137,19 +143,21 @@ internal class ToolChanges(
             ?.takeIf { it.conversationId == conversationId } ?: return@withContext unavailable
         change.lock.withLock {
             val owner = currentCoroutineContext().job
-            fun authorized(): Boolean {
+            fun authorized(liveChat: Conversation): Boolean {
                 val active = settings.settingsFlow.value
                 val disabled = ContextJournal.policy(conversationId).disabledTools
                 val native = if (change.tool == BuiltinToolIds.WORKSPACE_EDIT_FILE) "edit_file" else "write_file"
-                return owner.isActive && active.workspaceBinding(change.assistant) == change.binding &&
-                    active.getAssistantById(change.assistant)?.workspaceId?.toString() == change.workspace &&
+                return owner.isActive && liveChat.deletedAt == null &&
+                    liveChat.effectiveWorkspaceBindingId(active) == change.binding &&
+                    change.workspace in liveChat.effectiveWorkspaceIds(active).map { it.toString() } &&
                     gate.currentToolEpoch(change.workspace, change.tool) == change.epoch &&
                     (change.config == null || change.authGeneration == active.agyAuthGeneration) &&
                     change.tool !in disabled && "agy:$native" !in disabled
             }
-            if (!authorized()) return@withLock unavailable
             val chat = conversation(conversationId) ?: return@withLock unavailable
-            val scope = if (chat.workspaceCwdScoped) WorkspaceFilesScope.normalize(chat.workspaceCwd) else null
+            if (!authorized(chat)) return@withLock unavailable
+            val isPrimary = chat.effectivePrimaryWorkspaceId(settings.settingsFlow.value)?.toString() == change.workspace
+            val scope = if (isPrimary && chat.workspaceCwdScoped) WorkspaceFilesScope.normalize(chat.workspaceCwd) else null
             if (chat.generation != change.generation || chat.deletedAt != null || chat.assistantId != change.assistant ||
                 scope != change.scope || (chat.cliSession != null) != (change.config != null) ||
                 chat.cliSession?.localBinding != change.nativeOwner || chat.cliSession?.agyLoginSource != change.login
@@ -183,7 +191,7 @@ internal class ToolChanges(
                 if (repository.filesRelativePath(change.workspace, change.path, scope) != change.relative) return@withLock unavailable
                 val (disk, source) = editor.read(null)
                 val latest = conversation(conversationId) ?: return@withLock unavailable
-                if (!authorized() || latest.deletedAt != null || latest.generation != change.generation ||
+                if (!authorized(latest) || latest.deletedAt != null || latest.generation != change.generation ||
                     latest.workspaceTarget(settings.settingsFlow.value) != chat.workspaceTarget(settings.settingsFlow.value) ||
                     latest.cliSession?.localBinding != change.nativeOwner || latest.cliSession?.agyLoginSource != change.login ||
                     change.config != null && !results.loginCurrent(change.workspace, change.login) ||
@@ -201,8 +209,14 @@ internal class ToolChanges(
                 }
                 if (request.action != "undo") return@withLock ToolChangeResult("ready")
                 started = true
-                val (revision, saved) = editor.write(change.original, change.revision, change.source,
-                    WorkspaceRepository.ReplyEdit(IntRange.EMPTY, ::authorized))
+                val (revision, saved) = editor.write(
+                    change.original,
+                    change.revision,
+                    change.source,
+                    WorkspaceRepository.ReplyEdit(IntRange.EMPTY) {
+                        authorized(liveConversation(conversationId) ?: latest)
+                    },
+                )
                 val confirmed = editor.read(saved).first.revision == revision && revision == CliPrompts.hash(change.original)
                 results.fileChanged(change.workspace, change.relative)
                 ToolChangeResult(if (confirmed) "undone" else "unknown").also { change.result = it }

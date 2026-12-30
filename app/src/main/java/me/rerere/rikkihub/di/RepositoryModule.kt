@@ -34,9 +34,13 @@ import kotlinx.coroutines.flow.stateIn
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.files.FileManagerWorkspace
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.RoomSandboxIdStore
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
 import me.rerere.rikkihub.data.workspace.WorkspaceRemoteTargetResolver
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxSecretStore
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxService
+import me.rerere.rikkihub.data.workspace.WorkspaceSandboxTargetResolver
 import me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.workspace.LocalWorkspaceBackend
@@ -47,10 +51,14 @@ import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceDeviceDirectoryGuard
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceUrlHandoff
+import me.rerere.workspace.sandbox.SandboxIdStore
+import me.rerere.workspace.sandbox.SandboxSessions
+import me.rerere.workspace.sandbox.SandboxWorkspaceBackend
 import me.rerere.workspace.ssh.RoutingWorkspaceBackend
 import me.rerere.workspace.ssh.SshConnectionPool
 import me.rerere.workspace.ssh.SshWorkspaceBackend
 import me.rerere.workspace.ssh.WorkspaceBackendKind
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -64,12 +72,22 @@ import me.rerere.rikkihub.data.repository.MediaCreationRepository
 val repositoryModule = module {
     single {
         val root = get<Context>().noBackupFilesDir
+        val koin = this
         ConversationRepository(
             get(), get(), get(), get(), get(), get(), noBackupDir = root, agyProfiles = get(),
             settingsFlow = get<me.rerere.rikkihub.data.datastore.SettingsStore>().settingsFlow,
-        ) { id ->
-            FreehandTranscriptStore.clear(root, id)
-        }
+            clearFreehand = { id ->
+                FreehandTranscriptStore.clear(root, id)
+            },
+            stopBackgroundTasksForConversation = { id ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .stopAllForConversationOrThrow(id)
+            },
+            purgeBackgroundTasksForConversation = { id ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .purgeConversationData(id)
+            },
+        )
     }
 
     single { DraftHandoffStore(get(), get(), get()) }
@@ -126,7 +144,13 @@ val repositoryModule = module {
         )
     }
 
-    single { me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator() }
+    single {
+        me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator().apply {
+            if (me.rerere.workspace.WorkspaceRootfsCloneRecovery.lastStartupQuarantineShared) {
+                quarantine(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
+            }
+        }
+    }
 
     // Monotonic topology cache: root -> (updatedAt, linuxRuntimeId); never wiped by stale Flow snapshots!
     single(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache")) {
@@ -192,6 +216,27 @@ val repositoryModule = module {
 
     single { WorkspaceRemoteSecretStore(get<Context>()) }
 
+    single { WorkspaceSandboxSecretStore(get<Context>()) }
+
+    single<SandboxIdStore> { RoomSandboxIdStore(dao = get()) }
+
+    single {
+        // SandboxSessions derives its own hardened OkHttpClient (no logging interceptors, no redirects).
+        SandboxSessions(
+            http = get<OkHttpClient>(),
+            store = get(),
+        )
+    }
+
+    single {
+        WorkspaceSandboxTargetResolver(
+            workspaceDao = get(),
+            sandboxConfigDao = get(),
+            secretStore = get(),
+            sessions = get(),
+        )
+    }
+
     single {
         WorkspaceRemoteTargetResolver(
             workspaceDao = get(),
@@ -229,6 +274,16 @@ val repositoryModule = module {
         )
     }
 
+    single {
+        val resolver: WorkspaceSandboxTargetResolver = get()
+        SandboxWorkspaceBackend(
+            sessions = get(),
+            targetProvider = { root -> runBlocking { resolver.resolveByRoot(root) } },
+            localBackend = get(),
+            localTempRoot = File(get<Context>().cacheDir, "sandbox_tmp").apply { mkdirs() },
+        )
+    }
+
     single { me.rerere.workspace.ssh.SshFolderTransfer(pool = get(), sshBackend = get()) }
 
     single { ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>>() }
@@ -238,10 +293,7 @@ val repositoryModule = module {
         val runtimeTopologyCache: ConcurrentHashMap<String, Pair<Long, String?>> =
             get(qualifier = org.koin.core.qualifier.named("workspaceRuntimeTopologyCache"))
         val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
-        fun kindOf(ws: me.rerere.rikkihub.data.db.entity.WorkspaceEntity): WorkspaceBackendKind = when {
-            !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
-            else -> WorkspaceBackendKind.SSH_DIRECT
-        }
+        fun kindOf(ws: me.rerere.rikkihub.data.db.entity.WorkspaceEntity): WorkspaceBackendKind = ws.backendKind
         workspaceDao.listFlow()
             .onEach { list ->
                 for (ws in list) {
@@ -260,10 +312,20 @@ val repositoryModule = module {
         RoutingWorkspaceBackend(
             local = get(),
             ssh = get(),
+            sandbox = get(),
             selector = { root ->
-                modeCache[root]?.second ?: runCatching {
-                    runBlocking { workspaceDao.getAll().firstOrNull { it.root == root }?.let(::kindOf) }
-                }.getOrNull() ?: WorkspaceBackendKind.LOCAL
+                modeCache[root]?.second ?: run {
+                    val ws = try {
+                        runBlocking { workspaceDao.getAll().firstOrNull { it.root == root } }
+                    } catch (e: Throwable) {
+                        throw IllegalStateException("Failed to resolve workspace backend for root: $root", e)
+                    } ?: throw IllegalStateException("Unknown workspace root: $root")
+                    val resolved = kindOf(ws)
+                    modeCache.compute(ws.root) { _, prev ->
+                        if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to resolved
+                    }
+                    resolved
+                }
             },
         )
     }
@@ -301,6 +363,14 @@ val repositoryModule = module {
                 get<WorkspaceRemoteSecretStore>().deleteSecret(id)
             },
             remoteConfigDao = get(),
+            sandboxConfigDao = get(),
+            sandboxBackend = get(),
+            onSandboxDelete = { id, skipRemoteKill, remove ->
+                koin.get<WorkspaceSandboxService>().deleteWorkspaceWithSandbox(id, skipRemoteKill, remove)
+            },
+            onSandboxSecretDeleted = { secretRef ->
+                get<WorkspaceSandboxSecretStore>().deleteSecret(secretRef)
+            },
             restoreGeneration = { me.rerere.rikkihub.data.sync.restoreGeneration(context.noBackupFilesDir) },
             directSsh = get(),
             runtimeCoordinator = get(),
@@ -311,10 +381,7 @@ val repositoryModule = module {
                 runtimeTopologyCache.remove(root)
             },
             onBackendTopologyChanged = { ws ->
-                val nextKind = when {
-                    !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
-                    else -> WorkspaceBackendKind.SSH_DIRECT
-                }
+                val nextKind = ws.backendKind
                 modeCache.compute(ws.root) { _, prev ->
                     if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextKind
                 }
@@ -322,6 +389,32 @@ val repositoryModule = module {
                 runtimeTopologyCache.compute(ws.root) { _, prev ->
                     if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextRuntimeId
                 }
+            },
+            deleteRowAndCleanReferences = { id ->
+                koin.get<ConversationRepository>().deleteWorkspaceAndCleanLockedConversations(id)
+            },
+            normalizeLockedConversationsAfterLocal = { id ->
+                koin.get<ConversationRepository>().normalizeLockedConversationsAfterLocalConversion(id)
+            },
+            onWorkspaceBindingsMutated = { mutations ->
+                koin.get<me.rerere.rikkihub.service.ChatService>().onLockedWorkspacesMutated(mutations)
+            },
+            unavailableDeviceNoteFile = File(context.filesDir.canonicalFile, "workspace-device-unavailable.txt"),
+            stopBackgroundTasksForWorkspace = { id, reason ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .stopAllForWorkspaceOrThrow(id, reason)
+            },
+            purgeBackgroundTasksForWorkspace = { id ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .purgeWorkspaceData(id)
+            },
+            activeBackgroundTaskCountForWorkspace = { id ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .activeTaskCountForWorkspace(id)
+            },
+            hasUnconfirmedBackgroundTaskForWorkspace = { id ->
+                koin.get<me.rerere.rikkihub.service.BackgroundShellManager>()
+                    .hasUnconfirmedTasksForWorkspace(id)
             },
         )
     }
@@ -332,6 +425,16 @@ val repositoryModule = module {
             remoteDao = get(),
             secretStore = get(),
             pool = get(),
+            repository = get(),
+        )
+    }
+
+    single {
+        WorkspaceSandboxService(
+            workspaceDao = get(),
+            sandboxConfigDao = get(),
+            secretStore = get(),
+            sessions = get(),
             repository = get(),
         )
     }

@@ -47,6 +47,7 @@ export function ChatMessageAvatarRow({
 }: ChatMessageAvatarRowProps) {
   const { t, i18n } = useTranslation(["common", "page"]);
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
+  const providers = useSettingsStore((state) => state.settings?.providers);
   const character = React.useContext(ActiveCharacterContext);
 
   if (!hasMessageContent) {
@@ -97,6 +98,14 @@ export function ChatMessageAvatarRow({
   // 和角色聊天：头像与名字是角色的，不是模型的
   const title = character ? character.name : useAssistantAvatar ? assistantName : modelName;
 
+  // 按 model.id 查找归属供应商；活模型存在时严格使用最新设置（不从旧快照复活已清除的头像）
+  const liveProviderAvatar = React.useMemo(() => {
+    if (!model || !providers) return null;
+    return providers.find((provider) => provider.models.some((item) => item.id === model.id))?.avatar ?? null;
+  }, [model, providers]);
+  const resolvedAvatar = model ? model.avatar ?? null : message.modelSnapshot?.avatar ?? null;
+  const resolvedProviderAvatar = model ? liveProviderAvatar : message.modelSnapshot?.providerAvatar ?? null;
+
   const brand = <Logo className="size-[78%]" stroke="currentColor" strokeWidth="18" strokeLinejoin="round" aria-hidden />;
   const icon = !showModelIcon ? null : character ? (
     <CharacterAvatar name={character.name} avatarUrl={character.avatarUrl} className="size-7" />
@@ -107,6 +116,8 @@ export function ChatMessageAvatarRow({
   ) : modelInfo ? (
     <AIIcon
       name={modelInfo.modelId}
+      avatar={resolvedAvatar}
+      providerAvatar={resolvedProviderAvatar}
       size={28}
       loading={loading}
       className="rk-model-avatar bg-secondary"

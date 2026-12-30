@@ -134,12 +134,20 @@ export function useWorkspaceFileCompletion(options: {
           signal,
           source: {
             listFiles: async (path) => {
-              const response = await workspaceApi.listFiles(wid, "FILES", path);
-              return response.entries.map((entry) => ({
-                path: entry.path,
-                name: entry.name,
-                isDirectory: entry.isDirectory,
-              }));
+              try {
+                const response = await workspaceApi.listFiles(wid, "FILES", path, { noWake: true });
+                return response.entries.map((entry) => ({
+                  path: entry.path,
+                  name: entry.name,
+                  isDirectory: entry.isDirectory,
+                }));
+              } catch (caught) {
+                const code = caught && typeof caught === "object" && "errorCode" in caught ? caught.errorCode : undefined;
+                if (code === "SANDBOX_PAUSED" || code === "SANDBOX_LOST" || code === "SANDBOX_CONFIG_MISSING") {
+                  return [];
+                }
+                throw caught;
+              }
             },
             readTextFile: async (path) => {
               try {
