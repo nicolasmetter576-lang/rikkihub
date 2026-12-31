@@ -30,6 +30,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.ai.transformers.OcrRecovery
+import me.rerere.rikkihub.data.freehand.FreehandEditLoaded
 import me.rerere.rikkihub.data.freehand.FreehandTranscript
 import me.rerere.rikkihub.data.freehand.FreehandTranscriptStore
 import me.rerere.rikkihub.service.codexContextHasInputImageWithProjection
@@ -701,6 +702,7 @@ data: {"type":"response.completed","response":{"id":"r1","model":"same","status"
                 omittedTurnCount = 0,
                 customBlockCount = 0,
                 attachedImageCount = 1,
+                loaded = FreehandEditLoaded(0, 0, 0, 0),
             ),
         )
         assertFalse(contextHasCodexInputImage(textOnlyHistory, visionModel, freehand = true))
@@ -730,6 +732,7 @@ data: {"type":"response.completed","response":{"id":"r1","model":"same","status"
                 omittedTurnCount = 0,
                 customBlockCount = 1,
                 attachedImageCount = 0,
+                loaded = FreehandEditLoaded(0, 0, 0, 0),
             ),
         )
         assertTrue(contextHasCodexInputImage(historyWithImage, visionModel, freehand = true))

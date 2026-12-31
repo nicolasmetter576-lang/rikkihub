@@ -233,6 +233,10 @@
         "label": "JavaScript engine",
         "desc": "Run JavaScript in the QuickJS sandbox on the phone for calculations and scripting; no DOM and no Node.js APIs."
       },
+      "manage_context": {
+        "label": "Organize context",
+        "desc": "The assistant can shorten what is sent to it in long chats. Your chat stays as it is, and you can restore the original under Context breakdown. Turning this on or off during a chat rebuilds the prompt cache once."
+      },
       "time_info": {
         "label": "Time info",
         "desc": "Read the current date, weekday, time and timezone from the phone."

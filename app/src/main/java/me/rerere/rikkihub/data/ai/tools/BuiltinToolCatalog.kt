@@ -31,6 +31,7 @@ data class BuiltinToolSpec(
 
 object BuiltinToolIds {
     const val EVAL_JAVASCRIPT = "eval_javascript"
+    const val MANAGE_CONTEXT = "manage_context"
     const val GET_TIME_INFO = "get_time_info"
     const val CLIPBOARD = "clipboard_tool"
     const val TEXT_TO_SPEECH = "text_to_speech"
@@ -108,6 +109,25 @@ object BuiltinToolCatalog {
                 No DOM or Node.js APIs available.
                 Example: '1 + 2' returns 3; 'const x = 5; x * 2' returns 10.
             """.trimIndent().replace("\n", " "),
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.MANAGE_CONTEXT,
+            category = BuiltinToolCategory.LOCAL,
+            defaultName = BuiltinToolIds.MANAGE_CONTEXT,
+            defaultDescription = """
+                Edit the context that is sent to you by running JavaScript (QuickJS, ES2020).
+
+                Available in the code:
+                `messages` is what is currently sent to you, in order. Remove, rewrite, merge or add entries. When the code finishes, its contents are what is sent to you from the next request on.
+                `original` holds the original messages you may read this time, in the same format. Entries can be put back into `messages`.
+                `usage` is `{tokens, window}`: the context size reported for your last request and your context window. Either may be null.
+
+                Each entry is `{id, role, content}`, and `content` is a list of blocks such as `text`, `thinking`, `tool_use` and `tool_result`. Keep or remove a tool call together with its result. The output of a tool result can be changed, the call's name and input cannot. `thinking` and attachments can be kept or removed as they are. The current task and an existing context summary are always kept. Reasoning that belongs to a tool call you keep may be restored.
+
+                `console.log` output and the value of the last expression are returned. If the code fails or the structure is invalid, the context stays as it was. The result says whether the edit was loaded. The model API may still reject it on the next request, and you will be told if that happens.
+
+                The chat the user sees does not change. The prompt cache is rebuilt from the first change on, and earlier reasoning after that point may not be kept.
+            """.trimIndent(),
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.GET_TIME_INFO,

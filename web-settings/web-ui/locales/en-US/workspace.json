@@ -107,6 +107,8 @@
     "needs_linux": "Commands are unavailable. Check the Linux settings above.",
     "command": "Allow the model to run commands",
     "ask": "Ask before running commands",
+    "context_editing": "Allow context editing",
+    "context_editing_hint": "The model can shorten or reorganize what is sent to it through transcript.json. Your chat stays as it is. When this is off, the current working copy stays in use, and the model can no longer add workspace images by itself. Images you send still work. Shared by all Freehand workspaces.",
     "context_usage": "Tell the model its context usage",
     "context_usage_hint": "The model sees the current context size and its context window after commands and with new messages. Shared by all Freehand workspaces.",
     "shared": "The stricter command settings apply. Changes here also update command permissions in Standard mode.",

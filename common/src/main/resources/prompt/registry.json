@@ -5,6 +5,11 @@
   "title": "eval_javascript · 说明"
  },
  {
+  "key": "tool.manage_context.description",
+  "group": "04-本地工具",
+  "title": "manage_context · 说明"
+ },
+ {
   "key": "tool.get_time_info.description",
   "group": "04-本地工具",
   "title": "get_time_info · 说明"
@@ -166,6 +171,17 @@
   ]
  },
  {
+  "key": "freehand.edit.loaded",
+  "group": "02-工作区工具",
+  "title": "Freehand · 已载入修改后的 transcript.json",
+  "vars": [
+   "messages_before",
+   "messages_after",
+   "tokens_before",
+   "tokens_after"
+  ]
+ },
+ {
   "key": "freehand.edit.timeout",
   "group": "02-工作区工具",
   "title": "Freehand · transcript.json 的修改没有生效（有命令超时）"
@@ -189,6 +205,14 @@
   "key": "freehand.edit.rejected",
   "group": "02-工作区工具",
   "title": "Freehand · transcript.json 的修改没有生效（模型接口拒收）",
+  "vars": [
+   "detail"
+  ]
+ },
+ {
+  "key": "freehand.edit.context_rejected",
+  "group": "02-工作区工具",
+  "title": "整理上下文没有生效（模型接口拒收）",
   "vars": [
    "detail"
   ]
@@ -741,6 +765,17 @@
   "required_vars": [
    "commands",
    "transcript_path"
+  ]
+ },
+ {
+  "key": "prompt.freehand_runtime_without_editing",
+  "group": "02-工作区工具",
+  "title": "Freehand · 运行说明（不允许整理上下文时）",
+  "vars": [
+   "commands"
+  ],
+  "required_vars": [
+   "commands"
   ]
  },
  {

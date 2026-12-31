@@ -42,7 +42,7 @@
       "pending": "Pending",
       "resume_run_id": "Used when resuming this run",
       "limit": "Outside the retention limit",
-      "freehand": "Omitted by Freehand working copy",
+      "freehand": "Omitted by the working copy",
       "context_budget": "Context budget reached"
     },
     "generic": "General subagent",
@@ -176,7 +176,7 @@
     "alsoHelp": "Only changes made here apply to the selected roles. The compression reference stays local to the current role.",
     "focusBanner": "Focused on one message",
     "showAllAdjustments": "Show all adjustments",
-    "editClearsFreehand": "Applying adjustments to the main conversation clears the active Freehand working copy. The original conversation and workspace files stay intact.",
+    "editClearsFreehand": "Applying adjustments to the main conversation clears the active working copy. The original conversation and workspace files stay intact.",
     "resetKeepsRules": "Restore inheritance resets adjustments on this tab only. Replacement and exclusion rules stay active.",
     "noUnsavedChanges": "No unsaved adjustments",
     "alreadyDefault": "Already using defaults",
@@ -336,12 +336,12 @@
       "capacity": "Storage limit reached. Unlock some records or increase the limit."
     },
     "freehand": {
-      "memory": "Freehand working copy",
+      "memory": "Working copy",
       "active": "Using the working copy",
       "pending": "Pending next send",
       "original": "Sending the original conversation",
       "counts": "Omitted {{omitted}} turns · Added {{blocks}} blocks · {{images}} images",
-      "scope": "Edited via transcript.json for future sends only; chat and files stay intact.",
+      "scope": "Edited by the model for future sends only. The original conversation and files stay intact.",
       "undo": "Undo last edit",
       "restore": "Restore original for sending",
       "no_undo": "There is no earlier working copy to restore.",

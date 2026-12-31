@@ -11,6 +11,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -42,6 +43,9 @@ import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.jsonPrimitiveOrNull
+
+/** 打开当前对话的「上下文构成」，在那里查看、撤销或恢复工作稿。聊天页以外为 null。 */
+val LocalOpenWorkingCopy = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 /**
  * 工具调用的渲染上下文, 预解析好工具入参与输出, 避免各渲染器重复解析
@@ -125,6 +129,7 @@ object ToolUIRegistry {
         SearchWebToolUI,
         ScrapeWebToolUI,
         GetTimeInfoToolUI,
+        ManageContextToolUI,
         ClipboardToolUI,
         TextToSpeechToolUI,
         GetScreenTimeToolUI,

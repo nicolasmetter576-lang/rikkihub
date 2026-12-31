@@ -47,8 +47,8 @@ class ChartLocalToolsUpdateTest {
         assertEquals(LocalToolOption.ChartDisplay, parsed.last())
     }
 
-    @Test fun `ten raw entries rejected before deduplication`() {
-        val error = runCatching { parseAssistantUpdate(body(*Array(10) { "chart_display" })) }.exceptionOrNull()
+    @Test fun `eleven raw entries rejected before deduplication`() {
+        val error = runCatching { parseAssistantUpdate(body(*Array(11) { "chart_display" })) }.exceptionOrNull()
         assertTrue(error is BadRequestException)
     }
 

@@ -130,11 +130,11 @@ class FreehandSshEditTest {
 
         runtime.beginBatch(messages, "bash")
         execute(edit)
-        assertNull(runtime.finishBatch(1))
+        assertEquals(FreehandEditLoaded(3, 3, 0, 0), (runtime.finishBatch(1) as FreehandEditLoaded).copy(tokensBefore = 0, tokensAfter = 0))
         assertEquals("short", runtime.store.project(messages)[1].toText())
     }
 
-    private suspend fun finishAfterDisconnect(command: String): FreehandEditDrop? {
+    private suspend fun finishAfterDisconnect(command: String): FreehandEditResult? {
         runtime.beginBatch(messages, "bash")
         execute(command)
         sshd.stop(true)

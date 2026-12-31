@@ -146,7 +146,8 @@ function WorkspaceDetail({ id }: { id: string }) {
   const [modeNotice, setModeNotice] = React.useState("");
   const [modePreflighting, setModePreflighting] = React.useState(false);
   const toolOverrides = useSettingsStore((state) => state.settings?.toolOverrides);
-  const contextUsage = useSettingsStore((state) => state.settings?.toolExecution?.freehandContextUsage === true);
+  const contextUsage = useSettingsStore((state) => state.settings?.toolExecution?.freehandContextUsage !== false);
+  const contextEditing = useSettingsStore((state) => state.settings?.toolExecution?.freehandContextEditing !== false);
   const providers = useSettingsStore((state) => state.settings?.providers);
   const toolModels = React.useMemo(() => {
     const models: Array<{ value: string; label: string }> = [];
@@ -634,6 +635,12 @@ function WorkspaceDetail({ id }: { id: string }) {
                     disabled={updateMutation.isPending || modePreflighting}
                     onCheckedChange={checked => applyPatch({ toolApprovals: { bash: checked, workspace_shell: checked } })} />
                   <p className="text-xs text-muted-foreground">{t("freehand.shared")}</p>
+                  <SettingsSwitchRow label={t("freehand.context_editing")} checked={contextEditing}
+                    onCheckedChange={checked => {
+                      void queueSetting("tool-execution", () => updateToolExecution({ freehandContextEditing: checked }))
+                        .catch(error => reportSettingsError(error, t("detail.save_failed")));
+                    }} />
+                  <p className="text-xs text-muted-foreground">{t("freehand.context_editing_hint")}</p>
                   <SettingsSwitchRow label={t("freehand.context_usage")} checked={contextUsage}
                     onCheckedChange={checked => {
                       void queueSetting("tool-execution", () => updateToolExecution({ freehandContextUsage: checked }))

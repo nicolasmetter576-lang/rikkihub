@@ -26,6 +26,7 @@ class FreehandTranscriptTest {
     private fun edit(entries: List<JsonElement>, vision: Boolean = false) = transcript.parse(
         """{"version":1,"messages":${JsonArray(entries)}}""".toByteArray(), vision,
     ) { UIMessagePart.Image("data:image/png;test") }!!
+    private val unmeasured = FreehandEditLoaded(0, 0, 0, 0)
     private fun store(host: String = "phone", stamp: String = "policy") =
         FreehandTranscriptStore(tmp.root, "workspace", "chat", host, stamp)
 
@@ -118,7 +119,7 @@ class FreehandTranscriptTest {
     @Test fun pendingEditSurvivesColdWakeAndLaterEditsDoNotDropTheDeliveredResult() {
         val initial = listOf(task, step)
         val memory = store()
-        memory.propose(initial, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("notes")), 0, 1, 0))
+        memory.propose(initial, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("notes")), 0, 1, 0, unmeasured))
         val received = UIMessagePart.Text("chapter list", buildJsonObject { put("rikkihub.work.delivery", true) })
         val resumed = listOf(task, step.copy(parts = listOf(signed, tool.copy(output = tool.output + received))))
         val reopened = store()
@@ -182,11 +183,11 @@ class FreehandTranscriptTest {
     @Test fun appendedStepsSurviveReopenUndoAndRestore() {
         val history = listOf(task, step)
         val memory = store()
-        memory.propose(history, FreehandTranscript.Edit(listOf(task), 0, 0, 0))
+        memory.propose(history, FreehandTranscript.Edit(listOf(task), 0, 0, 0, unmeasured))
         memory.accept()
         val growing = history.dropLast(1) + step.copy(parts = step.parts + UIMessagePart.Text("later"))
         assertEquals("later", store().project(growing).last().toText())
-        memory.propose(growing, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("new")), 0, 1, 0))
+        memory.propose(growing, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("new")), 0, 1, 0, unmeasured))
         memory.accept()
         assertTrue(store().summary(growing).canUndo)
         store().undo(growing)
@@ -285,7 +286,7 @@ class FreehandTranscriptTest {
                 it.write(label.encodeToByteArray())
             }
             val copy = UIMessage(role = MessageRole.USER, parts = listOf(picture, UIMessagePart.Text(label)))
-            owner.propose(original, FreehandTranscript.Edit(listOf(copy, task), 1, 1, 1))
+            owner.propose(original, FreehandTranscript.Edit(listOf(copy, task), 1, 1, 1, unmeasured))
             return picture
         }
         val first = open("one")

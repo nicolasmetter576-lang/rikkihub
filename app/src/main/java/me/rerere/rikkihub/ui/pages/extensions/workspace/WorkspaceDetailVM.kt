@@ -1607,10 +1607,14 @@ class WorkspaceDetailVM(
         }
     }
 
-    fun setFreehandContextUsage(enabled: Boolean) {
+    fun setFreehandContextEditing(enabled: Boolean) = saveFreehandOption { repository.setFreehandContextEditing(enabled) }
+
+    fun setFreehandContextUsage(enabled: Boolean) = saveFreehandOption { repository.setFreehandContextUsage(enabled) }
+
+    private fun saveFreehandOption(save: suspend () -> Unit) {
         viewModelScope.launch {
             try {
-                repository.setFreehandContextUsage(enabled)
+                save()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

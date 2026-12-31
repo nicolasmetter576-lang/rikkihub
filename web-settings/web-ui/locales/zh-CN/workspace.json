@@ -107,6 +107,8 @@
     "needs_linux": "命令环境尚未就绪，请检查上方的 Linux 设置。",
     "command": "允许模型运行命令",
     "ask": "执行前询问",
+    "context_editing": "允许整理上下文",
+    "context_editing_hint": "模型可以通过 transcript.json 精简或重组发给它的内容，聊天记录不变。关闭后，已有的工作稿继续使用，模型不能再自己添加工作区图片，你发送的图片不受影响。所有 Freehand 工作区共用这个开关。",
     "context_usage": "告诉模型上下文用量",
     "context_usage_hint": "运行命令和收到新消息时，模型会看到当前上下文大小和窗口上限。所有 Freehand 工作区共用这个开关。",
     "shared": "命令权限按更严格的设置生效。修改这里也会更新标准模式的命令权限。",

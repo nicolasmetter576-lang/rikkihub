@@ -267,6 +267,21 @@ private fun LocalToolSwitches(
         )
         item(
             headlineContent = {
+                Text(stringResource(R.string.assistant_page_local_tools_manage_context_title))
+            },
+            supportingContent = {
+                Text(stringResource(R.string.assistant_page_local_tools_manage_context_desc))
+            },
+            trailingContent = {
+                Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_manage_context_title),
+                    checked = assistant.localTools.contains(LocalToolOption.ManageContext),
+                    onCheckedChange = { toggleLocalTool(LocalToolOption.ManageContext, it) }
+                )
+            }
+        )
+        item(
+            headlineContent = {
                 Text(stringResource(R.string.assistant_page_local_tools_time_info_title))
             },
             supportingContent = {

@@ -60,10 +60,11 @@ internal fun isBuiltInProvider(id: Uuid): Boolean = id in BUILTIN_PROVIDER_IDS
  * distinct values exist, so anything larger is either a duplicate-heavy or
  * malformed payload — reject it rather than silently truncating.
  */
-private const val LOCAL_TOOL_MAX_ITEMS = 9
+private const val LOCAL_TOOL_MAX_ITEMS = 10
 
 private val LOCAL_TOOL_OPTIONS: Map<String, LocalToolOption> = mapOf(
     "javascript_engine" to LocalToolOption.JavascriptEngine,
+    "manage_context" to LocalToolOption.ManageContext,
     "time_info" to LocalToolOption.TimeInfo,
     "clipboard" to LocalToolOption.Clipboard,
     "tts" to LocalToolOption.Tts,

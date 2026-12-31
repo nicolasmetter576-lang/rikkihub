@@ -32,15 +32,16 @@ class FreehandNotesTest {
 
     @Test fun everyReasonIsWrittenInEveryTemplate() {
         for (id in PromptRegistry.BUILTIN_IDS) for (drop in FreehandEditDrop.entries) {
-            val history = listOf(UIMessage.user("go"), reply(bash("a"), bash("b"))).withDroppedFreehandEdit(drop, "bad {{user}}")
+            val history = listOf(UIMessage.user("go"), reply(bash("a"), bash("b"))).withFreehandEdit(drop, "bad {{user}}")
             val (first, last) = history.notes(id, usage = false).last().getTools()
             val label = "$id/$drop"
             assertEquals(label, 1, first.output.size)
             val text = (last.output.last() as UIMessagePart.Text).text
-            assertTrue(label, "transcript.json" in text && "freehand." !in text)
-            assertEquals(label, drop == FreehandEditDrop.REJECTED, "bad {{user}}" in text)
+            assertFalse(label, "freehand." in text)
+            assertEquals(label, drop != FreehandEditDrop.CONTEXT_REJECTED, "transcript.json" in text)
+            assertEquals(label, drop == FreehandEditDrop.REJECTED || drop == FreehandEditDrop.CONTEXT_REJECTED, "bad {{user}}" in text)
         }
-        val roleplay = listOf(reply(bash("a"))).withDroppedFreehandEdit(FreehandEditDrop.TIMEOUT).notes(PromptRegistry.ROLEPLAY_ZH, usage = false)
+        val roleplay = listOf(reply(bash("a"))).withFreehandEdit(FreehandEditDrop.TIMEOUT).notes(PromptRegistry.ROLEPLAY_ZH, usage = false)
         assertEquals("我对 transcript.json 的修改没有生效，因为同一次回复里有命令超时。上下文沿用了修改前的版本。",
             (roleplay.single().getTools().single().output.last() as UIMessagePart.Text).text)
     }

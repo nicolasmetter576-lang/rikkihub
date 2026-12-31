@@ -393,7 +393,7 @@ class SettingsMutationUtilsTest {
                 put(
                     "localTools",
                     buildJsonArray {
-                        repeat(10) { add(buildJsonObject { put("type", "tts") }) }
+                        repeat(11) { add(buildJsonObject { put("type", "tts") }) }
                     },
                 )
             },

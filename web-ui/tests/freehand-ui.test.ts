@@ -251,10 +251,10 @@ function context(managed: boolean, active: boolean, canUndo: boolean, busy = fal
 
 test("working copy hides when inactive, shows pending/active badges, escapes content, and uses clickable aria-disabled gates", () => {
   const html = context(false, true, false);
-  assert.match(html, /Freehand 工作稿/);
+  assert.match(html, />工作稿</);
   assert.match(html, /工作稿生效中/);
   assert.match(html, /略去 2 轮 · 新增 3 段 · 附图 1 张/);
-  assert.match(html, /由模型经 transcript\.json 整理/);
+  assert.match(html, /由模型整理，仅用于后续发送/);
   assert.match(html, /outbound &lt;text&gt;/);
   assert.doesNotMatch(html, /预览发送内容/);
   assert.match(html, /aria-disabled="true"[^>]*>撤销本次整理/);
@@ -268,7 +268,7 @@ test("working copy hides when inactive, shows pending/active badges, escapes con
 
   const inactive = context(false, false, false, false, false);
   assert.doesNotMatch(inactive, /data-testid="freehand-memory"/);
-  assert.doesNotMatch(inactive, /Freehand 工作稿/);
+  assert.doesNotMatch(inactive, />工作稿</);
 
   const busyHtml = context(false, true, true, true);
   assert.match(busyHtml, /aria-disabled="true"[^>]*>撤销本次整理/);

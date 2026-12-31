@@ -19,6 +19,7 @@ import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeToolRunner
 import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.common.prompt.PromptTexts
@@ -257,6 +258,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.freehand.FreehandMemorySummary
 import me.rerere.rikkihub.data.freehand.FreehandTranscriptStore
+import me.rerere.rikkihub.data.freehand.ManagedContext
 import me.rerere.rikkihub.data.ai.tools.ToolCategory
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
@@ -5772,7 +5774,9 @@ class ChatService(
                     .project(messages, freehandName, readOnly = true)
             }
         } else {
-            null
+            managedContext(conversation, assistant, model, settings, readOnly = true)?.let { managed ->
+                { messages -> managed.project(messages) }
+            }
         }
         val ocrTransformsInline = settings.findModelById(settings.ocrModelId)
             ?.findProvider(settings.providers) is ProviderSetting.AntigravityCli
@@ -6107,6 +6111,20 @@ class ChatService(
                 is UIMessagePart.Video -> part.copy(metadata = meta)
                 else -> part
             }
+        }
+    }
+
+    /** 普通 API 主聊的工作稿。Freehand 工作区另有自己的，CLI 自行管理上下文。 */
+    private fun managedContext(
+        conversation: Conversation, assistant: Assistant, model: Model, settings: Settings, readOnly: Boolean = false,
+    ): ManagedContext? {
+        if (conversation.cliSession != null || model.findProvider(settings.providers) is ProviderSetting.AntigravityCli) return null
+        val policy = ContextJournal.policy(conversation.id)
+        return ManagedContext(context.noBackupFilesDir, conversation, assistant, policy, readOnly, model.knownContextWindow()) {
+            val live = sessions[conversation.id]?.state?.value ?: conversation
+            live.assistantId == conversation.assistantId && live.cliSession == null &&
+                ContextJournal.policy(conversation.id) == policy &&
+                live.effectiveAssistant(settingsStore.settingsFlow.value)?.localTools?.contains(LocalToolOption.ManageContext) == true
         }
     }
 
@@ -8433,6 +8451,7 @@ class ChatService(
         requestEnd: Int? = null,
         preview: Conversation? = null,
         pinnedWorkspaceBindingId: String? = null,
+        managedContext: ManagedContext? = null,
     ): suspend () -> ChatToolSnapshot = lambda@{
         val freshSettings = settingsStore.settingsFlow.value
         modelOverrideId?.let { requireOverrideModel(freshSettings, it) }
@@ -8490,6 +8509,9 @@ class ChatService(
                     conv.messageNodes.lastOrNull()?.id
                 }
             },
+            editContext = managedContext?.takeIf {
+                LocalToolOption.ManageContext in snapshotAssistant.localTools && ModelAbility.TOOL in model.abilities
+            }?.let { managed -> { code -> managed.edit(code) } },
         )
         fun ChatToolSnapshot.withPinnedBinding(): ChatToolSnapshot =
             if (pinnedWorkspaceBindingId != null && workspaceBindingId != pinnedWorkspaceBindingId) {
@@ -9310,6 +9332,9 @@ class ChatService(
         val freehand = freehandWorkspace?.let {
             preparedFreehand ?: freehandExecutor(it, initialConversation, assistant, model)
         }
+        val contextReadOnly = revision != null || generationType == GenerationType.QUIET
+        val managed = if (freehand != null) null
+            else managedContext(initialConversation, assistant, model, settings, readOnly = contextReadOnly)
         val useExternalWebSearch = freehand == null && shouldUseExternalWebSearch(assistant, model)
         // 提示词模板在这次生成的入口取一次快照，整次生成（包括工具循环里的每个请求）共用；
         // 之后用户切模板，从下一次生成才生效。
@@ -9711,6 +9736,7 @@ class ChatService(
                 codexSearch = selected?.search,
                 requestEnd = messageRange?.endInclusive,
                 pinnedWorkspaceBindingId = initialWorkspaceBindingId,
+                managedContext = managed.takeUnless { contextReadOnly },
             )
 
             val noTools = revision != null || freehand == null && workspace?.mode == WorkspaceMode.FREEHAND
@@ -10238,6 +10264,7 @@ class ChatService(
                 isStopped = { session.stopped(streamJob) },
                 toolChanges = toolChanges,
                 agyDispatch = agyDispatch.takeIf { owner is ProviderSetting.AntigravityCli },
+                managedContext = managed,
                 usageTag = if (selected != null || siwcPermit != null) {
                     UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = selected, siwcPermit = siwcPermit)
                 } else null,
@@ -10938,7 +10965,7 @@ class ChatService(
                             val preEstimatedTokens = estimateMidTurnContextTokens(
                                 projectedCurrent,
                                 assistant.contextMessageLimit,
-                            )
+                            ) - (managed?.savedTokens ?: 0)
                             if (!exceedsMidTurnCompressionThreshold(preEstimatedTokens, chatBudget, config.triggerPercent)) {
                                 return@synchronized null
                             }
@@ -21734,6 +21761,7 @@ class ChatService(
         val freehand = if (cli != null) null else freehandWorkspace(base, settings)?.let {
             freehandExecutor(it, base, assistant, model)
         }
+        val managed = if (freehand != null) null else managedContext(base, assistant, model, settings, readOnly = true)
         var memory: FreehandMemorySummary? = null
         val draft = draftParts.takeUnless { it.isEmptyInputMessage() }
         val freehandMode = freehand != null || cli?.isFreehandAgy == true
@@ -21842,6 +21870,7 @@ class ChatService(
                 globalTexts = settings.promptTexts(null),
                 requestAssistant = assistant,
                 preview = base,
+                managedContext = managed,
             )()
             val snapshot = initial.withSafeProviderRenamesAndFilter(model, settings, policy)
             if (freehand != null) {
@@ -21893,10 +21922,18 @@ class ChatService(
                     boardDeliveryText = boardDelivery?.text,
                 )
                 val visible = companionVisible(conversation, assistant)
+                val working = managed?.takeIf { it.hasWorkingCopy(all) }?.project(all)
+                if (working != null) {
+                    memory = withContext(Dispatchers.IO) { managed.summary(all) }
+                    if (memory?.active == true || memory?.pending == true) {
+                        freehandRetainedIds = working.mapTo(hashSetOf()) { it.id.toString() }
+                    }
+                }
                 val assembled = assembleStandardApiPreview(
                     ctx = ctx,
                     turn = turn,
                     allMessages = all,
+                    workingCopy = working,
                     ownText = ownRaw.removePrefix("\n"),
                     ownSegments = ownSegments,
                     assistant = assistant,
@@ -22010,6 +22047,12 @@ class ChatService(
     internal suspend fun restoreFreehandOriginalMemory(conversationId: Uuid) =
         freehandMemory(conversationId) { store, _ -> store.restore() }
 
+    private fun updateFreehandMemory(id: Uuid, base: Conversation, update: () -> Unit) {
+        check(sessions[id]?.isGenerating != true && !base.hasPendingApproval) { "请先停止生成或完成审批。" }
+        update()
+        synchronized(previews) { previews.entries.removeAll { it.value.conversation.id == id } }
+    }
+
     private suspend fun freehandMemory(
         id: Uuid, update: ((FreehandTranscriptStore, List<UIMessage>) -> Unit)? = null,
     ): FreehandMemorySummary = withContext(Dispatchers.IO) {
@@ -22017,17 +22060,19 @@ class ChatService(
         val settings = settingsStore.settingsFlow.first()
         val policy = ContextJournal.policy(id)
         val assistant = policy.assistant(checkNotNull(base.effectiveAssistant(settings)))
-        val workspace = checkNotNull(freehandWorkspace(base, settings)) { "当前会话未使用 Freehand。" }
         check(base.cliSession == null) { "仅原生 API 聊天支持整理工作稿。" }
         val model = checkNotNull(settings.findModelById(sessions[id]?.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId))
+        val workspace = freehandWorkspace(base, settings)
+        if (workspace == null) {
+            val managed = checkNotNull(managedContext(base, assistant, model, settings)) { "仅原生 API 聊天支持整理工作稿。" }
+            val messages = policy.project(base).currentMessages
+            if (update != null) updateFreehandMemory(id, base) { update(managed.editable, messages.limitContext(assistant.contextMessageLimit)) }
+            return@withContext managed.summary(messages)
+        }
         val runtime = freehandExecutor(workspace, base, assistant, model)
         val store = runtime.store
         val history = policy.project(base).currentMessages.limitContext(assistant.contextMessageLimit)
-        if (update != null) {
-            check(sessions[id]?.isGenerating != true && !base.hasPendingApproval) { "请先停止生成或完成审批。" }
-            update(store, history)
-            synchronized(previews) { previews.entries.removeAll { it.value.conversation.id == id } }
-        }
+        if (update != null) updateFreehandMemory(id, base) { update(store, history) }
         val snapshot = toolSnapshotProviderFor(
             conversationId = id,
             assistantId = assistant.id,
@@ -22109,6 +22154,7 @@ class ChatService(
         val freehand = if (base.cliSession != null || model == null) null else freehandWorkspace(base, settings)?.let {
             freehandExecutor(it, base, assistant, model)
         }
+        val managed = if (freehand != null || model == null) null else managedContext(base, assistant, model, settings, readOnly = true)
         val workspace = base.effectivePrimaryWorkspaceId(settings)?.toString()?.let { workspaceRepository.getById(it) }
         val snapshot = if (model == null) null else runCatching {
             val initial = if (conversationAssistant != null) {
@@ -22122,6 +22168,7 @@ class ChatService(
                     globalTexts = settings.promptTexts(null),
                     requestAssistant = assistant,
                     preview = base,
+                    managedContext = managed,
                 )()
             } else {
                 chatToolFactory.createSnapshot(
@@ -22141,6 +22188,7 @@ class ChatService(
         }.getOrNull()
         val freehandName = snapshot?.freehandWireName()
         val activeMessages = freehand?.project(conversation.currentMessages, freehandName, readOnly = true)
+            ?: managed?.project(conversation.currentMessages)
             ?: conversation.currentMessages.limitContext(assistant.contextMessageLimit)
         val memories = if (freehand != null) emptyList() else memoriesFor(assistant).projectMemory(policy, assistant.memoryId)
         val memoryPrompt = if (freehand == null && assistant.enableMemory) {
@@ -27099,7 +27147,7 @@ internal suspend fun codexContextHasInputImageWithProjection(
     freehand: Boolean = false,
     projectFreehandReadOnly: (suspend (List<UIMessage>) -> List<UIMessage>)? = null,
 ): Boolean {
-    val effective = if (freehand && projectFreehandReadOnly != null) {
+    val effective = if (projectFreehandReadOnly != null) {
         runCatching { projectFreehandReadOnly(messages) }
             .onFailure { if (it is CancellationException) throw it }
             .getOrNull()

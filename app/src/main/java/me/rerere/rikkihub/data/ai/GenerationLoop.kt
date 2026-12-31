@@ -189,8 +189,11 @@ import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.freehand.FreehandEditDrop
-import me.rerere.rikkihub.data.freehand.withDroppedFreehandEdit
+import me.rerere.rikkihub.data.freehand.ManagedContext
+import me.rerere.rikkihub.data.freehand.withFreehandEdit
 import me.rerere.rikkihub.data.freehand.withFreehandContextTokens
+import me.rerere.rikkihub.data.freehand.withFreehandNotes
+import me.rerere.rikkihub.data.freehand.withRejectedContext
 import me.rerere.rikkihub.data.ai.transformers.PreAssemblyTransformer
 import me.rerere.rikkihub.data.model.legacyMainPrompt
 import java.io.File
@@ -547,6 +550,7 @@ private data class ProviderRequestInputs(
     val deliverProjects: Boolean = false,
     val cliChat: CliChatOptions? = null,
     val cliBackground: Boolean = false,
+    val managedContext: ManagedContext? = null,
 )
 
 /**
@@ -815,6 +819,8 @@ class GenerationLoop(
          * 不经网络重试路径，直接终止生成。
          */
         toolSnapshotProvider: (suspend () -> ChatToolSnapshot)? = null,
+        /** 普通 API 主聊的工作稿，发送时用它代替完整历史。 */
+        managedContext: ManagedContext? = null,
         /** 用量记到哪个来源；null = 对话（CHAT，记在 [conversationId] 与 [assistant] 名下） */
         usageTag: UsageTag? = null,
         /** 本次生成的提示词模板：快照取不到时（拒绝、刷新失败）也用它，不回落出厂默认。 */
@@ -1372,6 +1378,7 @@ class GenerationLoop(
                     cliChat = cliChat,
                     cliBackground = usageTag?.source == UsageSource.MEMORY,
                     requestObserver = requestObserver,
+                    managedContext = managedContext,
                     onFreehandRollback = { updated ->
                         messages = updated
                         saveFreehandCheckpoint(updated)
@@ -1649,7 +1656,7 @@ class GenerationLoop(
                 )
                 notifyObserver(eventsObserver, stepFinished)
                 send(stepFinished)
-                if (freehand != null) withContext(Dispatchers.IO) { freehand.store.accept() }
+                (freehand?.store ?: managedContext?.store)?.let { withContext(Dispatchers.IO) { it.accept() } }
                 if (toolCallRefs.isEmpty()) {
                     // 伪工具读写给模型回了提示或报错：让它看到后再答一次
                     if (settled.retry) continue
@@ -2175,6 +2182,7 @@ class GenerationLoop(
                 resolvedId?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID
             }
             if (commandParts.isNotEmpty()) checkNotNull(freehand).beginBatch(messages, commandParts.first().tool.toolName)
+            if (toolsToProcess.isNotEmpty()) managedContext?.beginBatch(messages)
             val toolLimit = if (freehand != null) 1 else settings.toolExecution.effectiveLimit()
             fun runsInParallel(ref: ToolPartRef): Boolean {
                 if (toolLimit <= 1 || scheduling == null) return false
@@ -2278,7 +2286,7 @@ class GenerationLoop(
             // 合并时以 messages 里最新的 part metadata 为准, 避免执行前的 tool 快照覆盖它。
             // 回写严格按 part 下标定位: 空 id / 重复 id / 同 id 复用已执行 call 时,
             // 新结果只进自己的 part, 不覆盖已执行历史, 也不把两个 call 混为一个。
-            val dropped = if (commandParts.isEmpty()) null else freehand?.finishBatch(commandParts.size)
+            val transcriptEdit = if (commandParts.isEmpty()) null else freehand?.finishBatch(commandParts.size)
             val executedByIndex = executedTools.associate { it.partIndex to it.tool }
             val lastMessage = messages.last()
             val updatedParts = lastMessage.parts.mapIndexed { index, part ->
@@ -2289,8 +2297,8 @@ class GenerationLoop(
             }
             messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
             if (freehand?.contextUsage == true) messages = messages.withFreehandContextTokens()
-            if (dropped != null) {
-                messages = messages.withDroppedFreehandEdit(dropped)
+            if (transcriptEdit != null) {
+                messages = messages.withFreehandEdit(transcriptEdit)
                 saveFreehandCheckpoint(messages)
             }
             send(GenerationChunk.Messages(messages, activeStepMap, activeStepMap?.messageId))
@@ -2698,6 +2706,7 @@ class GenerationLoop(
         exposeUpload: Boolean = true,
         requestConversationTitle: Boolean = false,
         requestObserver: ProviderRequestObserver? = null,
+        managedContext: ManagedContext? = null,
         onFreehandRollback: suspend (List<UIMessage>) -> Unit = {},
         onPreserveInterruptedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Boolean = { _, _ -> false },
         onAttemptReplaced: ((Uuid, Uuid, Boolean) -> Unit)? = null,
@@ -2751,6 +2760,7 @@ class GenerationLoop(
             deliverProjects = continuation == null,
             cliChat = cliChat,
             cliBackground = cliBackground,
+            managedContext = managedContext,
             assistant = assistant,
             settings = settings,
             transformers = transformers,
@@ -2791,9 +2801,10 @@ class GenerationLoop(
 
         // 接口拒收整理后的历史时退回上一版，并记下原因，重试和之后的请求都会告诉模型。
         suspend fun rollbackFreehandEdit(error: Throwable): Boolean {
-            if (freehand?.store?.rollback(error) != true) return false
+            if ((freehand?.store ?: managedContext?.store)?.rollback(error) != true) return false
             val detail = generateSequence(error) { it.cause }.filterIsInstance<HttpException>().first().message
-            messages = messages.withDroppedFreehandEdit(FreehandEditDrop.REJECTED, detail)
+            messages = if (freehand != null) messages.withFreehandEdit(FreehandEditDrop.REJECTED, detail)
+                else messages.withRejectedContext(detail)
             onFreehandRollback(messages)
             return true
         }
@@ -3299,7 +3310,7 @@ class GenerationLoop(
         )
         val (preTransformers, postTransformers) = transformers.partition { it is PreAssemblyTransformer }
         val chat = freehand?.project(history, wireName, trackReferences = provider is ProviderSetting.AntigravityCli)
-            ?: history.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
+            ?: (managedContext?.project(history) ?: history.limitContext(assistant.contextMessageLimit)).runTransformers(preTransformers)
         val assembled = if (turn != null) {
             // 酒馆组装：系统块、世界书、库条目、深度注入按预设布局落位，聊天消息原样保留。
             // 其余转换器在组装之后——它们要看到完整的请求消息（文档包装、OCR、消息模板……）
@@ -3329,7 +3340,9 @@ class GenerationLoop(
         // 内置 Antigravity 自己管理上下文，不报用量。
         val internalMessages = freehand?.annotate(
             wireMessages, snapshot.texts, usage = freehand.contextUsage && provider !is ProviderSetting.AntigravityCli,
-        ) ?: wireMessages
+        ) ?: if (managedContext == null) wireMessages else {
+            wireMessages.withFreehandNotes(history, snapshot.texts, usage = false, window = null)
+        }
         val clearBuiltInTools = freehand != null || cliChat?.pureTextWithoutTools == true
         val params = TextGenerationParams(
             model = if (clearBuiltInTools) model.copy(tools = emptySet()) else model,

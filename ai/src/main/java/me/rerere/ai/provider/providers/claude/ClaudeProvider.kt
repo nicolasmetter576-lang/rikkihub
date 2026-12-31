@@ -293,6 +293,7 @@ class ClaudeProvider(
     private val generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.Claude> {
     val identity = ClaudeCodeIdentity(identityDir)
+    private val staleThinking = ClaudeStaleThinking()
 
     override suspend fun listModels(providerSetting: ProviderSetting.Claude): List<Model> =
         withContext(Dispatchers.IO) {
@@ -379,13 +380,23 @@ class ClaudeProvider(
         params: TextGenerationParams,
     ): TextGenerationResult {
         val (body, autoTitleInjected) = buildMessageRequestWithMetadata(providerSetting, messages, params)
-        return executeWithDeepSeekTitleFallback(
-            autoTitleInjected = autoTitleInjected,
-            primary = { generateTextOnceWithBody(providerSetting, params, body) },
-            fallbackWithoutTitle = {
-                generateTextOnceWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(body))
-            },
-        )
+        // 两种补救可能先后发生，后一次请求沿用前一次已经去掉的字段。
+        var withTitle = autoTitleInjected
+        return staleThinking.execute(providerSetting.thinkingService(), body) { current ->
+            executeWithDeepSeekTitleFallback(
+                autoTitleInjected = withTitle,
+                primary = {
+                    generateTextOnceWithBody(
+                        providerSetting, params,
+                        if (autoTitleInjected && !withTitle) stripAutoInjectedDeepSeekTitle(current) else current,
+                    )
+                },
+                fallbackWithoutTitle = {
+                    withTitle = false
+                    generateTextOnceWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(current))
+                },
+            )
+        }
     }
 
     private suspend fun generateTextOnceWithBody(
@@ -483,12 +494,22 @@ class ClaudeProvider(
                 streamSinglePass(providerSetting, params, requestBody, cred.value, cred.displayLabel)
             }.releaseOnFirstChunk(requestBody)
         }
-        return streamWithDeepSeekTitleFallback(
-            autoTitleInjected = autoTitleInjected,
-            primary = { streamForBody(body) },
-            fallbackWithoutTitle = { streamForBody(stripAutoInjectedDeepSeekTitle(body)) },
-        )
+        var withTitle = autoTitleInjected
+        return staleThinking.stream(providerSetting.thinkingService(), body) { current ->
+            streamWithDeepSeekTitleFallback(
+                autoTitleInjected = withTitle,
+                primary = {
+                    streamForBody(if (autoTitleInjected && !withTitle) stripAutoInjectedDeepSeekTitle(current) else current)
+                },
+                fallbackWithoutTitle = {
+                    withTitle = false
+                    streamForBody(stripAutoInjectedDeepSeekTitle(current))
+                },
+            )
+        }
     }
+
+    private fun ProviderSetting.Claude.thinkingService() = "$id $baseUrl"
 
     private fun streamSinglePass(
         providerSetting: ProviderSetting.Claude,

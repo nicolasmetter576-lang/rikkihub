@@ -9,6 +9,11 @@ sealed class LocalToolOption {
     @SerialName("javascript_engine")
     data object JavascriptEngine : LocalToolOption()
 
+    /** 整理发送给模型的上下文。只由普通 API 主聊提供，[LocalTools.getTools] 不认它。 */
+    @Serializable
+    @SerialName("manage_context")
+    data object ManageContext : LocalToolOption()
+
     @Serializable
     @SerialName("time_info")
     data object TimeInfo : LocalToolOption()

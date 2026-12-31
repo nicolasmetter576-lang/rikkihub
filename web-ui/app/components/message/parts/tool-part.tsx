@@ -418,6 +418,52 @@ function getToolTitle(
   return t("tool_part.tool_call_with_name", { toolName });
 }
 
+/** Opens the context view of the current chat, where the working copy can be undone or dropped. */
+export const OpenWorkingCopyContext = React.createContext<(() => void) | undefined>(undefined);
+
+function getContextEditReason(output: unknown, metadata: Record<string, unknown> | null | undefined) {
+  return getStringField(metadata?.freehand_dropped_edit, "detail") || getStringField(output, "error");
+}
+
+function ContextEditDetail({ output, reason }: { output: unknown; reason?: string }) {
+  const { t } = useTranslation("message");
+  const open = React.useContext(OpenWorkingCopyContext);
+  if (reason) {
+    return (
+      <p className="select-text text-xs text-muted-foreground wrap-anywhere">
+        {t("tool_part.context_edit_reason", { reason, interpolation: { escapeValue: false } })}
+      </p>
+    );
+  }
+  if (!isRecord(output)) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <span className="tabular-nums">
+        {t("tool_part.context_edit_tokens", {
+          before: Number(output.estimated_tokens_before).toLocaleString(),
+          after: Number(output.estimated_tokens_after).toLocaleString(),
+        })}
+      </span>
+      {open && (
+        <Button type="button" size="xs" variant="outline" onClick={(event) => { event.stopPropagation(); open(); }}>
+          {t("tool_part.context_edit_open")}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** The model API can still reject an edit after the tool reported it as loaded. */
+function getContextEditTitle(output: unknown, metadata: Record<string, unknown> | null | undefined, t: TFunction) {
+  const status = getStringField(output, "status");
+  if (!status) return t("tool_part.builtin.manage_context");
+  if (status === "unchanged") return t("tool_part.builtin.manage_context_unchanged");
+  if (status !== "loaded" || !isRecord(output) || metadata?.freehand_dropped_edit) {
+    return t("tool_part.builtin.manage_context_failed");
+  }
+  return t("tool_part.builtin.manage_context_loaded", { before: output.messages_before, after: output.messages_after });
+}
+
 const FILE_SUMMARY_MAX_LINES = 10;
 const ACP_SUMMARY_MAX_LINES = 8;
 const WRITING_OPERATIONS: ReadonlySet<string> = new Set(["write", "create", "edit", "append"]);
@@ -1718,6 +1764,7 @@ export function ToolPart({
         const reviewedTitle = toolReviewTitle(toolReview, t);
         if (reviewedTitle) return reviewedTitle;
       }
+      if (tool.toolName === "manage_context") return getContextEditTitle(outputContent, tool.metadata, t);
       if (!isAcp) return getToolTitle(tool.toolName, args, t, isWorkspaceShell);
       if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
         const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
@@ -1746,7 +1793,7 @@ export function ToolPart({
       return getAcpToolTitle(tool, acpMeta);
     })();
     return withWorkspacePrefix(base, multiWorkspaceName);
-  }, [acpMeta, args, command, isAcp, isCommand, isWorkspaceShell, multiWorkspaceName, shellDescription, t, tool, toolReview, contact, workLabel]);
+  }, [acpMeta, args, command, isAcp, isCommand, isWorkspaceShell, multiWorkspaceName, outputContent, shellDescription, t, tool, toolReview, contact, workLabel]);
   const approvalDecisionId = toolReview?.decisionId || tool.toolCallId;
   const received = !isExecuted && submittedDecision === approvalDecisionId &&
     (tool.approvalState.type === "pending" || (loading && tool.approvalState.type === "approved"));
@@ -1874,9 +1921,13 @@ export function ToolPart({
     return withWorkspacePrefix(argTitle || t("tool_part.subagent"), multiWorkspaceName);
   }, [isSubagent, multiWorkspaceName, subagentMeta, args, title, t]);
 
+  const isContextEdit = tool.toolName === "manage_context" && isExecuted && !isDenied;
+  const contextEditReason = isContextEdit ? getContextEditReason(outputContent, tool.metadata) : undefined;
+  const showContextEdit = Boolean(contextEditReason) ||
+    (isContextEdit && !tool.metadata?.freehand_dropped_edit && getStringField(outputContent, "status") === "loaded");
   const showPendingShellCommand = isWorkspaceShell && isPending && !isCommand;
   const hasExtraContent =
-    !!waitReason || received || readFailed ||
+    !!waitReason || received || readFailed || showContextEdit ||
     !!contact?.text || !!contact?.error ||
     (tool.toolName === TOOL_NAMES.MEMORY &&
       (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
@@ -2072,6 +2123,7 @@ export function ToolPart({
                 expanded={expanded && !drawerOpen}
               />
             )}
+            {showContextEdit && <ContextEditDetail output={outputContent} reason={contextEditReason} />}
             {contact && <div className="space-y-1 whitespace-pre-wrap break-words select-text">
               {contact.text && <p>{contact.text}</p>}
               {contact.error && <p className="text-destructive">{contact.error}</p>}

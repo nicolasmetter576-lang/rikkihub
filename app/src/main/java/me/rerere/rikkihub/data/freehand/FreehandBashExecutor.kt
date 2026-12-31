@@ -132,9 +132,12 @@ internal class FreehandBashExecutor private constructor(
     private val distro: String,
     /** 是否把上下文用量告诉模型。 */
     val contextUsage: Boolean,
+    /** 是否让模型整理 transcript.json。[nativeContext] 时由 CLI 自己管理。 */
+    private val contextEditing: Boolean,
+    historyStamp: String,
     private val isCurrent: () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
-    val store = FreehandTranscriptStore(root, workspace.id, conversationId, host, stamp)
+    val store = FreehandTranscriptStore(root, workspace.id, conversationId, host, historyStamp, legacyPolicyStamp = stamp)
     private val outputs = FreehandOutputStore(root)
     private val token = Uuid.random().toString()
     private val remoteTarget = endpoint?.takeIf { mounts.filesScope == null }?.let {
@@ -177,8 +180,9 @@ internal class FreehandBashExecutor private constructor(
                         ws.unavailableReason != null -> "unavailable (${ws.unavailableReason})"
                         !ws.shellReady -> "command backend not ready"
                         ws.availableToolNames.isEmpty() -> "command tool disabled"
-                        ws.isPrimary -> "ready (supports transcript & commands)"
-                        else -> "ready (isolated command execution only; does not share primary process or transcript)"
+                        ws.isPrimary -> if (contextEditing) "ready (supports transcript & commands)" else "ready (supports commands)"
+                        else -> "ready (isolated command execution only; does not share primary process" +
+                            (if (contextEditing) " or transcript)" else ")")
                     }
                     appendLine("- `${ws.label}` ($roleTag · $kindTag): $status")
                 }
@@ -187,7 +191,7 @@ internal class FreehandBashExecutor private constructor(
         } else null
         if (name != null) return listOfNotNull(
             FreehandPrompts.render(
-                "$promptDirectory/transcript.json", name, tools.map { it.name }.filterNot { it == name }, texts,
+                "$promptDirectory/transcript.json".takeIf { contextEditing }, name, tools.map { it.name }.filterNot { it == name }, texts,
             ),
             environmentLine(texts),
             multiWorkspaceBlock,
@@ -372,7 +376,7 @@ internal class FreehandBashExecutor private constructor(
     private fun stage() {
         if (staged != null) return
         val task = source?.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && it.parts.none { part -> part.isFreehandDelivery } }?.id
-        val transcript = if (nativeContext) null else FreehandTranscript(checkNotNull(outbound), task)
+        val transcript = if (nativeContext || !contextEditing) null else FreehandTranscript(checkNotNull(outbound), task)
         if (remote != null) {
             if (!created) {
                 active += token
@@ -423,12 +427,12 @@ internal class FreehandBashExecutor private constructor(
         source.use { it.copyTo(output) }
     }
 
-    /** 采用这一批命令对 transcript.json 的修改。模型改过而没有采用时返回原因，没有改过时返回 null。 */
-    suspend fun finishBatch(expected: Int): FreehandEditDrop? = withContext(Dispatchers.IO) {
+    /** 采用这一批命令对 transcript.json 的修改。没有改过或内容不变时返回 null。 */
+    suspend fun finishBatch(expected: Int): FreehandEditResult? = withContext(Dispatchers.IO) {
         val before = staged ?: return@withContext null
         val drop = when {
             completed != expected -> if (timedOut) FreehandEditDrop.TIMEOUT else FreehandEditDrop.INCOMPLETE
-            !isCurrent() -> FreehandEditDrop.CHANGED
+            !isCurrent() || !repo.freehandContextEditing -> FreehandEditDrop.CHANGED
             else -> try {
                 verifyAuthorization()
                 null
@@ -448,8 +452,10 @@ internal class FreehandBashExecutor private constructor(
             val open = { temp?.inputStream() ?: openFreehandFile(store.exchange, "transcript.json") }
             if (drop != null) return@withContext drop.takeUnless { before.isUnchanged(open) }
             val edit = before.parse(open, vision, ::readImage)
-            if (edit != null) store.propose(checkNotNull(source), edit)
-            null
+            edit?.let {
+                store.propose(checkNotNull(source), it)
+                it.loaded
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -585,11 +591,16 @@ internal class FreehandBashExecutor private constructor(
             val stamp = freehandDigest(listOf(host, cwd, scope, mounts, assistant.id, model.id, model.modelId,
                 model.inputModalities, assistant.contextMessageLimit, conversation.generation,
                 conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id, JsonInstant.encodeToString(policy)).toString())
+            // 工作稿不看模型，换模型后继续使用。命令授权和长输出回读仍按 [stamp] 区分模型。
+            val historyStamp = freehandDigest(listOf("history", cwd, scope, mounts, assistant.id, assistant.contextMessageLimit,
+                conversation.generation, conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id,
+                JsonInstant.encodeToString(policy)).toString())
             val owner = if (workerId == null) conversation.id.toString() else "${conversation.id}.task-$workerId"
             FreehandBashExecutor(root.canonicalFile, upload.canonicalFile, repo, workspace, owner, model, cwd, mounts,
                 if (workspace.isLocal) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp,
                 if (workerId == null) assistant.contextMessageLimit else 0, nativeContext,
-                repo.rootfsEnvironment(workspace)?.distro ?: "Linux", repo.freehandContextUsage,
+                repo.rootfsEnvironment(workspace)?.distro ?: "Linux", repo.freehandContextUsage, repo.freehandContextEditing,
+                historyStamp,
                 { isCurrent() && ContextJournal.policy(conversation.id, role) == policy })
         }
     }

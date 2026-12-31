@@ -75,6 +75,7 @@ export const BUILTIN_TOOL_TYPES = ["search", "url_context", "image_generation"] 
 /** Order mirrors LocalToolOption in LocalToolOption.kt; wire format is { type }. */
 export const LOCAL_TOOL_TYPES: LocalToolType[] = [
   "javascript_engine",
+  "manage_context",
   "time_info",
   "clipboard",
   "tts",

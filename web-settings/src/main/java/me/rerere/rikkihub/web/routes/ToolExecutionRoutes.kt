@@ -56,7 +56,8 @@ data class ToolExecutionDto(
     val maxParallelLimit: Int = MAX_PARALLEL_TOOL_CALLS,
     val builtinTools: List<BuiltinToolExecutionDto>,
     val mcpTools: List<McpToolExecutionDto>,
-    val freehandContextUsage: Boolean = false,
+    val freehandContextUsage: Boolean = true,
+    val freehandContextEditing: Boolean = true,
 )
 
 @Serializable
@@ -91,6 +92,7 @@ fun projectToolExecution(settings: Settings): ToolExecutionDto {
         parallel = config.parallel,
         maxParallel = config.maxParallel.coerceIn(1, MAX_PARALLEL_TOOL_CALLS),
         freehandContextUsage = config.freehandContextUsage,
+        freehandContextEditing = config.freehandContextEditing,
         builtinTools = ToolConcurrencyDefaults.configurableIds().map { id ->
             val spec = BuiltinToolCatalog.require(id)
             BuiltinToolExecutionDto(
@@ -119,13 +121,13 @@ fun projectToolExecution(settings: Settings): ToolExecutionDto {
     )
 }
 
-private val TOOL_EXECUTION_KEYS = setOf("parallel", "maxParallel", "builtinOverrides", "mcpTools", "freehandContextUsage")
+private val TOOL_EXECUTION_KEYS = setOf("parallel", "maxParallel", "builtinOverrides", "mcpTools", "freehandContextUsage", "freehandContextEditing")
 private val MCP_TOOL_PATCH_KEYS = setOf("serverId", "tool", "parallel")
 
 /**
  * merge-patch（纯函数，单测直接断言）：
  * - 未知键 / 空对象 → 400；
- * - `parallel`、`freehandContextUsage` 布尔；`maxParallel` 1..[MAX_PARALLEL_TOOL_CALLS] 的 JSON 整数；
+ * - `parallel`、`freehandContextUsage`、`freehandContextEditing` 布尔；`maxParallel` 1..[MAX_PARALLEL_TOOL_CALLS] 的 JSON 整数；
  * - `builtinOverrides`：`{id: true|false|null}`，id 必须是可配置的内置工具；与默认值相同
  *   或为 null 时移除覆盖；
  * - `mcpTools`：`[{serverId, tool, parallel: true|false|null}]`，服务器与工具必须存在。
@@ -140,6 +142,9 @@ fun mergeToolExecution(settings: Settings, body: JsonObject): Settings {
     }
     body["freehandContextUsage"]?.let { value ->
         config = config.copy(freehandContextUsage = value.booleanOrThrow("freehandContextUsage"))
+    }
+    body["freehandContextEditing"]?.let { value ->
+        config = config.copy(freehandContextEditing = value.booleanOrThrow("freehandContextEditing"))
     }
     body["maxParallel"]?.let { value ->
         config = config.copy(maxParallel = value.boundedIntOrThrow("maxParallel", 1, MAX_PARALLEL_TOOL_CALLS))

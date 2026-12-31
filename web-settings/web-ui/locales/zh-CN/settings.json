@@ -233,6 +233,10 @@
         "label": "JavaScript 引擎",
         "desc": "在手机上的 QuickJS 沙箱里执行 JS 代码做计算和脚本处理；没有 DOM，也没有 Node.js API。"
       },
+      "manage_context": {
+        "label": "整理上下文",
+        "desc": "让助手精简后续发送给它的内容。聊天记录不变，可在「上下文构成」恢复原文。对话中途开关会让提示词缓存重建一次。"
+      },
       "time_info": {
         "label": "时间信息",
         "desc": "从手机获取当前日期、星期、时间和时区。"

@@ -4,7 +4,8 @@ import me.rerere.common.prompt.PromptTexts
 
 internal object FreehandPrompts {
     fun render(
-        transcriptPath: String,
+        /** null 表示不让模型整理上下文，也就没有经文件加图片的办法。 */
+        transcriptPath: String?,
         wireName: String,
         collaboration: Collection<String> = emptyList(),
         texts: PromptTexts = PromptTexts.ORIGINAL_EN,
@@ -18,6 +19,7 @@ internal object FreehandPrompts {
                 "tools" to collaboration.joinToString(texts.text("prompt.freehand_tool_separator")),
             )
         }
-        return texts.text("prompt.freehand_runtime", "commands" to commands, "transcript_path" to transcriptPath)
+        return if (transcriptPath == null) texts.text("prompt.freehand_runtime_without_editing", "commands" to commands)
+        else texts.text("prompt.freehand_runtime", "commands" to commands, "transcript_path" to transcriptPath)
     }
 }

@@ -2684,8 +2684,13 @@ class WorkspaceRepository internal constructor(
     private val unconfirmedAgyCommands = java.util.concurrent.ConcurrentHashMap<Uuid, Set<String>>()
 
     internal val freehandContextUsage get() = settingsStore.settingsFlow.value.toolExecution.freehandContextUsage
+    internal val freehandContextEditing get() = settingsStore.settingsFlow.value.toolExecution.freehandContextEditing
 
-    /** 所有 Freehand 工作区共用的一个开关。 */
+    /** 这两个开关由所有 Freehand 工作区共用。 */
+    suspend fun setFreehandContextEditing(enabled: Boolean) = settingsStore.update {
+        it.copy(toolExecution = it.toolExecution.copy(freehandContextEditing = enabled))
+    }
+
     suspend fun setFreehandContextUsage(enabled: Boolean) = settingsStore.update {
         it.copy(toolExecution = it.toolExecution.copy(freehandContextUsage = enabled))
     }

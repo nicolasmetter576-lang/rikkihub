@@ -86,13 +86,20 @@ class ToolExecutionRoutesTest {
     }
 
     @Test
-    fun `freehand context usage is off until asked for and leaves parallel settings alone`() {
-        assertFalse(projectToolExecution(settings).freehandContextUsage)
-        val on = mergeToolExecution(settings, buildJsonObject { put("freehandContextUsage", true) })
-        assertTrue(projectToolExecution(on).freehandContextUsage)
-        assertEquals(settings.toolExecution, on.toolExecution.copy(freehandContextUsage = false))
-        assertTrue(mergeToolExecution(on, buildJsonObject { put("maxParallel", 4) }).toolExecution.freehandContextUsage)
-        assertBadRequest(buildJsonObject { put("freehandContextUsage", "yes") })
+    fun `freehand context options default to on and leave parallel settings alone`() {
+        val initial = projectToolExecution(settings)
+        assertTrue(initial.freehandContextUsage && initial.freehandContextEditing)
+        for (key in listOf("freehandContextUsage", "freehandContextEditing")) {
+            val off = mergeToolExecution(settings, buildJsonObject { put(key, false) })
+            val projected = projectToolExecution(off)
+            assertEquals(key != "freehandContextUsage", projected.freehandContextUsage)
+            assertEquals(key != "freehandContextEditing", projected.freehandContextEditing)
+            assertEquals(settings.toolExecution,
+                off.toolExecution.copy(freehandContextUsage = true, freehandContextEditing = true))
+            assertEquals(off.toolExecution.copy(maxParallel = 4),
+                mergeToolExecution(off, buildJsonObject { put("maxParallel", 4) }).toolExecution)
+            assertBadRequest(buildJsonObject { put(key, "yes") })
+        }
     }
 
     @Test

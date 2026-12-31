@@ -15,21 +15,33 @@ import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import kotlin.uuid.Uuid
 
+/** 一批命令改过 transcript.json 之后的结果。 */
+internal sealed interface FreehandEditResult
+
+/** 修改已载入，从下一次请求起发送。消息数不含单独的工具结果，token 是前后同一口径的估算。 */
+internal data class FreehandEditLoaded(
+    val messagesBefore: Int, val messagesAfter: Int, val tokensBefore: Int, val tokensAfter: Int,
+) : FreehandEditResult
+
 /** 模型对 transcript.json 的修改没有被采用的原因，对应提示词键 `freehand.edit.<id>`。 */
-internal enum class FreehandEditDrop(val id: String) {
+internal enum class FreehandEditDrop(val id: String) : FreehandEditResult {
     TIMEOUT("timeout"),
     INCOMPLETE("incomplete"),
     CHANGED("changed"),
     INVALID("invalid"),
     UNREADABLE("unreadable"),
     REJECTED("rejected"),
+    /** `manage_context` 的修改被接口拒收。其余失败由工具当场说明。 */
+    CONTEXT_REJECTED("context_rejected"),
 }
 
 // 只在工具记录里存原因和数字，发送时才写成文字。聊天原文和 transcript.json 都不含这些说明，
 // 每条说明固定跟着自己的那次调用，已发送的前缀不会变。
 private const val DROPPED_EDIT = "freehand_dropped_edit"
+private const val LOADED_EDIT = "freehand_loaded_edit"
 private const val CONTEXT_TOKENS = "freehand_context_tokens"
 private const val MAX_DETAIL_CHARS = 300
+private val LOADED_FIELDS = listOf("messages_before", "messages_after", "tokens_before", "tokens_after")
 
 private fun UIMessagePart.Tool.with(key: String, value: JsonElement) =
     copy(metadata = JsonObject(metadata.orEmpty() + (key to value)))
@@ -43,14 +55,49 @@ private fun List<UIMessage>.editLastTool(accept: (UIMessagePart.Tool) -> Boolean
     return toMutableList().apply { set(index, message.copy(parts = parts)) }
 }
 
-/** 记在最近一次 Freehand 命令上，修改就是那一批命令留下的。 */
-internal fun List<UIMessage>.withDroppedFreehandEdit(drop: FreehandEditDrop, detail: String? = null): List<UIMessage> =
+/** 记在最近一次 Freehand 命令上，修改就是那一批命令留下的。接口拒收时，没有生效的说明替换已载入的说明。 */
+internal fun List<UIMessage>.withFreehandEdit(result: FreehandEditResult, detail: String? = null): List<UIMessage> =
     editLastTool({ it.isExecuted && it.issuedWorkspaceIdentity?.mode == WorkspaceToolMode.FREEHAND }) { tool ->
-        tool.with(DROPPED_EDIT, buildJsonObject {
-            put("reason", drop.id)
-            if (!detail.isNullOrBlank()) put("detail", detail.trim().take(MAX_DETAIL_CHARS))
-        })
+        when (result) {
+            is FreehandEditDrop -> tool.dropped(result, detail)
+            is FreehandEditLoaded -> tool.with(LOADED_EDIT, buildJsonObject {
+                put("messages_before", result.messagesBefore)
+                put("messages_after", result.messagesAfter)
+                put("tokens_before", result.tokensBefore)
+                put("tokens_after", result.tokensAfter)
+            })
+        }
     }
+
+/** 执行 `manage_context` 时记在调用上：它留下了修改。工具改名后仍认得出。 */
+internal val CONTEXT_EDIT_LOADED = buildJsonObject { put("context_edit", "loaded") }
+
+/** 接口拒收了最近一批 `manage_context` 留下的修改，已整批退回。只标记真正改动过的那几次调用。 */
+internal fun List<UIMessage>.withRejectedContext(detail: String?): List<UIMessage> {
+    val index = indexOfLast { it.getTools().isNotEmpty() }
+    if (index < 0) return this
+    val parts = this[index].parts.toMutableList()
+    var position = parts.indexOfLast { it is UIMessagePart.Tool }
+    while (position >= 0) {
+        val tool = parts[position] as? UIMessagePart.Tool ?: break
+        if (tool.metadata?.containsKey("context_edit") == true) {
+            parts[position] = tool.dropped(FreehandEditDrop.CONTEXT_REJECTED, detail)
+        }
+        if (tool.startsStep) break
+        position--
+    }
+    return toMutableList().apply { set(index, this[index].copy(parts = parts)) }
+}
+
+/** 这次 `manage_context` 的修改后来被接口拒收并退回，值是接口给出的原因。没有被拒收时为 null。 */
+internal val UIMessagePart.Tool.contextEditRejection: String?
+    get() = (metadata?.get(DROPPED_EDIT) as? JsonObject)?.let { (it["detail"] as? JsonPrimitive)?.contentOrNull.orEmpty() }
+
+private fun UIMessagePart.Tool.dropped(drop: FreehandEditDrop, detail: String?) =
+    copy(metadata = JsonObject(metadata.orEmpty() - LOADED_EDIT)).with(DROPPED_EDIT, buildJsonObject {
+        put("reason", drop.id)
+        if (!detail.isNullOrBlank()) put("detail", detail.trim().take(MAX_DETAIL_CHARS))
+    })
 
 /** 把产生这批调用的那次请求的上下文大小记在最后一个结果上。模型服务没有报用量时不记。 */
 internal fun List<UIMessage>.withFreehandContextTokens(): List<UIMessage> {
@@ -77,8 +124,14 @@ internal fun List<UIMessage>.withFreehandNotes(
         val parts = message.parts.map { part ->
             if (part !is UIMessagePart.Tool || !part.isExecuted) return@map part
             val dropped = part.metadata?.get(DROPPED_EDIT) as? JsonObject
+            val loaded = part.metadata?.get(LOADED_EDIT) as? JsonObject
             val used = if (usage) (part.metadata?.get(CONTEXT_TOKENS) as? JsonPrimitive)?.intOrNull else null
             val notes = listOfNotNull(
+                loaded?.let { change ->
+                    texts.text("freehand.edit.loaded", *LOADED_FIELDS.map { name ->
+                        name to (change[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    }.toTypedArray())
+                },
                 dropped?.let {
                     fun field(name: String) = (it[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
                     texts.text("freehand.edit.${field("reason")}", "detail" to field("detail"))

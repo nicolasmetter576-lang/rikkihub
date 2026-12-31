@@ -83,6 +83,7 @@ import { CliPicker } from "~/components/cli-picker";
 import { CompressDialog, CompressReviewDialog, compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/components/compress-dialog";
 import { ContextRecordsDialog } from "~/components/context-records-dialog";
 import { ContextUsageDialog } from "~/components/context-usage-dialog";
+import { OpenWorkingCopyContext } from "~/components/message/parts/tool-part";
 import { ContextManager, type ContextTarget } from "~/components/context-manager";
 import {
   Dialog,
@@ -3097,6 +3098,8 @@ function ConversationsPageInner() {
     (anchor: string) => setContextTarget({ tab: "records", anchor }),
     [setContextTarget],
   );
+
+  const openWorkingCopy = React.useCallback(() => setContextTarget({ tab: "preview" }), [setContextTarget]);
 
   function openContextCompression() {
     if (isCliSession) {
@@ -6411,6 +6414,7 @@ function ConversationsPageInner() {
       ) : null}
       <WorkContactContext.Provider value={work}>
       <BackgroundTasksContext.Provider value={backgroundTasks}>
+      <OpenWorkingCopyContext.Provider value={openWorkingCopy}>
       <CompanionFrame
         progress={canWork ? <WorkProgress work={work} /> : null}
         controller={companion}
@@ -6419,6 +6423,7 @@ function ConversationsPageInner() {
       >
         {chatContent}
       </CompanionFrame>
+      </OpenWorkingCopyContext.Provider>
       </BackgroundTasksContext.Provider>
       </WorkContactContext.Provider>
     </div>

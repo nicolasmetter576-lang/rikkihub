@@ -24,7 +24,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
+import me.rerere.rikkihub.data.freehand.contextEditRejection
+import me.rerere.rikkihub.utils.formatNumber
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -344,6 +347,55 @@ object GetTimeInfoToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String =
         stringResource(R.string.chat_message_tool_get_time)
+}
+
+/**
+ * 整理上下文: 标题说明结果，接口拒收后按没有生效显示
+ */
+object ManageContextToolUI : ToolUIRenderer {
+    override val toolName: String = BuiltinToolIds.MANAGE_CONTEXT
+
+    private fun ToolUIContext.status() = content.getStringContent("status")
+
+    private fun ToolUIContext.loaded() = status() == "loaded" && tool.contextEditRejection == null
+
+    private fun ToolUIContext.reason() =
+        (tool.contextEditRejection ?: content.getStringContent("error"))?.takeIf { it.isNotBlank() }
+
+    private fun ToolUIContext.number(key: String) = content.getStringContent(key)?.toIntOrNull() ?: 0
+
+    @Composable
+    override fun title(context: ToolUIContext): String = when {
+        !context.tool.isExecuted -> stringResource(R.string.chat_message_tool_context_running)
+        context.loaded() -> stringResource(
+            R.string.chat_message_tool_context_loaded, context.number("messages_before"), context.number("messages_after"),
+        )
+        context.status() == "unchanged" -> stringResource(R.string.chat_message_tool_context_viewed)
+        else -> stringResource(R.string.chat_message_tool_context_unchanged)
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean = context.loaded() || context.reason() != null
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val openWorkingCopy = LocalOpenWorkingCopy.current
+        Column {
+            Text(
+                text = if (context.loaded()) stringResource(
+                    R.string.chat_message_tool_context_tokens,
+                    context.number("estimated_tokens_before").formatNumber(), context.number("estimated_tokens_after").formatNumber(),
+                ) else stringResource(
+                    R.string.chat_message_tool_context_reason,
+                    context.reason().orEmpty(),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (openWorkingCopy != null && context.loaded()) {
+                TextButton(onClick = openWorkingCopy) { Text(stringResource(R.string.chat_message_tool_context_open)) }
+            }
+        }
+    }
 }
 
 /**

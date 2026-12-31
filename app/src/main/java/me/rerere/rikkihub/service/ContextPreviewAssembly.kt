@@ -327,9 +327,11 @@ internal suspend fun assembleStandardApiPreview(
     templateTransformer: InputMessageTransformer,
     workspaceReminderTransformer: WorkspaceReminderTransformer,
     companionVisible: Boolean,
+    /** 按条数限制截取后再整理过的消息，不能再截一次。 */
+    workingCopy: List<UIMessage>? = null,
 ): List<SegmentedPreviewMessage> {
     val workspaceOrigin = workspaceId?.let { "workspace/$it" }
-    val limited = allMessages.limitContext(assistant.contextMessageLimit)
+    val limited = workingCopy ?: allMessages.limitContext(assistant.contextMessageLimit)
     val history = TimeReminderTransformer.transform(ctx, limited)
     val initial = buildSegmentedTurnMessages(
         turn = turn,

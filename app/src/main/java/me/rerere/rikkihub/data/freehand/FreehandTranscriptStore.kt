@@ -60,6 +60,8 @@ internal class FreehandTranscriptStore(
     private val conversationId: String,
     private val hostIdentity: String,
     private val userPolicyStamp: String,
+    /** 2.164 及以前的工作稿用的标记，内容包含当时的模型。对得上就继续使用，下次保存换成新标记。 */
+    private val legacyPolicyStamp: String? = null,
 ) {
     @Serializable
     private data class Anchor(
@@ -93,9 +95,9 @@ internal class FreehandTranscriptStore(
             .filterIsInstance<UIMessagePart.Text>().filter { it.isFreehandDelivery }
     }
 
-    private fun anchor(history: List<UIMessage>): Anchor {
+    private fun anchor(history: List<UIMessage>, policyStamp: String = userPolicyStamp): Anchor {
         val hash = freehandDigest(buildString {
-            append(hostIdentity).append(userPolicyStamp)
+            append(hostIdentity).append(policyStamp)
             for (message in history) {
                 append(message.id).append(message.role).append(message.isContextCheckpoint)
                 val original = message.parts.map { part ->
@@ -111,16 +113,17 @@ internal class FreehandTranscriptStore(
                 append(content.digest().toHexString())
             }
         })
-        return Anchor(history.size, history.lastOrNull()?.parts?.size ?: 0, hash, userPolicyStamp, hostIdentity)
+        return Anchor(history.size, history.lastOrNull()?.parts?.size ?: 0, hash, policyStamp, hostIdentity)
     }
 
     // A live assistant message grows by appending steps. Only its previously accepted prefix is frozen.
     private fun matches(key: Anchor, history: List<UIMessage>): Boolean {
-        if (key.hostIdentity != hostIdentity || key.userPolicyStamp != userPolicyStamp || history.size < key.count) return false
+        if (key.hostIdentity != hostIdentity || history.size < key.count) return false
+        if (key.userPolicyStamp != userPolicyStamp && key.userPolicyStamp != legacyPolicyStamp) return false
         val prefix = history.take(key.count).toMutableList()
         val last = prefix.lastOrNull()
         if (last?.role == MessageRole.ASSISTANT) prefix[prefix.lastIndex] = last.copy(parts = last.parts.take(key.partCount))
-        return anchor(prefix) == key
+        return anchor(prefix, key.userPolicyStamp) == key
     }
 
     private fun load(history: List<UIMessage>, readOnly: Boolean = false): State? {
@@ -144,6 +147,8 @@ internal class FreehandTranscriptStore(
         }
         return old.copy(pending = null)
     }
+
+    fun hasRevision(history: List<UIMessage>): Boolean = load(history, readOnly = true) != null
 
     fun project(history: List<UIMessage>, readOnly: Boolean = false): List<UIMessage> {
         val saved = load(history, readOnly) ?: return history

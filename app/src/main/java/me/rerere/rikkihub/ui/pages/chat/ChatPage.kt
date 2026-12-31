@@ -134,6 +134,7 @@ import me.rerere.rikkihub.ui.context.LocalHomeTwoPaneDetail
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
+import me.rerere.rikkihub.ui.components.message.tools.LocalOpenWorkingCopy
 import me.rerere.rikkihub.ui.components.message.LocalTavernViewEnabled
 import me.rerere.rikkihub.data.ai.tavern.linkedTavernSources
 import me.rerere.rikkihub.data.ai.tavern.scriptItems
@@ -3667,6 +3668,10 @@ private fun ChatPageContent(
                     },
                 )
                 CompositionLocalProvider(
+                    LocalOpenWorkingCopy provides {
+                        inspectorRole = "main"
+                        showContextBreakdownSheet = true
+                    },
                     LocalInsertionDraft provides activeInput,
                     LocalSelectionActions provides selectionActions.takeUnless { stewardViewActive },
                     LocalWorkspaceImages provides chatWorkspaceImages,

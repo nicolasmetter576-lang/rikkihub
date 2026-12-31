@@ -96,6 +96,8 @@ class FreehandExecutionTest {
             PreferenceDataStoreFactory.create(scope = scope) { File(tmp.root, "settings.preferences_pb") },
             MutationRuntime(File(tmp.root, "mutation"), File(tmp.root, "restore.marker")), scope,
         )
+        // 用量说明默认打开，这里关掉，让其余用例只看各自的回执。
+        settingsStore.update { it.copy(toolExecution = it.toolExecution.copy(freehandContextUsage = false)) }
         repo = WorkspaceRepository(dao, backend, settingsStore)
         runtime = create()
         runtime.preflight()
@@ -146,7 +148,7 @@ class FreehandExecutionTest {
         val second = execute("""cat data; printf '%s' "${'$'}{PRIVATE-unset}"; grep -q short "${'$'}FREEHAND_DIR/transcript.json"""")
         assertEquals("hello\nunset", second["stdout"]!!.jsonPrimitive.content)
         assertEquals("0", second["exit_code"].toString())
-        assertNull(runtime.finishBatch(2))
+        assertTrue(runtime.finishBatch(2) is FreehandEditLoaded)
         assertEquals("short", runtime.store.project(messages)[1].toText())
         assertEquals("history", messages[1].toText())
         assertEquals(2, starts.size)
@@ -169,7 +171,7 @@ class FreehandExecutionTest {
         runtime.beginBatch(input, "bash")
         val edited = execute("""sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"; printf after""")
         assertEquals("after", edited["stdout"]!!.jsonPrimitive.content)
-        assertNull(runtime.finishBatch(1))
+        assertTrue(runtime.finishBatch(1) is FreehandEditLoaded)
         runtime.store.accept()
         val restored = create().store.project(input)
         assertTrue(restored.first() == old)
@@ -211,7 +213,7 @@ class FreehandExecutionTest {
                         owner = worker,
                     )
                     assertEquals("0", result["exit_code"].toString())
-                    assertNull(worker.finishBatch(1))
+                    assertTrue(worker.finishBatch(1) is FreehandEditLoaded)
                     assertEquals(name, worker.store.project(messages)[1].toText())
                     val path = result.getValue("stdout_path").jsonPrimitive.content.removePrefix("/.freehand/")
                     assertTrue(File(worker.store.exchange, path).isFile)
@@ -309,7 +311,7 @@ class FreehandExecutionTest {
     }
 
     @Test fun incompleteBatchesExplainOnlyRealEdits() = runBlocking {
-        suspend fun batch(expected: Int, vararg commands: String, seconds: Int = 120): FreehandEditDrop? {
+        suspend fun batch(expected: Int, vararg commands: String, seconds: Int = 120): FreehandEditResult? {
             runtime.beginBatch(messages, "bash")
             commands.forEach { execute(it, seconds) }
             return runtime.finishBatch(expected)
@@ -409,9 +411,66 @@ class FreehandExecutionTest {
         assertFalse("Context usage" in again.single().everything())
     }
 
+    private suspend fun claudeTurn(server: PrefixCheckingClaude, history: List<UIMessage>): Pair<List<UIMessage>, Throwable?> {
+        runtime.close()
+        runtime = create(chosen = server.model)
+        val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById, toolRunner = WorkspaceGateToolRunner(repo.runtimeGate))
+        val tavern = TavernRuntime()
+        Security.addProvider(KeyStoreProvider)
+        var last = history
+        try {
+            val prepared = TurnPreparation(tavern).prepare(TurnRequest(assistant, server.settings, server.model, conversation.id,
+                JsonObject(emptyMap()), emptySet(), emptySet(), null, history,
+                userName = "user", charName = "assistant", freehandMode = true))
+            val failure = runCatching {
+                server.loop(FakeContext(tmp.root)).generateTextObserved(
+                    server.settings, server.model, history, assistant = assistant, turn = prepared, conversationId = conversation.id,
+                    toolSnapshotProvider = {
+                        ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
+                    },
+                    persistToolCheckpoint = { saved -> saved.last().getTools().lastOrNull { it.startedAt != null }?.let { intents += it } },
+                ).flowOn(runtime).collect { if (it is GenerationChunk.Messages) last = it.messages }
+            }.exceptionOrNull()
+            return last to failure
+        } finally {
+            Security.removeProvider(KeyStoreProvider.name)
+            tavern.close()
+        }
+    }
+
+    private fun bash(id: String, command: String) =
+        PrefixCheckingClaude.call(id, "bash", buildJsonObject { put("command", command) })
+
+    @Test fun claudeKeepsTheEditAndContinuesWithoutTheThinkingBoundToTheOldHistory() = runBlocking {
+        val edit = """sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json""""
+        PrefixCheckingClaude(bash("1", "echo one"), bash("2", edit), bash("3", "echo three"),
+            PrefixCheckingClaude.text("done"), PrefixCheckingClaude.text("again")).use { server ->
+            val (chat, failure) = claudeTurn(server, messages)
+            assertNull(failure)
+            // Only the request right after the edit is rejected, and it goes out again by itself.
+            assertEquals(listOf(200, 200, 400, 200, 200), server.statuses)
+            assertTrue(server.requests.drop(2).all { it.getValue("messages").jsonArray[1].jsonObject.getValue("content").toString().contains("short") })
+            assertEquals("history", chat[1].toText())
+            assertEquals(4, chat.last().parts.count { it is UIMessagePart.Reasoning })
+            assertTrue(runtime.store.summary(chat).let { it.active && !it.pending })
+            assertNull(claudeTurn(server, chat + UIMessage.user("next")).second)
+            assertEquals(200, server.statuses.last())
+            assertEquals(6, server.statuses.size)
+        }
+    }
+
+    @Test fun claudeHistoryIsStableWithoutAnEdit() = runBlocking {
+        PrefixCheckingClaude(bash("1", "echo one"), bash("2", "echo two"),
+            PrefixCheckingClaude.text("done"), PrefixCheckingClaude.text("again")).use { server ->
+            val (chat, _) = claudeTurn(server, messages)
+            claudeTurn(server, chat + UIMessage.user("next"))
+            assertEquals(listOf(200, 200, 200, 200), server.statuses)
+        }
+    }
+
     @Test fun rejectedCandidateRollsBackOnceWithoutLosingOrReexecutingTheReceipt() = runBlocking {
         val receipt = execute("""echo mark >> calls; sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"""")
-        assertNull(runtime.finishBatch(1))
+        assertTrue(runtime.finishBatch(1) is FreehandEditLoaded)
         val identity = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById).tools.single().workspaceIdentity!!
         val call = intents.single().copy(
             output = listOf(UIMessagePart.Text(receipt.toString())),

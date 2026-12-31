@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools.local
 
+import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.QuickJsException
 import com.dokar.quickjs.QuickJsInterruptedException
 import com.dokar.quickjs.binding.function
@@ -49,6 +50,10 @@ internal fun buildJavascriptTool(): Tool = Tool(
 internal suspend fun evaluateJavascript(
     code: String,
     timeoutMillis: Long = JS_EXECUTION_TIMEOUT_MS,
+    /** 在 [code] 前后执行的宿主脚本，和它共用一次限时。[after] 只在 [code] 正常结束后执行。 */
+    before: String = "",
+    after: String = "",
+    bind: QuickJs.() -> Unit = {},
 ): String = withContext(Dispatchers.Default) {
     val logs = StringBuilder()
     var logsTruncated = false
@@ -78,6 +83,7 @@ internal suspend fun evaluateJavascript(
                 function("__rikkihubLog") { args ->
                     appendLog(args[0] as String)
                 }
+                bind()
                 // Convert values inside the timed evaluation: getters/toJSON can run JS,
                 // and returning arbitrary objects would also bypass the output limit.
                 val result = evaluate<String?>(
@@ -107,14 +113,15 @@ internal suspend fun evaluateJavascript(
                                 log(line);
                             };
                         }
+                        $before
                         const result = (0, eval)(${JsonPrimitive(code)});
-                        if (result == null) return null;
                         const type = typeof result;
-                        const text = type === 'object' || type === 'function'
+                        const text = result == null ? null : type === 'object' || type === 'function'
                             ? stringify(result) : toString(result);
                         if (text != null && text.length > $JS_MAX_RESULT_CHARS) {
                             throw new Error('JavaScript result exceeds output limit');
                         }
+                        $after
                         return text == null ? null : text;
                     })()
                     """.trimIndent()

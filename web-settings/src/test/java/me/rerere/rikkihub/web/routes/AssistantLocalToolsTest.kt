@@ -99,7 +99,7 @@ class AssistantLocalToolsTest {
     @Test
     fun `every sealed subclass is reachable from wire names`() {
         val wireNames = listOf(
-            "javascript_engine", "time_info", "clipboard", "tts",
+            "javascript_engine", "manage_context", "time_info", "clipboard", "tts",
             "ask_user", "screen_time", "calendar", "chart_display", "pseudo_io",
         )
         val parsed = parseLocalToolsField(
@@ -109,8 +109,8 @@ class AssistantLocalToolsTest {
                 })
             }
         )!!
-        assertEquals(9, parsed.size)
-        // 覆盖全部 9 个 sealed subclass，防漏映射
+        assertEquals(10, parsed.size)
+        // 覆盖全部 10 个 sealed subclass，防漏映射
         assertEquals(
             LocalToolOption::class.sealedSubclasses.map { it.objectInstance }.toSet(),
             parsed.toSet(),

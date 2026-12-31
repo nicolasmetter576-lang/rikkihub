@@ -197,7 +197,7 @@ test("preview shows localized roles, collapsed segment path summary, three-state
   assert.match(measuredHtml, />系统</);
   assert.match(measuredHtml, />你</);
   assert.match(measuredHtml, />助手</);
-  assert.match(measuredHtml, /Freehand 工作稿已略去/);
+  assert.match(measuredHtml, /工作稿已略去/);
   assert.match(measuredHtml, /上下文预算不足/);
   assert.match(measuredHtml, /世界书 Token 预算不足/);
   assert.match(measuredHtml, />压缩历史</);

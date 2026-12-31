@@ -36,6 +36,8 @@ import me.rerere.rikkihub.data.ai.mcp.byWireName
 import me.rerere.rikkihub.data.ai.mcp.mcpRecipient
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
+import me.rerere.rikkihub.data.ai.tools.local.buildManageContextTool
+import me.rerere.rikkihub.data.freehand.ContextEditOutcome
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkihub.data.board.BoardAgyHost
@@ -194,6 +196,8 @@ class ChatToolFactory(
         disabledTools: Set<String> = emptySet(),
         dispatchCurrent: () -> Boolean = { true },
         resolveOriginNodeId: ((messageId: String?) -> Uuid?)? = null,
+        /** 普通 API 主聊的上下文整理入口。其他调用方不传，也就不会得到 `manage_context`。 */
+        editContext: (suspend (code: String) -> ContextEditOutcome)? = null,
     ): ChatToolSnapshot {
         val effectiveWorkspaceIds: List<Uuid> = conversation?.effectiveWorkspaceIds(settings) ?: assistant.workspaceIds
         val effectiveWorkspaceIdStrings: List<String> = effectiveWorkspaceIds.map { it.toString() }
@@ -1010,6 +1014,7 @@ class ChatToolFactory(
                 addAll(createSearchTools(settings))
             }
             addAll(localTools.getTools(effectiveAssistant.localTools))
+            if (editContext != null) add(buildManageContextTool(editContext))
             if (effectiveAssistant.enableRecentChatsReference) {
                 addAll(createConversationTools(conversationRepository, effectiveAssistant.id))
             }
@@ -1782,6 +1787,7 @@ class ChatToolFactory(
         /** B 类工具：永不进入 Codemode `tools.*` 池，且在 `ONLY` 模式保持顶层直调可用。 */
         private val CODEMODE_B_CLASS_IDS: Set<String> = setOf(
             BuiltinToolIds.CODEMODE,
+            BuiltinToolIds.MANAGE_CONTEXT,
             BuiltinToolIds.PSEUDO_READ,
             BuiltinToolIds.PSEUDO_WRITE,
             BuiltinToolIds.ASK_USER,

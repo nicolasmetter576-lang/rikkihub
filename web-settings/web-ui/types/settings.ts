@@ -120,6 +120,7 @@ export type ReasoningLevel = "off" | "auto" | "low" | "medium" | "high" | "xhigh
  */
 export type LocalToolType =
   | "javascript_engine"
+  | "manage_context"
   | "time_info"
   | "clipboard"
   | "tts"
@@ -469,6 +470,7 @@ export interface ToolExecutionConfig {
   parallelOverrides?: Record<string, boolean>;
   /** Freehand 工作区里是否把上下文用量告诉模型 */
   freehandContextUsage?: boolean;
+  freehandContextEditing?: boolean;
 }
 
 /** `GET /api/tool-execution` 的内置工具条目。 */
@@ -500,6 +502,7 @@ export interface ToolExecutionState {
   maxParallel: number;
   maxParallelLimit: number;
   freehandContextUsage: boolean;
+  freehandContextEditing: boolean;
   builtinTools: BuiltinToolExecution[];
   mcpTools: McpToolExecution[];
 }
@@ -510,6 +513,7 @@ export interface ToolExecutionPatch {
   maxParallel?: number;
   builtinOverrides?: Record<string, boolean | null>;
   freehandContextUsage?: boolean;
+  freehandContextEditing?: boolean;
   mcpTools?: { serverId: string; tool: string; parallel: boolean | null }[];
 }
 

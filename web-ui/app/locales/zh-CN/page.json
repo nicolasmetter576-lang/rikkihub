@@ -42,7 +42,7 @@
       "pending": "待处理",
       "resume_run_id": "仅在续接此次任务时使用",
       "limit": "超过保留数量",
-      "freehand": "Freehand 工作稿已略去",
+      "freehand": "工作稿已略去",
       "context_budget": "上下文预算不足"
     },
     "generic": "通用子代理",
@@ -176,7 +176,7 @@
     "alsoHelp": "仅同步本次改动的内容。参考压缩点仅用于当前对象。",
     "focusBanner": "当前聚焦单条消息",
     "showAllAdjustments": "显示全部调整项",
-    "editClearsFreehand": "应用主对话调整会清空当前生效的 Freehand 工作稿，原对话与工作区文件保留。",
+    "editClearsFreehand": "应用主对话调整会清空当前生效的工作稿，原对话与工作区文件保留。",
     "resetKeepsRules": "「恢复跟随」仅重置此页调整，不影响「替换与排除」规则。",
     "noUnsavedChanges": "当前没有未保存的调整",
     "alreadyDefault": "已是默认跟随状态",
@@ -336,12 +336,12 @@
       "capacity": "已达到存储上限，请解锁部分记录或调高上限。"
     },
     "freehand": {
-      "memory": "Freehand 工作稿",
+      "memory": "工作稿",
       "active": "工作稿生效中",
       "pending": "待下轮生效",
       "original": "当前按原始对话发送",
       "counts": "略去 {{omitted}} 轮 · 新增 {{blocks}} 段 · 附图 {{images}} 张",
-      "scope": "由模型经 transcript.json 整理，仅用于后续发送，不改原对话和文件。",
+      "scope": "由模型整理，仅用于后续发送，不改原对话和文件。",
       "undo": "撤销本次整理",
       "restore": "恢复原文参与发送",
       "no_undo": "没有可撤销的上一版工作稿。",

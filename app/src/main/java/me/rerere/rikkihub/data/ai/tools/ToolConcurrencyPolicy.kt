@@ -13,7 +13,7 @@ import me.rerere.rikkihub.data.ai.mcp.McpTool
 const val MAX_PARALLEL_TOOL_CALLS = 10
 
 /**
- * 工具执行配置（`Settings.toolExecution`）：并行执行和 Freehand 的上下文用量。独立于 `toolOverrides`：改它不应
+ * 工具执行配置（`Settings.toolExecution`）：并行执行和 Freehand 的上下文选项。独立于 `toolOverrides`：改它不应
  * 触发工具改名那套失效逻辑（会停掉缓存保活）。
  */
 @Serializable
@@ -25,7 +25,9 @@ data class ToolExecutionConfig(
     /** 内置工具稳定 id → 是否可并行；缺键 = 默认分类（[ToolConcurrencyDefaults]）。 */
     val parallelOverrides: Map<String, Boolean> = emptyMap(),
     /** Freehand 工作区里是否把当前上下文大小和模型窗口上限告诉模型。 */
-    val freehandContextUsage: Boolean = false,
+    val freehandContextUsage: Boolean = true,
+    /** Freehand 工作区里是否让模型通过 transcript.json 整理上下文。关闭后已有的工作稿继续生效。 */
+    val freehandContextEditing: Boolean = true,
 ) {
     /** 生成循环实际使用的同时运行数：关闭并行为 1，越界值夹到合法范围。 */
     fun effectiveLimit(): Int = if (!parallel) 1 else maxParallel.coerceIn(1, MAX_PARALLEL_TOOL_CALLS)
@@ -59,8 +61,8 @@ object ToolConcurrencyDefaults {
         BuiltinToolIds.CREATOR_GET_CHANGE_STATUS,
     )
 
-    /** 任务等待和回复按调用顺序登记，不能与同批操作并行。 */
-    val exclusiveIds = setOf(BuiltinToolIds.CODEMODE, BuiltinToolIds.COORDINATE)
+    /** 任务等待和回复按调用顺序登记，整理上下文接着上一次的结果改，都不能与同批操作并行。 */
+    val exclusiveIds = setOf(BuiltinToolIds.CODEMODE, BuiltinToolIds.COORDINATE, BuiltinToolIds.MANAGE_CONTEXT)
 
     fun configurableIds(): List<String> = BuiltinToolCatalog.all
         .filter { it.isTool && it.id !in exclusiveIds }

@@ -6,6 +6,7 @@ import kotlinx.serialization.json.*
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.service.estimatedTokens
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -14,28 +15,46 @@ import java.io.OutputStream
 import java.security.DigestInputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
+import kotlin.uuid.Uuid
 
 /** Only the editable representation crosses into the guest. Provider metadata stays on the phone. */
 @OptIn(ExperimentalSerializationApi::class)
 internal class FreehandTranscript(
     original: List<UIMessage>,
-    private val taskId: kotlin.uuid.Uuid? = original.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }?.id,
+    private val taskId: Uuid? = original.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }?.id,
+    /** 本次允许读取的原始消息。和工作稿共用一套编号，内容相同的步骤用同一个编号，可以直接放回工作稿。 */
+    private val reference: List<UIMessage>? = null,
 ) {
     data class Edit(
         val messages: List<UIMessage>, val omittedTurnCount: Int, val customBlockCount: Int, val attachedImageCount: Int,
+        val loaded: FreehandEditLoaded,
     )
 
     private val sources = mutableMapOf<String, UIMessage>()
     private val refs = mutableMapOf<String, UIMessagePart>()
     private val steps = mutableMapOf<String, List<UIMessagePart>>()
     private val originalEntries = mutableMapOf<String, JsonObject>()
-    private val entries = buildJsonArray {
-        var nextId = 1
-        for (message in original) {
+    private var nextId = 1
+    private val issued = mutableMapOf<Pair<Uuid, List<UIMessagePart>>, ArrayDeque<List<JsonObject>>>()
+    private val entries = entriesOf(original)
+    private val workingIds = sources.keys.toSet()
+
+    /** 与 `messages` 同格式的原始消息，用到时才生成。 */
+    val referenceEntries by lazy { entriesOf(reference.orEmpty(), reuse = true) }
+
+    private fun entriesOf(list: List<UIMessage>, reuse: Boolean = false) = buildJsonArray {
+        for (message in list) {
             if (message.role == MessageRole.SYSTEM || message.isSynthetic && message.parts.none { it.isFreehandDelivery }) continue
             val parts = mutableListOf<UIMessagePart>()
             fun flush() {
                 if (parts.isEmpty()) return
+                val origin = message.id to parts.toList()
+                if (reuse) issued[origin]?.removeFirstOrNull()?.let { same ->
+                    same.forEach(::add)
+                    parts.clear()
+                    return
+                }
+                val produced = mutableListOf<JsonObject>()
                 val id = "msg_${nextId++}"
                 val assistant = message.role == MessageRole.ASSISTANT
                 val step = "step_${steps.size + 1}"
@@ -80,11 +99,11 @@ internal class FreehandTranscript(
                         }
                     }
                 }
-                add(entry)
+                produced += entry
                 originalEntries[id] = entry
                 if (calls.isNotEmpty()) {
                     val resultId = "msg_${nextId++}"
-                    addJsonObject {
+                    produced += buildJsonObject {
                         put("id", resultId)
                         put("step_id", step)
                         put("role", "tool")
@@ -97,6 +116,8 @@ internal class FreehandTranscript(
                         }
                     }
                 }
+                produced.forEach(::add)
+                if (!reuse) issued.getOrPut(origin) { ArrayDeque() } += produced
                 parts.clear()
             }
             for (part in message.parts) {
@@ -121,6 +142,20 @@ internal class FreehandTranscript(
 
     val bytes get() = ByteArrayOutputStream().also(::writeTo).toByteArray()
 
+    /** 一步里的工具调用在 [messages] 中出现几次。有些接口会重复使用调用编号。 */
+    private fun stepCounts(messages: Collection<UIMessage>): Map<Pair<Uuid, List<String>>, Int> = messages.flatMap { message ->
+        val steps = mutableListOf<MutableList<String>>()
+        var previous: UIMessagePart? = null
+        for (part in message.parts) {
+            if (part is UIMessagePart.Tool && part.isExecuted) {
+                if (previous !is UIMessagePart.Tool || part.startsStep) steps += mutableListOf<String>()
+                steps.last() += part.toolCallId
+            }
+            previous = part
+        }
+        steps.map { message.id to it.toList() }
+    }.groupingBy { it }.eachCount()
+
     private fun outputText(call: UIMessagePart.Tool) = call.output.joinToString("\n") {
         if (it is UIMessagePart.Text) it.text else "[媒体]"
     }
@@ -140,10 +175,18 @@ internal class FreehandTranscript(
         image: (String) -> UIMessagePart.Image,
     ): Edit? = parse({ bytes.inputStream() }, vision, image)
 
+    /** 整理脚本交回的 `messages`。 */
+    fun parseMessages(json: String): Edit? = parse(
+        { """{"version":1,"messages":$json}""".byteInputStream() }, vision = true, image = null,
+    )
+
+    val workingEntries: JsonArray get() = entries
+
     fun parse(
         open: () -> InputStream,
         vision: Boolean,
-        image: (String) -> UIMessagePart.Image,
+        /** null 表示不接受文件路径。 */
+        image: ((String) -> UIMessagePart.Image)?,
     ): Edit? {
         // Most commands leave the transcript untouched. Validate UTF-8 and check it without
         // allocating a second copy of the whole conversation.
@@ -160,10 +203,16 @@ internal class FreehandTranscript(
         val ids = mutableSetOf<String>()
         val images = mutableMapOf<String, UIMessagePart>()
         var custom = 0
-        val anchor = sources.entries.lastOrNull { it.value.id == taskId }?.key
+        val anchors = sources.filterValues { it.id == taskId }.keys
+        val anchor = workingIds.lastOrNull { it in anchors }
+        // 整理脚本能同时拿到工作稿和原始消息，同一次工具调用不能放进去两遍。
+        val callLimits = if (reference == null) null else stepCounts(sources.filterKeys { it in workingIds }.values)
+            .let { working -> stepCounts(reference).mapValues { (key, count) -> maxOf(count, working[key] ?: 0) } + (working - stepCounts(reference).keys) }
+        val callsSeen = mutableMapOf<Pair<Uuid, List<String>>, Int>()
         fun JsonObject.string(field: String) = getValue(field).jsonPrimitive.also { require(it.isString) }.content
         fun JsonObject.picture(): UIMessagePart {
             val path = string("path")
+            requireNotNull(image) { "image blocks can only be kept by ref" }
             if (!vision) return UIMessagePart.Text("[当前模型不支持图片输入: $path]")
             if (path in images) return UIMessagePart.Text("[本批已处理图片: $path]")
             val part = try {
@@ -223,7 +272,13 @@ internal class FreehandTranscript(
                         else -> error("invalid tool result")
                     }
                 }
-                require(results.size == uses.size)
+                require(results.size == uses.size) { "every tool_use needs its tool_result right after it" }
+                if (callLimits != null && source != null) {
+                    val key = source.id to uses.map { it.string("call_id") }
+                    val count = (callsSeen[key] ?: 0) + 1
+                    callsSeen[key] = count
+                    require(count <= (callLimits[key] ?: 1)) { "the same tool call appears twice: $id" }
+                }
             }
             val parts = mutableListOf<UIMessagePart>()
             for (block in content) {
@@ -243,7 +298,7 @@ internal class FreehandTranscript(
                             require(role == MessageRole.USER && block.string("type") == "image")
                             val picture = block.picture()
                             parts += picture
-                            if (id == anchor) anchorImages += picture
+                            if (id in anchors) anchorImages += picture
                         }
                     }
                     "tool_use" -> {
@@ -263,7 +318,11 @@ internal class FreehandTranscript(
                     parts.addAll(0, signed)
                 }
             }
-            if (id == anchor && source != null) {
+            if (reference != null && source?.isContextCheckpoint == true) {
+                parts.clear()
+                parts += source.parts
+            }
+            if (id in anchors && source != null) {
                 val retained = source.parts.filter { part ->
                     part.metadata?.get("freehandImage") != JsonPrimitive(true) || part in parts
                 }
@@ -274,15 +333,29 @@ internal class FreehandTranscript(
             if (parts.isNotEmpty()) result += source?.copy(parts = parts) ?: UIMessage(role = role, parts = parts)
             if (extraImages.isNotEmpty()) result += UIMessage(role = MessageRole.USER, parts = extraImages)
         }
-        if (anchor != null && anchor !in ids) {
+        if (reference != null) {
+            // 更早的内容已经压缩进这条摘要，不在原始消息里，删掉就找不回来了。
+            val summary = workingIds.firstOrNull { sources.getValue(it).isContextCheckpoint }
+            if (summary != null && result.none { it.isContextCheckpoint }) result.add(0, sources.getValue(summary))
+        }
+        if (anchor != null && anchors.none { it in ids }) {
             val task = sources.getValue(anchor)
             result += task.copy(parts = task.parts.filterNot { it.metadata?.get("freehandImage") == JsonPrimitive(true) })
         }
-        return Edit(result, sources.count { (id, msg) -> id !in ids && id != anchor && msg.role == MessageRole.USER },
+        val before = workingIds.map(sources::getValue)
+        if (result == before) return null
+        val omitted = if (reference == null) {
+            sources.count { (id, msg) -> id !in ids && id != anchor && msg.role == MessageRole.USER }
+        } else {
+            val present = result.mapTo(hashSetOf()) { it.id }
+            reference.count { it.role == MessageRole.USER && !it.isSynthetic && it.id != taskId && it.id !in present }
+        }
+        return Edit(result, omitted,
             custom, result.sumOf { msg ->
                 msg.parts.count { part -> part is UIMessagePart.Image &&
                     (part in images.values || part.metadata?.get("freehandImage") == JsonPrimitive(true)) }
-            })
+            }, FreehandEditLoaded(before.size, result.size,
+                before.sumOf { it.estimatedTokens() }, result.sumOf { it.estimatedTokens() }))
     }
 
 }
