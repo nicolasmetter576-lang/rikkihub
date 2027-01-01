@@ -3267,10 +3267,9 @@ private fun ChatPageContent(
         vm.drafts.save(current, draft)
         navigateToChatPage(navController, chatId = id)
     }
-    val forkPolicy = remember(conversation.id) { ContextJournal.policy(conversation.id) }
     val latestOpenFork by rememberUpdatedState(::openFork)
     val handleForkMessage: (UIMessage) -> Unit = remember(
-        vm, scope, conversation.id, conversation.generation, forkPolicy, context, toaster,
+        vm, scope, conversation.id, conversation.generation, context, toaster,
     ) {
         { message ->
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
@@ -3281,12 +3280,12 @@ private fun ChatPageContent(
                     toaster.show(context.getString(R.string.history_edit_changed), type = ToastType.Info)
                     return@launch
                 }
-                vm.forkMessage(live, message.id, forkPolicy)?.let(latestOpenFork)
+                vm.forkMessage(live, message.id)?.let(latestOpenFork)
             }
         }
     }
     val handleForkNode: (Uuid, UIMessage, List<Pair<Uuid, Uuid>>) -> Unit = remember(
-        vm, scope, conversation.id, conversation.generation, forkPolicy, context, toaster,
+        vm, scope, conversation.id, conversation.generation, context, toaster,
     ) {
         { nodeId, message, seenPrefixIds ->
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
@@ -3297,7 +3296,7 @@ private fun ChatPageContent(
                     toaster.show(context.getString(R.string.history_edit_changed), type = ToastType.Info)
                     return@launch
                 }
-                vm.forkMessage(live, message.id, forkPolicy)?.let(latestOpenFork)
+                vm.forkMessage(live, message.id)?.let(latestOpenFork)
             }
         }
     }
@@ -3912,7 +3911,7 @@ private fun ChatPageContent(
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TextButton(enabled = checked, onClick = {
                                         scope.launch {
-                                            val result = child ?: vm.forkMessage(latestConversation(), pending.message, forkPolicy, pending)
+                                            val result = child ?: vm.forkMessage(latestConversation(), pending.message, retry = pending)
                                             if (result != null && draft.pendingFork == pending) openFork(result)
                                         }
                                     }) {

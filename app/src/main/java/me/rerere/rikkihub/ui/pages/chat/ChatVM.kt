@@ -97,7 +97,6 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.AttachedSendState
 import me.rerere.rikkihub.service.HistoryChoice
 import me.rerere.rikkihub.service.ContextJournal
-import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.service.HistoryRef
 import me.rerere.rikkihub.service.MessageQueue
 import me.rerere.rikkihub.service.QueuedMessage
@@ -1603,7 +1602,6 @@ class ChatVM internal constructor(
     internal suspend fun forkMessage(
         source: Conversation,
         messageId: Uuid,
-        policy: ContextPolicy,
         retry: ChatDraft.Fork? = null,
     ): Uuid? {
         val owner = currentDraft ?: return null
@@ -1614,13 +1612,15 @@ class ChatVM internal constructor(
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_fork_pending)))
                 return null
             }
-            val operation = retry?.operation ?: Uuid.random()
-            val request = retry ?: withContext(Dispatchers.Default) {
-                val end = source.messageNodes.indexOfFirst { it.currentMessage.id == messageId }
-                if (end < 0) throw MutationConflictException("FORK_PREFIX_CHANGED")
-                val path = source.messageNodes.take(end + 1).map { HistoryRef(it.id, it.currentMessage.id) }
-                val prefix = source.forkPrefixStamps(policy).getValue(path.last().nodeId)
-                ChatDraft.Fork(operation, messageId, path, prefix)
+            val request = retry ?: run {
+                val policy = ContextJournal.policy(source.id)
+                withContext(Dispatchers.Default) {
+                    val end = source.messageNodes.indexOfFirst { it.currentMessage.id == messageId }
+                    if (end < 0) throw MutationConflictException("FORK_PREFIX_CHANGED")
+                    val path = source.messageNodes.take(end + 1).map { HistoryRef(it.id, it.currentMessage.id) }
+                    val prefix = source.forkPrefixStamps(policy).getValue(path.last().nodeId)
+                    ChatDraft.Fork(Uuid.random(), messageId, path, prefix)
+                }
             }
             owner.pendingFork = request
             drafts.save(source, owner)?.await()
@@ -1631,7 +1631,7 @@ class ChatVM internal constructor(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                chatService.forkResult(source.id, operation) ?: throw failure
+                chatService.forkResult(source.id, request.operation) ?: throw failure
             }
         } catch (cancel: CancellationException) {
             throw cancel
