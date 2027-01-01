@@ -15,6 +15,9 @@ private const val NODE_COLUMNS =
         "mn.select_index AS selectIndex, length(CAST(mn.messages AS BLOB)) AS messageBytes, " +
         "CASE WHEN length(CAST(mn.messages AS BLOB)) <= $INLINE_NODE_BYTES THEN mn.messages END AS messages"
 
+private const val KEYED_NODE_COLUMNS =
+    "$NODE_COLUMNS, mn.node_index AS sortNodeIndex"
+
 internal const val ACTIVE_NODE =
     "NOT EXISTS (SELECT 1 FROM reply_tail_node t WHERE t.conversation_id = mn.conversation_id AND t.node_id = mn.id)"
 
@@ -34,6 +37,27 @@ interface MessageNodeDAO : ReplyTailDAO {
         val selectIndex: Int,
         val messageBytes: Int,
         val messages: String?,
+    )
+
+    data class KeyedNodeRow(
+        val rowId: Long,
+        val id: String,
+        val conversationId: String,
+        val nodeIndex: Int,
+        val sortNodeIndex: Long,
+        val selectIndex: Int,
+        val messageBytes: Int,
+        val messages: String?,
+    )
+
+    data class NodeCursorKey(
+        val nodeIndex: Long,
+        val rowId: Long,
+    )
+
+    data class KeyedMessageNode(
+        val key: NodeCursorKey,
+        val entity: MessageNodeEntity,
     )
 
     @Query(
@@ -128,6 +152,249 @@ interface MessageNodeDAO : ReplyTailDAO {
     suspend fun getOriginalNodeById(conversationId: String, id: String): MessageNodeEntity? =
         originalNodeRow(conversationId, id)?.let { readNode(it) }
 
+    // ---- Keyset (node_index, rowid) pagination for active (with reply tails) & original (without tails) ----
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND $ACTIVE_NODE " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun activeKeyedRowsFirstPage(conversationId: String, limit: Int): List<KeyedNodeRow>
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :lastNodeIndex AND mn.rowid > :lastRowId " +
+            "AND $ACTIVE_NODE ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun activeKeyedRowsSameIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<KeyedNodeRow>
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index > :lastNodeIndex " +
+            "AND $ACTIVE_NODE ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun activeKeyedRowsNextIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        limit: Int,
+    ): List<KeyedNodeRow>
+
+    @Transaction
+    suspend fun getActiveNodesFirstPage(conversationId: String, limit: Int): List<KeyedMessageNode> =
+        if (limit <= 0) emptyList() else activeKeyedRowsFirstPage(conversationId, limit).map { readKeyedNode(it) }
+
+    @Transaction
+    suspend fun getActiveNodesAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<KeyedMessageNode> {
+        if (limit <= 0) return emptyList()
+        val sameIndexRows = activeKeyedRowsSameIndexAfter(conversationId, lastNodeIndex, lastRowId, limit)
+        val remaining = limit - sameIndexRows.size
+        val nextIndexRows = if (remaining > 0) {
+            activeKeyedRowsNextIndexAfter(conversationId, lastNodeIndex, remaining)
+        } else {
+            emptyList()
+        }
+        val result = ArrayList<KeyedMessageNode>(sameIndexRows.size + nextIndexRows.size)
+        for (row in sameIndexRows) result.add(readKeyedNode(row))
+        for (row in nextIndexRows) result.add(readKeyedNode(row))
+        return result
+    }
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND $ACTIVE_NODE " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun getActiveNodeKeysFirstPage(conversationId: String, limit: Int): List<NodeCursorKey>
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :lastNodeIndex AND mn.rowid > :lastRowId " +
+            "AND $ACTIVE_NODE ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun activeNodeKeysSameIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<NodeCursorKey>
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index > :lastNodeIndex " +
+            "AND $ACTIVE_NODE ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun activeNodeKeysNextIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        limit: Int,
+    ): List<NodeCursorKey>
+
+    @Transaction
+    suspend fun getActiveNodeKeysAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<NodeCursorKey> {
+        if (limit <= 0) return emptyList()
+        val sameIndex = activeNodeKeysSameIndexAfter(conversationId, lastNodeIndex, lastRowId, limit)
+        val remaining = limit - sameIndex.size
+        if (remaining <= 0) return sameIndex
+        val nextIndex = activeNodeKeysNextIndexAfter(conversationId, lastNodeIndex, remaining)
+        return if (nextIndex.isEmpty()) sameIndex else sameIndex + nextIndex
+    }
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :nodeIndex AND mn.rowid = :rowId " +
+            "AND $ACTIVE_NODE"
+    )
+    suspend fun activeKeyedRowByKey(conversationId: String, nodeIndex: Long, rowId: Long): KeyedNodeRow?
+
+    @Transaction
+    suspend fun getActiveNodeByKey(conversationId: String, nodeIndex: Long, rowId: Long): KeyedMessageNode? =
+        activeKeyedRowByKey(conversationId, nodeIndex, rowId)?.let { readKeyedNode(it) }
+
+    @Query("SELECT COUNT(*) FROM message_node mn WHERE mn.conversation_id = :conversationId AND $ACTIVE_NODE")
+    suspend fun countActiveNodes(conversationId: String): Int
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND $ACTIVE_NODE " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT 1 OFFSET :offset"
+    )
+    suspend fun getActiveNodeKeyAtOffset(conversationId: String, offset: Int): NodeCursorKey?
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun originalKeyedRowsFirstPage(conversationId: String, limit: Int): List<KeyedNodeRow>
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :lastNodeIndex AND mn.rowid > :lastRowId " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun originalKeyedRowsSameIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<KeyedNodeRow>
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index > :lastNodeIndex " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun originalKeyedRowsNextIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        limit: Int,
+    ): List<KeyedNodeRow>
+
+    @Transaction
+    suspend fun getOriginalNodesFirstPage(conversationId: String, limit: Int): List<KeyedMessageNode> =
+        if (limit <= 0) emptyList() else originalKeyedRowsFirstPage(conversationId, limit).map { readKeyedNode(it) }
+
+    @Transaction
+    suspend fun getOriginalNodesAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<KeyedMessageNode> {
+        if (limit <= 0) return emptyList()
+        val sameIndexRows = originalKeyedRowsSameIndexAfter(conversationId, lastNodeIndex, lastRowId, limit)
+        val remaining = limit - sameIndexRows.size
+        val nextIndexRows = if (remaining > 0) {
+            originalKeyedRowsNextIndexAfter(conversationId, lastNodeIndex, remaining)
+        } else {
+            emptyList()
+        }
+        val result = ArrayList<KeyedMessageNode>(sameIndexRows.size + nextIndexRows.size)
+        for (row in sameIndexRows) result.add(readKeyedNode(row))
+        for (row in nextIndexRows) result.add(readKeyedNode(row))
+        return result
+    }
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun getOriginalNodeKeysFirstPage(conversationId: String, limit: Int): List<NodeCursorKey>
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :lastNodeIndex AND mn.rowid > :lastRowId " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun originalNodeKeysSameIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<NodeCursorKey>
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index > :lastNodeIndex " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT :limit"
+    )
+    suspend fun originalNodeKeysNextIndexAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        limit: Int,
+    ): List<NodeCursorKey>
+
+    @Transaction
+    suspend fun getOriginalNodeKeysAfter(
+        conversationId: String,
+        lastNodeIndex: Long,
+        lastRowId: Long,
+        limit: Int,
+    ): List<NodeCursorKey> {
+        if (limit <= 0) return emptyList()
+        val sameIndex = originalNodeKeysSameIndexAfter(conversationId, lastNodeIndex, lastRowId, limit)
+        val remaining = limit - sameIndex.size
+        if (remaining <= 0) return sameIndex
+        val nextIndex = originalNodeKeysNextIndexAfter(conversationId, lastNodeIndex, remaining)
+        return if (nextIndex.isEmpty()) sameIndex else sameIndex + nextIndex
+    }
+
+    @Query(
+        "SELECT $KEYED_NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId AND mn.node_index = :nodeIndex AND mn.rowid = :rowId"
+    )
+    suspend fun originalKeyedRowByKey(conversationId: String, nodeIndex: Long, rowId: Long): KeyedNodeRow?
+
+    @Transaction
+    suspend fun getOriginalNodeByKey(conversationId: String, nodeIndex: Long, rowId: Long): KeyedMessageNode? =
+        originalKeyedRowByKey(conversationId, nodeIndex, rowId)?.let { readKeyedNode(it) }
+
+    @Query("SELECT COUNT(*) FROM message_node mn WHERE mn.conversation_id = :conversationId")
+    suspend fun countOriginalNodes(conversationId: String): Int
+
+    @Query(
+        "SELECT mn.node_index AS nodeIndex, mn.rowid AS rowId FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId " +
+            "ORDER BY mn.node_index, mn.rowid LIMIT 1 OFFSET :offset"
+    )
+    suspend fun getOriginalNodeKeyAtOffset(conversationId: String, offset: Int): NodeCursorKey?
+
     @Query(
         "SELECT $NODE_COLUMNS FROM reply_tail_node t " +
             "JOIN message_node mn ON mn.conversation_id=t.conversation_id AND mn.id=t.node_id " +
@@ -169,13 +436,39 @@ interface MessageNodeDAO : ReplyTailDAO {
     )
     suspend fun latestActiveNodeRows(conversationId: String, limit: Int): List<NodeRow>
 
+    @Query(
+        "SELECT $NODE_COLUMNS FROM message_node mn " +
+            "WHERE mn.conversation_id = :conversationId " +
+            "ORDER BY mn.node_index DESC, mn.rowid DESC LIMIT :limit"
+    )
+    suspend fun latestOriginalNodeRows(conversationId: String, limit: Int): List<NodeRow>
+
+    @Query(
+        "SELECT conversation_id FROM reply_tail WHERE conversation_id IN (:conversationIds) " +
+            "UNION " +
+            "SELECT conversation_id FROM reply_tail_node WHERE conversation_id IN (:conversationIds)"
+    )
+    suspend fun conversationIdsWithReplyTails(conversationIds: List<String>): List<String>
+
     @Transaction
     suspend fun latestActiveNodeRowsByConversations(
         conversationIds: List<String>,
         limitPerConversation: Int,
-    ): Map<String, List<NodeRow>> = buildMap(conversationIds.size) {
-        for (id in conversationIds) {
-            put(id, latestActiveNodeRows(id, limitPerConversation))
+    ): Map<String, List<NodeRow>> {
+        if (conversationIds.isEmpty()) return emptyMap()
+        val withTails = HashSet<String>()
+        for (chunk in conversationIds.distinct().chunked(500)) {
+            withTails.addAll(conversationIdsWithReplyTails(chunk))
+        }
+        return buildMap(conversationIds.size) {
+            for (id in conversationIds) {
+                val rows = if (id in withTails) {
+                    latestActiveNodeRows(id, limitPerConversation)
+                } else {
+                    latestOriginalNodeRows(id, limitPerConversation)
+                }
+                put(id, rows)
+            }
         }
     }
 
@@ -298,6 +591,17 @@ private suspend fun MessageNodeDAO.readNode(row: MessageNodeDAO.NodeRow) =
 
 // Keep the page and all byte slices in one snapshot. A UTF-8 sequence can cross a slice boundary.
 private suspend fun MessageNodeDAO.readMessages(row: MessageNodeDAO.NodeRow): String =
+    row.messages ?: readStoredText(row.messageBytes, "message node ${row.id}") { offset, size ->
+        messageChunk(row.rowId, row.id, row.conversationId, offset, size)
+    }
+
+private suspend fun MessageNodeDAO.readKeyedNode(row: MessageNodeDAO.KeyedNodeRow): MessageNodeDAO.KeyedMessageNode =
+    MessageNodeDAO.KeyedMessageNode(
+        key = MessageNodeDAO.NodeCursorKey(nodeIndex = row.sortNodeIndex, rowId = row.rowId),
+        entity = MessageNodeEntity(row.id, row.conversationId, row.nodeIndex, readKeyedMessages(row), row.selectIndex),
+    )
+
+private suspend fun MessageNodeDAO.readKeyedMessages(row: MessageNodeDAO.KeyedNodeRow): String =
     row.messages ?: readStoredText(row.messageBytes, "message node ${row.id}") { offset, size ->
         messageChunk(row.rowId, row.id, row.conversationId, offset, size)
     }

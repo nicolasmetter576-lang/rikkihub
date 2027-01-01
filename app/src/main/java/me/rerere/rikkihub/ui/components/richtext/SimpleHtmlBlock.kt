@@ -56,7 +56,13 @@ private val simpleHtmlCache = object : LinkedHashMap<String, Document>(SIMPLE_HT
         size > SIMPLE_HTML_CACHE_MAX_ENTRIES
 }
 
-private fun parseSimpleHtmlDocument(html: String): Document {
+internal fun clearSimpleHtmlCache() {
+    synchronized(simpleHtmlCacheLock) {
+        simpleHtmlCache.clear()
+    }
+}
+
+internal fun parseSimpleHtmlDocument(html: String): Document {
     synchronized(simpleHtmlCacheLock) {
         simpleHtmlCache[html]?.let { return it }
     }

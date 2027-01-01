@@ -309,21 +309,39 @@ class MemoryConsolidatorCliFilterTest {
             MessageNodeDAO::class.java.classLoader,
             arrayOf(MessageNodeDAO::class.java),
         ) { _, method, args ->
-            when (method.name) {
-                "getNodesOfConversationPaged" -> {
-                    val convId = Uuid.parse(args!![0] as String)
-                    val limit = args[1] as Int
-                    val offset = args[2] as Int
-                    val nodes = stored[convId]?.messageNodes.orEmpty()
-                    nodes.mapIndexed { index, node ->
-                        MessageNodeEntity(
+            fun keyedNodesOf(convId: Uuid): List<MessageNodeDAO.KeyedMessageNode> =
+                stored[convId]?.messageNodes.orEmpty().mapIndexed { index, node ->
+                    MessageNodeDAO.KeyedMessageNode(
+                        key = MessageNodeDAO.NodeCursorKey(nodeIndex = index.toLong(), rowId = (index + 1).toLong()),
+                        entity = MessageNodeEntity(
                             id = node.id.toString(),
                             conversationId = convId.toString(),
                             nodeIndex = index,
                             messages = JsonInstant.encodeToString(node.messages),
                             selectIndex = node.selectIndex,
-                        )
-                    }.drop(offset).take(limit)
+                        ),
+                    )
+                }
+            when (method.name) {
+                "getNodesOfConversationPaged" -> {
+                    val convId = Uuid.parse(args!![0] as String)
+                    val limit = args[1] as Int
+                    val offset = args[2] as Int
+                    keyedNodesOf(convId).map { it.entity }.drop(offset).take(limit)
+                }
+                "getOriginalNodesFirstPage", "getActiveNodesFirstPage" -> {
+                    val convId = Uuid.parse(args!![0] as String)
+                    val limit = args[1] as Int
+                    keyedNodesOf(convId).take(limit)
+                }
+                "getOriginalNodesAfter", "getActiveNodesAfter" -> {
+                    val convId = Uuid.parse(args!![0] as String)
+                    val lastIdx = args[1] as Long
+                    val lastRowId = args[2] as Long
+                    val limit = args[3] as Int
+                    keyedNodesOf(convId)
+                        .filter { it.key.nodeIndex > lastIdx || (it.key.nodeIndex == lastIdx && it.key.rowId > lastRowId) }
+                        .take(limit)
                 }
                 else -> error("Unexpected MessageNodeDAO.${method.name}")
             }

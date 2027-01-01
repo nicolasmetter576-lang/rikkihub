@@ -10,6 +10,18 @@ import androidx.room.PrimaryKey
     indices = [
         Index("assistant_id"),
         Index("folder_id"),
+        Index(
+            value = ["assistant_id", "deleted_at", "is_pinned", "update_at", "id"],
+            name = "idx_chat_assistant_update",
+        ),
+        Index(
+            value = ["folder_id", "deleted_at", "is_pinned", "update_at", "id"],
+            name = "idx_chat_folder_update",
+        ),
+        Index(
+            value = ["deleted_at", "is_pinned", "update_at", "id"],
+            name = "idx_chat_home_update",
+        ),
     ]
 )
 data class ConversationEntity(

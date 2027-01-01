@@ -179,6 +179,7 @@ internal fun CollaborationSheet(
     backend: CompanionEngine.StewardBackend? = null,
     focusInboxItem: String? = null,
     instructionsOnly: Boolean = false,
+    sharedInboxItems: List<CompanionRoute.InboxItem>? = null,
     onOpenBoard: (() -> Unit)? = null,
     onOpenCli: (() -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -482,7 +483,7 @@ internal fun CollaborationSheet(
                 } else if (route == null) {
                     Hint(stringResource(R.string.collab_auto_scope))
                 }
-                if (route != null && library != null) InboxPanel(route, focusInboxItem)
+                if (route != null && library != null) InboxPanel(route, focusInboxItem, sharedInboxItems)
             }
         }
     }
@@ -784,9 +785,14 @@ internal fun CompanionOriginal(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun InboxPanel(route: CompanionRoute, focusInboxItem: String?) {
+private fun InboxPanel(
+    route: CompanionRoute,
+    focusInboxItem: String?,
+    sharedInboxItems: List<CompanionRoute.InboxItem>? = null,
+) {
     val engine: CompanionEngine = koinInject()
-    val items by remember(route) { engine.observeInbox(route) }.collectAsStateWithLifecycle(emptyList())
+    val items = sharedInboxItems ?: remember(route) { engine.observeInbox(route) }
+        .collectAsStateWithLifecycle(emptyList()).value
     val problems by engine.problems.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toaster = LocalToaster.current

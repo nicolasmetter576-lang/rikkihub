@@ -5,8 +5,11 @@ import me.rerere.ai.util.SensitiveBodyLogTag
 import me.rerere.common.android.LogEntry
 import me.rerere.common.android.Logging
 import okhttp3.Interceptor
+import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
+import okio.BufferedSink
+import okio.ForwardingSink
 import okio.buffer
 
 /**
@@ -28,12 +31,38 @@ class RequestLoggingInterceptor : Interceptor {
             (request.method == "GET" && request.url.encodedPath.trimEnd('/').endsWith("/models"))
 
         val requestHeaders = if (sensitive) emptyMap() else request.headers.toRedactedMap()
-        val requestBody = when {
+        val staticBodyLabel = when {
             sensitive -> "[sensitive content not captured]"
             request.url.host == "oauth2.googleapis.com" && request.url.encodedPath == "/token" -> {
                 "[token exchange body not captured]"
             }
-            else -> request.body?.let { body -> loggedRequestBody(body, MAX_LOGGED_BODY_BYTES) }
+            else -> null
+        }
+
+        val originalBody = request.body
+        val tap = if (
+            staticBodyLabel == null &&
+            originalBody != null &&
+            !originalBody.isOneShot() &&
+            !originalBody.isDuplex()
+        ) {
+            TeeRequestBody(originalBody, MAX_LOGGED_BODY_BYTES.toLong())
+        } else {
+            null
+        }
+        val outgoing = if (tap != null) {
+            request.newBuilder().method(request.method, tap).build()
+        } else {
+            request
+        }
+
+        fun resolveLoggedBody(): String? = when {
+            staticBodyLabel != null -> staticBodyLabel
+            originalBody == null -> null
+            tap == null -> "[streaming body not captured]"
+            tap.written -> tap.capturedText()
+            else -> runCatching { loggedRequestBody(originalBody, MAX_LOGGED_BODY_BYTES) }
+                .getOrElse { "[body capture failed: ${it.javaClass.simpleName}]" }
         }
 
         val loggedUrl = if (sensitive) request.url.redact() else redactLoggedUrl(request.url.toString())
@@ -43,7 +72,7 @@ class RequestLoggingInterceptor : Interceptor {
         var error: String? = null
 
         try {
-            response = chain.proceed(request)
+            response = chain.proceed(outgoing)
         } catch (e: Exception) {
             error = if (sensitive) e.javaClass.simpleName else e.message
             Logging.logRequest(
@@ -52,7 +81,7 @@ class RequestLoggingInterceptor : Interceptor {
                     url = loggedUrl,
                     method = request.method,
                     requestHeaders = requestHeaders,
-                    requestBody = requestBody,
+                    requestBody = resolveLoggedBody(),
                     error = error,
                     credentialLabel = credentialLabel
                 )
@@ -69,7 +98,7 @@ class RequestLoggingInterceptor : Interceptor {
                 url = loggedUrl,
                 method = request.method,
                 requestHeaders = requestHeaders,
-                requestBody = requestBody,
+                requestBody = resolveLoggedBody(),
                 responseCode = response.code,
                 responseHeaders = responseHeaders,
                 durationMs = durationMs,
@@ -78,7 +107,10 @@ class RequestLoggingInterceptor : Interceptor {
             )
         )
 
-        return response
+        if (tap == null || response.request.body !== tap) return response
+        return response.newBuilder()
+            .request(response.request.newBuilder().method(response.request.method, originalBody).build())
+            .build()
     }
 
     private companion object {
@@ -87,17 +119,72 @@ class RequestLoggingInterceptor : Interceptor {
 }
 
 /**
- * Head of a request body for the in-memory log. Memory stays bounded by [limit] (the rest of
- * the body is streamed through and discarded, never buffered). One-shot and duplex bodies are
- * not read at all, so logging can never consume the body the real request needs.
+ * Taps the first [limit] bytes while OkHttp writes the real network stream,
+ * avoiding a second full serialization of repeatable [RequestBody] payloads.
  */
-internal fun loggedRequestBody(body: okhttp3.RequestBody, limit: Int): String {
+private class TeeRequestBody(
+    private val delegate: RequestBody,
+    private val limit: Long,
+) : RequestBody() {
+    private val head = Buffer()
+    @Volatile
+    var written: Boolean = false
+        private set
+    @Volatile
+    private var truncated: Boolean = false
+
+    override fun contentType() = delegate.contentType()
+    override fun contentLength() = delegate.contentLength()
+    override fun isOneShot() = delegate.isOneShot()
+    override fun isDuplex() = delegate.isDuplex()
+
+    override fun writeTo(sink: BufferedSink) {
+        head.clear()
+        truncated = false
+        written = true
+        val tee = object : ForwardingSink(sink) {
+            override fun write(source: Buffer, byteCount: Long) {
+                val remaining = limit - head.size
+                if (remaining > 0L) {
+                    val keep = minOf(byteCount, remaining)
+                    source.copyTo(head, 0L, keep)
+                    if (byteCount > keep) truncated = true
+                } else if (byteCount > 0L) {
+                    truncated = true
+                }
+                super.write(source, byteCount)
+            }
+        }.buffer()
+        delegate.writeTo(tee)
+        tee.emit()
+    }
+
+    fun capturedText(): String {
+        val text = head.readUtf8()
+        return if (truncated) "$text…[truncated]" else text
+    }
+}
+
+/**
+ * Head of a request body for the in-memory log. Memory stays bounded by [limit] and serialization
+ * aborts as soon as [limit] bytes plus the truncation bit are observed, so large streaming bodies
+ * are never serialized in full or marked written. One-shot and duplex bodies are not read at all.
+ */
+internal fun loggedRequestBody(body: RequestBody, limit: Int): String {
     if (body.isOneShot() || body.isDuplex()) return "[streaming body not captured]"
     val capped = HeadCaptureSink(limit.toLong())
-    capped.buffer().use { body.writeTo(it) }
+    try {
+        val buffered = capped.buffer()
+        body.writeTo(buffered)
+        buffered.flush()
+    } catch (_: CaptureLimitReachedException) {
+        // Early abort once head + truncation flag are recorded.
+    }
     val text = capped.head.readUtf8()
     return if (capped.truncated) "$text…[truncated]" else text
 }
+
+private class CaptureLimitReachedException : RuntimeException(null, null, false, false)
 
 private class HeadCaptureSink(private val limit: Long) : okio.Sink {
     val head = Buffer()
@@ -105,11 +192,12 @@ private class HeadCaptureSink(private val limit: Long) : okio.Sink {
         private set
 
     override fun write(source: Buffer, byteCount: Long) {
-        val keep = minOf(byteCount, limit - head.size).coerceAtLeast(0)
-        if (keep > 0) head.write(source, keep)
+        val keep = minOf(byteCount, limit - head.size).coerceAtLeast(0L)
+        if (keep > 0L) head.write(source, keep)
         if (byteCount > keep) {
             truncated = true
             source.skip(byteCount - keep)
+            throw CaptureLimitReachedException()
         }
     }
 

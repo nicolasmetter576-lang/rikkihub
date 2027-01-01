@@ -8,6 +8,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.workspace.LocalWorkspaceBackend
 import me.rerere.workspace.RootfsEnvironment
 import me.rerere.workspace.RootfsInstallProgress
@@ -65,6 +74,11 @@ import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -944,6 +958,24 @@ class SandboxWorkspaceBackend(
                     retryOnPaused = false,
                 ) { envd, workspaceDir ->
                     val extractedRoot = File(stageFiles, result.path)
+                    if (result.isDirectory) {
+                        val ustarPlan = buildUstarBatchPlan(extractedRoot, stageTmp, job)
+                        if (ustarPlan != null) {
+                            val publishedRel = tryUploadAndPublishUstarBatch(
+                                envd = envd,
+                                workspaceDir = workspaceDir,
+                                targetParentRel = targetParentRel,
+                                desiredName = result.name,
+                                plan = ustarPlan,
+                            )
+                            if (publishedRel != null) {
+                                return@withSandbox result.copy(
+                                    path = publishedRel,
+                                    name = publishedRel.substringAfterLast('/'),
+                                )
+                            }
+                        }
+                    }
                     val remoteDestRel = findAvailableName(
                         envd,
                         workspaceDir,
@@ -1069,6 +1101,44 @@ class SandboxWorkspaceBackend(
                     if (info.size > maxBytes) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
                     envd.downloadBounded(resolved.remotePath, maxBytes, read)
                 }
+            }
+        }
+    }
+
+    override fun rootfsFileSha256OrNull(
+        root: String,
+        path: String,
+        mounts: WorkspaceMountSelection,
+    ): String? {
+        val route = try {
+            classifyLocalMount(path, mounts)
+        } catch (_: Throwable) {
+            return null
+        }
+        return when (route) {
+            is LocalMountRoute.Rejected,
+            is LocalMountRoute.PhoneLocalReadOnly,
+            -> null
+            is LocalMountRoute.ProceedSandbox -> {
+                val target = targetProvider(root) ?: return null
+                if (!sessions.exists(target.workspaceId)) return null
+                runCatching {
+                    withSandbox(
+                        target = target,
+                        operationMillis = DEFAULT_OP_TIMEOUT_MS,
+                        createIfMissing = false,
+                        wakeIfPaused = false,
+                        retryOnPaused = false,
+                    ) { envd, workspaceDir ->
+                        val resolved = resolveSandboxRootfsPath(workspaceDir, route.cleanGuest, path, mounts)
+                        envd.sha256RegularFileOrNull(
+                            targetPath = resolved.remotePath,
+                            allowedRoot = resolved.allowedRoot,
+                            rejectSymlinkParents = resolved.scoped,
+                            timeoutMillis = DEFAULT_OP_TIMEOUT_MS,
+                        )
+                    }
+                }.getOrNull()
             }
         }
     }
@@ -1366,39 +1436,39 @@ class SandboxWorkspaceBackend(
                 }
                 val deleted = mutableListOf<String>()
                 val failures = mutableListOf<WorkspaceDeleteItemResult>()
-                for (rel in deduplicated) {
-                    if (job?.isActive == false) throw CancellationException()
-                    try {
-                        val remotePath = joinSandboxPath(workspaceDir, rel)
-                        val res = envd.exec(
-                            args = listOf("/bin/sh", "-c", DELETE_ENTRY_SCRIPT, "sh", workspaceDir, remotePath, "true"),
-                            timeoutMillis = DEFAULT_OP_TIMEOUT_MS,
-                        )
-                        when (res.exitCode) {
-                            0, EXIT_NOT_FOUND -> deleted += rel
-                            EXIT_ESCAPE -> failures += WorkspaceDeleteItemResult(
-                                path = rel,
-                                deleted = false,
-                                error = "Path escapes workspace root: $rel",
-                                errorCode = WorkspaceFileOperationException.INVALID_PATH,
-                            )
-                            else -> failures += WorkspaceDeleteItemResult(
-                                path = rel,
-                                deleted = false,
-                                error = res.stderr.trim().ifEmpty { "Delete failed: $rel" },
-                                errorCode = WorkspaceFileOperationException.FILE_IO_ERROR,
-                            )
+                if (deduplicated.size >= 2) {
+                    var pythonAvailable = true
+                    for (chunk in chunkPathsForBatchDelete(deduplicated)) {
+                        if (job?.isActive == false) throw CancellationException()
+                        if (pythonAvailable && chunk.size >= 2) {
+                            when (val outcome = executeControlledBatchDelete(envd, workspaceDir, chunk)) {
+                                is BatchDeleteOutcome.Completed -> {
+                                    deleted += outcome.deleted
+                                    failures += outcome.failures
+                                }
+                                BatchDeleteOutcome.MissingPythonFallback -> {
+                                    // Exit 86 happens before any filesystem mutation; safe to fall back.
+                                    pythonAvailable = false
+                                    deleteItemsSequentially(envd, workspaceDir, chunk, job, deleted, failures)
+                                }
+                                is BatchDeleteOutcome.Unconfirmed -> {
+                                    // Never blindly replay after timeout/truncation/protocol mismatch.
+                                    for (rel in chunk) {
+                                        failures += WorkspaceDeleteItemResult(
+                                            path = rel,
+                                            deleted = false,
+                                            error = "${outcome.reason}: $rel",
+                                            errorCode = WorkspaceFileOperationException.FILE_IO_ERROR,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            deleteItemsSequentially(envd, workspaceDir, chunk, job, deleted, failures)
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (t: Throwable) {
-                        failures += WorkspaceDeleteItemResult(
-                            path = rel,
-                            deleted = false,
-                            error = t.message ?: "Delete failed: $rel",
-                            errorCode = (t as? WorkspaceFileOperationException)?.code,
-                        )
                     }
+                } else {
+                    deleteItemsSequentially(envd, workspaceDir, deduplicated, job, deleted, failures)
                 }
                 WorkspaceDeleteResult(deleted, failures)
             }
@@ -2257,6 +2327,455 @@ class SandboxWorkspaceBackend(
         throw WorkspaceFileAlreadyExistsException()
     }
 
+    private sealed interface BatchDeleteOutcome {
+        data class Completed(
+            val deleted: List<String>,
+            val failures: List<WorkspaceDeleteItemResult>,
+        ) : BatchDeleteOutcome
+        data object MissingPythonFallback : BatchDeleteOutcome
+        data class Unconfirmed(val reason: String) : BatchDeleteOutcome
+    }
+
+    private fun deleteItemsSequentially(
+        envd: E2bEnvd,
+        workspaceDir: String,
+        items: List<String>,
+        job: Job?,
+        deleted: MutableList<String>,
+        failures: MutableList<WorkspaceDeleteItemResult>,
+    ) {
+        for (rel in items) {
+            if (job?.isActive == false) throw CancellationException()
+            try {
+                val remotePath = joinSandboxPath(workspaceDir, rel)
+                val res = envd.execSystem(
+                    args = listOf("/bin/sh", "-c", DELETE_ENTRY_SCRIPT, "sh", workspaceDir, remotePath, "true"),
+                    timeoutMillis = DEFAULT_OP_TIMEOUT_MS,
+                )
+                when (res.exitCode) {
+                    0, EXIT_NOT_FOUND -> deleted += rel
+                    EXIT_ESCAPE -> failures += WorkspaceDeleteItemResult(
+                        path = rel,
+                        deleted = false,
+                        error = "Path escapes workspace root: $rel",
+                        errorCode = WorkspaceFileOperationException.INVALID_PATH,
+                    )
+                    else -> failures += WorkspaceDeleteItemResult(
+                        path = rel,
+                        deleted = false,
+                        error = res.stderr.trim().ifEmpty { "Delete failed: $rel" },
+                        errorCode = WorkspaceFileOperationException.FILE_IO_ERROR,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                failures += WorkspaceDeleteItemResult(
+                    path = rel,
+                    deleted = false,
+                    error = t.message ?: "Delete failed: $rel",
+                    errorCode = (t as? WorkspaceFileOperationException)?.code,
+                )
+            }
+        }
+    }
+
+    private fun chunkPathsForBatchDelete(paths: List<String>): List<List<String>> {
+        val chunks = mutableListOf<List<String>>()
+        var current = mutableListOf<String>()
+        var approxBytes = 64
+        for (path in paths) {
+            val itemBytes = path.toByteArray(StandardCharsets.UTF_8).size + 8
+            if (current.isNotEmpty() &&
+                (current.size >= BATCH_DELETE_MAX_ITEMS || approxBytes + itemBytes > BATCH_DELETE_MAX_STDIN_BYTES)
+            ) {
+                chunks += current
+                current = mutableListOf()
+                approxBytes = 64
+            }
+            current += path
+            approxBytes += itemBytes
+        }
+        if (current.isNotEmpty()) chunks += current
+        return chunks
+    }
+
+    private fun executeControlledBatchDelete(
+        envd: E2bEnvd,
+        workspaceDir: String,
+        paths: List<String>,
+    ): BatchDeleteOutcome {
+        val batchToken = UUID.randomUUID().toString().replace("-", "").take(16)
+        val payloadJson = buildJsonObject {
+            put("batch", batchToken)
+            put("paths", buildJsonArray { paths.forEach { add(JsonPrimitive(it)) } })
+        }.toString()
+        val res = try {
+            envd.execSystem(
+                args = listOf(
+                    "/bin/sh",
+                    "-c",
+                    PYTHON_ARG_LAUNCHER,
+                    "sh",
+                    BATCH_DELETE_PYTHON_SCRIPT,
+                    workspaceDir,
+                ),
+                timeoutMillis = DEFAULT_OP_TIMEOUT_MS,
+                stdin = payloadJson.toByteArray(StandardCharsets.UTF_8),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return BatchDeleteOutcome.Unconfirmed(
+                t.message ?: "Batch delete failed; remote state unconfirmed",
+            )
+        }
+        if (!res.timedOut && res.exitCode == EXIT_NO_PYTHON) {
+            return BatchDeleteOutcome.MissingPythonFallback
+        }
+        if (res.timedOut) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete timed out; remote state unconfirmed")
+        }
+        if (res.truncated || res.stdoutTruncated || res.stderrTruncated) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete output truncated; remote state unconfirmed")
+        }
+        if (res.exitCode != 0) {
+            val detail = res.stderr.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+            return BatchDeleteOutcome.Unconfirmed(
+                "Batch delete exited with code ${res.exitCode}$detail; remote state unconfirmed",
+            )
+        }
+        return parseBatchDeleteResponse(res.stdout, batchToken, paths)
+    }
+
+    private fun parseBatchDeleteResponse(
+        stdout: String,
+        expectedBatch: String,
+        paths: List<String>,
+    ): BatchDeleteOutcome {
+        val rootObj = try {
+            SandboxJson.parseToJsonElement(stdout.trim()).jsonObject
+        } catch (_: Exception) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete protocol error; remote state unconfirmed")
+        }
+        if (rootObj["v"]?.jsonPrimitive?.intOrNull != 1 ||
+            rootObj["batch"]?.jsonPrimitive?.contentOrNull != expectedBatch ||
+            rootObj["count"]?.jsonPrimitive?.intOrNull != paths.size
+        ) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete protocol mismatch; remote state unconfirmed")
+        }
+        val arr = try {
+            rootObj["results"]?.jsonArray
+        } catch (_: Exception) {
+            null
+        } ?: return BatchDeleteOutcome.Unconfirmed("Batch delete missing results; remote state unconfirmed")
+        if (arr.size != paths.size) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete result count mismatch; remote state unconfirmed")
+        }
+        val seen = BooleanArray(paths.size)
+        val deleted = mutableListOf<String>()
+        val failures = mutableListOf<WorkspaceDeleteItemResult>()
+        for (elem in arr) {
+            val item = try {
+                elem.jsonObject
+            } catch (_: Exception) {
+                return BatchDeleteOutcome.Unconfirmed("Batch delete malformed result item; remote state unconfirmed")
+            }
+            val index = item["i"]?.jsonPrimitive?.intOrNull
+            if (index == null || index !in paths.indices || seen[index]) {
+                return BatchDeleteOutcome.Unconfirmed("Batch delete invalid result index; remote state unconfirmed")
+            }
+            seen[index] = true
+            val rel = paths[index]
+            when (item["status"]?.jsonPrimitive?.contentOrNull) {
+                "deleted", "not_found" -> deleted += rel
+                "failed" -> {
+                    val code = when (item["code"]?.jsonPrimitive?.contentOrNull) {
+                        "SYMLINK_NOT_ALLOWED" -> WorkspaceFileOperationException.SYMLINK_NOT_ALLOWED
+                        "INVALID_PATH" -> WorkspaceFileOperationException.INVALID_PATH
+                        else -> WorkspaceFileOperationException.FILE_IO_ERROR
+                    }
+                    val errMsg = item["error"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: "Delete failed: $rel"
+                    failures += WorkspaceDeleteItemResult(
+                        path = rel,
+                        deleted = false,
+                        error = errMsg,
+                        errorCode = code,
+                    )
+                }
+                else -> return BatchDeleteOutcome.Unconfirmed("Batch delete unknown item status; remote state unconfirmed")
+            }
+        }
+        if (seen.any { !it }) {
+            return BatchDeleteOutcome.Unconfirmed("Batch delete incomplete results; remote state unconfirmed")
+        }
+        return BatchDeleteOutcome.Completed(deleted = deleted, failures = failures)
+    }
+
+    private data class UstarFileManifestItem(
+        val relPath: String,
+        val size: Long,
+        val sha256: String,
+        val executable: Boolean,
+    )
+
+    private data class UstarBatchPlan(
+        val tarFile: File,
+        val tarSha256: String,
+        val tarSize: Long,
+        val totalBytes: Long,
+        val dirs: List<String>,
+        val files: List<UstarFileManifestItem>,
+    )
+
+    private fun buildUstarBatchPlan(
+        extractedRoot: File,
+        stageTmp: File,
+        job: Job?,
+    ): UstarBatchPlan? {
+        val rootPath = extractedRoot.toPath()
+        val rootAttrs = try {
+            Files.readAttributes(rootPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            return null
+        }
+        if (rootAttrs.isSymbolicLink || !rootAttrs.isDirectory) return null
+
+        val dirs = mutableListOf<Triple<String, Pair<String, String>, Long>>()
+        val files = mutableListOf<Triple<File, Pair<String, String>, Long>>()
+        val fileRelPaths = mutableListOf<String>()
+        val seenLower = HashSet<String>()
+        var totalPayloadBytes = 0L
+
+        fun collect(dir: File, relPrefix: String): Boolean {
+            if (job?.isActive == false) throw CancellationException()
+            val children = dir.listFiles()?.sortedBy { it.name } ?: return false
+            for (child in children) {
+                if (job?.isActive == false) throw CancellationException()
+                val attrs = try {
+                    Files.readAttributes(child.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Exception) {
+                    return false
+                }
+                if (attrs.isSymbolicLink) return false
+                val rel = if (relPrefix.isEmpty()) child.name else "$relPrefix/${child.name}"
+                if (!seenLower.add(rel.lowercase(Locale.ROOT))) return false
+                val split = splitUstarPath(rel) ?: return false
+                val mtimeSec = (attrs.lastModifiedTime().toMillis() / 1000L).coerceIn(0L, USTAR_MAX_OCTAL_11)
+                when {
+                    attrs.isDirectory -> {
+                        dirs += Triple(rel, split, mtimeSec)
+                        if (!collect(child, rel)) return false
+                    }
+                    attrs.isRegularFile -> {
+                        val size = attrs.size()
+                        if (size < 0L || size > USTAR_MAX_SINGLE_FILE_BYTES) return false
+                        totalPayloadBytes += size
+                        if (totalPayloadBytes > USTAR_MAX_TOTAL_BYTES) return false
+                        files += Triple(child, split, mtimeSec)
+                        fileRelPaths += rel
+                    }
+                    else -> return false
+                }
+            }
+            return true
+        }
+
+        if (!collect(extractedRoot, "")) return null
+        if (files.size < USTAR_MIN_REGULAR_FILES) return null
+
+        val tarFile = File(stageTmp, "ustar-batch-${UUID.randomUUID()}.tar")
+        val tarDigest = MessageDigest.getInstance("SHA-256")
+        var tarBytesWritten = 0L
+        val manifestFiles = ArrayList<UstarFileManifestItem>(files.size)
+        val buffer = ByteArray(64 * 1024)
+        val zeroBlock = ByteArray(512)
+
+        try {
+            BufferedOutputStream(tarFile.outputStream(), 64 * 1024).use { rawOut ->
+                fun writeTracked(data: ByteArray, off: Int = 0, len: Int = data.size) {
+                    if (len <= 0) return
+                    rawOut.write(data, off, len)
+                    tarDigest.update(data, off, len)
+                    tarBytesWritten += len
+                }
+
+                for ((_, split, mtimeSec) in dirs) {
+                    val header = buildPureUstarHeader(
+                        prefix = split.first,
+                        name = split.second,
+                        mode = 0b111_101_101, // 0755, special bits cleared
+                        size = 0L,
+                        mtimeSec = mtimeSec,
+                        typeFlag = '5'.code.toByte(),
+                    )
+                    writeTracked(header)
+                }
+
+                for (idx in files.indices) {
+                    if (job?.isActive == false) throw CancellationException()
+                    val (file, split, mtimeSec) = files[idx]
+                    val rel = fileRelPaths[idx]
+                    val expectedSize = file.length()
+                    val executable = file.canExecute()
+                    val mode = if (executable) 0b111_101_101 else 0b110_100_100 // 0755 or 0644, special bits cleared
+                    val header = buildPureUstarHeader(
+                        prefix = split.first,
+                        name = split.second,
+                        mode = mode,
+                        size = expectedSize,
+                        mtimeSec = mtimeSec,
+                        typeFlag = '0'.code.toByte(),
+                    )
+                    writeTracked(header)
+                    val fileDigest = MessageDigest.getInstance("SHA-256")
+                    var fileBytes = 0L
+                    file.inputStream().use { input ->
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) {
+                                fileBytes += n
+                                fileDigest.update(buffer, 0, n)
+                                writeTracked(buffer, 0, n)
+                            }
+                        }
+                    }
+                    if (fileBytes != expectedSize) {
+                        tarFile.delete()
+                        return null
+                    }
+                    val pad = ((512L - (fileBytes % 512L)) % 512L).toInt()
+                    if (pad > 0) writeTracked(zeroBlock, 0, pad)
+                    manifestFiles += UstarFileManifestItem(
+                        relPath = rel,
+                        size = fileBytes,
+                        sha256 = fileDigest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) },
+                        executable = executable,
+                    )
+                }
+                // Two 512-byte zero EOF blocks
+                writeTracked(zeroBlock)
+                writeTracked(zeroBlock)
+            }
+        } catch (e: CancellationException) {
+            tarFile.delete()
+            throw e
+        } catch (_: Exception) {
+            tarFile.delete()
+            return null
+        }
+
+        val tarSha = tarDigest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return UstarBatchPlan(
+            tarFile = tarFile,
+            tarSha256 = tarSha,
+            tarSize = tarBytesWritten,
+            totalBytes = totalPayloadBytes,
+            dirs = dirs.map { it.first },
+            files = manifestFiles,
+        )
+    }
+
+    private fun tryUploadAndPublishUstarBatch(
+        envd: E2bEnvd,
+        workspaceDir: String,
+        targetParentRel: String,
+        desiredName: String,
+        plan: UstarBatchPlan,
+    ): String? {
+        val stageTarPath = "/tmp/.rikkihub-ustar-${UUID.randomUUID()}.tar"
+        val stagingDirName = "${WORKSPACE_TEMP_FILE_PREFIX}ustar-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val batchToken = UUID.randomUUID().toString().replace("-", "").take(16)
+        val initialRel = findAvailableName(envd, workspaceDir, targetParentRel, desiredName, isDirectory = true)
+        val initialName = initialRel.substringAfterLast('/')
+        val candidates = LinkedHashSet<String>().apply {
+            add(initialName)
+            var n = 1
+            while (size < 64 && n <= MAX_NAME_ATTEMPTS) {
+                add(WorkspaceNames.fitConflictName(desiredName, n++, isDirectory = true))
+            }
+        }
+        val manifestJson = buildJsonObject {
+            put("v", 1)
+            put("batch", batchToken)
+            put("workspaceDir", workspaceDir)
+            put("targetParentRel", targetParentRel)
+            put("stageTarPath", stageTarPath)
+            put("stagingDirName", stagingDirName)
+            put("candidates", buildJsonArray { candidates.forEach { add(JsonPrimitive(it)) } })
+            put("tarSha256", plan.tarSha256)
+            put("tarSize", plan.tarSize)
+            put("totalBytes", plan.totalBytes)
+            put("dirs", buildJsonArray { plan.dirs.forEach { add(JsonPrimitive(it)) } })
+            put(
+                "files",
+                buildJsonArray {
+                    for (f in plan.files) {
+                        add(
+                            buildJsonObject {
+                                put("path", f.relPath)
+                                put("size", f.size)
+                                put("sha256", f.sha256)
+                                put("exec", f.executable)
+                            },
+                        )
+                    }
+                },
+            )
+        }.toString()
+
+        var uploaded = false
+        try {
+            plan.tarFile.inputStream().use { input ->
+                envd.upload(stageTarPath, inputStreamRequestBody(input, contentLength = plan.tarSize))
+            }
+            uploaded = true
+            val res = envd.execSystem(
+                args = listOf(
+                    "/bin/sh",
+                    "-c",
+                    PYTHON_STDIN_LAUNCHER,
+                    "sh",
+                    USTAR_UNPACK_PYTHON_SCRIPT,
+                ),
+                timeoutMillis = FILE_TRANSFER_TIMEOUT_MS,
+                stdin = manifestJson.toByteArray(StandardCharsets.UTF_8),
+            )
+            if (!res.timedOut && (res.exitCode == EXIT_NO_PYTHON || res.exitCode == EXIT_UNPACK_FALLBACK)) {
+                // Guaranteed pre-publish abort; caller can safely fall back to per-file upload.
+                return null
+            }
+            if (res.timedOut) {
+                throw SandboxException("Timed out unpacking extracted archive in sandbox")
+            }
+            if (res.truncated || res.stdoutTruncated || res.exitCode != 0) {
+                val detail = res.stderr.trim().takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
+                throw SandboxException("Failed to unpack extracted archive in sandbox (exit ${res.exitCode})$detail")
+            }
+            val parsed = try {
+                SandboxJson.parseToJsonElement(res.stdout.trim()).jsonObject
+            } catch (_: Exception) {
+                throw SandboxException("Unexpected response while publishing extracted archive in sandbox")
+            }
+            val publishedName = parsed["publishedName"]?.jsonPrimitive?.contentOrNull
+            if (parsed["v"]?.jsonPrimitive?.intOrNull != 1 ||
+                parsed["batch"]?.jsonPrimitive?.contentOrNull != batchToken ||
+                publishedName.isNullOrEmpty() ||
+                publishedName !in candidates
+            ) {
+                throw SandboxException("Invalid publish confirmation for extracted archive in sandbox")
+            }
+            return if (targetParentRel.isEmpty()) publishedName else "$targetParentRel/$publishedName"
+        } finally {
+            plan.tarFile.delete()
+            if (uploaded) {
+                runCatching { envd.remove(stageTarPath) }
+            }
+        }
+    }
+
     private fun uploadLocalFile(envd: E2bEnvd, localFile: File, workspaceDir: String, remoteRel: String) {
         localFile.inputStream().use { input ->
             atomicWriteStreamMapped(
@@ -2395,25 +2914,462 @@ class SandboxWorkspaceBackend(
         return partsA.take(common).joinToString("/")
     }
 
-    private companion object {
-        const val DEFAULT_OP_TIMEOUT_MS = 30_000L
-        const val FILE_TRANSFER_TIMEOUT_MS = 180_000L
-        const val UPLOAD_CHUNK_BYTES = 16 * 1024
-        const val MAX_NAME_ATTEMPTS = 10_000
-        val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
-        val WHITESPACE_REGEX = Regex("\\s+")
+    internal companion object {
+        private const val DEFAULT_OP_TIMEOUT_MS = 30_000L
+        private const val FILE_TRANSFER_TIMEOUT_MS = 180_000L
+        private const val UPLOAD_CHUNK_BYTES = 16 * 1024
+        private const val MAX_NAME_ATTEMPTS = 10_000
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        private val WHITESPACE_REGEX = Regex("\\s+")
 
-        val REMOTE_SCOPED_LOCAL_MOUNTS = setOf("/tool_outputs")
-        val REMOTE_UNSCOPED_LOCAL_MOUNTS = setOf("/tool_outputs", "/subagent_runs")
+        private val REMOTE_SCOPED_LOCAL_MOUNTS = setOf("/tool_outputs")
+        private val REMOTE_UNSCOPED_LOCAL_MOUNTS = setOf("/tool_outputs", "/subagent_runs")
 
-        const val EXIT_EXISTS = 73
-        const val EXIT_PARENT_MISSING = 74
-        const val EXIT_ESCAPE = 75
-        const val EXIT_SYMLINK = 76
-        const val EXIT_IS_DIR = 77
-        const val EXIT_PARENT_NOT_DIR = 78
-        const val EXIT_NOT_FOUND = 79
-        const val EXIT_SCOPE_MISSING = 80
+        private const val EXIT_EXISTS = 73
+        private const val EXIT_PARENT_MISSING = 74
+        private const val EXIT_ESCAPE = 75
+        private const val EXIT_SYMLINK = 76
+        private const val EXIT_IS_DIR = 77
+        private const val EXIT_PARENT_NOT_DIR = 78
+        private const val EXIT_NOT_FOUND = 79
+        private const val EXIT_SCOPE_MISSING = 80
+        internal const val EXIT_NO_PYTHON = 86
+        internal const val EXIT_UNPACK_FALLBACK = 87
+
+        private const val BATCH_DELETE_MAX_ITEMS = 64
+        private const val BATCH_DELETE_MAX_STDIN_BYTES = 60 * 1024
+        internal const val USTAR_MIN_REGULAR_FILES = 8
+        private const val USTAR_MAX_SINGLE_FILE_BYTES = 8L * 1024L * 1024L
+        private const val USTAR_MAX_TOTAL_BYTES = 32L * 1024L * 1024L
+        private const val USTAR_MAX_OCTAL_11 = 0x1FFFFFFFFL // 8^11 - 1
+
+        internal fun splitUstarPath(relPath: String): Pair<String, String>? {
+            if (relPath.isEmpty() || '\u0000' in relPath || relPath.startsWith('/') || relPath.endsWith('/')) {
+                return null
+            }
+            val segments = relPath.split('/')
+            if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+            val fullBytes = relPath.toByteArray(StandardCharsets.UTF_8)
+            if (fullBytes.size <= 100) return "" to relPath
+            var idx = relPath.lastIndexOf('/')
+            while (idx > 0) {
+                val prefix = relPath.substring(0, idx)
+                val name = relPath.substring(idx + 1)
+                val prefixLen = prefix.toByteArray(StandardCharsets.UTF_8).size
+                val nameLen = name.toByteArray(StandardCharsets.UTF_8).size
+                if (prefixLen in 1..155 && nameLen in 1..100) {
+                    return prefix to name
+                }
+                idx = relPath.lastIndexOf('/', idx - 1)
+            }
+            return null
+        }
+
+        internal fun buildPureUstarHeader(
+            prefix: String,
+            name: String,
+            mode: Int,
+            size: Long,
+            mtimeSec: Long,
+            typeFlag: Byte,
+        ): ByteArray {
+            val header = ByteArray(512)
+            fun putAscii(offset: Int, maxLen: Int, value: String) {
+                val bytes = value.toByteArray(StandardCharsets.UTF_8)
+                require(bytes.size <= maxLen) { "USTAR field overflow ($maxLen)" }
+                System.arraycopy(bytes, 0, header, offset, bytes.size)
+            }
+            fun putOctal(offset: Int, width: Int, value: Long) {
+                val digits = width - 1
+                val formatted = value.toString(8).padStart(digits, '0')
+                require(formatted.length <= digits) { "USTAR octal overflow" }
+                for (i in 0 until digits) header[offset + i] = formatted[i].code.toByte()
+                header[offset + digits] = 0
+            }
+
+            // Clear all special bits (setuid/setgid/sticky); keep only rwx permission bits.
+            val cleanMode = mode and 0x1FF
+            putAscii(0, 100, name)
+            putOctal(100, 8, cleanMode.toLong())
+            putOctal(108, 8, 0L) // uid = 0
+            putOctal(116, 8, 0L) // gid = 0
+            putOctal(124, 12, size)
+            putOctal(136, 12, mtimeSec.coerceIn(0L, USTAR_MAX_OCTAL_11))
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = typeFlag
+            // magic = "ustar\0", version = "00"
+            putAscii(257, 6, "ustar\u0000")
+            putAscii(263, 2, "00")
+            // uname/gname remain zeroed; devmajor/devminor zeroed
+            putOctal(329, 8, 0L)
+            putOctal(337, 8, 0L)
+            if (prefix.isNotEmpty()) putAscii(345, 155, prefix)
+
+            var checksum = 0L
+            for (b in header) checksum += (b.toInt() and 0xFF)
+            val chkText = checksum.toString(8).padStart(6, '0')
+            for (i in 0 until 6) header[148 + i] = chkText[i].code.toByte()
+            header[154] = 0
+            header[155] = ' '.code.toByte()
+            return header
+        }
+
+        val PYTHON_ARG_LAUNCHER = """
+            if ! command -v python3 >/dev/null 2>&1; then exit $EXIT_NO_PYTHON; fi
+            exec python3 -I -S -c "${'$'}1" "${'$'}2"
+        """.trimIndent()
+
+        val PYTHON_STDIN_LAUNCHER = """
+            if ! command -v python3 >/dev/null 2>&1; then exit $EXIT_NO_PYTHON; fi
+            exec python3 -I -S -c "${'$'}1"
+        """.trimIndent()
+
+        val BATCH_DELETE_PYTHON_SCRIPT = """
+            import errno, json, os, stat, sys
+
+            if (
+                not hasattr(os, "O_NOFOLLOW")
+                or os.open not in os.supports_dir_fd
+                or os.stat not in os.supports_dir_fd
+                or os.stat not in os.supports_follow_symlinks
+                or os.unlink not in os.supports_dir_fd
+                or os.rmdir not in os.supports_dir_fd
+            ):
+                sys.exit($EXIT_NO_PYTHON)
+
+            root = sys.argv[1]
+            payload = json.loads(sys.stdin.read())
+            batch = payload["batch"]
+            paths = payload["paths"]
+
+            def remove_tree_fd(parent_fd, name):
+                dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                try:
+                    for child in os.listdir(dir_fd):
+                        st = os.stat(child, dir_fd=dir_fd, follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                            remove_tree_fd(dir_fd, child)
+                        else:
+                            os.unlink(child, dir_fd=dir_fd)
+                finally:
+                    os.close(dir_fd)
+                os.rmdir(name, dir_fd=parent_fd)
+
+            results = []
+            if not os.path.isdir(root):
+                for i in range(len(paths)):
+                    results.append({"i": i, "status": "not_found"})
+                print(json.dumps({"v": 1, "batch": batch, "count": len(paths), "results": results}))
+                sys.exit(0)
+
+            real_root = os.path.realpath(root)
+            root_fd = os.open(real_root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for i, rel in enumerate(paths):
+                    if not isinstance(rel, str) or not rel or "\x00" in rel or rel.startswith("/"):
+                        results.append({"i": i, "status": "failed", "code": "INVALID_PATH", "error": "Invalid path"})
+                        continue
+                    parts = rel.split("/")
+                    if any(p in ("", ".", "..") for p in parts):
+                        results.append({"i": i, "status": "failed", "code": "INVALID_PATH", "error": "Path escapes workspace root"})
+                        continue
+                    opened_fds = []
+                    try:
+                        cur_fd = root_fd
+                        missing = False
+                        parent_symlink = False
+                        for seg in parts[:-1]:
+                            try:
+                                pst = os.stat(seg, dir_fd=cur_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                missing = True
+                                break
+                            if stat.S_ISLNK(pst.st_mode):
+                                parent_symlink = True
+                                break
+                            if not stat.S_ISDIR(pst.st_mode):
+                                missing = True
+                                break
+                            try:
+                                next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                            except FileNotFoundError:
+                                missing = True
+                                break
+                            opened_fds.append(next_fd)
+                            cur_fd = next_fd
+                        if parent_symlink:
+                            results.append({"i": i, "status": "failed", "code": "SYMLINK_NOT_ALLOWED", "error": "Symbolic link in parent path"})
+                            continue
+                        if missing:
+                            results.append({"i": i, "status": "not_found"})
+                            continue
+                        leaf = parts[-1]
+                        try:
+                            st = os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            results.append({"i": i, "status": "not_found"})
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            results.append({"i": i, "status": "failed", "code": "SYMLINK_NOT_ALLOWED", "error": "Symbolic links cannot be deleted here"})
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            remove_tree_fd(cur_fd, leaf)
+                        else:
+                            os.unlink(leaf, dir_fd=cur_fd)
+                        results.append({"i": i, "status": "deleted"})
+                    except OSError as e:
+                        if e.errno == errno.ENOENT:
+                            results.append({"i": i, "status": "not_found"})
+                        elif e.errno == errno.ELOOP:
+                            results.append({"i": i, "status": "failed", "code": "SYMLINK_NOT_ALLOWED", "error": "Symbolic link in path"})
+                        else:
+                            results.append({"i": i, "status": "failed", "code": "FILE_IO_ERROR", "error": str(e)[:256]})
+                    finally:
+                        for fd in reversed(opened_fds):
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+            finally:
+                os.close(root_fd)
+
+            print(json.dumps({"v": 1, "batch": batch, "count": len(paths), "results": results}))
+        """.trimIndent()
+
+        val USTAR_UNPACK_PYTHON_SCRIPT = """
+            import errno, hashlib, json, os, stat, sys, tarfile
+
+            if (
+                not hasattr(os, "O_NOFOLLOW")
+                or os.open not in os.supports_dir_fd
+                or os.stat not in os.supports_dir_fd
+                or os.stat not in os.supports_follow_symlinks
+                or os.mkdir not in os.supports_dir_fd
+                or os.rename not in os.supports_dir_fd
+                or os.unlink not in os.supports_dir_fd
+                or os.rmdir not in os.supports_dir_fd
+            ):
+                sys.exit($EXIT_NO_PYTHON)
+
+            payload = json.loads(sys.stdin.read())
+            batch = payload["batch"]
+            workspace_dir = payload["workspaceDir"]
+            target_parent_rel = payload["targetParentRel"]
+            stage_tar_path = payload["stageTarPath"]
+            staging_dir_name = payload["stagingDirName"]
+            candidates = payload["candidates"]
+            expected_tar_sha = payload["tarSha256"]
+            expected_tar_size = int(payload["tarSize"])
+            expected_total_bytes = int(payload["totalBytes"])
+            expected_dirs = set(payload["dirs"])
+            expected_files = {item["path"]: item for item in payload["files"]}
+
+            def remove_tree_fd(parent_fd, name):
+                dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                try:
+                    for child in os.listdir(dir_fd):
+                        st = os.stat(child, dir_fd=dir_fd, follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                            remove_tree_fd(dir_fd, child)
+                        else:
+                            os.unlink(child, dir_fd=dir_fd)
+                finally:
+                    os.close(dir_fd)
+                os.rmdir(name, dir_fd=parent_fd)
+
+            def safe_parts(rel):
+                if not isinstance(rel, str) or not rel or "\x00" in rel or rel.startswith("/"):
+                    raise ValueError("Invalid relative path")
+                parts = rel.split("/")
+                if any(p in ("", ".", "..") for p in parts):
+                    raise ValueError("Path escapes root")
+                return parts
+
+            def ensure_dir_fd(base_fd, parts, mode=0o755):
+                opened = []
+                cur = base_fd
+                try:
+                    for seg in parts:
+                        try:
+                            st = os.stat(seg, dir_fd=cur, follow_symlinks=False)
+                            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                                raise OSError(errno.ELOOP, "Non-directory or symlink segment")
+                        except FileNotFoundError:
+                            os.mkdir(seg, mode, dir_fd=cur)
+                        nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                        opened.append(nxt)
+                        cur = nxt
+                    if not opened:
+                        return os.dup(base_fd)
+                    return opened.pop()
+                finally:
+                    for fd in reversed(opened):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+            tar_fd = -1
+            tar_file = None
+            root_fd = -1
+            parent_fd = -1
+            stage_fd = -1
+            payload_fd = -1
+            stage_created = False
+
+            try:
+                tar_fd = os.open(stage_tar_path, os.O_RDONLY | os.O_NOFOLLOW)
+                tst = os.fstat(tar_fd)
+                if not stat.S_ISREG(tst.st_mode) or tst.st_size != expected_tar_size:
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+                th = hashlib.sha256()
+                read_total = 0
+                while True:
+                    chunk = os.read(tar_fd, 65536)
+                    if not chunk:
+                        break
+                    read_total += len(chunk)
+                    th.update(chunk)
+                if read_total != expected_tar_size or th.hexdigest() != expected_tar_sha:
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+                os.lseek(tar_fd, 0, os.SEEK_SET)
+
+                if not os.path.exists(workspace_dir):
+                    os.makedirs(workspace_dir, mode=0o755, exist_ok=True)
+                real_root = os.path.realpath(workspace_dir)
+                root_fd = os.open(real_root, os.O_RDONLY | os.O_DIRECTORY)
+                parent_parts = safe_parts(target_parent_rel) if target_parent_rel else []
+                parent_fd = ensure_dir_fd(root_fd, parent_parts, mode=0o755)
+
+                if not isinstance(staging_dir_name, str) or "/" in staging_dir_name or staging_dir_name in ("", ".", ".."):
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+                os.mkdir(staging_dir_name, 0o700, dir_fd=parent_fd)
+                stage_created = True
+                sst = os.stat(staging_dir_name, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(sst.st_mode) or stat.S_ISLNK(sst.st_mode) or (sst.st_mode & 0o077) != 0:
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+                stage_fd = os.open(staging_dir_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                os.mkdir("payload", 0o755, dir_fd=stage_fd)
+                payload_fd = os.open("payload", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage_fd)
+
+                tar_file = os.fdopen(tar_fd, "rb")
+                tar_fd = -1
+                seen_dirs = set()
+                seen_files = set()
+                running_bytes = 0
+                with tarfile.open(fileobj=tar_file, mode="r:") as tf:
+                    for member in tf:
+                        if member.pax_headers:
+                            sys.exit($EXIT_UNPACK_FALLBACK)
+                        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                            sys.exit($EXIT_UNPACK_FALLBACK)
+                        rel = member.name.rstrip("/")
+                        parts = safe_parts(rel)
+                        if member.type == tarfile.DIRTYPE:
+                            if rel not in expected_dirs or rel in seen_dirs:
+                                sys.exit($EXIT_UNPACK_FALLBACK)
+                            dfd = ensure_dir_fd(payload_fd, parts, mode=0o755)
+                            os.close(dfd)
+                            seen_dirs.add(rel)
+                        else:
+                            if rel not in expected_files or rel in seen_files:
+                                sys.exit($EXIT_UNPACK_FALLBACK)
+                            exp = expected_files[rel]
+                            exp_size = int(exp["size"])
+                            if member.size != exp_size:
+                                sys.exit($EXIT_UNPACK_FALLBACK)
+                            running_bytes += member.size
+                            if running_bytes > expected_total_bytes:
+                                sys.exit($EXIT_UNPACK_FALLBACK)
+                            dfd = ensure_dir_fd(payload_fd, parts[:-1], mode=0o755)
+                            try:
+                                mode = 0o755 if exp.get("exec") else 0o644
+                                out_fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dfd)
+                                try:
+                                    fh = hashlib.sha256()
+                                    written = 0
+                                    src = tf.extractfile(member)
+                                    if src is None:
+                                        sys.exit($EXIT_UNPACK_FALLBACK)
+                                    while True:
+                                        buf = src.read(65536)
+                                        if not buf:
+                                            break
+                                        written += len(buf)
+                                        if written > exp_size:
+                                            sys.exit($EXIT_UNPACK_FALLBACK)
+                                        fh.update(buf)
+                                        view = memoryview(buf)
+                                        off = 0
+                                        while off < len(buf):
+                                            n = os.write(out_fd, view[off:])
+                                            if n <= 0:
+                                                sys.exit($EXIT_UNPACK_FALLBACK)
+                                            off += n
+                                    if written != exp_size or fh.hexdigest() != exp["sha256"]:
+                                        sys.exit($EXIT_UNPACK_FALLBACK)
+                                finally:
+                                    os.close(out_fd)
+                            finally:
+                                os.close(dfd)
+                            seen_files.add(rel)
+
+                if seen_files != set(expected_files.keys()) or seen_dirs != expected_dirs or running_bytes != expected_total_bytes:
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+
+                os.close(payload_fd)
+                payload_fd = -1
+
+                published_name = None
+                for cand in candidates:
+                    if not isinstance(cand, str) or "/" in cand or "\x00" in cand or cand in ("", ".", ".."):
+                        continue
+                    try:
+                        os.stat(cand, dir_fd=parent_fd, follow_symlinks=False)
+                        continue
+                    except FileNotFoundError:
+                        pass
+                    try:
+                        os.rename("payload", cand, src_dir_fd=stage_fd, dst_dir_fd=parent_fd)
+                        published_name = cand
+                        break
+                    except OSError as e:
+                        if e.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+                            continue
+                        raise
+
+                if published_name is None:
+                    sys.exit($EXIT_UNPACK_FALLBACK)
+
+                print(json.dumps({"v": 1, "batch": batch, "publishedName": published_name, "files": len(seen_files), "dirs": len(seen_dirs)}))
+            finally:
+                for fd in (payload_fd, stage_fd):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                if stage_created and parent_fd >= 0:
+                    try:
+                        remove_tree_fd(parent_fd, staging_dir_name)
+                    except OSError:
+                        pass
+                for fd in (parent_fd, root_fd, tar_fd):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                if tar_file is not None:
+                    try:
+                        tar_file.close()
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(stage_tar_path)
+                except OSError:
+                    pass
+        """.trimIndent()
 
         val EXEC_CWD_WRAPPER = """
             set -eu

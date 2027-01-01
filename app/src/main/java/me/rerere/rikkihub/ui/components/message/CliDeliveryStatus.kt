@@ -25,7 +25,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,6 +50,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
@@ -151,6 +157,202 @@ private fun findMessageById(turnNodes: List<MessageNode>, id: Uuid?): UIMessage?
 
 private fun UIMessage.rawBodyText(): String =
     parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+
+// ---- U1: LocalTurnSource & DeliveryKey projection (isolates expanded CLI cards from unrelated tail streaming) ----
+
+internal data class DeliveryDocRef(
+    val partIndex: Int,
+    val url: String,
+    val fileName: String,
+    val mime: String,
+)
+
+internal data class DeliveryToolRef(
+    val partIndex: Int,
+    val toolCallId: String,
+    val toolName: String,
+    val outputText: String,
+)
+
+internal data class DeliveryNodeRef(
+    val nodeId: Uuid,
+    val selectedId: Uuid,
+    val candidateCount: Int,
+    val matchingCandidateCount: Int,
+    val isSelected: Boolean,
+    val stoppedBodySlots: List<Int>?,
+    val textParts: List<Pair<Int, String>>,
+    val documentRefs: List<DeliveryDocRef>,
+    val toolRefs: List<DeliveryToolRef>,
+)
+
+internal data class DeliveryKey(
+    val conversationId: Uuid?,
+    val generation: Long,
+    val anchor: Uuid,
+    val selectedAnchor: Uuid?,
+    val inputs: List<UIMessage.CliInput>,
+    val primaryUserId: Uuid?,
+    val primaryUserText: String?,
+    val sources: List<DeliveryNodeRef>,
+    val sourceKind: String,
+)
+
+internal data class DeliverySourceSnapshot(
+    val nodes: List<MessageNode>,
+    val key: DeliveryKey,
+    val primaryUserMessage: UIMessage?,
+)
+
+internal interface TurnSource {
+    val conversationId: Uuid?
+    val generation: Long
+    fun current(): List<MessageNode>
+    fun delivery(anchor: Uuid, inputs: List<UIMessage.CliInput>): Flow<DeliverySourceSnapshot>
+}
+
+internal val LocalTurnSource = compositionLocalOf<TurnSource?> { null }
+
+internal class MutableTurnSource(
+    conversationId: Uuid?,
+    generation: Long = 0L,
+    initialNodes: List<MessageNode> = emptyList(),
+    private val sourceKind: String = "main",
+) : TurnSource {
+    private data class SnapshotState(
+        val conversationId: Uuid?,
+        val generation: Long,
+        val nodes: List<MessageNode>,
+    )
+
+    private val _state = MutableStateFlow(SnapshotState(conversationId, generation, initialNodes))
+
+    override val conversationId: Uuid?
+        get() = _state.value.conversationId
+
+    override val generation: Long
+        get() = _state.value.generation
+
+    override fun current(): List<MessageNode> = _state.value.nodes
+
+    fun update(nodes: List<MessageNode>) {
+        val prev = _state.value
+        if (prev.nodes !== nodes) {
+            _state.value = prev.copy(nodes = nodes)
+        }
+    }
+
+    fun update(conversationId: Uuid?, generation: Long, nodes: List<MessageNode>) {
+        val prev = _state.value
+        if (prev.conversationId != conversationId || prev.generation != generation || prev.nodes !== nodes) {
+            _state.value = SnapshotState(conversationId, generation, nodes)
+        }
+    }
+
+    override fun delivery(anchor: Uuid, inputs: List<UIMessage.CliInput>): Flow<DeliverySourceSnapshot> =
+        _state
+            .map { state -> projectDeliverySource(state.nodes, state.conversationId, state.generation, anchor, inputs, sourceKind) }
+            .distinctUntilChangedBy { it.key }
+}
+
+private fun summarizeMessageForDelivery(
+    node: MessageNode,
+    refId: Uuid,
+): DeliveryNodeRef {
+    val matching = node.messages.filter { it.id == refId }
+    val primary = if (node.currentMessage.id == refId) node.currentMessage else matching.first()
+    val textParts = ArrayList<Pair<Int, String>>()
+    val docRefs = ArrayList<DeliveryDocRef>()
+    val toolRefs = ArrayList<DeliveryToolRef>()
+    primary.parts.forEachIndexed { idx, part ->
+        when (part) {
+            is UIMessagePart.Text -> textParts.add(idx to part.text)
+            is UIMessagePart.Document -> docRefs.add(DeliveryDocRef(idx, part.url, part.fileName, part.mime))
+            is UIMessagePart.Tool -> {
+                val out = part.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                toolRefs.add(DeliveryToolRef(idx, part.toolCallId, part.toolName, out))
+            }
+            else -> Unit
+        }
+    }
+    return DeliveryNodeRef(
+        nodeId = node.id,
+        selectedId = node.currentMessage.id,
+        candidateCount = node.messages.size,
+        matchingCandidateCount = matching.size,
+        isSelected = node.currentMessage.id == refId,
+        stoppedBodySlots = primary.stopped?.bodySlots?.toList(),
+        textParts = textParts,
+        documentRefs = docRefs,
+        toolRefs = toolRefs,
+    )
+}
+
+internal fun projectDeliverySource(
+    nodes: List<MessageNode>,
+    conversationId: Uuid?,
+    generation: Long,
+    anchor: Uuid,
+    inputs: List<UIMessage.CliInput>,
+    sourceKind: String = "main",
+): DeliverySourceSnapshot {
+    val anchorNode = nodes.firstOrNull { node ->
+        node.currentMessage.id == anchor || node.messages.any { it.id == anchor }
+    }
+    val selectedAnchor = anchorNode?.currentMessage?.id
+    val anchorMessage = anchorNode?.let { node ->
+        if (node.currentMessage.id == anchor) node.currentMessage
+        else node.messages.firstOrNull { it.id == anchor }
+    }
+
+    val explicitId = inputs.firstOrNull {
+        (it.kind == "text" || it.kind == "document") &&
+            (it.scope == null || it.scope == "current") &&
+            it.messageId != null &&
+            (it.role == null || it.role == "user")
+    }?.messageId
+    val primaryUserMessage = when {
+        explicitId != null -> findMessageById(nodes, explicitId)?.takeIf { it.role == MessageRole.USER }
+        anchorMessage?.role == MessageRole.USER -> anchorMessage
+        inputs.isEmpty() -> findAdjacentUserMessage(nodes, anchor)
+        else -> null
+    }
+
+    // Collect ONLY referenced message IDs (anchor, primary user, explicit CliInput messageIds);
+    // unrelated tail messages are excluded so streaming tail text never changes DeliveryKey.
+    val referencedIds = LinkedHashSet<Uuid>()
+    referencedIds.add(anchor)
+    primaryUserMessage?.id?.let(referencedIds::add)
+    for (input in inputs) {
+        input.messageId?.let(referencedIds::add)
+    }
+
+    val sources = ArrayList<DeliveryNodeRef>()
+    for (refId in referencedIds) {
+        for (node in nodes) {
+            if (node.currentMessage.id == refId || node.messages.any { it.id == refId }) {
+                sources.add(summarizeMessageForDelivery(node, refId))
+            }
+        }
+    }
+
+    val key = DeliveryKey(
+        conversationId = conversationId,
+        generation = generation,
+        anchor = anchor,
+        selectedAnchor = selectedAnchor,
+        inputs = inputs,
+        primaryUserId = primaryUserMessage?.id,
+        primaryUserText = primaryUserMessage?.rawBodyText(),
+        sources = sources,
+        sourceKind = sourceKind,
+    )
+    return DeliverySourceSnapshot(
+        nodes = nodes,
+        key = key,
+        primaryUserMessage = primaryUserMessage,
+    )
+}
 
 private data class ResolvedDeliveryItem(
     val key: String,
@@ -281,11 +483,16 @@ internal fun CliDeliveryStatusSection(
     val files = if (conversationId != null) koinInject<FilesManager>() else null
     val repository = if (conversationId != null) koinInject<ConversationRepository>() else null
 
+    val turnSource = LocalTurnSource.current
+
     var expanded by rememberSaveable(message.id.toString()) { mutableStateOf(false) }
+    var expandGeneration by remember(message.id) { mutableIntStateOf(0) }
     var showOriginal by rememberSaveable(message.id.toString()) { mutableStateOf(false) }
     var openItemKey by remember(message.id) { mutableStateOf<String?>(null) }
     var hasJournalRecords by remember(conversationId, message.id) { mutableStateOf(false) }
-    var bundle by remember(message.id, message.cliInput, turnNodes, conversationId) {
+    var activeDeliveryKey by remember(message.id, conversationId, turnSource) { mutableStateOf<DeliveryKey?>(null) }
+    var primaryUserMessage by remember(message.id, conversationId, turnSource) { mutableStateOf<UIMessage?>(null) }
+    var bundle by remember(message.id, message.cliInput, conversationId, turnSource) {
         mutableStateOf<ResolvedDeliveryBundle?>(null)
     }
 
@@ -299,22 +506,6 @@ internal fun CliDeliveryStatusSection(
     val hasPartialOrMissing = rawGapItems.isNotEmpty() || message.cliHistoryStatus in setOf(
         "input_partial", "partial", "lost", "lost_partial", "disabled",
     )
-    val primaryUserMessage = remember(message.id, inputs, turnNodes) {
-        val explicitId = inputs.firstOrNull {
-            (it.kind == "text" || it.kind == "document") && (it.scope == null || it.scope == "current") &&
-                it.messageId != null &&
-                (it.role == null || it.role == "user")
-        }?.messageId
-        if (explicitId != null) {
-            findMessageById(turnNodes, explicitId)?.takeIf { it.role == MessageRole.USER }
-        } else if (message.role == MessageRole.USER) {
-            message
-        } else if (inputs.isEmpty()) {
-            findAdjacentUserMessage(turnNodes, message.id)
-        } else {
-            null
-        }
-    }
 
     // Lazily verify whether ContextJournal has actual records for this turn — never jump to a blank log.
     LaunchedEffect(expanded, conversationId, message.id) {
@@ -324,20 +515,61 @@ internal fun CliDeliveryStatusSection(
         }.getOrDefault(false)
     }
 
-    // Resolve original/missing text on demand only when expanded.
-    LaunchedEffect(expanded, message.id, inputs, turnNodes, conversationId) {
-        if (!expanded) return@LaunchedEffect
-        bundle = withContext(Dispatchers.IO) {
-            resolveDeliveryBundle(
-                anchor = message.id,
-                files = files,
-                inputs = inputs,
-                turnNodes = turnNodes,
-                primaryUserMessage = primaryUserMessage,
-                conversationId = conversationId,
-                work = work,
-                repository = repository,
-            )
+    // Resolve original/missing text on demand only when expanded, keyed by DeliveryKey so unrelated tail text never re-runs IO.
+    if (turnSource != null) {
+        LaunchedEffect(expanded, expandGeneration, turnSource, message.id, inputs, conversationId) {
+            if (!expanded) return@LaunchedEffect
+            val targetGen = expandGeneration
+            turnSource.delivery(message.id, inputs).collect { snapshot ->
+                val expectedKey = snapshot.key
+                if (activeDeliveryKey != expectedKey) {
+                    activeDeliveryKey = expectedKey
+                    primaryUserMessage = snapshot.primaryUserMessage
+                }
+                val resolved = withContext(Dispatchers.IO) {
+                    resolveDeliveryBundle(
+                        anchor = message.id,
+                        files = files,
+                        inputs = inputs,
+                        turnNodes = snapshot.nodes,
+                        primaryUserMessage = snapshot.primaryUserMessage,
+                        conversationId = conversationId,
+                        work = work,
+                        repository = repository,
+                    )
+                }
+                if (expanded && expandGeneration == targetGen && activeDeliveryKey == expectedKey) {
+                    bundle = resolved
+                }
+            }
+        }
+    } else {
+        val directSnapshot = if (expanded) {
+            remember(message.id, inputs, turnNodes, conversationId) {
+                projectDeliverySource(turnNodes, conversationId, 0L, message.id, inputs, "direct")
+            }
+        } else null
+        LaunchedEffect(expanded, expandGeneration, directSnapshot?.key) {
+            val snapshot = directSnapshot ?: return@LaunchedEffect
+            if (!expanded) return@LaunchedEffect
+            val targetGen = expandGeneration
+            activeDeliveryKey = snapshot.key
+            primaryUserMessage = snapshot.primaryUserMessage
+            val resolved = withContext(Dispatchers.IO) {
+                resolveDeliveryBundle(
+                    anchor = message.id,
+                    files = files,
+                    inputs = inputs,
+                    turnNodes = snapshot.nodes,
+                    primaryUserMessage = snapshot.primaryUserMessage,
+                    conversationId = conversationId,
+                    work = work,
+                    repository = repository,
+                )
+            }
+            if (expanded && expandGeneration == targetGen && activeDeliveryKey == snapshot.key) {
+                bundle = resolved
+            }
         }
     }
 
@@ -363,7 +595,9 @@ internal fun CliDeliveryStatusSection(
         val before = draft?.draftValue()
         uiScope.launch {
             try {
-                val nodes = conversationId?.let { service?.getConversationIfLoaded(it)?.messageNodes } ?: turnNodes
+                val nodes = conversationId?.let { service?.getConversationIfLoaded(it)?.messageNodes }
+                    ?: turnSource?.current()
+                    ?: turnNodes
                 for (source in sources) {
                     val index = source.inputIndex ?: continue
                     if (resolveDeliveryClip(nodes, message.id, index, files, inputs[index]) != source.clip) {
@@ -416,7 +650,11 @@ internal fun CliDeliveryStatusSection(
                 .testTag("cli_history_$statusTag")
                 .semantics { stateDescription = expandedStateText }
                 .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button) { expanded = !expanded }
+                .clickable(role = Role.Button) {
+                    val next = !expanded
+                    expanded = next
+                    if (next) expandGeneration++
+                }
                 .padding(vertical = 4.dp, horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -762,9 +1000,10 @@ internal fun CliDeliveryStatusSection(
                                 modifier = Modifier.heightIn(min = 34.dp),
                             ) { Text(stringResource(R.string.message_quote), style = MaterialTheme.typography.labelMedium) }
                         }
-                        if (primaryUserMessage != null && onEditUserMessage != null) {
+                        val editUserTarget = primaryUserMessage
+                        if (editUserTarget != null && onEditUserMessage != null) {
                             TextButton(
-                                onClick = { onEditUserMessage(primaryUserMessage) },
+                                onClick = { onEditUserMessage(editUserTarget) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 modifier = Modifier.heightIn(min = 34.dp),
                             ) {

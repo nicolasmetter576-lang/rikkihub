@@ -57,6 +57,7 @@ class FolderIndex private constructor(private val file: File, private val folder
     var sequence: Long = 0
         private set
     /** Our highest sequence in `index.bin`: only rows up to here may be advertised. */
+    @Volatile
     var savedSequence: Long = 0
         private set
     private val local = HashMap<String, Local>()
@@ -124,32 +125,93 @@ class FolderIndex private constructor(private val file: File, private val folder
 
     /** The global version: the best record that isn't invalid, or the best one if all are. */
     fun global(name: String): Candidate? {
-        val sorted = candidates(name)
-        return sorted.firstOrNull { !it.file.invalid } ?: sorted.firstOrNull()
+        var bestValid: Candidate? = null
+        var bestInvalid: Candidate? = null
+        fun consider(candidate: Candidate) {
+            if (!candidate.file.invalid) {
+                if (bestValid == null || compare(candidate, bestValid!!) < 0) bestValid = candidate
+            } else if (bestValid == null) {
+                if (bestInvalid == null || compare(candidate, bestInvalid!!) < 0) bestInvalid = candidate
+            }
+        }
+        local[name]?.let { consider(Candidate(null, it.effective)) }
+        peers.forEach { (device, peer) -> peer.files[name]?.let { consider(Candidate(device, it)) } }
+        return bestValid ?: bestInvalid
+    }
+
+    /** Returns the global [FileInfo] for [name] when we lack it and could fetch it, or null otherwise. */
+    fun neededGlobal(name: String): FileInfo? {
+        val localEffective = local[name]?.effective
+        var bestValid: Candidate? = null
+        if (localEffective != null && !localEffective.invalid) {
+            bestValid = Candidate(null, localEffective)
+        }
+        peers.forEach { (device, peer) ->
+            val file = peer.files[name] ?: return@forEach
+            if (!file.invalid) {
+                val candidate = Candidate(device, file)
+                if (bestValid == null || compare(candidate, bestValid!!) < 0) bestValid = candidate
+            }
+        }
+        val global = bestValid ?: return null
+        if (global.device == null) return null
+        if (localEffective == null) return if (global.file.deleted) null else global.file
+        val ordering = localEffective.version.compare(global.file.version)
+        if (ordering == Vector.Ordering.EQUAL || ordering == Vector.Ordering.GREATER) return null
+        return global.file
     }
 
     /** Whether we lack the global version of [name] and could get it: `hasLocal` in `recalcGlobalForFile`. */
-    fun needs(name: String): Boolean {
-        val sorted = candidates(name)
-        if (sorted.isEmpty()) return false
-        val globalIndex = sorted.indexOfFirst { !it.file.invalid }.coerceAtLeast(0)
-        val global = sorted[globalIndex].file
-        val localIndex = sorted.indexOfFirst { it.device == null }
-        val have = localIndex in 0..globalIndex ||
-            (localIndex >= 0 && sorted[localIndex].file.version.compare(global.version) == Vector.Ordering.EQUAL) ||
-            (localIndex < 0 && global.deleted)
-        return !have && !global.invalid
+    fun needs(name: String): Boolean = neededGlobal(name) != null
+
+    /** Global [FileInfo] entries that we currently lack and could fetch from peers. */
+    fun neededFiles(): List<FileInfo> {
+        if (peers.isEmpty()) return emptyList()
+        val out = ArrayList<FileInfo>()
+        if (peers.size == 1) {
+            for (name in peers.values.first().files.keys) {
+                neededGlobal(name)?.let(out::add)
+            }
+        } else {
+            val seen = HashSet<String>()
+            for (peer in peers.values) {
+                for (name in peer.files.keys) {
+                    if (seen.add(name)) neededGlobal(name)?.let(out::add)
+                }
+            }
+        }
+        return out
     }
 
-    fun needed(): List<String> = names().filter(::needs)
+    /** True when at least one file is currently needed from peers; stops at the first match. */
+    fun hasNeeded(): Boolean {
+        if (peers.isEmpty()) return false
+        if (peers.size == 1) {
+            for (name in peers.values.first().files.keys) {
+                if (neededGlobal(name) != null) return true
+            }
+            return false
+        }
+        val seen = HashSet<String>()
+        for (peer in peers.values) {
+            for (name in peer.files.keys) {
+                if (seen.add(name) && neededGlobal(name) != null) return true
+            }
+        }
+        return false
+    }
+
+    fun needed(): List<String> = neededFiles().map { it.name }
 
     /** Peers holding exactly [global]'s version of its name: where its blocks can be requested. */
     fun holders(global: FileInfo): List<DeviceId> = peers.mapNotNull { (device, peer) ->
         device.takeIf { peer.files[global.name]?.let { !it.invalid && it.version.compare(global.version) == Vector.Ordering.EQUAL } == true }
     }
 
-    fun save() {
-        file.parentFile.mkdirs()
+    internal class Snapshot(val bytes: ByteArray, val sequence: Long)
+
+    /** Serializes the current index state into memory; caller must hold the folder mutex. */
+    internal fun snapshot(): Snapshot {
         val bytes = ProtoWriter().apply {
             long(1, indexId)
             long(2, sequence)
@@ -174,13 +236,23 @@ class FolderIndex private constructor(private val file: File, private val folder
                 }
             }
         }.toByteArray()
+        return Snapshot(bytes, sequence)
+    }
+
+    /** Atomically persists [snapshot] to `index.bin`; safe outside the folder mutex when serialized per index. */
+    internal fun writeSnapshot(snapshot: Snapshot) {
+        file.parentFile.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
         FileOutputStream(tmp).use { out ->
-            out.write(bytes)
+            out.write(snapshot.bytes)
             out.fd.sync()
         }
         Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        savedSequence = sequence
+        savedSequence = maxOf(savedSequence, snapshot.sequence)
+    }
+
+    fun save() {
+        writeSnapshot(snapshot())
     }
 
     private fun load() {

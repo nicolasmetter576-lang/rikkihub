@@ -33,6 +33,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +65,8 @@ import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.ui.components.message.CliDeliveryStatusSection
+import me.rerere.rikkihub.ui.components.message.LocalTurnSource
+import me.rerere.rikkihub.ui.components.message.MutableTurnSource
 import me.rerere.rikkihub.ui.components.message.hasCliDeliveryStatus
 import me.rerere.rikkihub.ui.components.message.ChatMessageContextCheckpoint
 import me.rerere.rikkihub.ui.pages.chat.ChatVolumePaging
@@ -196,10 +200,17 @@ internal fun StewardPane(
 ) {
     val isAgy = backend is CompanionEngine.StewardBackend.Agy
     val apiModel = (backend as? CompanionEngine.StewardBackend.Api)?.model
+    val stewardTurnSource = remember(conversationId) {
+        MutableTurnSource(conversationId = conversationId, generation = 0L, initialNodes = turnNodes, sourceKind = "steward")
+    }
+    SideEffect {
+        stewardTurnSource.update(turnNodes)
+    }
     if (conversationId != null) ChatVolumePaging(listState, settings, conversationId)
     if (settings.displaySetting.resolvedChatScrollMode() != me.rerere.rikkihub.data.datastore.ChatScrollMode.MANUAL) {
         FollowChatTail(listState, stewardRunning)
     }
+    CompositionLocalProvider(LocalTurnSource provides stewardTurnSource) {
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize().chatViewport(innerPadding).testTag("steward_pane_list"),
@@ -286,7 +297,6 @@ internal fun StewardPane(
                     is StewardDisplayItem.Reply -> {
                         val reply = item.withLiveReply(liveReply)
                         StewardReplyRow(
-                            turnNodes = turnNodes,
                             onInsertDraft = onInsertDraft,
                             item = reply,
                             conversationId = conversationId,
@@ -303,6 +313,7 @@ internal fun StewardPane(
                 }
             }
         }
+    }
     }
 }
 
@@ -562,7 +573,6 @@ private fun StewardUserRow(
 @Composable
 private fun StewardReplyRow(
     conversationId: Uuid?,
-    turnNodes: List<MessageNode>,
     onInsertDraft: ((String) -> Boolean)?,
     item: StewardDisplayItem.Reply,
     assistant: Assistant,
@@ -641,7 +651,7 @@ private fun StewardReplyRow(
         if (!loading && hasCliDeliveryStatus(item.message)) {
             CliDeliveryStatusSection(
                 message = item.message,
-                turnNodes = turnNodes,
+                turnNodes = emptyList(),
                 conversationId = null,
                 onInsertDraft = onInsertDraft,
                 onEditUserMessage = null,

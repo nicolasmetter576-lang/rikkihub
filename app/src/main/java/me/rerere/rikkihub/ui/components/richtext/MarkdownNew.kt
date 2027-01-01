@@ -28,13 +28,10 @@ import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,11 +65,6 @@ import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
 import androidx.core.graphics.toColorInt
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.mapLatest
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.ui.components.table.DataTable
@@ -86,6 +78,7 @@ import org.intellij.markdown.html.HtmlGenerator
 import org.intellij.markdown.parser.LinkMap
 import org.intellij.markdown.parser.MarkdownParser
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
@@ -125,6 +118,240 @@ private fun htmlGenerator(text: String, tree: ASTNode): HtmlGenerator {
     return HtmlGenerator(text, tree, providers, false)
 }
 
+// ---- Background immutable HtmlRenderPlan (zero main-thread select() / outerHtml()) ----
+
+internal sealed interface HtmlPlanNode {
+    val path: List<Int>
+}
+
+internal data class HtmlPlanText(
+    override val path: List<Int>,
+    val text: String,
+) : HtmlPlanNode
+
+internal data class HtmlTableCellPlan(
+    val element: HtmlPlanElement,
+    val needsWidthHint: Boolean,
+)
+
+internal data class HtmlTablePlan(
+    val columnCount: Int,
+    val headers: List<HtmlTableCellPlan>,
+    val rows: List<List<HtmlTableCellPlan>>,
+)
+
+internal data class HtmlPlanElement(
+    override val path: List<Int>,
+    val tag: String,
+    val styleAttr: String,
+    val attrs: Map<String, String>,
+    val classes: Set<String>,
+    val children: List<HtmlPlanNode>,
+    val text: String,
+    val hasNextElementSibling: Boolean,
+    val hasImagesInSubtree: Boolean,
+    val hasBlockMathInSubtree: Boolean,
+    val hasInlineMathInSubtree: Boolean,
+    val hasComplexTableCellContent: Boolean,
+    val tablePlan: HtmlTablePlan? = null,
+    val codeLanguage: String? = null,
+    val codeBody: String? = null,
+    val taskCheckboxChecked: Boolean? = null,
+) : HtmlPlanNode {
+    fun attr(name: String): String = attrs[name].orEmpty()
+    fun hasAttr(name: String): Boolean = name in attrs
+    fun hasClass(name: String): Boolean = name in classes
+}
+
+internal data class HtmlRenderPlan(
+    val bodyChildren: List<HtmlPlanNode>,
+)
+
+private val PURE_INLINE_TABLE_TAGS = setOf(
+    "b", "strong", "i", "em", "del", "s", "strike", "u", "code", "a", "font", "br", "span",
+    "sup", "sub", "small", "mark", "abbr", "kbd", "var", "samp", "cite", "q",
+)
+
+private val HTML_TABLE_COMPLEX_WIDTH_HINT_DP = 200.dp
+
+internal fun buildHtmlRenderPlan(document: Document): HtmlRenderPlan {
+    val body = document.body()
+    val bodyPath = generateSequence<Node>(body) { it.parent() }
+        .map { it.siblingIndex() }
+        .toList()
+        .asReversed()
+    val children = body.childNodes().mapNotNull { buildPlanNode(it, bodyPath) }
+    return HtmlRenderPlan(children)
+}
+
+private fun buildPlanNode(node: Node, parentPath: List<Int>): HtmlPlanNode? {
+    val path = parentPath + node.siblingIndex()
+    return when (node) {
+        is TextNode -> HtmlPlanText(path = path, text = node.text())
+        is Element -> buildPlanElement(node, path)
+        else -> null
+    }
+}
+
+private fun buildPlanElement(element: Element, path: List<Int>): HtmlPlanElement {
+    val tag = element.tagName().lowercase()
+    val attrs = if (element.attributesSize() == 0) {
+        emptyMap()
+    } else {
+        buildMap(element.attributesSize()) {
+            for (attr in element.attributes()) {
+                put(attr.key.lowercase(), attr.value)
+            }
+        }
+    }
+    val classes = element.classNames().let { if (it.isEmpty()) emptySet() else it.toSet() }
+    val children = element.childNodes().mapNotNull { buildPlanNode(it, path) }
+
+    val isMathSpan = tag == "span" && "math" in classes
+    val isInlineMath = isMathSpan && attrs["inline"] == "true"
+    val isBlockMath = isMathSpan && attrs["inline"] != "true"
+    val isImg = tag == "img"
+
+    var hasImages = isImg
+    var hasBlockMath = isBlockMath
+    var hasInlineMath = isInlineMath
+    var hasComplex = isBlockMath || tag !in PURE_INLINE_TABLE_TAGS
+
+    for (child in children) {
+        if (child is HtmlPlanElement) {
+            if (child.hasImagesInSubtree) hasImages = true
+            if (child.hasBlockMathInSubtree) hasBlockMath = true
+            if (child.hasInlineMathInSubtree) hasInlineMath = true
+            if (child.hasComplexTableCellContent) hasComplex = true
+        }
+    }
+
+    val tablePlan = if (tag == "table") buildHtmlTablePlan(children) else null
+    val codeLanguage: String?
+    val codeBody: String?
+    if (tag == "pre") {
+        val codeEl = findFirstElementByTag(element, "code")
+        codeLanguage = codeEl?.classNames()
+            ?.find { it.startsWith("language-") }
+            ?.removePrefix("language-")
+            ?: "plaintext"
+        codeBody = (codeEl?.wholeText() ?: element.wholeText()).trimEnd('\n')
+    } else {
+        codeLanguage = null
+        codeBody = null
+    }
+
+    val taskCheckboxChecked = if (tag == "li" && "task-list-item" in classes) {
+        findCheckboxInput(children)?.hasAttr("checked")
+    } else {
+        null
+    }
+
+    val needsText = isMathSpan || tag == "code" || tag == "a" || tag == "summary" || tag == "details"
+    return HtmlPlanElement(
+        path = path,
+        tag = tag,
+        styleAttr = attrs["style"].orEmpty(),
+        attrs = attrs,
+        classes = classes,
+        children = children,
+        text = if (needsText) element.text() else "",
+        hasNextElementSibling = element.nextElementSibling() != null,
+        hasImagesInSubtree = hasImages,
+        hasBlockMathInSubtree = hasBlockMath,
+        hasInlineMathInSubtree = hasInlineMath,
+        hasComplexTableCellContent = hasComplex,
+        tablePlan = tablePlan,
+        codeLanguage = codeLanguage,
+        codeBody = codeBody,
+        taskCheckboxChecked = taskCheckboxChecked,
+    )
+}
+
+private fun findFirstElementByTag(root: Element, tag: String): Element? {
+    for (child in root.children()) {
+        if (child.tagName().equals(tag, ignoreCase = true)) return child
+        findFirstElementByTag(child, tag)?.let { return it }
+    }
+    return null
+}
+
+private fun findCheckboxInput(nodes: List<HtmlPlanNode>): HtmlPlanElement? {
+    for (node in nodes) {
+        if (node is HtmlPlanElement) {
+            if (node.tag == "input" && node.attr("type") == "checkbox") return node
+            if (node.tag != "ul" && node.tag != "ol") {
+                findCheckboxInput(node.children)?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
+private fun buildHtmlTablePlan(tableChildren: List<HtmlPlanNode>): HtmlTablePlan {
+    val headerCells = mutableListOf<HtmlTableCellPlan>()
+    val bodyRows = mutableListOf<List<HtmlTableCellPlan>>()
+
+    fun cellPlan(cell: HtmlPlanElement): HtmlTableCellPlan {
+        // Any cell containing non-pure-inline / nested table / details / img / pre / block math
+        // MUST use a non-null cellWidthHint so DataTable never queries maxIntrinsicWidth on SubcomposeLayout.
+        val complex = cell.children.any { it is HtmlPlanElement && it.hasComplexTableCellContent }
+        return HtmlTableCellPlan(element = cell, needsWidthHint = complex)
+    }
+
+    fun collectTrs(sectionChildren: List<HtmlPlanNode>, intoHeaders: Boolean) {
+        for (child in sectionChildren) {
+            if (child is HtmlPlanElement && child.tag == "tr") {
+                if (intoHeaders) {
+                    for (cell in child.children) {
+                        if (cell is HtmlPlanElement && cell.tag == "th") {
+                            headerCells.add(cellPlan(cell))
+                        }
+                    }
+                } else {
+                    val rowCells = child.children.mapNotNull { cell ->
+                        if (cell is HtmlPlanElement && cell.tag == "td") cellPlan(cell) else null
+                    }
+                    bodyRows.add(rowCells)
+                }
+            }
+        }
+    }
+
+    for (child in tableChildren) {
+        if (child is HtmlPlanElement) {
+            when (child.tag) {
+                "thead" -> collectTrs(child.children, intoHeaders = true)
+                "tbody" -> collectTrs(child.children, intoHeaders = false)
+                "tr" -> {
+                    val hasTh = child.children.any { it is HtmlPlanElement && it.tag == "th" }
+                    if (hasTh && headerCells.isEmpty()) {
+                        for (cell in child.children) {
+                            if (cell is HtmlPlanElement && cell.tag == "th") {
+                                headerCells.add(cellPlan(cell))
+                            }
+                        }
+                    } else {
+                        val rowCells = child.children.mapNotNull { cell ->
+                            if (cell is HtmlPlanElement && cell.tag == "td") cellPlan(cell) else null
+                        }
+                        if (rowCells.isNotEmpty()) bodyRows.add(rowCells)
+                    }
+                }
+            }
+        }
+    }
+
+    val columnCount = headerCells.size.takeIf { it > 0 }
+        ?: bodyRows.firstOrNull()?.size
+        ?: 0
+    return HtmlTablePlan(
+        columnCount = columnCount,
+        headers = headerCells,
+        rows = bodyRows,
+    )
+}
+
 // ---- Main composable ----
 
 @Composable
@@ -135,29 +362,27 @@ internal fun MarkdownNew(
     onClickCitation: (String) -> Unit = {},
     parsed: MarkdownParseResult? = null,
 ) {
-    val document = parsed?.htmlDocument ?: remember(content, parsed) {
-        val html = generateMarkdownHtml(content, parsed)
-        runCatching { Jsoup.parse(html) }.getOrElse { Jsoup.parse("") }
+    val plan = parsed?.htmlPlan ?: remember(content, parsed) {
+        val document = parsed?.htmlDocument ?: run {
+            val html = generateMarkdownHtml(content, parsed)
+            runCatching { Jsoup.parse(html) }.getOrElse { Jsoup.parse("") }
+        }
+        buildHtmlRenderPlan(document)
     }
 
     ProvideTextStyle(style) {
         Column(modifier = modifier.padding(start = 4.dp)) {
-            document.body().childNodes().fastForEach { node ->
+            plan.bodyChildren.fastForEach { node ->
                 HtmlBodyNode(node = node, onClickCitation = onClickCitation)
             }
         }
     }
 }
 
-/** 节点在文档里的路径，用来认准是哪一块文字。 */
 @Composable
-private fun rememberNodePath(node: Node): IntArray = remember(node) {
-    generateSequence(node) { it.parent() }.map { it.siblingIndex() }.toList().asReversed().toIntArray()
-}
-
-@Composable
-private fun PlainNodeText(node: Node, text: String) {
-    val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, *rememberNodePath(node))
+private fun PlainNodeText(path: List<Int>, text: String) {
+    val pathArray = remember(path) { path.toIntArray() }
+    val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, *pathArray)
     Text(text = block.text, modifier = block.modifier, onTextLayout = block.onTextLayout)
 }
 
@@ -165,13 +390,13 @@ private fun PlainNodeText(node: Node, text: String) {
 
 @Composable
 private fun HtmlStyledElement(
-    element: Element,
+    element: HtmlPlanElement,
     content: @Composable () -> Unit,
 ) {
     val baseTextStyle = LocalTextStyle.current
     val density = LocalDensity.current
-    val elementStyle = remember(element.attr("style"), density, baseTextStyle) {
-        element.attr("style").takeIf { it.isNotBlank() }?.let {
+    val elementStyle = remember(element.styleAttr, density, baseTextStyle) {
+        element.styleAttr.takeIf { it.isNotBlank() }?.let {
             parseBlockTextStyle(
                 style = it,
                 density = density,
@@ -188,27 +413,27 @@ private fun HtmlStyledElement(
 }
 
 @Composable
-private fun HtmlBodyNode(node: Node, onClickCitation: (String) -> Unit) {
+private fun HtmlBodyNode(node: HtmlPlanNode, onClickCitation: (String) -> Unit) {
     when (node) {
-        is Element -> HtmlBlockElement(element = node, onClickCitation = onClickCitation)
-        is TextNode -> {
-            val text = node.text().trim()
-            if (text.isNotEmpty()) PlainNodeText(node, text)
+        is HtmlPlanElement -> HtmlBlockElement(element = node, onClickCitation = onClickCitation)
+        is HtmlPlanText -> {
+            val text = node.text.trim()
+            if (text.isNotEmpty()) PlainNodeText(node.path, text)
         }
     }
 }
 
 @Composable
 private fun HtmlBlockElement(
-    element: Element,
+    element: HtmlPlanElement,
     onClickCitation: (String) -> Unit,
     listLevel: Int = 0,
 ) {
-    when (element.tagName().lowercase()) {
+    when (element.tag) {
         "p" -> HtmlParagraph(
             element = element,
             onClickCitation = onClickCitation,
-            modifier = if (element.nextElementSibling() != null)
+            modifier = if (element.hasNextElementSibling)
                 Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
             else Modifier,
         )
@@ -266,9 +491,8 @@ private fun HtmlBlockElement(
         }
 
         "span" -> {
-            // Block-level math span emitted directly into body
             if (element.hasClass("math") && element.attr("inline") != "true") {
-                HtmlMathBlock(formula = element.text())
+                HtmlMathBlock(formula = element.text)
             } else {
                 HtmlInlineGroup(nodes = listOf(element), onClickCitation = onClickCitation)
             }
@@ -282,13 +506,12 @@ private fun HtmlBlockElement(
 
         "div" -> HtmlStyledElement(element = element) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                element.childNodes().fastForEach { HtmlBodyNode(it, onClickCitation) }
+                element.children.fastForEach { HtmlBodyNode(it, onClickCitation) }
             }
         }
 
         else -> HtmlStyledElement(element = element) {
-            // Generic fallback: recurse into children
-            element.childNodes().forEach { HtmlBodyNode(it, onClickCitation) }
+            element.children.fastForEach { HtmlBodyNode(it, onClickCitation) }
         }
     }
 }
@@ -297,14 +520,14 @@ private fun HtmlBlockElement(
 
 @Composable
 private fun HtmlParagraph(
-    element: Element,
+    element: HtmlPlanElement,
     onClickCitation: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val baseTextStyle = LocalTextStyle.current
     val density = LocalDensity.current
-    val paragraphStyle = remember(element.attr("style"), density, baseTextStyle) {
-        element.attr("style").takeIf { it.isNotBlank() }?.let {
+    val paragraphStyle = remember(element.styleAttr, density, baseTextStyle) {
+        element.styleAttr.takeIf { it.isNotBlank() }?.let {
             parseBlockTextStyle(
                 style = it,
                 density = density,
@@ -324,22 +547,17 @@ private fun HtmlParagraph(
 
 @Composable
 private fun HtmlParagraphContent(
-    element: Element,
+    element: HtmlPlanElement,
     onClickCitation: (String) -> Unit,
     density: Density,
     modifier: Modifier = Modifier,
 ) {
-    val hasImages = element.select("img").isNotEmpty()
-    // A span.math with inline != "true" is a block math element
-    val hasBlockMath = element.select("span.math").any { it.attr("inline") != "true" }
-
-    if (hasImages || hasBlockMath) {
-        // Mixed block content: render children individually in a FlowRow
+    if (element.hasImagesInSubtree || element.hasBlockMathInSubtree) {
         FlowRow(
             modifier = modifier.fillMaxWidth(),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            element.childNodes().fastForEach { child ->
+            element.children.fastForEach { child ->
                 HtmlInlineAsComposable(node = child, onClickCitation = onClickCitation)
             }
         }
@@ -347,7 +565,7 @@ private fun HtmlParagraphContent(
     }
 
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
-    val hasInlineMath = element.select("span.math").any { it.attr("inline") == "true" }
+    val hasInlineMath = element.hasInlineMathInSubtree
     val colorScheme = MaterialTheme.colorScheme
     val textStyle = LocalTextStyle.current
     val latexColorArgb = LocalContentColor.current.toArgb()
@@ -355,7 +573,7 @@ private fun HtmlParagraphContent(
     val findStyle = rememberFindHighlightStyle()
 
     val (annotatedString, inlineContents) = remember(
-        element.outerHtml(),
+        element,
         enableLatexRendering,
         latexColorArgb,
         colorScheme,
@@ -367,7 +585,7 @@ private fun HtmlParagraphContent(
     ) {
         val contents = mutableMapOf<String, InlineTextContent>()
         val text = buildAnnotatedString {
-            element.childNodes().forEach { child ->
+            element.children.fastForEach { child ->
                 appendHtmlInlineNode(
                     node = child,
                     colorScheme = colorScheme,
@@ -383,7 +601,8 @@ private fun HtmlParagraphContent(
         text to contents
     }
 
-    val block = rememberTextBlock(annotatedString, *rememberNodePath(element))
+    val pathArray = remember(element.path) { element.path.toIntArray() }
+    val block = rememberTextBlock(annotatedString, *pathArray)
     Text(
         text = block.text,
         inlineContent = inlineContents,
@@ -401,8 +620,8 @@ private fun HtmlParagraphContent(
 }
 
 @Composable
-private fun HtmlHeading(element: Element, onClickCitation: (String) -> Unit) {
-    val level = element.tagName().removePrefix("h").toIntOrNull() ?: 1
+private fun HtmlHeading(element: HtmlPlanElement, onClickCitation: (String) -> Unit) {
+    val level = element.tag.removePrefix("h").toIntOrNull() ?: 1
     val headingStyle = HeaderStyle.fromLevel(
         level = level,
         fontSizeRatio = LocalSettings.current.displaySetting.fontSizeRatio,
@@ -417,7 +636,7 @@ private fun HtmlHeading(element: Element, onClickCitation: (String) -> Unit) {
 
 @Composable
 private fun HtmlList(
-    element: Element,
+    element: HtmlPlanElement,
     ordered: Boolean,
     onClickCitation: (String) -> Unit,
     level: Int,
@@ -428,8 +647,8 @@ private fun HtmlList(
                 0 -> "•"; 1 -> "◦"; else -> "▪"
             }
             var orderedIndex = 1
-            element.children().fastForEach { item ->
-                if (item.tagName().lowercase() == "li") {
+            element.children.fastForEach { item ->
+                if (item is HtmlPlanElement && item.tag == "li") {
                     val bullet = if (ordered) "${orderedIndex++}. " else "$bulletBase "
                     HtmlListItem(
                         item = item,
@@ -445,14 +664,13 @@ private fun HtmlList(
 
 @Composable
 private fun HtmlListItem(
-    item: Element,
+    item: HtmlPlanElement,
     bulletText: String,
     onClickCitation: (String) -> Unit,
     level: Int,
 ) {
-    val isTaskItem = item.hasClass("task-list-item")
-    val checkboxInput = item.selectFirst("input[type=checkbox]")
-    val isChecked = checkboxInput?.hasAttr("checked") == true
+    val isTaskItem = item.taskCheckboxChecked != null
+    val isChecked = item.taskCheckboxChecked == true
 
     HtmlStyledElement(element = item) {
         Column {
@@ -460,8 +678,7 @@ private fun HtmlListItem(
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier.padding(vertical = 2.dp),
             ) {
-                if (isTaskItem && checkboxInput != null) {
-                    // Checkbox indicator
+                if (isTaskItem) {
                     Surface(
                         shape = RoundedCornerShape(2.dp),
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
@@ -490,32 +707,31 @@ private fun HtmlListItem(
                     )
                 }
 
-                // Item inline content (excluding nested lists and the checkbox input)
                 Column(modifier = Modifier.weight(1f)) {
-                    val directContentNodes = item.childNodes().filter { node ->
-                        !(node is Element &&
-                            (node.tagName().lowercase() in listOf("ul", "ol") ||
-                                (node.tagName().lowercase() == "input" && node.attr("type") == "checkbox")))
-                    }
-                    // Group consecutive inline nodes and render as a single paragraph
-                    val groups = mutableListOf<MutableList<Node>>()
-                    directContentNodes.fastForEach { node ->
-                        if (node is Element && node.tagName().lowercase() == "p") {
-                            groups.add(mutableListOf(node))
-                        } else {
-                            val last = groups.lastOrNull()
-                            if (last != null && last.none {
-                                    it is Element && it.tagName().lowercase() == "p"
-                                }) {
-                                last.add(node)
+                    val groups = remember(item) {
+                        val directContentNodes = item.children.filter { node ->
+                            !(node is HtmlPlanElement &&
+                                (node.tag == "ul" || node.tag == "ol" ||
+                                    (node.tag == "input" && node.attr("type") == "checkbox")))
+                        }
+                        val grouped = mutableListOf<MutableList<HtmlPlanNode>>()
+                        directContentNodes.fastForEach { node ->
+                            if (node is HtmlPlanElement && node.tag == "p") {
+                                grouped.add(mutableListOf(node))
                             } else {
-                                groups.add(mutableListOf(node))
+                                val last = grouped.lastOrNull()
+                                if (last != null && last.none { it is HtmlPlanElement && it.tag == "p" }) {
+                                    last.add(node)
+                                } else {
+                                    grouped.add(mutableListOf(node))
+                                }
                             }
                         }
+                        grouped
                     }
                     groups.fastForEach { group ->
                         val first = group.firstOrNull()
-                        if (first is Element && first.tagName().lowercase() == "p") {
+                        if (first is HtmlPlanElement && first.tag == "p") {
                             HtmlParagraph(element = first, onClickCitation = onClickCitation)
                         } else {
                             HtmlInlineGroup(nodes = group, onClickCitation = onClickCitation)
@@ -524,13 +740,11 @@ private fun HtmlListItem(
                 }
             }
 
-            // Nested lists
-            item.children().fastForEach { child ->
-                val tag = child.tagName().lowercase()
-                if (tag == "ul" || tag == "ol") {
+            item.children.fastForEach { child ->
+                if (child is HtmlPlanElement && (child.tag == "ul" || child.tag == "ol")) {
                     HtmlList(
                         element = child,
-                        ordered = tag == "ol",
+                        ordered = child.tag == "ol",
                         onClickCitation = onClickCitation,
                         level = level + 1,
                     )
@@ -541,15 +755,12 @@ private fun HtmlListItem(
 }
 
 @Composable
-private fun HtmlCodeBlock(element: Element) {
-    val codeElement = element.selectFirst("code")
-    val language = codeElement?.classNames()
-        ?.find { it.startsWith("language-") }
-        ?.removePrefix("language-")
-        ?: "plaintext"
-    val code = codeElement?.wholeText()?.trimEnd('\n') ?: element.wholeText().trimEnd('\n')
+private fun HtmlCodeBlock(element: HtmlPlanElement) {
+    val language = element.codeLanguage ?: "plaintext"
+    val code = element.codeBody.orEmpty()
+    val pathArray = remember(element.path) { element.path.toIntArray() }
 
-    TextPath(*rememberNodePath(element)) {
+    TextPath(*pathArray) {
         OriginalBlockTheme {
             HighlightCodeBlock(
                 code = code,
@@ -564,7 +775,7 @@ private fun HtmlCodeBlock(element: Element) {
 }
 
 @Composable
-private fun HtmlBlockquote(element: Element, onClickCitation: (String) -> Unit) {
+private fun HtmlBlockquote(element: HtmlPlanElement, onClickCitation: (String) -> Unit) {
     ProvideTextStyle(LocalTextStyle.current.copy(fontStyle = FontStyle.Italic)) {
         val borderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
         val bgColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f)
@@ -577,7 +788,7 @@ private fun HtmlBlockquote(element: Element, onClickCitation: (String) -> Unit) 
                 }
                 .padding(8.dp),
         ) {
-            element.childNodes().fastForEach { HtmlBodyNode(it, onClickCitation) }
+            element.children.fastForEach { HtmlBodyNode(it, onClickCitation) }
         }
     }
 }
@@ -604,37 +815,47 @@ private fun HtmlMathBlock(formula: String) {
 }
 
 @Composable
-private fun HtmlTable(element: Element, onClickCitation: (String) -> Unit) {
-    val headerElements = element.select("thead tr th")
-    val columnCount = headerElements.size.takeIf { it > 0 }
-        ?: element.select("tbody tr:first-child td").size
+private fun HtmlTableCellContent(
+    cell: HtmlTableCellPlan,
+    onClickCitation: (String) -> Unit,
+) {
+    HtmlStyledElement(element = cell.element) {
+        if (cell.needsWidthHint) {
+            Column {
+                cell.element.children.fastForEach { child ->
+                    HtmlBodyNode(node = child, onClickCitation = onClickCitation)
+                }
+            }
+        } else {
+            HtmlInlineGroup(
+                nodes = cell.element.children,
+                onClickCitation = onClickCitation,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HtmlTable(element: HtmlPlanElement, onClickCitation: (String) -> Unit) {
+    val plan = element.tablePlan ?: return
+    val columnCount = plan.columnCount
     if (columnCount == 0) return
 
-    val headers = List(columnCount) { col ->
+    val headers: List<@Composable () -> Unit> = List(columnCount) { col ->
         @Composable {
-            if (col < headerElements.size) {
-                HtmlStyledElement(element = headerElements[col]) {
-                    HtmlInlineGroup(
-                        nodes = headerElements[col].childNodes(),
-                        onClickCitation = onClickCitation,
-                    )
-                }
+            val cell = plan.headers.getOrNull(col)
+            if (cell != null) {
+                HtmlTableCellContent(cell = cell, onClickCitation = onClickCitation)
             }
         }
     }
 
-    val bodyRows = element.select("tbody tr")
-    val rows = bodyRows.map { tr ->
-        val cellElements = tr.select("td")
+    val rows: List<List<@Composable () -> Unit>> = plan.rows.map { rowCells ->
         List(columnCount) { col ->
             @Composable {
-                if (col < cellElements.size) {
-                    HtmlStyledElement(element = cellElements[col]) {
-                        HtmlInlineGroup(
-                            nodes = cellElements[col].childNodes(),
-                            onClickCitation = onClickCitation,
-                        )
-                    }
+                val cell = rowCells.getOrNull(col)
+                if (cell != null) {
+                    HtmlTableCellContent(cell = cell, onClickCitation = onClickCitation)
                 }
             }
         }
@@ -647,16 +868,20 @@ private fun HtmlTable(element: Element, onClickCitation: (String) -> Unit) {
         modifier = Modifier.padding(vertical = 8.dp),
         columnMinWidths = List(columnCount) { 80.dp },
         columnMaxWidths = List(columnCount) { 200.dp },
+        cellWidthHint = { row, col ->
+            val cell = if (row == -1) plan.headers.getOrNull(col) else plan.rows.getOrNull(row)?.getOrNull(col)
+            if (cell?.needsWidthHint == true) HTML_TABLE_COMPLEX_WIDTH_HINT_DP else null
+        },
     )
 }
 
 @Composable
-private fun HtmlDetails(element: Element, onClickCitation: (String) -> Unit) {
-    // Delegate to the existing SimpleHtmlBlock details renderer via a mini-document
-    val summaryElement = element.children().find { it.tagName().lowercase() == "summary" }
-    val summaryText = summaryElement?.text() ?: "Details"
+private fun HtmlDetails(element: HtmlPlanElement, onClickCitation: (String) -> Unit) {
+    val summaryElement = element.children.firstOrNull { it is HtmlPlanElement && it.tag == "summary" } as? HtmlPlanElement
+    val summaryText = summaryElement?.text?.ifEmpty { "Details" } ?: "Details"
+    val owner = LocalMarkdownOwner.current
 
-    var expanded by remember { mutableStateOf(element.hasAttr("open")) }
+    var expanded by remember(owner, element.path) { mutableStateOf(element.hasAttr("open")) }
 
     Column(modifier = Modifier.padding(vertical = 4.dp)) {
         Row(
@@ -671,8 +896,8 @@ private fun HtmlDetails(element: Element, onClickCitation: (String) -> Unit) {
         }
         if (expanded) {
             Column(modifier = Modifier.padding(start = 16.dp)) {
-                element.childNodes().fastForEach { child ->
-                    if (!(child is Element && child.tagName().lowercase() == "summary")) {
+                element.children.fastForEach { child ->
+                    if (!(child is HtmlPlanElement && child.tag == "summary")) {
                         HtmlBodyNode(child, onClickCitation)
                     }
                 }
@@ -682,12 +907,12 @@ private fun HtmlDetails(element: Element, onClickCitation: (String) -> Unit) {
 }
 
 @Composable
-private fun HtmlProgress(element: Element) {
+private fun HtmlProgress(element: HtmlPlanElement) {
     val value = element.attr("value").toFloatOrNull() ?: 0f
     val max = element.attr("max").toFloatOrNull()?.takeIf { it > 0 } ?: 100f
     val progress = (value / max).coerceIn(0f, 1f)
 
-    val style = element.attr("style")
+    val style = element.styleAttr
     val widthValue = parseCssDeclarations(style)["width"] ?: element.attr("width")
 
     val widthModifier = when {
@@ -709,12 +934,11 @@ private fun HtmlProgress(element: Element) {
 // ---- Inline group rendering (for list items with mixed inline nodes) ----
 
 /**
- * Renders a list of inline Jsoup nodes as a single Text composable with AnnotatedString.
- * This prevents inline siblings (e.g. <strong>A</strong>和<strong>B</strong>) from being
- * rendered on separate lines.
+ * Renders a list of inline HtmlPlanNodes as a single Text composable with AnnotatedString.
  */
 @Composable
-private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit) {
+private fun HtmlInlineGroup(nodes: List<HtmlPlanNode>, onClickCitation: (String) -> Unit) {
+    if (nodes.isEmpty()) return
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
     val colorScheme = MaterialTheme.colorScheme
     val textStyle = LocalTextStyle.current
@@ -723,9 +947,8 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
     val quoteStyle = rememberQuotedTextStyle()
     val findStyle = rememberFindHighlightStyle()
 
-    val key = remember(nodes) { nodes.joinToString("") { if (it is Element) it.outerHtml() else it.toString() } }
     val (annotatedString, inlineContents) = remember(
-        key,
+        nodes,
         enableLatexRendering,
         latexColorArgb,
         colorScheme,
@@ -754,29 +977,26 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
     }
 
     if (annotatedString.isNotEmpty()) {
-        val block = rememberTextBlock(annotatedString, *rememberNodePath(nodes.first()))
+        val firstPath = nodes.first().path
+        val pathArray = remember(firstPath) { firstPath.toIntArray() }
+        val block = rememberTextBlock(annotatedString, *pathArray)
         Text(text = block.text, inlineContent = inlineContents, modifier = block.modifier, onTextLayout = block.onTextLayout)
     }
 }
 
 // ---- Inline-as-Composable rendering (for FlowRow mixed content) ----
 
-/**
- * Renders an individual Jsoup node as a standalone Composable.
- * Used inside FlowRow for paragraphs that mix images, math, and text.
- */
 @Composable
-private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit) {
+private fun HtmlInlineAsComposable(node: HtmlPlanNode, onClickCitation: (String) -> Unit) {
     when (node) {
-        is TextNode -> {
-            val text = node.text()
-            if (text.isNotEmpty()) PlainNodeText(node, text)
+        is HtmlPlanText -> {
+            val text = node.text
+            if (text.isNotEmpty()) PlainNodeText(node.path, text)
         }
 
-        is Element -> {
-            val tag = node.tagName().lowercase()
+        is HtmlPlanElement -> {
             when {
-                tag == "img" -> {
+                node.tag == "img" -> {
                     val src = node.attr("src")
                     val alt = node.attr("alt")
                     if (src.isNotEmpty()) {
@@ -791,23 +1011,22 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                     }
                 }
 
-                tag == "span" && node.hasClass("math") && node.attr("inline") != "true" -> {
-                    HtmlMathBlock(formula = node.text())
+                node.tag == "span" && node.hasClass("math") && node.attr("inline") != "true" -> {
+                    HtmlMathBlock(formula = node.text)
                 }
 
-                tag == "br" -> {
+                node.tag == "br" -> {
                     // handled by inline text
                 }
 
                 else -> {
-                    // Render as an inline text segment
                     val colorScheme = MaterialTheme.colorScheme
                     val textStyle = LocalTextStyle.current
                     val density = LocalDensity.current
                     val latexColorArgb = LocalContentColor.current.toArgb()
                     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
                     val (annotated, inlineContents) = remember(
-                        node.outerHtml(),
+                        node,
                         enableLatexRendering,
                         latexColorArgb,
                         colorScheme,
@@ -830,7 +1049,8 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                         }
                         text to contents
                     }
-                    val block = rememberTextBlock(annotated, *rememberNodePath(node))
+                    val pathArray = remember(node.path) { node.path.toIntArray() }
+                    val block = rememberTextBlock(annotated, *pathArray)
                     Text(text = block.text, inlineContent = inlineContents, modifier = block.modifier, onTextLayout = block.onTextLayout)
                 }
             }
@@ -841,7 +1061,7 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
 // ---- Inline AnnotatedString building ----
 
 private fun AnnotatedString.Builder.appendHtmlInlineNode(
-    node: Node,
+    node: HtmlPlanNode,
     colorScheme: androidx.compose.material3.ColorScheme,
     inlineContents: MutableMap<String, InlineTextContent>,
     density: Density,
@@ -851,8 +1071,8 @@ private fun AnnotatedString.Builder.appendHtmlInlineNode(
     onClickCitation: (String) -> Unit,
 ) {
     when (node) {
-        is TextNode -> append(node.text())
-        is Element -> appendHtmlInlineElement(
+        is HtmlPlanText -> append(node.text)
+        is HtmlPlanElement -> appendHtmlInlineElement(
             element = node,
             colorScheme = colorScheme,
             inlineContents = inlineContents,
@@ -866,7 +1086,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineNode(
 }
 
 private fun AnnotatedString.Builder.appendHtmlInlineElement(
-    element: Element,
+    element: HtmlPlanElement,
     colorScheme: androidx.compose.material3.ColorScheme,
     inlineContents: MutableMap<String, InlineTextContent>,
     density: Density,
@@ -875,7 +1095,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
     latexColorArgb: Int,
     onClickCitation: (String) -> Unit,
 ) {
-    val cssStyle = element.attr("style").takeIf { it.isNotBlank() }?.let {
+    val cssStyle = element.styleAttr.takeIf { it.isNotBlank() }?.let {
         parseInlineSpanStyle(
             style = it,
             density = density,
@@ -883,7 +1103,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
         )
     }
 
-    fun recurseChildren(el: Element, inheritedStyle: TextStyle = style) = el.childNodes().fastForEach {
+    fun recurseChildren(el: HtmlPlanElement, inheritedStyle: TextStyle = style) = el.children.fastForEach {
         appendHtmlInlineNode(
             node = it,
             colorScheme = colorScheme,
@@ -909,7 +1129,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
         }
     }
 
-    when (element.tagName().lowercase()) {
+    when (element.tag) {
         "b", "strong" -> appendElementChildren(SpanStyle(fontWeight = FontWeight.Bold))
 
         "i", "em" -> appendElementChildren(SpanStyle(fontStyle = FontStyle.Italic))
@@ -927,17 +1147,16 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
         ) {
             withAnnotation(QUOTE_HIGHLIGHT_SKIP_TAG, "") {
                 append(' ')
-                append(element.text())
+                append(element.text)
                 append(' ')
             }
         }
 
         "a" -> {
             val href = element.attr("href")
-            val text = element.text()
+            val text = element.text
             when {
                 text.startsWith("citation,") -> {
-                    // Citation link: [citation,domain](id)
                     val domain = text.substringAfter("citation,")
                     val id = href
                     if (id.length == 6) {
@@ -995,7 +1214,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
 
         "span" -> {
             if (element.hasClass("math") && element.attr("inline") == "true") {
-                val formula = element.text()
+                val formula = element.text
                 if (enableLatexRendering) withSource(formula) {
                     val singleDrawable = getLatexDrawable(
                         latex = formula,
@@ -1070,12 +1289,12 @@ private fun SpanStyle.asTextStyle(): TextStyle {
 }
 
 private fun buildFontTagStyle(
-    element: Element,
+    element: HtmlPlanElement,
     density: Density,
     baseFontSize: TextUnit,
 ): SpanStyle? {
     val color = element.attr("color").takeIf { it.isNotBlank() }?.let(::parseColor)
-    val styleAttr = element.attr("style").takeIf { it.isNotBlank() }?.let {
+    val styleAttr = element.styleAttr.takeIf { it.isNotBlank() }?.let {
         parseInlineSpanStyle(
             style = it,
             density = density,

@@ -4,6 +4,15 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -97,6 +106,12 @@ class WebTicketInvalidException : ApiException(
     errorCode = WEB_ERROR_TICKET_INVALID,
 )
 
+/** Real-time revocation signals for active long-lived SSE streams. */
+sealed interface WebAuthRevocationEvent {
+    data class SessionRevoked(val jti: String) : WebAuthRevocationEvent
+    data object AllSessionsRevoked : WebAuthRevocationEvent
+}
+
 /**
  * Holds the random signing secret and the session/ticket lifecycle.
  * One instance per web server process; [secretDir] must be app-private
@@ -117,6 +132,20 @@ class WebAuthSecurity(
     private val consumedTicketJtis = ExpiringStringSet(CONSUMED_TICKET_MAX, nowMillis)
     /** Empty unless revocation capacity overflowed; then live tokens die with the overflowing set. */
     private var epochNonce = ""
+
+    private val _revocationEvents = MutableSharedFlow<WebAuthRevocationEvent>(extraBufferCapacity = 64)
+    val revocationEvents: SharedFlow<WebAuthRevocationEvent> = _revocationEvents.asSharedFlow()
+
+    private val _revocationVersion = MutableStateFlow(0L)
+    val revocationVersion: StateFlow<Long> = _revocationVersion.asStateFlow()
+
+    internal fun currentTimeMillis(): Long = nowMillis()
+
+    /** Pre-initializes the persisted signing secret on [Dispatchers.IO] without blocking call threads. */
+    suspend fun ensureSecretInitialized() {
+        if (cachedSecret != null) return
+        withContext(Dispatchers.IO) { secret() }
+    }
 
     /** Random 256-bit signing secret; created once, never derived from the password. */
     fun secret(): ByteArray {
@@ -249,13 +278,20 @@ class WebAuthSecurity(
         return !revokedSessionJtis.contains(jti)
     }
 
-    fun revokeSession(jti: String) = synchronized(this) {
-        if (!revokedSessionJtis.addIfAbsent(jti, nowMillis() + WEB_SESSION_TTL_MILLIS)) {
-            // Capacity must never resurrect an unexpired revoked credential.
-            epochNonce = Uuid.random().toString()
-            revokedSessionJtis.clear()
-            consumedTicketJtis.clear()
+    fun revokeSession(jti: String) {
+        val event = synchronized(this) {
+            if (!revokedSessionJtis.addIfAbsent(jti, nowMillis() + WEB_SESSION_TTL_MILLIS)) {
+                // Capacity must never resurrect an unexpired revoked credential.
+                epochNonce = Uuid.random().toString()
+                revokedSessionJtis.clear()
+                consumedTicketJtis.clear()
+                WebAuthRevocationEvent.AllSessionsRevoked
+            } else {
+                WebAuthRevocationEvent.SessionRevoked(jti)
+            }
         }
+        _revocationVersion.update { it + 1L }
+        _revocationEvents.tryEmit(event)
     }
 
     fun isSessionRevoked(jti: String): Boolean = revokedSessionJtis.contains(jti)

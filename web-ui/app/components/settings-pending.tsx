@@ -30,7 +30,7 @@ export function SettingsPending() {
   const { t } = useTranslation();
   const status = useSettingsStore((state) => state.settingsStatus);
   if (status === "ready") {
-    return <p className="text-sm text-muted-foreground">{t("settings:common.not_found")}</p>;
+    return <p className="text-sm text-muted-foreground">{t("chat_core.not_found")}</p>;
   }
 
   return (

@@ -37,6 +37,8 @@ import me.rerere.ai.ui.expandNoticesForRequest
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.json
 import me.rerere.ai.util.parseRetryAfterMillis
+import me.rerere.ai.util.releaseOnFirstChunk
+import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.util.tagSensitiveIf
 import me.rerere.common.http.await
 import okhttp3.ConnectionPool
@@ -291,85 +293,94 @@ class AntigravityChatApi(
 
     // ---- 生成 ----
 
-    fun streamGenerate(request: AntigravityStreamRequest): Flow<StreamChunk> = callbackFlow {
-        val url = "$baseUrl/v1internal:streamGenerateContent?alt=sse"
-        val httpRequest = Request.Builder()
-            .url(url)
-            .headers(request.customHeaders)
-            .header("Authorization", "Bearer ${request.accessToken}")
-            .header("Content-Type", "application/json")
-            .header("User-Agent", userAgent(request.userAgentVersion))
-            .header("Accept", "text/event-stream")
-            .post(request.body.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
-            .tagSensitiveIf(request.sensitiveContent)
-            .build()
+    fun streamGenerate(request: AntigravityStreamRequest): Flow<StreamChunk> {
+        val requestBody = json.streamingJsonObjectBody(request.body)
+        return callbackFlow {
+            val url = "$baseUrl/v1internal:streamGenerateContent?alt=sse"
+            val httpRequest = Request.Builder()
+                .url(url)
+                .headers(request.customHeaders)
+                .header("Authorization", "Bearer ${request.accessToken}")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", userAgent(request.userAgentVersion))
+                .header("Accept", "text/event-stream")
+                .post(requestBody)
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
+                .tagSensitiveIf(request.sensitiveContent)
+                .build()
 
-        val claude = AntigravityModelFamily.isClaude(request.modelId)
-        val decoder = GoogleStreamDecoder(Uuid.random().toString(), request.modelId)
+            val claude = AntigravityModelFamily.isClaude(request.modelId)
+            val decoder = GoogleStreamDecoder(Uuid.random().toString(), request.modelId)
 
-        fun send(chunks: Iterable<StreamChunk>) {
-            chunks.forEach { chunk ->
-                trySendBlocking(chunk).onFailure {
-                    if (request.sensitiveContent) {
-                        logger.warn("chunk dropped (${it?.javaClass?.simpleName})")
-                    } else {
-                        logger.warn("chunk dropped (${it?.message})")
+            fun send(chunks: Iterable<StreamChunk>) {
+                chunks.forEach { chunk ->
+                    trySendBlocking(chunk).onFailure {
+                        if (request.sensitiveContent) {
+                            logger.warn("chunk dropped (${it?.javaClass?.simpleName})")
+                        } else {
+                            logger.warn("chunk dropped (${it?.message})")
+                        }
                     }
                 }
             }
-        }
 
-        val listener = object : EventSourceListener() {
-            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                try {
-                    val payload = unwrapAntigravityEvent(data, if (claude) request.toolSchemas else null)
-                        ?: return
-                    val result = decoder.accept(SseEvent(id = id, event = type, data = payload))
-                    send(result.chunks)
-                    if (result.completed) close()
-                } catch (e: Throwable) {
-                    // The envelope parser runs before the decoder and can include raw response data in errors.
-                    val failure = if (!decoder.recoveredNullArray) e else when (e) {
-                        is HttpException -> HttpException("Antigravity stream error", e.statusCode, e.retryAfterMillis)
-                        is IllegalArgumentException -> ToolStreamProtocolException(
-                            "antigravity_invalid_stream_json", "Invalid Antigravity stream event",
+            val listener = object : EventSourceListener() {
+                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                    try {
+                        val result = when {
+                            data.isBlank() -> return
+                            data.trim() == "[DONE]" -> decoder.accept(SseEvent(id = id, event = type, data = "[DONE]"))
+                            else -> {
+                                val payload = unwrapAntigravityEvent(data, if (claude) request.toolSchemas else null)
+                                    ?: return
+                                decoder.accept(payload)
+                            }
+                        }
+                        send(result.chunks)
+                        if (result.completed) close()
+                    } catch (e: Throwable) {
+                        // The envelope parser runs before the decoder and can include raw response data in errors.
+                        val failure = if (!decoder.recoveredNullArray) e else when (e) {
+                            is HttpException -> HttpException("Antigravity stream error", e.statusCode, e.retryAfterMillis)
+                            is IllegalArgumentException -> ToolStreamProtocolException(
+                                "antigravity_invalid_stream_json", "Invalid Antigravity stream event",
+                            )
+                            else -> e
+                        }
+                        logger.error("Failed to handle stream event (${failure.javaClass.simpleName})")
+                        close(failure)
+                        eventSource.cancel()
+                    }
+                }
+
+                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                    if (isClosedForSend) return
+                    val error = if (response != null && !response.isSuccessful) {
+                        antigravityHttpError(
+                            response.code,
+                            runCatching { response.body.string() }.getOrNull().orEmpty(),
+                            response.header("Retry-After"),
                         )
-                        else -> e
+                    } else {
+                        t ?: IllegalStateException("Antigravity stream failed")
                     }
-                    logger.error("Failed to handle stream event (${failure.javaClass.simpleName})")
-                    close(failure)
-                    eventSource.cancel()
+                    close(error)
+                }
+
+                override fun onClosed(eventSource: EventSource) {
+                    try {
+                        send(decoder.onClosed())
+                        close()
+                    } catch (e: Throwable) {
+                        close(e)
+                    }
                 }
             }
 
-            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                if (isClosedForSend) return
-                val error = if (response != null && !response.isSuccessful) {
-                    antigravityHttpError(
-                        response.code,
-                        runCatching { response.body.string() }.getOrNull().orEmpty(),
-                        response.header("Retry-After"),
-                    )
-                } else {
-                    t ?: IllegalStateException("Antigravity stream failed")
-                }
-                close(error)
-            }
-
-            override fun onClosed(eventSource: EventSource) {
-                try {
-                    send(decoder.onClosed())
-                    close()
-                } catch (e: Throwable) {
-                    close(e)
-                }
-            }
-        }
-
-        val eventSource = EventSources.createFactory(generationCalls).newEventSource(httpRequest, listener)
-        awaitClose { eventSource.cancel() }
-    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
+            val eventSource = EventSources.createFactory(generationCalls).newEventSource(httpRequest, listener)
+            awaitClose { eventSource.cancel() }
+        }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO).releaseOnFirstChunk(requestBody)
+    }
 
     companion object {
         const val CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
@@ -434,9 +445,8 @@ internal fun defaultTierId(loadResponse: JsonObject): String {
  * 一条 SSE data → 交给 GoogleStreamDecoder 的 Gemini 事件：拆掉外层 `response`；
  * 流内 `error` 抛异常；空 keepalive 返回 null。[toolSchemas] 非空时（Claude 目标）剥离占位参数。
  */
-internal fun unwrapAntigravityEvent(data: String, toolSchemas: Map<String, JsonElement>?): String? {
-    if (data.isBlank()) return null
-    if (data == "[DONE]") return data
+internal fun unwrapAntigravityEvent(data: String, toolSchemas: Map<String, JsonElement>?): JsonObject? {
+    if (data.isBlank() || data.trim() == "[DONE]") return null
     val obj = json.parseToJsonElement(data) as? JsonObject ?: return null
     (obj["error"] as? JsonObject)?.let { error ->
         val code = (error["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.takeIf { it in 400..599 } ?: 502
@@ -449,7 +459,7 @@ internal fun unwrapAntigravityEvent(data: String, toolSchemas: Map<String, JsonE
     }
     if (inner["candidates"] == null && inner["usageMetadata"] == null && inner["promptFeedback"] == null) return null
     if (!toolSchemas.isNullOrEmpty()) inner = stripPlaceholdersInCandidates(inner, toolSchemas)
-    return inner.toString()
+    return inner
 }
 
 private fun stripPlaceholdersInCandidates(response: JsonObject, schemas: Map<String, JsonElement>): JsonObject {
@@ -496,13 +506,14 @@ internal fun parseAntigravityRetryDelayMillis(error: JsonObject?): Long? {
     return null
 }
 
+private val GO_DURATION_PATTERN = Regex("""(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)""")
+
 /** Go `time.ParseDuration` 的常见子集：`3.5s`、`1m30s`、`250ms`、`1h2m3.4s`。 */
 internal fun parseGoDurationMillis(value: String?): Long? {
     val text = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val pattern = Regex("""(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)""")
     var total = 0.0
     var consumed = 0
-    for (match in pattern.findAll(text)) {
+    for (match in GO_DURATION_PATTERN.findAll(text)) {
         if (match.range.first != consumed) return null
         consumed = match.range.last + 1
         val number = match.groupValues[1].toDouble()

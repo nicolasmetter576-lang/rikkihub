@@ -2,6 +2,7 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { ensureI18nNamespaces } from "~/i18n";
 import type { BoardManagementDraft } from "~/components/board/board-management";
 import { useTheme } from "~/components/theme-provider";
 import {
@@ -224,7 +225,13 @@ export function useBoard(options: UseBoardOptions) {
     onOpenPane,
   } = options;
 
-  const { t, i18n } = useTranslation("board");
+  const { i18n } = useTranslation("common");
+  const [boardI18nRev, setBoardI18nRev] = React.useState(0);
+  const t = React.useCallback(
+    (key: string, opts?: Record<string, unknown>) =>
+      i18n.t(key, { ns: "board", ...opts }) as string,
+    [i18n, boardI18nRev],
+  );
   const queryClient = useQueryClient();
   const hostTheme = useHostBoardTheme();
   const boardSupported = useSettingsStore((state) => hasCapability(state.settings, "board"));
@@ -349,6 +356,19 @@ export function useBoard(options: UseBoardOptions) {
 
   // UI state
   const [paneOpen, setPaneOpenState] = React.useState(false);
+
+  // Load heavy `board` dictionary only when a board exists or the user opens board tools/pane.
+  const needsBoardI18n = Boolean(board || paneOpen || tool !== null);
+  React.useEffect(() => {
+    if (!needsBoardI18n) return;
+    let cancelled = false;
+    void ensureI18nNamespaces(["board"]).then(() => {
+      if (!cancelled) setBoardI18nRev((v) => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsBoardI18n, i18n.language]);
   const [paneMode, setPaneMode] = React.useState<BoardPaneMode>("focus");
   const [fullscreen, setFullscreen] = React.useState(false);
   const fullscreenButton = React.useRef<HTMLButtonElement>(null);
@@ -523,12 +543,13 @@ export function useBoard(options: UseBoardOptions) {
 
   // Runtime localized labels (all 65 keys matching Android boardLabels()).
   const labels = React.useMemo(() => {
+    if (!board) return {};
     const out: Record<string, string> = {};
     for (const key of BOARD_LABEL_KEYS) {
       out[key] = t(`labels.${key}`);
     }
     return out;
-  }, [t, i18n.language]);
+  }, [board, t, i18n.language]);
 
   // Inline assets prefetch for FREE panels (`sandbox="allow-scripts"` has opaque null origin).
   const freeAssetNamesKey = React.useMemo(

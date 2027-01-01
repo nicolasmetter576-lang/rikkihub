@@ -24,6 +24,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -33,6 +34,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.SharingStarted
@@ -41,12 +43,15 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
@@ -79,6 +84,8 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
@@ -146,7 +153,18 @@ class LanSyncManager(
         val auto get() = folder.syncMode == SyncMode.AUTO.id && !folder.paused && !remoteEnabled
     }
 
+    private data class RawData(
+        val meta: LanSyncMetaEntity?,
+        val devices: List<LanSyncDeviceEntity>,
+        val folders: List<LanSyncFolderEntity>,
+        val workspaces: List<WorkspaceEntity>,
+    )
+
     private val identity = MutableStateFlow<Identity?>(null)
+    private val identityMutex = Mutex()
+    private val started = AtomicBoolean(false)
+    private val workspaceObserverRegistered = AtomicBoolean(false)
+    private val initialized = CompletableDeferred<Unit>()
     private val onLocalNetwork = MutableStateFlow(false)
     private val sessions = MutableStateFlow<Set<String>>(emptySet())
     private val holds = MutableStateFlow(0)
@@ -160,69 +178,139 @@ class LanSyncManager(
     /** FILES directory (absolute, with trailing slash) → folder ID, for routing [WorkspaceChanges]. */
     @Volatile
     private var roots: Map<String, String> = emptyMap()
+    @Volatile
+    private var rootsReady: Boolean = false
+    private val workspaceChangeVersion = AtomicLong(0L)
     private val touched = ConcurrentHashMap<String, MutableSet<String>>()
     private val kicks = Channel<Pair<String, Long>>(Channel.UNLIMITED)
 
-    private val spec: StateFlow<Spec?> = combine(
-        dao.observeMeta(),
-        dao.observeDevices(),
-        dao.observeFolders(),
-        workspaceDao.listFlow(),
-        sessions,
-    ) { meta, devices, folders, workspaces, sessions ->
-        val byId = workspaces.associateBy { it.id }
-        Spec(
-            meta,
-            devices,
-            folders.mapNotNull { folder ->
-                val ws: WorkspaceEntity = byId[folder.workspaceId] ?: return@mapNotNull null
-                FolderSpec(folder.copy(lastSyncedAt = null), ws.root, ws.remoteEnabled, folder.folderId in sessions)
-            },
-        )
-    }.distinctUntilChanged().stateIn(appScope, SharingStarted.Eagerly, null)
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
 
-    val state: StateFlow<State> = combine(
-        combine(identity, dao.observeMeta(), dao.observeDevices(), dao.observeFolders()) { id, meta, devices, folders ->
-            State(deviceId = id?.deviceId?.toString(), settings = meta, devices = devices, folders = folders)
-        },
-        combine(engine, engineStatus, onLocalNetwork, sessions, watchLimited) { e, status, lan, sessions, limited ->
-            State(running = e != null, engine = status, onLocalNetwork = lan, syncing = sessions, watchLimited = limited)
-        },
-        ignoredDevices,
-        ignoredFolders,
-    ) { base, live, ignoredDevices, ignoredFolders ->
-        val shared = base.folders.map { it.folderId }.toSet()
-        base.copy(
-            running = live.running,
-            engine = live.engine,
-            onLocalNetwork = live.onLocalNetwork,
-            missingPermission = !hasPermission(),
-            syncing = live.syncing,
-            watchLimited = live.watchLimited,
-            pendingDevices = live.engine.unknownDevices.mapKeys { it.key.toString() }.filterKeys { it !in ignoredDevices },
-            pendingFolders = live.engine.offeredFolders.flatMap { (device, folders) ->
-                val name = live.engine.connected[device]?.deviceName ?: base.devices.firstOrNull { it.deviceId == device.toString() }?.name.orEmpty()
-                folders.filter { it.id !in shared && "$device/${it.id}" !in ignoredFolders }
-                    .map { PendingFolder(device.toString(), name, it.id, it.label) }
-            },
-        )
-    }.stateIn(appScope, SharingStarted.Eagerly, State())
+    private val metaFlow: StateFlow<LanSyncMetaEntity?> = dao.observeMeta()
+        .distinctUntilChanged()
+        .stateIn(appScope, SharingStarted.Lazily, null)
+
+    /**
+     * Only subscribe to devices, folders and workspaceDao when LAN sync is enabled, a UI/Web
+     * observer is attached, a hold is active, or a sync session is running.
+     */
+    private val detailsNeeded: Flow<Boolean> = combine(
+        metaFlow,
+        holds,
+        sessions,
+        _state.subscriptionCount,
+    ) { meta, activeHolds, activeSessions, subscribers ->
+        meta?.enabled == true || activeHolds > 0 || activeSessions.isNotEmpty() || subscribers > 0
+    }.distinctUntilChanged()
+
+    private val rawDataFlow: Flow<RawData> = detailsNeeded.flatMapLatest { active ->
+        if (!active) {
+            metaFlow.map { meta -> RawData(meta, emptyList(), emptyList(), emptyList()) }
+        } else {
+            combine(
+                metaFlow,
+                dao.observeDevices(),
+                dao.observeFolders(),
+                workspaceDao.listFlow(),
+            ) { meta, devices, folders, workspaces ->
+                RawData(meta, devices, folders, workspaces)
+            }
+        }
+    }.distinctUntilChanged()
+
+    private val rawData = MutableStateFlow<RawData?>(null)
+    private val spec = MutableStateFlow<Spec?>(null)
 
     /** [state] with the stored rows read now, for callers that must see their own write (Web). */
-    suspend fun freshState(): State = state.value.copy(settings = dao.getMeta(), devices = dao.getDevices(), folders = dao.getFolders())
+    suspend fun freshState(): State {
+        val current = state.value
+        val id = current.deviceId ?: if (started.get()) ensureIdentity().deviceId.toString() else null
+        return current.copy(
+            deviceId = id,
+            settings = dao.getMeta(),
+            devices = dao.getDevices(),
+            folders = dao.getFolders(),
+        )
+    }
 
     fun start() {
-        appScope.launch(Dispatchers.IO) {
-            identity.value = checkIdentity()
+        if (!started.compareAndSet(false, true)) return
+        if (workspaceObserverRegistered.compareAndSet(false, true)) {
             WorkspaceChanges.addObserver(::onWorkspaceChange)
-            watchNetwork()
+        }
+        appScope.launch(Dispatchers.IO) {
+            try {
+                ensureIdentity()
+                if (indexRoot.isDirectory) {
+                    cleanupIndexes(dao.getFolders().map { it.folderId }.toSet())
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e(TAG, "LAN sync startup identity initialization failed", e)
+            } finally {
+                initialized.complete(Unit)
+            }
+            // Single shared raw Room stream feeding both `spec` (stripping lastSyncedAt) and `state` (keeping real lastSyncedAt).
+            launch { rawDataFlow.collect { rawData.value = it } }
+            launch {
+                combine(rawData.filterNotNull(), sessions) { raw, activeSessions ->
+                    val byId = raw.workspaces.associateBy { it.id }
+                    Spec(
+                        meta = raw.meta,
+                        devices = raw.devices,
+                        folders = raw.folders.mapNotNull { folder ->
+                            val ws: WorkspaceEntity = byId[folder.workspaceId] ?: return@mapNotNull null
+                            FolderSpec(folder.copy(lastSyncedAt = null), ws.root, ws.remoteEnabled, folder.folderId in activeSessions)
+                        },
+                    )
+                }.distinctUntilChanged().collect { spec.value = it }
+            }
+            launch {
+                combine(
+                    combine(identity, rawData) { id, raw -> id to raw },
+                    combine(engine, engineStatus, onLocalNetwork, sessions, watchLimited) { e, status, lan, activeSessions, limited ->
+                        State(running = e != null, engine = status, onLocalNetwork = lan, syncing = activeSessions, watchLimited = limited)
+                    },
+                    ignoredDevices,
+                    ignoredFolders,
+                ) { (id, raw), live, ignoredDevices, ignoredFolders ->
+                    val folders = raw?.folders.orEmpty()
+                    val devices = raw?.devices.orEmpty()
+                    val shared = folders.map { it.folderId }.toSet()
+                    State(
+                        deviceId = id?.deviceId?.toString(),
+                        settings = raw?.meta,
+                        devices = devices,
+                        folders = folders,
+                        running = live.running,
+                        engine = live.engine,
+                        onLocalNetwork = live.onLocalNetwork,
+                        missingPermission = !hasPermission(),
+                        syncing = live.syncing,
+                        watchLimited = live.watchLimited,
+                        pendingDevices = live.engine.unknownDevices.mapKeys { it.key.toString() }.filterKeys { it !in ignoredDevices },
+                        pendingFolders = live.engine.offeredFolders.flatMap { (device, offered) ->
+                            val name = live.engine.connected[device]?.deviceName
+                                ?: devices.firstOrNull { it.deviceId == device.toString() }?.name.orEmpty()
+                            offered.filter { it.id !in shared && "$device/${it.id}" !in ignoredFolders }
+                                .map { PendingFolder(device.toString(), name, it.id, it.label) }
+                        },
+                    )
+                }.collect { _state.value = it }
+            }
+            launch {
+                detailsNeeded.collectLatestSafely { active ->
+                    if (active) watchNetworkUntilCancelled() else onLocalNetwork.value = false
+                }
+            }
             launch { pauseRemoteWorkspaces() }
             launch { scheduleWorkers() }
             launch { keepAliveService() }
-            launch { cleanupIndexes(dao.getFolders().map { it.folderId }.toSet()) }
-            combine(identity.filterNotNull(), spec.filterNotNull(), onLocalNetwork, holds) { id, spec, lan, holds ->
-                val meta = spec.meta?.takeIf { it.enabled && hasPermission() }
-                val wanted = meta != null && (spec.folders.any { it.inSession } || lan && (holds > 0 || spec.folders.any { it.auto }))
+            combine(identity.filterNotNull(), spec.filterNotNull(), onLocalNetwork, holds) { id, s, lan, h ->
+                val meta = s.meta?.takeIf { it.enabled && hasPermission() }
+                val wanted = meta != null && (s.folders.any { it.inSession } || lan && (h > 0 || s.folders.any { it.auto }))
                 if (wanted) id to meta.deviceName.ifBlank { Build.MODEL } else null
             }.distinctUntilChanged().collectLatestSafely { wanted ->
                 if (wanted != null) runEngine(wanted.first, wanted.second)
@@ -232,16 +320,25 @@ class LanSyncManager(
 
     // ---- settings and pairing (App and Web) ----
 
-    suspend fun setEnabled(enabled: Boolean) = updateMeta { it.copy(enabled = enabled) }
+    suspend fun setEnabled(enabled: Boolean) {
+        if (enabled) pauseRemoteWorkspacesNow()
+        updateMeta { it.copy(enabled = enabled) }
+    }
 
-    suspend fun setKeepAlive(keepAlive: Boolean) = updateMeta { it.copy(keepAlive = keepAlive) }
+    suspend fun setKeepAlive(keepAlive: Boolean) {
+        updateMeta { it.copy(keepAlive = keepAlive) }
+    }
 
-    suspend fun setDeviceName(name: String) = updateMeta { it.copy(deviceName = name.trim()) }
+    suspend fun setDeviceName(name: String) {
+        updateMeta { it.copy(deviceName = name.trim()) }
+    }
 
     /** Pairs [deviceId] (or renames it, changes its addresses); throws IllegalArgumentException for a malformed ID. */
     suspend fun saveDevice(deviceId: String, name: String, addresses: List<String> = listOf("dynamic")) {
         val id = DeviceId.parse(deviceId).toString()
-        require(id != identity.value?.deviceId?.toString()) { "This is this phone's own device ID" }
+        val localId = identity.value?.deviceId?.toString()
+            ?: if (started.get()) ensureIdentity().deviceId.toString() else dao.getMeta()?.localDeviceId
+        require(id != localId) { "This is this phone's own device ID" }
         val existing = dao.getDevice(id)
         dao.upsertDevice(
             LanSyncDeviceEntity(
@@ -299,6 +396,7 @@ class LanSyncManager(
 
     /** Changes a shared workspace's folder (devices, type, mode, interval, paused). */
     suspend fun updateFolder(workspaceId: String, change: (LanSyncFolderEntity) -> LanSyncFolderEntity) {
+        pauseRemoteWorkspacesNow()
         val folder = dao.getFolderByWorkspace(workspaceId) ?: return
         val next = change(folder).copy(folderId = folder.folderId, workspaceId = folder.workspaceId, createdAt = folder.createdAt)
         require(next.syncIntervalMinutes in INTERVALS) { "Unsupported interval: ${next.syncIntervalMinutes}" }
@@ -354,6 +452,10 @@ class LanSyncManager(
 
     /** One sync session of [folderId] ([LanSyncWorker], "sync now"); records [LanSyncFolderEntity.lastSyncedAt] when complete. */
     suspend fun runSession(folderId: String): SyncNowResult {
+        start()
+        initialized.await()
+        ensureIdentity()
+        pauseRemoteWorkspacesNow()
         val initialFolder = dao.getFolder(folderId) ?: return SyncNowResult.DISABLED
         val initialMeta = dao.getMeta()
         val initialWs = workspaceDao.getById(initialFolder.workspaceId)
@@ -493,6 +595,10 @@ class LanSyncManager(
                 e.run()
             }
         } finally {
+            rootsReady = false
+            roots = emptyMap()
+            touched.clear()
+            while (kicks.tryReceive().isSuccess) Unit
             engine.compareAndSet(e, null)
             configuredSpec.update { if (it?.first === e) null else it }
             engineStatus.value = SyncEngine.Status()
@@ -502,6 +608,7 @@ class LanSyncManager(
     }
 
     private suspend fun configure(e: SyncEngine, spec: Spec) {
+        val versionBefore = workspaceChangeVersion.get()
         val devices = spec.devices.filter { !it.paused }.mapNotNull { d ->
             runCatching { SyncEngine.DeviceConfig(DeviceId.parse(d.deviceId), d.name, decode(d.addresses)) }.getOrNull()
         }
@@ -526,8 +633,19 @@ class LanSyncManager(
             )
         }
         roots = spec.folders.associate { workspaceManager.filesDir(it.root).absolutePath + "/" to it.id }
+        rootsReady = true
         e.configure(devices, folders)
         cleanupIndexes(spec.folders.map { it.id }.toSet())
+        // Close any gap between changes observed before `rootsReady` and the initial configure scan.
+        var observedVersion = versionBefore
+        var attempts = 0
+        while (workspaceChangeVersion.get() != observedVersion && attempts < 3) {
+            observedVersion = workspaceChangeVersion.get()
+            attempts++
+            for (f in spec.folders) {
+                if (f.auto) runCatching { e.scan(f.id, null) }
+            }
+        }
     }
 
     /** Index directories of folders no longer shared (unshared, workspace deleted, backup restored elsewhere). */
@@ -561,6 +679,8 @@ class LanSyncManager(
     }
 
     private fun touch(file: File, debounceMs: Long) {
+        workspaceChangeVersion.incrementAndGet()
+        if (engine.value == null || !rootsReady) return
         val path = file.absolutePath
         val (root, folderId) = roots.entries.firstOrNull { path.startsWith(it.key) } ?: return
         touched.getOrPut(folderId) { ConcurrentHashMap.newKeySet() }.add(path.removePrefix(root))
@@ -632,7 +752,12 @@ class LanSyncManager(
                     }
                     val target = if (path == null) dir else File(dir, path)
                     if (event and (CREATE or MOVED_TO) != 0 && target.isDirectory && !java.nio.file.Files.isSymbolicLink(target.toPath())) {
-                        target.walkTopDown().filter { it.isDirectory }.forEach(::watch)
+                        val remaining = (MAX_WATCHED_DIRS - observers.size + 1).coerceAtLeast(1)
+                        target.walkTopDown()
+                            .onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+                            .filter { it.isDirectory }
+                            .take(remaining)
+                            .forEach(::watch)
                     }
                     touch(target, WATCH_DEBOUNCE_MS)
                 }
@@ -643,6 +768,14 @@ class LanSyncManager(
     }
 
     // ---- lifecycle helpers ----
+
+    private suspend fun ensureIdentity(): Identity {
+        identity.value?.let { return it }
+        return identityMutex.withLock {
+            identity.value?.let { return it }
+            checkIdentity().also { identity.value = it }
+        }
+    }
 
     /** A backup restored onto another install brings pairings for an identity that isn't here: start over. */
     private suspend fun checkIdentity(): Identity {
@@ -673,7 +806,7 @@ class LanSyncManager(
         runCatching { NotificationManagerCompat.from(context).notify(REPAIR_NOTIFICATION_ID, notification) }
     }
 
-    private fun watchNetwork() {
+    private suspend fun watchNetworkUntilCancelled() {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
         val networks = ConcurrentHashMap.newKeySet<Network>()
         val request = NetworkRequest.Builder()
@@ -681,19 +814,36 @@ class LanSyncManager(
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        runCatching {
-            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    networks += network
-                    onLocalNetwork.value = true
-                }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                networks += network
+                onLocalNetwork.value = true
+            }
 
-                override fun onLost(network: Network) {
-                    networks -= network
-                    onLocalNetwork.value = networks.isNotEmpty()
-                }
-            })
-        }.onFailure { Log.w(TAG, "Unable to watch the network", it) }
+            override fun onLost(network: Network) {
+                networks -= network
+                onLocalNetwork.value = networks.isNotEmpty()
+            }
+        }
+        val registered = runCatching { cm.registerNetworkCallback(request, callback) }
+            .onFailure { Log.w(TAG, "Unable to watch the network", it) }
+            .isSuccess
+        if (!registered) return
+        try {
+            awaitCancellation()
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+            onLocalNetwork.value = false
+        }
+    }
+
+    /** Actively re-checks remote workspaces before enabling or starting a sync session. */
+    private suspend fun pauseRemoteWorkspacesNow() {
+        for (folder in dao.getFolders()) {
+            if (folder.paused) continue
+            val ws = workspaceDao.getById(folder.workspaceId) ?: continue
+            if (ws.remoteEnabled) dao.pauseWorkspace(folder.workspaceId)
+        }
     }
 
     /** A workspace bound to a PC again stops syncing until the user turns it back on. */
@@ -735,7 +885,7 @@ class LanSyncManager(
     }
 
     private suspend fun updateMeta(change: (LanSyncMetaEntity) -> LanSyncMetaEntity) {
-        val meta = dao.getMeta() ?: LanSyncMetaEntity(localDeviceId = identity.filterNotNull().first().deviceId.toString())
+        val meta = dao.getMeta() ?: LanSyncMetaEntity(localDeviceId = ensureIdentity().deviceId.toString())
         dao.upsertMeta(change(meta))
     }
 

@@ -94,17 +94,23 @@ class UsageRecorder(
     private val dao: UsageRecordDAO,
     private val scope: CoroutineScope,
     private val clock: () -> Long = System::currentTimeMillis,
+    onAccountUsage: ((String) -> Unit)? = null,
+    spendGuard: ProviderSpendGuard? = null,
+    private val quotaDispatcher: CoroutineContext? = null,
 ) {
     /** 记了一条带账号的用量后回调（额度刷新用） */
     @Volatile
-    var onAccountUsage: ((String) -> Unit)? = null
+    var onAccountUsage: ((String) -> Unit)? = onAccountUsage
 
     @Volatile
     internal var onQuotaReadings: ((List<QuotaReading>) -> Unit)? = null
 
+    @Volatile
+    internal var onQuotaReadingsSuspend: (suspend (List<QuotaReading>) -> Unit)? = null
+
     /** 提供商消费上限：请求发出前拦截、记完用量后判定 */
     @Volatile
-    var spendGuard: ProviderSpendGuard? = null
+    var spendGuard: ProviderSpendGuard? = spendGuard
 
     fun <T : ProviderSetting> wrap(provider: Provider<T>, tag: UsageTag): Provider<T> =
         UsageRecordingProvider(provider, tag)
@@ -208,8 +214,23 @@ class UsageRecorder(
         scope.launch {
             runCatching { dao.insert(record) }
                 .onSuccess {
-                    accountKey?.let { key -> onAccountUsage?.invoke(key) }
-                    if (quotaReadings.isNotEmpty()) onQuotaReadings?.invoke(quotaReadings)
+                    if (accountKey != null || quotaReadings.isNotEmpty()) {
+                        val deliverQuota: suspend () -> Unit = {
+                            accountKey?.let { key ->
+                                runCatching { onAccountUsage?.invoke(key) }
+                                    .onFailure { Log.w(TAG, "Failed to notify account usage", it) }
+                            }
+                            if (quotaReadings.isNotEmpty()) {
+                                runCatching {
+                                    val syncCallback = onQuotaReadings
+                                    if (syncCallback != null) syncCallback.invoke(quotaReadings)
+                                    else onQuotaReadingsSuspend?.invoke(quotaReadings)
+                                }.onFailure { Log.w(TAG, "Failed to record quota readings", it) }
+                            }
+                        }
+                        if (quotaDispatcher != null) withContext(quotaDispatcher) { deliverQuota() }
+                        else deliverQuota()
+                    }
                     if (providerSetting !is ProviderSetting.AntigravityCli) runCatching { spendGuard?.evaluate(providerSetting) }
                         .onFailure { Log.w(TAG, "Failed to evaluate spend limit", it) }
                 }
@@ -230,7 +251,7 @@ class UsageRecorder(
             messages: List<UIMessage>,
             params: TextGenerationParams,
         ): TextGenerationResult {
-            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.check(providerSetting)
+            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.checkWhenReady(providerSetting)
             val slot = UsageAccountSlot().also {
                 it.codexTask = codex
                 it.siwcPermit = tag.siwcPermit
@@ -256,7 +277,7 @@ class UsageRecorder(
             messages: List<UIMessage>,
             params: TextGenerationParams,
         ): Flow<StreamChunk> {
-            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.check(providerSetting)
+            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.checkWhenReady(providerSetting)
             return flow {
                 val slot = UsageAccountSlot().also {
                     it.codexTask = codex

@@ -1,6 +1,8 @@
 package me.rerere.highlight.core
 
 import java.util.concurrent.CancellationException
+import java.util.regex.Matcher
+import java.util.regex.Pattern
 import me.rerere.highlight.HighlightToken
 
 /**
@@ -80,8 +82,10 @@ internal class HighlightEngine(languages: List<Language>) {
         private val emitter = TokenEmitter()
         private val keywordHits = HashMap<String, Int>()
         private val continuations = HashMap<String, Frame>()
+        private val endMatchers = HashMap<Pattern, Matcher>()
 
         private lateinit var code: String
+        private lateinit var matcherCache: ScanMatcherCache
         private lateinit var root: Mode
         private lateinit var top: Frame
 
@@ -95,6 +99,8 @@ internal class HighlightEngine(languages: List<Language>) {
 
         fun highlight(code: String, ignoreIllegals: Boolean, continuation: Frame?): Result {
             this.code = code
+            this.matcherCache = ScanMatcherCache(code)
+            this.endMatchers.clear()
             this.ignoreIllegals = ignoreIllegals
             root = compiledRootOf(language)
             top = continuation ?: Frame(root, null)
@@ -138,11 +144,10 @@ internal class HighlightEngine(languages: List<Language>) {
                 }
                 frame.cursor.lastIndex = index
 
-                val match = matcher.exec(code, frame.cursor) ?: break
-                val beforeMatch = code.substring(index, match.index)
-                index = match.index + processLexeme(beforeMatch, match)
+                val match = matcher.exec(code, frame.cursor, matcherCache) ?: break
+                index = match.index + processLexeme(index, match.index, match)
             }
-            processLexeme(code.substring(index), match = null)
+            processLexeme(index, code.length, match = null)
         }
 
         /** Re-opens the scopes of an inherited continuation stack. */
@@ -307,9 +312,24 @@ internal class HighlightEngine(languages: List<Language>) {
             top = Frame(mode = mode, parent = top, data = modeData)
         }
 
+        /**
+         * Checks whether [pattern] matches at [start] with the same anchoring/boundary semantics
+         * as `startsWith(pattern, code.substring(start))` without copying the trailing slice.
+         */
+        private fun startsWithAt(pattern: Pattern?, start: Int): Boolean {
+            if (pattern == null) return false
+            val matcher = endMatchers.getOrPut(pattern) {
+                pattern.matcher(code)
+                    .useAnchoringBounds(true)
+                    .useTransparentBounds(false)
+            }
+            matcher.region(start, code.length)
+            return matcher.lookingAt()
+        }
+
         /** Which mode, if any, is ended by this match? */
-        private fun endOfMode(frame: Frame, match: MatchData, matchPlusRemainder: String): Frame? {
-            var matched = startsWith(frame.mode.endRe, matchPlusRemainder)
+        private fun endOfMode(frame: Frame, match: MatchData, matchIndex: Int): Frame? {
+            var matched = startsWithAt(frame.mode.endRe, matchIndex)
 
             if (matched) {
                 frame.mode.onEnd?.let { callback ->
@@ -327,7 +347,7 @@ internal class HighlightEngine(languages: List<Language>) {
 
             // An ignored `on:end` can still be ended by a parent that shares the terminator.
             if (frame.mode.endsWithParent) {
-                return frame.parent?.let { endOfMode(it, match, matchPlusRemainder) }
+                return frame.parent?.let { endOfMode(it, match, matchIndex) }
             }
             return null
         }
@@ -348,10 +368,20 @@ internal class HighlightEngine(languages: List<Language>) {
             val lexeme = match.value
             val newMode = match.rule!!
 
-            val response = CallbackResponse()
-            for (callback in listOfNotNull(newMode.beforeBegin, newMode.onBegin)) {
-                callback(match, response)
-                if (response.isMatchIgnored) return doIgnore(lexeme)
+            var allocatedData: MutableMap<String, Any?>? = null
+            val beforeBegin = newMode.beforeBegin
+            val onBegin = newMode.onBegin
+            if (beforeBegin != null || onBegin != null) {
+                val response = CallbackResponse()
+                if (beforeBegin != null) {
+                    beforeBegin(match, response)
+                    if (response.isMatchIgnored) return doIgnore(lexeme)
+                }
+                if (onBegin != null) {
+                    onBegin(match, response)
+                    if (response.isMatchIgnored) return doIgnore(lexeme)
+                }
+                allocatedData = response.allocatedData
             }
 
             if (newMode.skip) {
@@ -363,14 +393,14 @@ internal class HighlightEngine(languages: List<Language>) {
                     modeBuffer = StringBuilder(lexeme)
                 }
             }
-            startNewMode(newMode, match, response.allocatedData)
+            startNewMode(newMode, match, allocatedData)
             return if (newMode.returnBegin) 0 else lexeme.length
         }
 
         /** Returns `null` when the match did not actually end anything. */
         private fun doEndMatch(match: MultiMatch): Int? {
             val lexeme = match.value
-            val endMode = endOfMode(top, match, code.substring(match.index)) ?: return null
+            val endMode = endOfMode(top, match, match.index) ?: return null
 
             val origin = top.mode
             val endScope = origin.compiledEndScope
@@ -413,8 +443,10 @@ internal class HighlightEngine(languages: List<Language>) {
         }
 
         /** Processes the text since the previous match plus the match itself. */
-        private fun processLexeme(textBeforeMatch: String, match: MultiMatch?): Int {
-            modeBuffer.append(textBeforeMatch)
+        private fun processLexeme(beforeStart: Int, beforeEnd: Int, match: MultiMatch?): Int {
+            if (beforeEnd > beforeStart) {
+                modeBuffer.append(code, beforeStart, beforeEnd)
+            }
 
             if (match == null) {
                 processBuffer()

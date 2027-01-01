@@ -167,6 +167,14 @@ class DistillVM(
     )
     val uiState: StateFlow<DistillUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    var lastScrollAnchor: DistillScrollAnchor? = null
+        private set
+
+    fun updateScrollAnchorQuiet(anchor: DistillScrollAnchor) {
+        lastScrollAnchor = anchor
+    }
+
     internal data class PickingAssistantTarget(
         val assistantId: String,
         val entryId: String? = null,
@@ -843,13 +851,14 @@ class DistillVM(
                     )
                 }
                 DistillRouteView.Library -> {
+                    val currentAnchor = lastScrollAnchor ?: prevSnapshot.scrollAnchor
                     rememberForgeReturn(
                         ForgeReturnPoint(
                             route = "library",
                             anchor = ForgeAnchor(
                                 sectionId = "library",
-                                blockId = prevSnapshot.scrollAnchor?.styleId,
-                                offset = prevSnapshot.scrollAnchor?.offsetPx ?: 0,
+                                blockId = currentAnchor?.styleId,
+                                offset = currentAnchor?.offsetPx ?: 0,
                             ),
                         ),
                     )
@@ -1111,8 +1120,11 @@ class DistillVM(
             DistillLibraryLayout.MASONRY
         }
         prefs.edit().putInt(PREF_LAYOUT_COLUMNS, nextLayout.columns).apply()
-        _uiState.update { it.copy(layout = nextLayout, scrollAnchor = anchor ?: it.scrollAnchor) }
-        val targetAnchor = anchor ?: _uiState.value.scrollAnchor
+        val targetAnchor = anchor ?: lastScrollAnchor ?: _uiState.value.scrollAnchor
+        if (targetAnchor != null) {
+            lastScrollAnchor = targetAnchor
+        }
+        _uiState.update { it.copy(layout = nextLayout) }
         if (targetAnchor != null) {
             _events.tryEmit(DistillUiEvent.ScrollLibraryTo(targetAnchor.styleId, targetAnchor.offsetPx))
         }
@@ -1131,9 +1143,7 @@ class DistillVM(
     }
 
     fun onScrollAnchorChanged(anchor: DistillScrollAnchor) {
-        _uiState.update { prev ->
-            if (prev.scrollAnchor == anchor) prev else prev.copy(scrollAnchor = anchor)
-        }
+        updateScrollAnchorQuiet(anchor)
     }
 
     fun toggleCardExpanded(styleId: String) {
@@ -1153,12 +1163,16 @@ class DistillVM(
         savedStateHandle[KEY_READER_STYLE_ID] = styleId
         savedStateHandle[KEY_READER_EXPANDED] = false
         savedStateHandle[KEY_READER_FULL_STYLE] = false
+        val resolvedAnchor = anchor ?: lastScrollAnchor ?: _uiState.value.scrollAnchor
+        if (resolvedAnchor != null) {
+            lastScrollAnchor = resolvedAnchor
+        }
         _uiState.update { prev ->
             prev.copy(
                 readerStyleId = styleId,
                 readerExpanded = false,
                 readerFullStyle = false,
-                preReaderAnchor = anchor ?: prev.scrollAnchor,
+                preReaderAnchor = resolvedAnchor,
             )
         }
     }

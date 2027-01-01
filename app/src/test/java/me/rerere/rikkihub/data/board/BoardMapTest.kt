@@ -10,6 +10,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.board.BoardMap.Cell
+import me.rerere.rikkihub.data.db.entity.BoardEntity
+import me.rerere.rikkihub.data.repository.BoardView
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -337,6 +339,229 @@ class BoardMapTest {
         assertThrows(BoardOpException::class.java) {
             BoardMap.patchAtPath(root, listOf("scenes", "notAnIndex", "markers"), JsonArray(emptyList()))
         }
+    }
+
+    @Test
+    fun `compiled grid fog matches isCellRevealed across 60x60 grid for defaultHidden true and false`() {
+        val grid = BoardMap.parseGrid(obj("""{"cols":60,"rows":60}"""))
+        val rects = (0 until 120).map { i ->
+            val c0 = (i * 7) % 55
+            val r0 = (i * 11) % 55
+            val c1 = (c0 + 2 + (i % 4)).coerceAtMost(59)
+            val r1 = (r0 + 2 + (i % 3)).coerceAtMost(59)
+            // Mix inverted from/to coordinates to test min/max normalization too.
+            val (fc, fr, tc, tr) = if (i % 2 == 0) listOf(c0, r0, c1, r1) else listOf(c1, r1, c0, r0)
+            JsonObject(
+                mapOf(
+                    "from" to JsonArray(listOf(JsonPrimitive(fc), JsonPrimitive(fr))),
+                    "to" to JsonArray(listOf(JsonPrimitive(tc), JsonPrimitive(tr))),
+                ),
+            )
+        }
+        val cells = (0 until 400).map { i ->
+            JsonArray(listOf(JsonPrimitive((i * 13) % 60), JsonPrimitive((i * 17) % 60)))
+        }
+
+        for (defaultHidden in listOf(true, false)) {
+            val rectKey = if (defaultHidden) "revealedRects" else "hiddenRects"
+            val cellKey = if (defaultHidden) "revealedCells" else "hiddenCells"
+            val fog = JsonObject(
+                mapOf(
+                    "enabled" to JsonPrimitive(true),
+                    "defaultHidden" to JsonPrimitive(defaultHidden),
+                    rectKey to JsonArray(rects),
+                    cellKey to JsonArray(cells),
+                ),
+            )
+            val compiled = BoardMap.CompiledGridFog.compile(fog)
+            var revealedCount = 0
+            for (r in 0 until 60) {
+                for (c in 0 until 60) {
+                    val cell = Cell(c, r)
+                    val expected = BoardMap.isCellRevealed(grid, fog, cell)
+                    val actual = compiled.isRevealed(cell)
+                    assertEquals("mismatch at ($c,$r) defaultHidden=$defaultHidden", expected, actual)
+                    if (actual) revealedCount++
+                }
+            }
+
+            // Full viewer projection over 60x60 grid should match revealedCount and stay fast.
+            val panelJson = JsonInstant.encodeToString(
+                JsonObject.serializer(),
+                JsonObject(
+                    mapOf(
+                        "type" to JsonPrimitive("map"),
+                        "version" to JsonPrimitive(2),
+                        "layers" to JsonArray(
+                            listOf(
+                                JsonObject(
+                                    mapOf(
+                                        "id" to JsonPrimitive("L1"),
+                                        "cols" to JsonPrimitive(60),
+                                        "rows" to JsonPrimitive(60),
+                                        "rules" to JsonArray(
+                                            listOf(
+                                                obj("""{"op":"rect_fill","from":[0,0],"to":[59,59],"fill":"surface-low"}"""),
+                                            ),
+                                        ),
+                                        "fog" to fog,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val startNanos = System.nanoTime()
+            val projected = JsonInstant.parseToJsonElement(
+                BoardMap.projectMapForViewer(panelJson, revealHidden = false),
+            ).jsonObject
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            val visibleCells = projected["layers"]!!.jsonArray[0].jsonObject["cells"]!!.jsonObject
+            assertEquals("projected cell count defaultHidden=$defaultHidden", revealedCount, visibleCells.size)
+            assertTrue("60x60 grid fog projection took ${elapsedMs}ms", elapsedMs < 3_000L)
+        }
+
+        // Disabled & null fog reveal everything
+        val disabled = BoardMap.CompiledGridFog.compile(obj("""{"enabled":false,"defaultHidden":true}"""))
+        assertTrue(disabled.isRevealed(Cell(0, 0)))
+        assertTrue(BoardMap.CompiledGridFog.compile(null).isRevealed(Cell(59, 59)))
+    }
+
+    @Test
+    fun `free canvas bezier and vector fog projection stays equivalent and fast at scale`() {
+        val vectors = mutableListOf<JsonObject>()
+        // Giant closed bezier enclosing a small reveal circle at (100, 100)
+        vectors += obj(
+            """{"id":"bz_enclosing","kind":"bezier","closed":true,"points":[[20,20],[220,20],[220,220],[20,220]]}""",
+        )
+        // Open bezier passing directly through (100, 100)
+        vectors += obj(
+            """{"id":"bz_open_hit","kind":"bezier","closed":false,"strokeWidth":6,"points":[[10,100],[60,100],[140,100],[200,100]]}""",
+        )
+        // Open bezier far away in fog
+        vectors += obj(
+            """{"id":"bz_open_hidden","kind":"bezier","closed":false,"strokeWidth":4,"points":[[600,600],[700,620],[800,600],[900,640]]}""",
+        )
+        // Closed bezier far away in fog
+        vectors += obj(
+            """{"id":"bz_closed_hidden","kind":"bezier","closed":true,"points":[[650,100],[750,100],[750,200],[650,200]]}""",
+        )
+        // 56 extra complex multi-point beziers in hidden region for stress timing
+        for (i in 0 until 56) {
+            val ox = 520.0 + (i % 8) * 55.0
+            val oy = 320.0 + (i / 8) * 80.0
+            vectors += obj(
+                """{"id":"bz_bulk_$i","kind":"bezier","closed":${i % 2 == 0},"points":[[$ox,$oy],[${ox + 15},${oy + 20}],[${ox + 30},$oy],[${ox + 45},${oy + 25}],[${ox + 35},${oy + 45}],[${ox + 10},${oy + 40}]]}""",
+            )
+        }
+        val fogShapes = mutableListOf<JsonObject>()
+        fogShapes += obj("""{"op":"reveal","kind":"circle","center":[100,100],"radius":24}""")
+        // Add 39 cover/reveal shapes elsewhere to stress anchor + shape evaluation
+        for (i in 0 until 39) {
+            val cx = 300.0 + (i % 5) * 30.0
+            val cy = 50.0 + (i / 5) * 30.0
+            fogShapes += obj("""{"op":"cover","kind":"circle","center":[$cx,$cy],"radius":10}""")
+        }
+
+        val panelJson = JsonInstant.encodeToString(
+            JsonObject.serializer(),
+            JsonObject(
+                mapOf(
+                    "type" to JsonPrimitive("map"),
+                    "version" to JsonPrimitive(2),
+                    "layers" to JsonArray(
+                        listOf(
+                            JsonObject(
+                                mapOf(
+                                    "id" to JsonPrimitive("free1"),
+                                    "grid" to obj("""{"type":"free","cellSize":24}"""),
+                                    "worldBounds" to obj("""{"width":1000,"height":1000}"""),
+                                    "vectors" to JsonArray(vectors),
+                                    "fog" to JsonObject(
+                                        mapOf(
+                                            "enabled" to JsonPrimitive(true),
+                                            "defaultHidden" to JsonPrimitive(true),
+                                            "shapes" to JsonArray(fogShapes),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val startNanos = System.nanoTime()
+        val projected = JsonInstant.parseToJsonElement(
+            BoardMap.projectMapForViewer(panelJson, revealHidden = false),
+        ).jsonObject
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+
+        val keptIds = projected["layers"]!!.jsonArray[0].jsonObject["vectors"]!!.jsonArray
+            .map { it.jsonObject["id"]!!.jsonPrimitive.content }
+            .toSet()
+        assertEquals(setOf("bz_enclosing", "bz_open_hit"), keptIds)
+        assertTrue("free canvas 60-bezier fog projection took ${elapsedMs}ms", elapsedMs < 3_000L)
+    }
+
+    @Test
+    fun `boardPayload and collectLiveReachableAssetNames share projection semantics consistently`() {
+        val mapJson = """{
+          "type":"map","version":2,
+          "layers":[
+            {"id":"vis","cols":4,"rows":4,"bgImage":"asset:visible_map.png",
+             "fog":{"enabled":true,"defaultHidden":true,"revealedRects":[{"from":[0,0],"to":[1,1]}]}},
+            {"id":"hid","cols":4,"rows":4,"bgImage":"asset:fogged_map.png",
+             "fog":{"enabled":true,"defaultHidden":true,"revealedRects":[]}}
+          ]
+        }"""
+        val freeHtml = """<img src="asset:free_only.png"><img src="asset:secret_only.png">"""
+        val state = obj(
+            """{
+              "_entities":{
+                "pub":{"id":"pub","avatar":"asset:pub_avatar.png"},
+                "sec":{"id":"sec","hiddenEntity":true,"avatar":"asset:secret_only.png"}
+              }
+            }""",
+        )
+        val edit = BoardSnapshot().apply(
+            listOf(
+                BoardOp.PanelAdd("m1", "Map", BoardPanelType.COMPONENT, mapJson, null, null, false, false, false, false),
+                BoardOp.PanelAdd("f1", "Free", BoardPanelType.FREE, freeHtml, null, null, false, false, false, false),
+                BoardOp.StateSet(state),
+            ),
+        ) { error("unused") }
+        val view = BoardView(
+            board = BoardEntity(
+                id = "b1",
+                name = "Test",
+                kind = BoardKind.CONVERSATION.name,
+                createdAt = 1L,
+                updatedAt = 1L,
+            ),
+            settings = BoardSettings(revealHidden = false),
+            layout = BoardLayout(),
+            revision = null,
+            snapshot = edit.snapshot,
+            blobs = edit.newBlobs,
+            updatedElsewhere = false,
+        )
+
+        val payload1 = boardPayload(view, BoardMode.FOCUS, emptyMap(), emptyMap())
+        val payload2 = boardPayload(view, BoardMode.TRAY, emptyMap(), emptyMap())
+        assertEquals(payload1["state"], payload2["state"])
+        assertEquals(payload1["panels"], payload2["panels"])
+
+        val reachable1 = collectLiveReachableAssetNames(view.snapshot, view.blobs, revealHidden = false)
+        val reachable2 = collectLiveReachableAssetNames(view.snapshot, view.blobs, revealHidden = false)
+        assertEquals(reachable1, reachable2)
+        assertEquals(setOf("visible_map.png", "pub_avatar.png", "free_only.png"), reachable1)
+
+        val gmReachable = collectLiveReachableAssetNames(view.snapshot, view.blobs, revealHidden = true)
+        assertTrue("fogged_map.png" in gmReachable)
+        assertTrue("secret_only.png" in gmReachable)
     }
 
     private fun JsonObject.preset() = (this["preset"] as JsonPrimitive).content

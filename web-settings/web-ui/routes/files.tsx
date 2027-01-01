@@ -4,11 +4,22 @@ import { ArrowLeft } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 
+import { I18nRouteGate } from "~/components/lazy-boundary";
 import { Button } from "~/components/ui/button";
 import { useChatInputStore } from "~/stores";
 import { FileManagerPanes } from "@overlay/components/file-manager/file-manager-panes";
 
+const FILE_MANAGER_I18N_NAMESPACES = ["fileManager", "workspace", "settings"] as const;
+
 export default function FileManagerPage() {
+  return (
+    <I18nRouteGate namespaces={FILE_MANAGER_I18N_NAMESPACES}>
+      <FileManagerPageContent />
+    </I18nRouteGate>
+  );
+}
+
+function FileManagerPageContent() {
   const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("fileManager");
   return (

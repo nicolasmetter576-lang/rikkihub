@@ -70,16 +70,17 @@ internal fun LiveMcpToolPolicy.workAction(assistant: Uuid) = WorkLedger.External
     assistant, serverId, tool.name, CliPrompts.hash(authorization + "\u0000" + JsonInstant.encodeToString(tool)),
 )
 
+private val INVALID_MCP_WIRE_NAME_REGEX = Regex("[^A-Za-z0-9_-]")
+
 // Keep existing provider-compatible names stable. Only disambiguate collisions or adapt unsupported names.
 internal fun List<LiveMcpToolPolicy>.byWireName(): Map<String, LiveMcpToolPolicy> {
     val names = map { "mcp__${it.serverName}__${it.tool.name}" }
     val counts = names.groupingBy { it }.eachCount()
-    val invalid = Regex("[^A-Za-z0-9_-]")
     return buildMap {
         this@byWireName.forEachIndexed { index, policy ->
             val raw = names[index]
-            val name = if (counts[raw] == 1 && raw.length <= 64 && !invalid.containsMatchIn(raw)) raw else {
-                val base = raw.replace(invalid, "_").take(49)
+            val name = if (counts[raw] == 1 && raw.length <= 64 && !INVALID_MCP_WIRE_NAME_REGEX.containsMatchIn(raw)) raw else {
+                val base = raw.replace(INVALID_MCP_WIRE_NAME_REGEX, "_").take(49)
                 var attempt = 0
                 var alias: String
                 do {
@@ -97,6 +98,16 @@ internal fun Settings.mcpAuthorization(serverId: Uuid, assistantId: Uuid?): Stri
     val server = mcpRevisions["mcpGrant:$serverId"] ?: 0L
     val assistant = mcpRevisions["mcpBinding:$assistantId"] ?: 0L
     return "$readEpoch/$server/$assistant"
+}
+
+internal fun isOfferedMcpToolsSnapshotCurrent(
+    currentSettings: Settings,
+    capturedSettings: Settings,
+    assistant: Assistant,
+    capturedEntries: List<LiveMcpToolPolicy>,
+): Boolean {
+    if (currentSettings === capturedSettings) return true
+    return currentSettings.offeredMcpTools(assistant) == capturedEntries
 }
 
 internal fun Settings.offeredMcpTools(assistant: Assistant): List<LiveMcpToolPolicy> {
@@ -200,6 +211,22 @@ class McpManager(
 
     fun getLiveTools(assistant: Assistant): List<LiveMcpToolPolicy> =
         settingsStore.settingsFlow.value.offeredMcpTools(assistant)
+
+    internal fun captureLiveTools(assistant: Assistant): Pair<Settings, List<LiveMcpToolPolicy>> {
+        val snapshot = settingsStore.settingsFlow.value
+        return snapshot to snapshot.offeredMcpTools(assistant)
+    }
+
+    internal fun isLiveToolsSnapshotCurrent(
+        capturedSettings: Settings,
+        assistant: Assistant,
+        capturedEntries: List<LiveMcpToolPolicy>,
+    ): Boolean = isOfferedMcpToolsSnapshotCurrent(
+        currentSettings = settingsStore.settingsFlow.value,
+        capturedSettings = capturedSettings,
+        assistant = assistant,
+        capturedEntries = capturedEntries,
+    )
 
     fun findLiveToolPolicy(
         serverId: Uuid,

@@ -219,7 +219,7 @@ class WebWorkspaceTerminalManager(
                     }
                 }
                 if (orphan != null) {
-                    withContext(NonCancellable) {
+                    withContext(NonCancellable + Dispatchers.IO) {
                         orphan.attachTimeoutJob?.cancel()
                         runCatching { orphan.pty.close() }.onFailure { failure.addSuppressed(it) }
                         val exited = runCatching { orphan.pty.awaitClosed(SESSION_CLOSE_AWAIT_MS) }.getOrDefault(false)
@@ -261,13 +261,15 @@ class WebWorkspaceTerminalManager(
         } ?: return
         ensureReaperRunning()
         session.attachTimeoutJob?.cancel()
-        runCatching { session.pty.close() }
-        drainPendingClose(session)
+        scope.launch(Dispatchers.IO) {
+            runCatching { session.pty.close() }
+            drainPendingClose(session)
+        }
     }
 
     private fun drainPendingClose(session: LiveSession) {
         if (!session.drainActive.compareAndSet(false, true)) return
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             var completed = false
             try {
                 session.pty.awaitExit()
@@ -307,7 +309,9 @@ class WebWorkspaceTerminalManager(
         for (live in stale) {
             runCatching {
                 live.attachTimeoutJob?.cancel()
-                live.pty.close()
+                withContext(Dispatchers.IO) {
+                    live.pty.close()
+                }
                 if (!live.pty.awaitClosed(SESSION_CLOSE_AWAIT_MS)) {
                     throw IllegalStateException(
                         "terminal session ${live.id} did not exit within ${SESSION_CLOSE_AWAIT_MS}ms"
@@ -343,8 +347,10 @@ class WebWorkspaceTerminalManager(
         if (snapshot.isNotEmpty()) ensureReaperRunning()
         snapshot.forEach { session ->
             session.attachTimeoutJob?.cancel()
-            runCatching { session.pty.close() }
-            drainPendingClose(session)
+            scope.launch(Dispatchers.IO) {
+                runCatching { session.pty.close() }
+                drainPendingClose(session)
+            }
         }
     }
 

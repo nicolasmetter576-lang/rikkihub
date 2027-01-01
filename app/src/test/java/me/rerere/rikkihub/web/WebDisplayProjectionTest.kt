@@ -347,4 +347,64 @@ class WebDisplayProjectionTest {
         assertEquals("SET", projected.messages[0].messages.single().display?.get(0))
         assertEquals("READ:", projected.messages[1].messages.single().display?.get(0))
     }
+
+    @Test
+    fun `character cache is bounded to 32 entries including misses and invalidated synchronously by clearCache and invalidateCharacter`() =
+        runBlocking {
+            val assistant = Assistant(name = "a")
+            val characters = CharacterRepository(FakeCharacterDAO(), tmp.newFolder())
+            val initialCard = CharacterCard.blank("Bound").withExtension(
+                "regex_scripts",
+                JsonArray(listOf(displayScript("cat", "dog-v1").toJson())),
+            )
+            val tracked = characters.create(initialCard)
+            val settings = store()
+            val allowedKey = "character:${tracked.id}"
+            settings.projector(assistant, TavernSettings(regexAllowed = setOf(allowedKey)))
+            val projector = WebDisplayProjector(settings, runtime, characters)
+
+            val convTracked = conversation(
+                assistant,
+                message(MessageRole.ASSISTANT, UIMessagePart.Text("a cat sat")),
+            ).copy(characterId = tracked.id)
+            assertEquals(
+                mapOf(0 to "a dog-v1 sat"),
+                projector.project(convTracked.toDto(), convTracked).messages.single().messages.single().display,
+            )
+
+            // Populate > 32 distinct character IDs (mix of created records and missing/null lookups)
+            repeat(20) { i ->
+                val rec = characters.create(CharacterCard.blank("C-$i"))
+                projector.dependsOnDepth(assistant.id, rec.id)
+            }
+            repeat(25) {
+                projector.dependsOnDepth(assistant.id, kotlin.uuid.Uuid.random())
+            }
+            assertEquals(
+                "Character cache must be strictly bounded to 32 LRU entries (including null misses)",
+                32,
+                projector.characterCacheSizeForTest(),
+            )
+
+            // clearCache() synchronously clears character cache too
+            projector.clearCache()
+            assertEquals(0, projector.characterCacheSizeForTest())
+
+            // Re-prime tracked character, update card in repository, then invalidateCharacter() picks up v2 immediately
+            assertEquals(
+                mapOf(0 to "a dog-v1 sat"),
+                projector.project(convTracked.toDto(), convTracked).messages.single().messages.single().display,
+            )
+            val updatedCard = CharacterCard.blank("Bound").withExtension(
+                "regex_scripts",
+                JsonArray(listOf(displayScript("cat", "dog-v2").toJson())),
+            )
+            characters.update(tracked.id) { rec -> rec.copy(card = updatedCard) }
+            projector.invalidateCharacter(tracked.id)
+
+            assertEquals(
+                mapOf(0 to "a dog-v2 sat"),
+                projector.project(convTracked.toDto(), convTracked).messages.single().messages.single().display,
+            )
+        }
 }

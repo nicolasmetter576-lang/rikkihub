@@ -4,7 +4,10 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -98,11 +101,26 @@ class WorkspacePtySession(
 
     override fun resize(rows: Int, columns: Int) {
         if (closed.get()) return
-        WorkspacePtyJni.setPtyWindowSize(
-            fd = master.fd,
-            rows = rows.coerceAtLeast(1),
-            columns = columns.coerceAtLeast(1),
-        )
+        runCatching {
+            val fd = master.fd
+            if (!closed.get() && fd >= 0) {
+                WorkspacePtyJni.setPtyWindowSize(
+                    fd = fd,
+                    rows = rows.coerceAtLeast(1),
+                    columns = columns.coerceAtLeast(1),
+                )
+            }
+        }
+    }
+
+    /** Suspend helper that offloads [resize] ioctl to [Dispatchers.IO]. */
+    suspend fun resizeOnIo(rows: Int, columns: Int) = withContext(Dispatchers.IO) {
+        resize(rows, columns)
+    }
+
+    /** Suspend helper that offloads [close] FD teardown to [Dispatchers.IO]. */
+    suspend fun closeOnIo() = withContext(Dispatchers.IO) {
+        close()
     }
 
     /**
@@ -128,15 +146,19 @@ class WorkspacePtySession(
         if (pid > 0) {
             runCatching { Os.kill(pid, OsConstants.SIGTERM) }
         }
+        // Close FDs immediately without holding any write lock so blocked read()/write()
+        // calls unblock right away.
         runCatching { reader.close() }
         runCatching { writer.close() }
         runCatching { master.close() }
-        // SIGTERM 只是尽力而为: 若进程组里有忽略 TERM 的残留进程, 宽限期后补 SIGKILL,
-        // 避免 shell 退出不干净导致 waitFor 线程永久悬挂
+        // SIGTERM 只是尽力而为: 若进程组里有忽略 TERM 的残留进程, 在后台 IO 协程等待宽限期后
+        // 补 SIGKILL, 绝不在调用者线程同步 Thread.sleep 阻塞 Ktor 事件循环或关闭路径.
         if (pid > 0 && exitCode == null) {
-            Thread.sleep(SIGKILL_GRACE_MS)
-            if (exitCode == null) {
-                runCatching { Os.kill(pid, OsConstants.SIGKILL) }
+            SIGKILL_ESCALATION_SCOPE.launch {
+                val exited = withTimeoutOrNull(SIGKILL_GRACE_MS) { exitSignal.await() } != null
+                if (!exited && exitCode == null) {
+                    runCatching { Os.kill(pid, OsConstants.SIGKILL) }
+                }
             }
         }
     }
@@ -144,6 +166,7 @@ class WorkspacePtySession(
     private companion object {
         private const val SIGKILL_GRACE_MS = 1_000L
         private const val AWAIT_CLOSED_TIMEOUT_MS = 5_000L
+        private val SIGKILL_ESCALATION_SCOPE = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }
 

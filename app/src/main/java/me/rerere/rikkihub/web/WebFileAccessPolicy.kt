@@ -6,6 +6,8 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.http.content.LocalFileContent
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.files.FileFolders
 import java.io.File
 
@@ -101,7 +103,8 @@ suspend fun ApplicationCall.respondManagedWebFile(file: File, managedMime: Strin
     if (plan.sandboxed) {
         response.header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox")
     }
-    respond(LocalFileContent(file, plan.contentType))
+    val content = withContext(Dispatchers.IO) { LocalFileContent(file, plan.contentType) }
+    respond(content)
 }
 
 /** Extension-based mime fallback for files without a managed DB row. */

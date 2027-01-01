@@ -1,7 +1,8 @@
 package me.rerere.rikkihub.ui.components.richtext
 
 import android.content.ClipData
-import android.content.Intent
+import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -42,7 +43,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,7 +57,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onPlaced
@@ -89,7 +89,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
-import androidx.core.net.toUri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
@@ -108,6 +111,8 @@ import me.rerere.rikkihub.ui.components.table.DataTable
 import me.rerere.rikkihub.ui.components.ui.LONG_LINE_CHARS
 import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.components.ui.toast.ToasterState
 import me.rerere.rikkihub.ui.components.ui.withLongLineParagraphs
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.modifier.onClick
@@ -125,7 +130,10 @@ import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.MarkdownParser
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.io.File
+import java.io.IOException
 import kotlin.time.Clock
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.theme.LocalReadingColors
 import me.rerere.rikkihub.ui.theme.ReadingTheme
 import me.rerere.rikkihub.ui.theme.ReadingColors
@@ -206,6 +214,8 @@ internal data class MarkdownParseResult(
     val astTree: ASTNode,
     val hasHtml: Boolean,
     val htmlDocument: Document? = null,
+    val htmlPlan: HtmlRenderPlan? = null,
+    val tablePlans: Map<Int, TablePlan> = emptyMap(),
 )
 
 internal object SettledMarkdownAstCache {
@@ -259,11 +269,15 @@ internal fun parseMarkdown(content: String): MarkdownParseResult {
     } else {
         null
     }
+    val htmlPlan = htmlDocument?.let { buildHtmlRenderPlan(it) }
+    val tablePlans = if (hasHtml) emptyMap() else buildTablePlans(astTree, preprocessed, baseOffset = 0)
     return MarkdownParseResult(
         preprocessed = preprocessed,
         astTree = astTree,
         hasHtml = hasHtml,
         htmlDocument = htmlDocument,
+        htmlPlan = htmlPlan,
+        tablePlans = tablePlans,
     )
 }
 
@@ -290,6 +304,839 @@ internal fun resolveMarkdownSnapshot(
     if (cached.source == content) return cached
     if (isStreaming && cached.source.isNotEmpty() && content.startsWith(cached.source)) return cached
     return null
+}
+
+// ---- U4: StreamDocument conservative incremental top-level block parser ----
+
+internal val LocalMarkdownOwner = compositionLocalOf<Any?> { null }
+
+private val ATX_HEADING_TYPES = setOf(
+    MarkdownElementTypes.ATX_1,
+    MarkdownElementTypes.ATX_2,
+    MarkdownElementTypes.ATX_3,
+    MarkdownElementTypes.ATX_4,
+    MarkdownElementTypes.ATX_5,
+    MarkdownElementTypes.ATX_6,
+)
+
+internal data class StreamFrame(
+    val owner: Any,
+    val seq: Long,
+    val source: String,
+    val streaming: Boolean,
+)
+
+internal data class StreamRenderBlock(
+    val rawStart: Int,
+    val rawEnd: Int,
+    val normalizedStart: Int,
+    val normalizedEnd: Int,
+    val localText: String,
+    val node: ASTNode,
+    val hasNext: Boolean,
+    val plainText: String? = null,
+    val tablePlans: Map<Int, TablePlan> = emptyMap(),
+) {
+    val absoluteStart: Int get() = normalizedStart + node.startOffset
+    val absoluteEnd: Int get() = normalizedStart + node.endOffset
+}
+
+internal data class StreamRenderPlan(
+    val owner: Any,
+    val seq: Long,
+    val source: String,
+    val normalizedSource: String,
+    val hasHtml: Boolean,
+    val fullResult: MarkdownParseResult?,
+    val blocks: List<StreamRenderBlock>,
+    val incrementalUsed: Boolean,
+    val parsedCharsThisStep: Int,
+)
+
+private fun countTripleBackticks(text: String): Int {
+    var count = 0
+    var idx = text.indexOf("```")
+    while (idx >= 0) {
+        count++
+        idx = text.indexOf("```", idx + 3)
+    }
+    return count
+}
+
+private fun hasOddBackticksOnAnyLine(text: String): Boolean {
+    var lineBackticks = 0
+    for (i in text.indices) {
+        when (text[i]) {
+            '\n', '\r' -> {
+                if (lineBackticks % 2 != 0) return true
+                lineBackticks = 0
+            }
+            '`' -> lineBackticks++
+        }
+    }
+    return lineBackticks % 2 != 0
+}
+
+private fun hasPotentialLinkOrFootnoteDefinition(source: String, fromIndex: Int): Boolean {
+    var i = fromIndex.coerceIn(0, source.length)
+    while (i < source.length) {
+        val lineEnd = source.indexOf('\n', i).let { if (it < 0) source.length else it }
+        var p = i
+        var spaces = 0
+        while (p < lineEnd && source[p] == ' ' && spaces < 4) {
+            p++
+            spaces++
+        }
+        if (spaces < 4 && p < lineEnd && source[p] == '[') {
+            val close = source.indexOf("]:", p + 1)
+            if (close in (p + 1) until lineEnd) return true
+        }
+        i = lineEnd + 1
+    }
+    return false
+}
+
+/**
+ * Maps a normalized character count [normalizedCut] back to a raw character offset in [raw],
+ * assuming only `\r\n` / `\r` -> `\n` normalization occurred in `[0, normalizedCut)`.
+ * Returns -1 if cutting here would split `\r\n`, a UTF-16 surrogate pair, or if `preProcess` differs.
+ */
+private fun rawOffsetForNormalizedCut(raw: String, normalizedPrefix: String): Int {
+    val targetNormLen = normalizedPrefix.length
+    var rawIdx = 0
+    var normIdx = 0
+    while (normIdx < targetNormLen && rawIdx < raw.length) {
+        val ch = raw[rawIdx]
+        if (ch == '\r') {
+            rawIdx += if (rawIdx + 1 < raw.length && raw[rawIdx + 1] == '\n') 2 else 1
+            normIdx++
+        } else {
+            rawIdx++
+            normIdx++
+        }
+    }
+    if (normIdx != targetNormLen) return -1
+    // Never split between \r and \n or inside a UTF-16 surrogate pair.
+    if (rawIdx > 0 && rawIdx < raw.length) {
+        if (raw[rawIdx - 1] == '\r' && raw[rawIdx] == '\n') return -1
+        if (raw[rawIdx - 1].isHighSurrogate() && raw[rawIdx].isLowSurrogate()) return -1
+    }
+    if (preProcess(raw.substring(0, rawIdx)) != normalizedPrefix) return -1
+    return rawIdx
+}
+
+private fun isSealableTopLevelNode(node: ASTNode, text: String): Boolean {
+    if (node.type != MarkdownElementTypes.PARAGRAPH && node.type !in ATX_HEADING_TYPES) return false
+    val slice = text.substring(node.startOffset, node.endOffset)
+    if (slice.isEmpty()) return false
+    if ("```" in slice || "~~~" in slice || "\$\$" in slice || "\\(" in slice || "\\[" in slice) return false
+    if ("]:" in slice) return false
+    if (slice.endsWith("\\")) return false
+    if (hasOddBackticksOnAnyLine(slice)) return false
+    if (node.findChildOfTypeRecursive(
+            MarkdownElementTypes.HTML_BLOCK,
+            MarkdownTokenTypes.HTML_TAG,
+            MarkdownElementTypes.LINK_DEFINITION,
+            MarkdownElementTypes.FULL_REFERENCE_LINK,
+            MarkdownElementTypes.SHORT_REFERENCE_LINK,
+        ) != null
+    ) return false
+    return true
+}
+
+private fun countNewlinesBetween(text: String, start: Int, end: Int): Int {
+    var count = 0
+    for (i in start.coerceAtLeast(0) until end.coerceAtMost(text.length)) {
+        if (text[i] == '\n') count++
+    }
+    return count
+}
+
+private fun buildBlocksFromAst(
+    astTree: ASTNode,
+    normalized: String,
+    rawStartBase: Int,
+    rawEndBase: Int,
+    normStartBase: Int,
+    tablePlans: Map<Int, TablePlan>,
+): List<StreamRenderBlock> {
+    val children = astTree.children
+    if (children.isEmpty()) return emptyList()
+    val lastChild = children.last()
+    val blocks = ArrayList<StreamRenderBlock>(children.size)
+    for (child in children) {
+        if (child.type == MarkdownTokenTypes.EOL && child.children.isEmpty()) continue
+        val leaf = if (child.type == MarkdownElementTypes.PARAGRAPH) child.children.singleOrNull() else null
+        val plainText = if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
+            leaf.getTextInNode(normalized)
+        } else {
+            null
+        }
+        val childTables = if (child.type == GFMElementTypes.TABLE) {
+            tablePlans[child.startOffset]?.let { mapOf(child.startOffset to it) } ?: emptyMap()
+        } else if (tablePlans.isNotEmpty() && child.findChildOfTypeRecursive(GFMElementTypes.TABLE) != null) {
+            tablePlans
+        } else {
+            emptyMap()
+        }
+        blocks.add(
+            StreamRenderBlock(
+                rawStart = rawStartBase,
+                rawEnd = rawEndBase,
+                normalizedStart = normStartBase,
+                normalizedEnd = normStartBase + child.endOffset,
+                localText = normalized,
+                node = child,
+                hasNext = child !== lastChild,
+                plainText = plainText,
+                tablePlans = childTables,
+            )
+        )
+    }
+    return blocks
+}
+
+internal fun renderPlanFromParseResult(
+    owner: Any,
+    seq: Long,
+    source: String,
+    parsed: MarkdownParseResult,
+    parsedCharsThisStep: Int = source.length,
+): StreamRenderPlan {
+    val blocks = if (parsed.hasHtml) {
+        emptyList()
+    } else {
+        buildBlocksFromAst(
+            astTree = parsed.astTree,
+            normalized = parsed.preprocessed,
+            rawStartBase = 0,
+            rawEndBase = source.length,
+            normStartBase = 0,
+            tablePlans = parsed.tablePlans,
+        )
+    }
+    return StreamRenderPlan(
+        owner = owner,
+        seq = seq,
+        source = source,
+        normalizedSource = parsed.preprocessed,
+        hasHtml = parsed.hasHtml,
+        fullResult = parsed,
+        blocks = blocks,
+        incrementalUsed = false,
+        parsedCharsThisStep = parsedCharsThisStep,
+    )
+}
+
+internal class StreamDocument {
+    private var lastOwner: Any? = null
+    private var lastRawSource: String = ""
+    private var lastPlan: StreamRenderPlan? = null
+    private var lastWasStreaming: Boolean = false
+
+    private val sealedBlocks = ArrayList<StreamRenderBlock>()
+    private var sealedNormalizedPrefix: StringBuilder = StringBuilder()
+    private var sealedTripleBackticks: Int = 0
+    private var sealedHasLatexRisk: Boolean = false
+    private var sealedHasBracket: Boolean = false
+
+    private var verifyRawStart: Int = 0
+    private var verifyNormStart: Int = 0
+    private var verifyNodeType: IElementType? = null
+    private var verifyStartOffsetInWindow: Int = 0
+    private var verifyEndOffsetInWindow: Int = 0
+    private var verifyNodeText: String? = null
+
+    fun reset() {
+        lastOwner = null
+        lastRawSource = ""
+        lastPlan = null
+        lastWasStreaming = false
+        clearFrontier()
+    }
+
+    private fun clearFrontier() {
+        sealedBlocks.clear()
+        sealedNormalizedPrefix.setLength(0)
+        sealedTripleBackticks = 0
+        sealedHasLatexRisk = false
+        sealedHasBracket = false
+        verifyRawStart = 0
+        verifyNormStart = 0
+        verifyNodeType = null
+        verifyStartOffsetInWindow = 0
+        verifyEndOffsetInWindow = 0
+        verifyNodeText = null
+    }
+
+    fun advance(frame: StreamFrame): StreamRenderPlan {
+        val sameOwner = lastOwner == frame.owner
+        if (!frame.streaming) {
+            // Settled: always verify/run full parseMarkdown or hit SettledMarkdownAstCache.
+            if (sameOwner && !lastWasStreaming && lastRawSource == frame.source && lastPlan != null) {
+                return lastPlan!!.copy(seq = frame.seq, parsedCharsThisStep = 0)
+            }
+            clearFrontier()
+            val cached = SettledMarkdownAstCache.get(frame.source)
+            val parsed = cached ?: parseMarkdown(frame.source).also {
+                SettledMarkdownAstCache.put(frame.source, it)
+            }
+            val plan = renderPlanFromParseResult(
+                owner = frame.owner,
+                seq = frame.seq,
+                source = frame.source,
+                parsed = parsed,
+                parsedCharsThisStep = if (cached != null) 0 else frame.source.length,
+            )
+            lastOwner = frame.owner
+            lastRawSource = frame.source
+            lastPlan = plan
+            lastWasStreaming = false
+            return plan
+        }
+
+        // Identical streaming input -> zero reparse.
+        if (sameOwner && lastWasStreaming && lastRawSource == frame.source && lastPlan != null) {
+            return lastPlan!!.copy(seq = frame.seq, parsedCharsThisStep = 0)
+        }
+
+        val canTryIncremental = sameOwner &&
+            lastWasStreaming &&
+            lastPlan?.hasHtml == false &&
+            verifyNodeType != null &&
+            frame.source.length > lastRawSource.length &&
+            frame.source.startsWith(lastRawSource) &&
+            !mustForceFullPreprocess(frame.source) &&
+            !(sealedHasBracket && hasPotentialLinkOrFootnoteDefinition(frame.source, verifyRawStart))
+
+        if (canTryIncremental) {
+            val incremental = tryAdvanceIncremental(frame)
+            if (incremental != null) {
+                lastOwner = frame.owner
+                lastRawSource = frame.source
+                lastPlan = incremental
+                lastWasStreaming = true
+                return incremental
+            }
+        }
+
+        return fullParseStreaming(frame)
+    }
+
+    private fun mustForceFullPreprocess(fullSource: String): Boolean {
+        if ("\\(" !in fullSource && "\\[" !in fullSource) return false
+        return sealedTripleBackticks % 2 != 0 || sealedHasLatexRisk
+    }
+
+    private fun tryAdvanceIncremental(frame: StreamFrame): StreamRenderPlan? {
+        val windowRaw = frame.source.substring(verifyRawStart)
+        val windowNorm = preProcess(windowRaw)
+        val windowAst = MarkdownParser(flavour).buildMarkdownTreeFromString(windowNorm)
+        if (windowAst.containsHtml()) return null
+
+        val nonEol = windowAst.children.filter { !(it.type == MarkdownTokenTypes.EOL && it.children.isEmpty()) }
+        val first = nonEol.firstOrNull() ?: return null
+        if (first.type != verifyNodeType ||
+            first.startOffset != verifyStartOffsetInWindow ||
+            first.endOffset != verifyEndOffsetInWindow ||
+            windowNorm.substring(first.startOffset, first.endOffset) != verifyNodeText
+        ) {
+            return null
+        }
+
+        return finalizeWindow(
+            frame = frame,
+            windowRaw = windowRaw,
+            windowNorm = windowNorm,
+            windowAst = windowAst,
+            nonEol = nonEol,
+            incrementalUsed = true,
+            parsedCharsThisStep = windowRaw.length,
+        )
+    }
+
+    private fun fullParseStreaming(frame: StreamFrame): StreamRenderPlan {
+        clearFrontier()
+        val parsed = parseMarkdown(frame.source)
+        if (parsed.hasHtml) {
+            val plan = renderPlanFromParseResult(
+                owner = frame.owner,
+                seq = frame.seq,
+                source = frame.source,
+                parsed = parsed,
+                parsedCharsThisStep = frame.source.length,
+            )
+            lastOwner = frame.owner
+            lastRawSource = frame.source
+            lastPlan = plan
+            lastWasStreaming = true
+            return plan
+        }
+
+        val nonEol = parsed.astTree.children.filter { !(it.type == MarkdownTokenTypes.EOL && it.children.isEmpty()) }
+        val plan = finalizeWindow(
+            frame = frame,
+            windowRaw = frame.source,
+            windowNorm = parsed.preprocessed,
+            windowAst = parsed.astTree,
+            nonEol = nonEol,
+            incrementalUsed = false,
+            parsedCharsThisStep = frame.source.length,
+            precomputedTablePlans = parsed.tablePlans,
+        )
+        lastOwner = frame.owner
+        lastRawSource = frame.source
+        lastPlan = plan
+        lastWasStreaming = true
+        return plan
+    }
+
+    private fun finalizeWindow(
+        frame: StreamFrame,
+        windowRaw: String,
+        windowNorm: String,
+        windowAst: ASTNode,
+        nonEol: List<ASTNode>,
+        incrementalUsed: Boolean,
+        parsedCharsThisStep: Int,
+        precomputedTablePlans: Map<Int, TablePlan>? = null,
+    ): StreamRenderPlan {
+        var curWindowRaw = windowRaw
+        var curWindowNorm = windowNorm
+        var curWindowAst = windowAst
+        var curNonEol = nonEol
+        var promotedAny = false
+
+        // Conservatively seal top-level blocks while keeping at least a verification block + active tail.
+        // Only seal blocks separated by a blank line that are proven normal PARAGRAPH or ATX headings
+        // with zero cross-block syntax.
+        while (curNonEol.size >= 3) {
+            val cand = curNonEol[0]
+            val next = curNonEol[1]
+            if (!isSealableTopLevelNode(cand, curWindowNorm)) break
+            if (!isSealableTopLevelNode(next, curWindowNorm)) break
+
+            val nextLineStart = if (next.startOffset == 0) {
+                0
+            } else {
+                curWindowNorm.lastIndexOf('\n', next.startOffset - 1) + 1
+            }
+            if (nextLineStart <= cand.endOffset) break
+            if (countNewlinesBetween(curWindowNorm, cand.endOffset, nextLineStart) < 2) break
+
+            val prefixBeforeNextNorm = curWindowNorm.substring(0, nextLineStart)
+            val cutRaw = rawOffsetForNormalizedCut(curWindowRaw, prefixBeforeNextNorm)
+            if (cutRaw <= 0) break
+
+            // Re-parse the candidate in isolation to guarantee self-contained AST equivalence.
+            val candLocalNorm = curWindowNorm.substring(0, cand.endOffset)
+            val standaloneAst = MarkdownParser(flavour).buildMarkdownTreeFromString(candLocalNorm)
+            val standaloneNonEol = standaloneAst.children.filter { !(it.type == MarkdownTokenTypes.EOL && it.children.isEmpty()) }
+            val standaloneNode = standaloneNonEol.singleOrNull() ?: break
+            if (standaloneNode.type != cand.type ||
+                standaloneNode.startOffset != cand.startOffset ||
+                standaloneNode.endOffset != cand.endOffset ||
+                candLocalNorm.substring(standaloneNode.startOffset, standaloneNode.endOffset) !=
+                curWindowNorm.substring(cand.startOffset, cand.endOffset)
+            ) {
+                break
+            }
+
+            val leaf = if (standaloneNode.type == MarkdownElementTypes.PARAGRAPH) {
+                standaloneNode.children.singleOrNull()
+            } else null
+            val plainText = if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
+                leaf.getTextInNode(candLocalNorm)
+            } else null
+
+            val blockRawStart = verifyRawStart
+            val blockRawEnd = verifyRawStart + cutRaw
+            sealedBlocks.add(
+                StreamRenderBlock(
+                    rawStart = blockRawStart,
+                    rawEnd = blockRawEnd,
+                    normalizedStart = verifyNormStart,
+                    normalizedEnd = verifyNormStart + standaloneNode.endOffset,
+                    localText = candLocalNorm,
+                    node = standaloneNode,
+                    hasNext = true, // Sealed prefix block always has a following blank line + next block.
+                    plainText = plainText,
+                    tablePlans = emptyMap(),
+                )
+            )
+
+            sealedNormalizedPrefix.append(prefixBeforeNextNorm)
+            val sealedRawSlice = curWindowRaw.substring(0, cutRaw)
+            sealedTripleBackticks += countTripleBackticks(sealedRawSlice)
+            if ("\\(" in sealedRawSlice || "\\[" in sealedRawSlice || sealedRawSlice.endsWith("\\")) {
+                sealedHasLatexRisk = true
+            }
+            if ('[' in sealedRawSlice) {
+                sealedHasBracket = true
+            }
+
+            verifyRawStart += cutRaw
+            verifyNormStart += nextLineStart
+
+            val nextWindowRaw = curWindowRaw.substring(cutRaw)
+            val nextWindowNorm = curWindowNorm.substring(nextLineStart)
+            // Verify that slicing preserves preProcess equivalence.
+            if (preProcess(nextWindowRaw) != nextWindowNorm) {
+                // Roll back cleanly to full parse without frontier.
+                clearFrontier()
+                val full = parseMarkdown(frame.source)
+                return renderPlanFromParseResult(frame.owner, frame.seq, frame.source, full, parsedCharsThisStep)
+            }
+            val nextWindowAst = MarkdownParser(flavour).buildMarkdownTreeFromString(nextWindowNorm)
+            if (nextWindowAst.containsHtml()) {
+                clearFrontier()
+                val full = parseMarkdown(frame.source)
+                return renderPlanFromParseResult(frame.owner, frame.seq, frame.source, full, parsedCharsThisStep)
+            }
+            curWindowRaw = nextWindowRaw
+            curWindowNorm = nextWindowNorm
+            curWindowAst = nextWindowAst
+            curNonEol = nextWindowAst.children.filter { !(it.type == MarkdownTokenTypes.EOL && it.children.isEmpty()) }
+            promotedAny = true
+        }
+
+        // Record verification block for the next incremental advance if the window starts with a sealable block.
+        val firstInWindow = curNonEol.firstOrNull()
+        if (firstInWindow != null && curNonEol.size >= 2 && isSealableTopLevelNode(firstInWindow, curWindowNorm)) {
+            verifyNodeType = firstInWindow.type
+            verifyStartOffsetInWindow = firstInWindow.startOffset
+            verifyEndOffsetInWindow = firstInWindow.endOffset
+            verifyNodeText = curWindowNorm.substring(firstInWindow.startOffset, firstInWindow.endOffset)
+        } else if (sealedBlocks.isEmpty() || promotedAny) {
+            verifyNodeType = null
+            verifyNodeText = null
+        }
+
+        val tailTablePlans = if (!promotedAny && precomputedTablePlans != null && verifyNormStart == 0) {
+            precomputedTablePlans
+        } else {
+            buildTablePlans(curWindowAst, curWindowNorm, baseOffset = verifyNormStart)
+        }
+        val tailBlocks = buildBlocksFromAst(
+            astTree = curWindowAst,
+            normalized = curWindowNorm,
+            rawStartBase = verifyRawStart,
+            rawEndBase = frame.source.length,
+            normStartBase = verifyNormStart,
+            tablePlans = tailTablePlans,
+        )
+
+        val allBlocks = if (sealedBlocks.isEmpty()) {
+            tailBlocks
+        } else {
+            ArrayList<StreamRenderBlock>(sealedBlocks.size + tailBlocks.size).apply {
+                addAll(sealedBlocks)
+                addAll(tailBlocks)
+            }
+        }
+        val normalizedFull = if (sealedBlocks.isEmpty()) {
+            curWindowNorm
+        } else {
+            sealedNormalizedPrefix.toString() + curWindowNorm
+        }
+
+        return StreamRenderPlan(
+            owner = frame.owner,
+            seq = frame.seq,
+            source = frame.source,
+            normalizedSource = normalizedFull,
+            hasHtml = false,
+            fullResult = null,
+            blocks = allBlocks,
+            incrementalUsed = incrementalUsed,
+            parsedCharsThisStep = parsedCharsThisStep,
+        )
+    }
+}
+
+internal fun resolveStreamPlan(
+    content: String,
+    isStreaming: Boolean,
+    syncPlan: StreamRenderPlan?,
+    asyncPlan: StreamRenderPlan?,
+): StreamRenderPlan? {
+    if (syncPlan != null) return syncPlan
+    val cached = asyncPlan ?: return null
+    if (cached.source == content) return cached
+    if (isStreaming && cached.source.isNotEmpty() && content.startsWith(cached.source)) return cached
+    return null
+}
+
+// ---- U3a: Lightweight ReadingLines (releases TextLayoutResult / MultiParagraph) ----
+
+internal class ReadingLines(
+    val text: String,
+    val constraintsMaxWidth: Int,
+    val height: Int,
+    val density: Float,
+    val fontScale: Float,
+    val starts: IntArray,
+    val tops: FloatArray,
+    val bottoms: FloatArray,
+) {
+    val lineCount: Int get() = starts.size
+
+    fun getLineStart(line: Int): Int {
+        if (starts.isEmpty()) return 0
+        return starts[line.coerceIn(0, starts.lastIndex)]
+    }
+
+    fun getLineTop(line: Int): Float {
+        if (tops.isEmpty()) return 0f
+        return tops[line.coerceIn(0, tops.lastIndex)]
+    }
+
+    fun getLineBottom(line: Int): Float {
+        if (bottoms.isEmpty()) return 0f
+        return bottoms[line.coerceIn(0, bottoms.lastIndex)]
+    }
+
+    /**
+     * Matches `TextLayoutResult.getLineForOffset(offset)` using `upperBound(starts, offset) - 1`,
+     * accurately handling trailing empty lines after `\n`.
+     */
+    fun getLineForOffset(offset: Int): Int {
+        if (starts.isEmpty()) return 0
+        if (offset <= 0) return 0
+        val target = offset.coerceAtMost(text.length)
+        var low = 0
+        var high = starts.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (starts[mid] <= target) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return (low - 1).coerceIn(0, starts.lastIndex)
+    }
+
+    /**
+     * Matches `TextLayoutResult.getLineForVerticalPosition(vertical)`, handling line-spacing gaps
+     * (`bottoms[i] <= y < tops[i + 1]`) by snapping cleanly to line `i`.
+     */
+    fun getLineForVerticalPosition(vertical: Float): Int {
+        if (tops.isEmpty()) return 0
+        if (vertical.isNaN() || vertical <= tops[0]) return 0
+        if (vertical >= bottoms[bottoms.lastIndex]) return bottoms.lastIndex
+        var low = 0
+        var high = tops.lastIndex
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            when {
+                tops[mid] > vertical -> high = mid - 1
+                bottoms[mid] <= vertical -> low = mid + 1
+                else -> return mid
+            }
+        }
+        return high.coerceIn(0, tops.lastIndex)
+    }
+
+    companion object {
+        fun from(layout: TextLayoutResult): ReadingLines {
+            val count = layout.lineCount
+            val starts = IntArray(count) { layout.getLineStart(it) }
+            val tops = FloatArray(count) { layout.getLineTop(it) }
+            val bottoms = FloatArray(count) { layout.getLineBottom(it) }
+            val input = layout.layoutInput
+            return ReadingLines(
+                text = input.text.text,
+                constraintsMaxWidth = input.constraints.maxWidth,
+                height = layout.size.height,
+                density = input.density.density,
+                fontScale = input.density.fontScale,
+                starts = starts,
+                tops = tops,
+                bottoms = bottoms,
+            )
+        }
+    }
+}
+
+// ---- U2: Activity-scoped CSV export host (LocalTableExport) ----
+
+private const val TABLE_EXPORT_SPILL_BYTES = 64 * 1024
+private const val TABLE_EXPORT_CACHE_DIR = "table-export"
+
+internal data class TableExportPayload(
+    val headers: List<String>,
+    val rows: List<List<String>>,
+    val suggestedFileName: String,
+)
+
+internal fun interface TableExporter {
+    fun export(payload: TableExportPayload)
+}
+
+internal val LocalTableExport = compositionLocalOf<TableExporter?> { null }
+
+internal class TableExportViewModel : ViewModel() {
+    internal data class PendingExport(
+        val token: String,
+        val inlineCsv: String? = null,
+        val tempFilePath: String? = null,
+    )
+
+    @Volatile
+    private var pending: PendingExport? = null
+    private val lock = Any()
+
+    fun tryReserve(token: String): Boolean = synchronized(lock) {
+        if (pending != null) return false
+        pending = PendingExport(token = token)
+        true
+    }
+
+    fun updateReserved(token: String, inlineCsv: String?, tempFilePath: String?) = synchronized(lock) {
+        if (pending?.token == token) {
+            pending = PendingExport(token = token, inlineCsv = inlineCsv, tempFilePath = tempFilePath)
+        }
+    }
+
+    fun consumePending(): PendingExport? = synchronized(lock) {
+        val current = pending
+        pending = null
+        current
+    }
+
+    fun clearIfToken(token: String): PendingExport? = synchronized(lock) {
+        val current = pending
+        if (current?.token == token) {
+            pending = null
+            current
+        } else {
+            null
+        }
+    }
+
+    fun activeTempFilePath(): String? = pending?.tempFilePath
+}
+
+private fun cleanupTableExportDir(cacheDir: File, keepPath: String?) {
+    val dir = File(cacheDir, TABLE_EXPORT_CACHE_DIR)
+    if (!dir.isDirectory) return
+    dir.listFiles()?.forEach { file ->
+        if (file.absolutePath != keepPath) {
+            runCatching { file.delete() }
+        }
+    }
+}
+
+private fun writeCsvSpillFile(cacheDir: File, token: String, bytes: ByteArray): File {
+    val dir = File(cacheDir, TABLE_EXPORT_CACHE_DIR)
+    if (!dir.exists()) dir.mkdirs()
+    val tmp = File(dir, "$token.csv.tmp")
+    val target = File(dir, "$token.csv")
+    tmp.outputStream().use { it.write(bytes) }
+    if (!tmp.renameTo(target)) {
+        tmp.copyTo(target, overwrite = true)
+        tmp.delete()
+    }
+    return target
+}
+
+@Composable
+internal fun rememberTableExporter(toaster: ToasterState): TableExporter {
+    val context = LocalContext.current.applicationContext
+    val exportVm: TableExportViewModel = viewModel()
+    val latestToaster by rememberUpdatedState(toaster)
+
+    // Clean stale temporary CSV files from prior sessions while preserving any active pending file.
+    LaunchedEffect(exportVm) {
+        withContext(Dispatchers.IO) {
+            cleanupTableExportDir(context.cacheDir, exportVm.activeTempFilePath())
+        }
+    }
+
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri: Uri? ->
+        val pending = exportVm.consumePending() ?: return@rememberLauncherForActivityResult
+        exportVm.viewModelScope.launch(Dispatchers.IO) {
+            val tempFile = pending.tempFilePath?.let(::File)
+            try {
+                if (uri == null) return@launch
+                val stream = context.contentResolver.openOutputStream(uri)
+                    ?: throw IOException("Unable to open destination stream")
+                stream.use { out ->
+                    if (tempFile != null) {
+                        tempFile.inputStream().use { input -> input.copyTo(out) }
+                    } else {
+                        out.write((pending.inlineCsv ?: "").toByteArray(Charsets.UTF_8))
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    latestToaster.show(
+                        message = e.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.error_title_operation),
+                        type = ToastType.Error,
+                    )
+                }
+            } finally {
+                tempFile?.let { runCatching { it.delete() } }
+            }
+        }
+    }
+    val latestLauncher by rememberUpdatedState(createDocumentLauncher)
+
+    return remember(exportVm, context) {
+        TableExporter { payload ->
+            val frozenHeaders = payload.headers.toList()
+            val frozenRows = payload.rows.map { it.toList() }
+            val suggestedName = payload.suggestedFileName
+            val token = Uuid.random().toString()
+            if (!exportVm.tryReserve(token)) return@TableExporter
+
+            exportVm.viewModelScope.launch(Dispatchers.IO) {
+                var spilledFile: File? = null
+                try {
+                    val csv = buildTableCsv(frozenHeaders, frozenRows)
+                    val bytes = csv.toByteArray(Charsets.UTF_8)
+                    if (bytes.size > TABLE_EXPORT_SPILL_BYTES) {
+                        spilledFile = writeCsvSpillFile(context.cacheDir, token, bytes)
+                        exportVm.updateReserved(token, inlineCsv = null, tempFilePath = spilledFile.absolutePath)
+                    } else {
+                        exportVm.updateReserved(token, inlineCsv = csv, tempFilePath = null)
+                    }
+                    withContext(Dispatchers.Main) {
+                        try {
+                            latestLauncher.launch(suggestedName)
+                        } catch (launchError: Exception) {
+                            exportVm.clearIfToken(token)
+                            spilledFile?.let { runCatching { it.delete() } }
+                            latestToaster.show(
+                                message = launchError.message?.takeIf { it.isNotBlank() }
+                                    ?: context.getString(R.string.error_title_operation),
+                                type = ToastType.Error,
+                            )
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    exportVm.clearIfToken(token)
+                    spilledFile?.let { runCatching { it.delete() } }
+                    throw cancelled
+                } catch (e: Exception) {
+                    exportVm.clearIfToken(token)
+                    spilledFile?.let { runCatching { it.delete() } }
+                    withContext(Dispatchers.Main) {
+                        latestToaster.show(
+                            message = e.message?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.error_title_operation),
+                            type = ToastType.Error,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 internal val LocalParagraphSpacingRatio = compositionLocalOf { 1f }
@@ -328,11 +1175,27 @@ internal class MessageTextLayout(val message: kotlin.uuid.Uuid) {
 
     inner class Paragraph(val part: Int, val start: Int, val sourceHash: Int) {
         var coordinates: LayoutCoordinates? = null
-        var result: TextLayoutResult? = null
+        var lines: ReadingLines? = null
 
         fun measured(layout: TextLayoutResult) {
-            result = layout
+            lines = ReadingLines.from(layout)
             revision = Any()
+        }
+    }
+}
+
+@Composable
+private fun rememberCombinedTextLayout(
+    paragraph: MessageTextLayout.Paragraph?,
+    markCallback: ((TextLayoutResult) -> Unit)?,
+): (TextLayoutResult) -> Unit = remember(paragraph, markCallback) {
+    when {
+        paragraph == null && markCallback == null -> NoOpTextLayout
+        paragraph == null -> markCallback!!
+        markCallback == null -> paragraph::measured
+        else -> { result ->
+            paragraph.measured(result)
+            markCallback(result)
         }
     }
 }
@@ -363,6 +1226,7 @@ internal fun ChatMessageBody(
     onClickCitation: (String) -> Unit = {},
     isStreaming: Boolean = false,
     readingPart: Int? = null,
+    owner: Any? = null,
 ) {
     val display = LocalSettings.current.displaySetting
     val layout = LocalMessageTextLayout.current
@@ -391,6 +1255,7 @@ internal fun ChatMessageBody(
                 style = bodyStyle,
                 onClickCitation = onClickCitation,
                 isStreaming = isStreaming,
+                owner = owner,
             )
         }
     } else {
@@ -408,14 +1273,12 @@ private fun PlainBody(content: String, modifier: Modifier, style: TextStyle, bod
             .withLongLineParagraphs()
     }
     val block = rememberTextBlock(text, -1)
+    val onTextLayout = rememberCombinedTextLayout(paragraph, block.onTextLayoutCallback)
     Text(
         text = block.text,
         style = style,
         modifier = modifier.padding(horizontal = 4.dp).trackPosition(paragraph).then(block.modifier),
-        onTextLayout = {
-            paragraph?.measured(it)
-            block.onTextLayout(it)
-        },
+        onTextLayout = onTextLayout,
     )
 }
 
@@ -458,68 +1321,135 @@ private fun inlineImageChars(content: String, start: Int, end: Int): Int {
 }
 
 @Composable
+private fun ParsedMarkdownContent(
+    parsed: MarkdownParseResult,
+    modifier: Modifier = Modifier,
+    style: TextStyle = LocalTextStyle.current,
+    onClickCitation: (String) -> Unit = {},
+    body: ReadingBody? = null,
+) {
+    if (parsed.hasHtml) {
+        MarkdownNew(
+            content = parsed.preprocessed,
+            modifier = modifier,
+            style = style,
+            onClickCitation = onClickCitation,
+            parsed = parsed,
+        )
+    } else {
+        ProvideTextStyle(style) {
+            Column(
+                modifier = modifier.padding(horizontal = 4.dp)
+            ) {
+                val children = parsed.astTree.children
+                val lastChild = children.lastOrNull()
+                children.fastForEach { child ->
+                    if (child.type == MarkdownTokenTypes.EOL && child.children.isEmpty()) return@fastForEach
+                    val leaf = if (child.type == MarkdownElementTypes.PARAGRAPH) child.children.singleOrNull() else null
+                    if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
+                        PlainParagraph(leaf.getTextInNode(parsed.preprocessed), child !== lastChild, body, child.startOffset)
+                    } else if (child.type == MarkdownElementTypes.PARAGRAPH) {
+                        Paragraph(
+                            node = child,
+                            content = parsed.preprocessed,
+                            onClickCitation = onClickCitation,
+                            modifier = Modifier,
+                            body = body,
+                            baseOffset = 0,
+                            hasNextOverride = child !== lastChild,
+                        )
+                    } else {
+                        MarkdownNode(
+                            node = child,
+                            content = parsed.preprocessed,
+                            onClickCitation = onClickCitation,
+                            baseOffset = 0,
+                            hasNextOverride = child !== lastChild,
+                            tablePlans = parsed.tablePlans,
+                            body = body,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun MarkdownBlock(
     content: String,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {},
     isStreaming: Boolean = false,
+    owner: Any? = null,
 ) {
     val body = LocalReadingBody.current?.takeIf { it.source == content }
     if (remember(content) { hasLongProseLine(content) }) {
         PlainBody(content, modifier, style, body)
         return
     }
+    val effectiveOwner = owner ?: remember { Any() }
     val exporting = LocalExportContext.current
-    val syncParsed = remember(content, isStreaming, exporting) {
-        SettledMarkdownAstCache.get(content) ?: if (exporting || (!isStreaming && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
-            runCatching { parseMarkdown(content) }.getOrNull()?.also { parsed ->
+    val syncPlan = remember(content, isStreaming, exporting, effectiveOwner) {
+        val cached = SettledMarkdownAstCache.get(content)
+        val parsed = cached ?: if (exporting || (!isStreaming && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
+            runCatching { parseMarkdown(content) }.getOrNull()?.also { result ->
                 if (!isStreaming) {
-                    SettledMarkdownAstCache.put(content, parsed)
+                    SettledMarkdownAstCache.put(content, result)
                 }
             }
         } else {
             null
         }
+        parsed?.let { renderPlanFromParseResult(effectiveOwner, 0L, content, it, parsedCharsThisStep = 0) }
     }
 
-    var asyncData by remember { mutableStateOf<ParsedMarkdownSnapshot?>(null) }
+    var asyncPlan by remember(effectiveOwner) { mutableStateOf<StreamRenderPlan?>(null) }
     val updatedContent by rememberUpdatedState(content)
     val updatedStreaming by rememberUpdatedState(isStreaming)
 
     if (!exporting) {
-        LaunchedEffect(Unit) {
+        LaunchedEffect(effectiveOwner) {
+            val streamDoc = StreamDocument()
+            var seq = 0L
             snapshotFlow { updatedContent to updatedStreaming }
                 .distinctUntilChanged()
                 .conflate()
                 .collect { (text, streaming) ->
                     val cached = SettledMarkdownAstCache.get(text)
                     if (cached != null) {
-                        asyncData = ParsedMarkdownSnapshot(text, cached)
+                        asyncPlan = renderPlanFromParseResult(effectiveOwner, ++seq, text, cached, parsedCharsThisStep = 0)
                         return@collect
                     }
                     if (!streaming && text.length <= SYNC_SETTLED_PARSE_LIMIT) {
                         val parsed = runCatching { parseMarkdown(text) }.getOrNull()
                         if (parsed != null) {
                             SettledMarkdownAstCache.put(text, parsed)
-                            asyncData = ParsedMarkdownSnapshot(text, parsed)
+                            asyncPlan = renderPlanFromParseResult(effectiveOwner, ++seq, text, parsed, parsedCharsThisStep = 0)
                         } else if (updatedContent == text) {
-                            asyncData = null
+                            asyncPlan = null
                         }
                         return@collect
                     }
-                    val parsed = withContext(Dispatchers.Default) {
-                        runCatching { parseMarkdown(text) }
-                            .onFailure { it.printStackTrace() }
+                    val frame = StreamFrame(
+                        owner = effectiveOwner,
+                        seq = ++seq,
+                        source = text,
+                        streaming = streaming,
+                    )
+                    val plan = withContext(Dispatchers.Default) {
+                        runCatching { streamDoc.advance(frame) }
+                            .onFailure {
+                                if (it is CancellationException) throw it
+                                it.printStackTrace()
+                            }
                             .getOrNull()
                     }
-                    if (parsed != null) {
-                        if (!streaming) {
-                            SettledMarkdownAstCache.put(text, parsed)
-                        }
-                        asyncData = ParsedMarkdownSnapshot(text, parsed)
+                    if (plan != null) {
+                        asyncPlan = plan
                     } else if (updatedContent == text) {
-                        asyncData = null
+                        asyncPlan = null
                     }
                     if (streaming) {
                         delay(STREAM_MARKDOWN_THROTTLE_MS)
@@ -528,53 +1458,77 @@ fun MarkdownBlock(
         }
     }
 
-    val snapshot = resolveMarkdownSnapshot(content, isStreaming, syncParsed, asyncData)
-    val parsed = snapshot?.result
-    when {
-        parsed == null -> {
-            if (body != null) DisposableEffect(body) {
-                body.layout.parsing.add(body.part)
-                onDispose {
-                    body.layout.parsing.remove(body.part)
-                    body.layout.revision = Any()
+    val plan = resolveStreamPlan(content, isStreaming, syncPlan, asyncPlan)
+    CompositionLocalProvider(LocalMarkdownOwner provides effectiveOwner) {
+        when {
+            plan == null -> {
+                if (body != null) DisposableEffect(body) {
+                    body.layout.parsing.add(body.part)
+                    onDispose {
+                        body.layout.parsing.remove(body.part)
+                        body.layout.revision = Any()
+                    }
+                }
+                ProvideTextStyle(style) {
+                    Text(
+                        text = rememberLongLineText(content),
+                        modifier = modifier.padding(horizontal = 4.dp),
+                    )
                 }
             }
-            ProvideTextStyle(style) {
-                Text(
-                    text = rememberLongLineText(content),
-                    modifier = modifier.padding(horizontal = 4.dp),
+
+            plan.hasHtml -> {
+                MarkdownNew(
+                    content = plan.source,
+                    modifier = modifier,
+                    style = style,
+                    onClickCitation = onClickCitation,
+                    parsed = plan.fullResult,
                 )
             }
-        }
 
-        parsed.hasHtml -> {
-            MarkdownNew(
-                content = snapshot.source,
-                modifier = modifier,
-                style = style,
-                onClickCitation = onClickCitation,
-                parsed = parsed,
-            )
-        }
+            else -> {
+                ProvideTextStyle(style) {
+                    Column(
+                        modifier = modifier.padding(horizontal = 4.dp)
+                    ) {
+                        plan.blocks.fastForEach { block ->
+                            key(plan.owner, block.normalizedStart + block.node.startOffset, block.node.type) {
+                                when {
+                                    block.plainText != null -> {
+                                        PlainParagraph(
+                                            text = block.plainText,
+                                            hasNext = block.hasNext,
+                                            body = body,
+                                            start = block.normalizedStart + block.node.startOffset,
+                                        )
+                                    }
 
-        else -> {
-            ProvideTextStyle(style) {
-                Column(
-                    modifier = modifier.padding(horizontal = 4.dp)
-                ) {
-                    val children = parsed.astTree.children
-                    children.fastForEach { child ->
-                        if (child.type == MarkdownTokenTypes.EOL && child.children.isEmpty()) return@fastForEach
-                        // A fresh AST can still contain unchanged literal paragraphs. Give Compose their stable text.
-                        val leaf = if (child.type == MarkdownElementTypes.PARAGRAPH) child.children.singleOrNull() else null
-                        if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
-                            PlainParagraph(leaf.getTextInNode(parsed.preprocessed), child !== children.last(), body, child.startOffset)
-                        } else if (child.type == MarkdownElementTypes.PARAGRAPH) {
-                            Paragraph(child, parsed.preprocessed, onClickCitation = onClickCitation, modifier = Modifier, body = body)
-                        } else {
-                            MarkdownNode(
-                                node = child, content = parsed.preprocessed, onClickCitation = onClickCitation
-                            )
+                                    block.node.type == MarkdownElementTypes.PARAGRAPH -> {
+                                        Paragraph(
+                                            node = block.node,
+                                            content = block.localText,
+                                            onClickCitation = onClickCitation,
+                                            modifier = Modifier,
+                                            body = body,
+                                            baseOffset = block.normalizedStart,
+                                            hasNextOverride = block.hasNext,
+                                        )
+                                    }
+
+                                    else -> {
+                                        MarkdownNode(
+                                            node = block.node,
+                                            content = block.localText,
+                                            onClickCitation = onClickCitation,
+                                            baseOffset = block.normalizedStart,
+                                            hasNextOverride = block.hasNext,
+                                            tablePlans = block.tablePlans,
+                                            body = body,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -652,14 +1606,26 @@ private fun MarkdownNode(
     content: String,
     modifier: Modifier = Modifier,
     onClickCitation: (String) -> Unit = {},
-    listLevel: Int = 0
+    listLevel: Int = 0,
+    baseOffset: Int = 0,
+    hasNextOverride: Boolean? = null,
+    tablePlans: Map<Int, TablePlan>? = null,
+    body: ReadingBody? = null,
 ) {
     when (node.type) {
         // 文件根节点
         MarkdownElementTypes.MARKDOWN_FILE -> {
+            val lastChild = node.children.lastOrNull()
             node.children.fastForEach { child ->
                 MarkdownNode(
-                    node = child, content = content, modifier = modifier, onClickCitation = onClickCitation
+                    node = child,
+                    content = content,
+                    modifier = modifier,
+                    onClickCitation = onClickCitation,
+                    baseOffset = baseOffset,
+                    hasNextOverride = child !== lastChild,
+                    tablePlans = tablePlans,
+                    body = body,
                 )
             }
         }
@@ -667,7 +1633,13 @@ private fun MarkdownNode(
         // 段落
         MarkdownElementTypes.PARAGRAPH -> {
             Paragraph(
-                node = node, content = content, modifier = modifier, onClickCitation = onClickCitation
+                node = node,
+                content = content,
+                modifier = modifier,
+                onClickCitation = onClickCitation,
+                body = body,
+                baseOffset = baseOffset,
+                hasNextOverride = hasNextOverride,
             )
         }
 
@@ -680,14 +1652,15 @@ private fun MarkdownNode(
             val headingPadding = HeaderStyle.verticalPadding(node.type)
             ProvideTextStyle(value = LocalTextStyle.current.merge(style)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    node.children.fastForEach { node ->
-                        if (node.type == MarkdownTokenTypes.ATX_CONTENT) {
+                    node.children.fastForEach { child ->
+                        if (child.type == MarkdownTokenTypes.ATX_CONTENT) {
                             Paragraph(
-                                node = node,
+                                node = child,
                                 content = content,
                                 onClickCitation = onClickCitation,
                                 modifier = modifier.padding(vertical = headingPadding),
                                 trim = true,
+                                baseOffset = baseOffset,
                             )
                         }
                     }
@@ -702,7 +1675,9 @@ private fun MarkdownNode(
                 content = content,
                 modifier = modifier,
                 onClickCitation = onClickCitation,
-                level = listLevel
+                level = listLevel,
+                baseOffset = baseOffset,
+                tablePlans = tablePlans,
             )
         }
 
@@ -712,7 +1687,9 @@ private fun MarkdownNode(
                 content = content,
                 modifier = modifier,
                 onClickCitation = onClickCitation,
-                level = listLevel
+                level = listLevel,
+                baseOffset = baseOffset,
+                tablePlans = tablePlans,
             )
         }
 
@@ -760,7 +1737,11 @@ private fun MarkdownNode(
                         .padding(8.dp)) {
                     node.children.fastForEach { child ->
                         MarkdownNode(
-                            node = child, content = content, onClickCitation = onClickCitation
+                            node = child,
+                            content = content,
+                            onClickCitation = onClickCitation,
+                            baseOffset = baseOffset,
+                            tablePlans = tablePlans,
                         )
                     }
                 }
@@ -797,7 +1778,12 @@ private fun MarkdownNode(
             ProvideTextStyle(TextStyle(fontStyle = FontStyle.Italic)) {
                 node.children.fastForEach { child ->
                     MarkdownNode(
-                        node = child, content = content, modifier = modifier, onClickCitation = onClickCitation
+                        node = child,
+                        content = content,
+                        modifier = modifier,
+                        onClickCitation = onClickCitation,
+                        baseOffset = baseOffset,
+                        tablePlans = tablePlans,
                     )
                 }
             }
@@ -807,7 +1793,12 @@ private fun MarkdownNode(
             ProvideTextStyle(TextStyle(fontWeight = FontWeight.Bold)) {
                 node.children.fastForEach { child ->
                     MarkdownNode(
-                        node = child, content = content, modifier = modifier, onClickCitation = onClickCitation
+                        node = child,
+                        content = content,
+                        modifier = modifier,
+                        onClickCitation = onClickCitation,
+                        baseOffset = baseOffset,
+                        tablePlans = tablePlans,
                     )
                 }
             }
@@ -821,7 +1812,14 @@ private fun MarkdownNode(
         }
 
         GFMElementTypes.TABLE -> {
-            TableNode(node = node, content = content, modifier = modifier)
+            TableNode(
+                node = node,
+                content = content,
+                modifier = modifier,
+                baseOffset = baseOffset,
+                plan = tablePlans?.get(node.startOffset),
+                onClickCitation = onClickCitation,
+            )
         }
 
         MarkdownTokenTypes.HORIZONTAL_RULE -> {
@@ -909,8 +1907,6 @@ private fun MarkdownNode(
 
         // 代码块
         MarkdownElementTypes.CODE_FENCE -> {
-            // 这里不能直接取CODE_FENCE_CONTENT的内容，因为首行indent没有包含在内
-            // 因此，需要往上找到最后一个EOL元素，用它来作为代码块的起始offset
             val contentStartIndex = node.children.indexOfFirst { it.type == MarkdownTokenTypes.CODE_FENCE_CONTENT }
             if (contentStartIndex == -1) return
             val eolElement =
@@ -926,7 +1922,7 @@ private fun MarkdownNode(
                 node.findChildOfTypeRecursive(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content) ?: "plaintext"
             val hasEnd = node.findChildOfTypeRecursive(MarkdownTokenTypes.CODE_FENCE_END) != null
 
-            TextPath(node.startOffset) {
+            TextPath(baseOffset + node.startOffset) {
                 OriginalBlockTheme {
                     HighlightCodeBlock(
                         code = code,
@@ -942,7 +1938,7 @@ private fun MarkdownNode(
 
         MarkdownTokenTypes.TEXT -> {
             val text = node.getTextInNode(content)
-            val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, node.startOffset)
+            val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, baseOffset + node.startOffset)
             Text(
                 text = block.text,
                 modifier = modifier.then(block.modifier),
@@ -961,10 +1957,14 @@ private fun MarkdownNode(
 
         // 其他类型的节点，递归处理子节点
         else -> {
-            // 递归处理其他节点的子节点
             node.children.fastForEach { child ->
                 MarkdownNode(
-                    node = child, content = content, modifier = modifier, onClickCitation = onClickCitation
+                    node = child,
+                    content = content,
+                    modifier = modifier,
+                    onClickCitation = onClickCitation,
+                    baseOffset = baseOffset,
+                    tablePlans = tablePlans,
                 )
             }
         }
@@ -977,7 +1977,9 @@ private fun UnorderedListNode(
     content: String,
     modifier: Modifier = Modifier,
     onClickCitation: (String) -> Unit = {},
-    level: Int = 0
+    level: Int = 0,
+    baseOffset: Int = 0,
+    tablePlans: Map<Int, TablePlan>? = null,
 ) {
     val bulletStyle = when (level % 3) {
         0 -> "• "
@@ -995,7 +1997,9 @@ private fun UnorderedListNode(
                     content = content,
                     bulletText = bulletStyle,
                     onClickCitation = onClickCitation,
-                    level = level
+                    level = level,
+                    baseOffset = baseOffset,
+                    tablePlans = tablePlans,
                 )
             }
         }
@@ -1008,7 +2012,9 @@ private fun OrderedListNode(
     content: String,
     modifier: Modifier = Modifier,
     onClickCitation: (String) -> Unit = {},
-    level: Int = 0
+    level: Int = 0,
+    baseOffset: Int = 0,
+    tablePlans: Map<Int, TablePlan>? = null,
 ) {
     Column(modifier.padding(start = (level * 8).dp)) {
         var index = 1
@@ -1021,7 +2027,9 @@ private fun OrderedListNode(
                     content = content,
                     bulletText = numberText,
                     onClickCitation = onClickCitation,
-                    level = level
+                    level = level,
+                    baseOffset = baseOffset,
+                    tablePlans = tablePlans,
                 )
                 index++
             }
@@ -1031,12 +2039,16 @@ private fun OrderedListNode(
 
 @Composable
 private fun ListItemNode(
-    node: ASTNode, content: String, bulletText: String, onClickCitation: (String) -> Unit = {}, level: Int
+    node: ASTNode,
+    content: String,
+    bulletText: String,
+    onClickCitation: (String) -> Unit = {},
+    level: Int,
+    baseOffset: Int = 0,
+    tablePlans: Map<Int, TablePlan>? = null,
 ) {
     Column {
-        // 分离列表项的直接内容和嵌套列表
         val (directContent, nestedLists) = separateContentAndLists(node)
-        // directContent 渲染处理
         if (directContent.isNotEmpty()) {
             Row {
                 Text(
@@ -1054,15 +2066,21 @@ private fun ListItemNode(
                             content = content,
                             onClickCitation = onClickCitation,
                             listLevel = level,
+                            baseOffset = baseOffset,
+                            tablePlans = tablePlans,
                         )
                     }
                 }
             }
         }
-        // nestedLists 渲染处理
         nestedLists.fastForEach { nestedList ->
             MarkdownNode(
-                node = nestedList, content = content, onClickCitation = onClickCitation, listLevel = level + 1 // 增加层级
+                node = nestedList,
+                content = content,
+                onClickCitation = onClickCitation,
+                listLevel = level + 1,
+                baseOffset = baseOffset,
+                tablePlans = tablePlans,
             )
         }
     }
@@ -1116,13 +2134,18 @@ private fun Paragraph(
     onClickCitation: (String) -> Unit = {},
     modifier: Modifier,
     body: ReadingBody? = null,
+    baseOffset: Int = 0,
+    hasNextOverride: Boolean? = null,
 ) {
     // dumpAst(node, content)
     if (node.findChildOfTypeRecursive(MarkdownElementTypes.IMAGE, GFMElementTypes.BLOCK_MATH) != null) {
         FlowRow(modifier = modifier) {
             node.children.fastForEach { child ->
                 MarkdownNode(
-                    node = child, content = content, onClickCitation = onClickCitation
+                    node = child,
+                    content = content,
+                    onClickCitation = onClickCitation,
+                    baseOffset = baseOffset,
                 )
             }
         }
@@ -1174,8 +2197,9 @@ private fun Paragraph(
             hasInlineMath = enableLatexRendering && node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null,
         )
     }
-    val hasNext = node.parent?.let { it.children.lastOrNull() !== node } == true
-    ParagraphText(rendered, hasNext, modifier, rememberParagraphLayout(body, node.startOffset), node.startOffset)
+    val hasNext = hasNextOverride ?: (node.parent?.let { it.children.lastOrNull() !== node } == true)
+    val absoluteStart = baseOffset + node.startOffset
+    ParagraphText(rendered, hasNext, modifier, rememberParagraphLayout(body, absoluteStart), absoluteStart)
 }
 
 private fun Modifier.trackPosition(paragraph: MessageTextLayout.Paragraph?): Modifier =
@@ -1190,69 +2214,365 @@ private fun ParagraphText(
     start: Int,
 ) {
     val block = rememberTextBlock(rendered.text, start)
-    FlowRow(
-        modifier = modifier.then(
-            if (hasNext) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
-            else Modifier
+    val bottomPadding = if (hasNext) {
+        Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
+    } else {
+        Modifier
+    }
+    val onTextLayout = rememberCombinedTextLayout(paragraph, block.onTextLayoutCallback)
+    Text(
+        text = block.text,
+        modifier = modifier.then(bottomPadding).trackPosition(paragraph).then(block.modifier),
+        onTextLayout = onTextLayout,
+        inlineContent = rendered.inlineContents,
+        softWrap = true,
+        overflow = TextOverflow.Visible,
+        style = LocalTextStyle.current.copy(
+            lineHeight = if (rendered.hasInlineMath) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
         )
-    ) {
-        Text(
-            text = block.text,
-            modifier = Modifier.trackPosition(paragraph).then(block.modifier),
-            onTextLayout = {
-                paragraph?.measured(it)
-                block.onTextLayout(it)
-            },
-            inlineContent = rendered.inlineContents,
-            softWrap = true,
-            overflow = TextOverflow.Visible,
-            style = LocalTextStyle.current.copy(
-                lineHeight = if (rendered.hasInlineMath) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
-            )
-        )
+    )
+}
+
+// ---- U2: Precomputed TablePlan / CellPlan / TableCellText ----
+
+internal sealed interface CellPlan {
+    val raw: String
+    val needsWidthHint: Boolean
+
+    data object Empty : CellPlan {
+        override val raw: String get() = ""
+        override val needsWidthHint: Boolean get() = false
+    }
+
+    data class PlainText(
+        override val raw: String,
+        val localStart: Int = 0,
+    ) : CellPlan {
+        override val needsWidthHint: Boolean get() = false
+    }
+
+    data class InlineAst(
+        override val raw: String,
+        val content: String,
+        val inlineNodes: List<ASTNode>,
+        val hasInlineMath: Boolean,
+        val localStart: Int = 0,
+    ) : CellPlan {
+        override val needsWidthHint: Boolean get() = false
+    }
+
+    data class Parsed(
+        override val raw: String,
+        val parsed: MarkdownParseResult,
+        override val needsWidthHint: Boolean,
+    ) : CellPlan
+
+    data class LongPlain(
+        override val raw: String,
+    ) : CellPlan {
+        override val needsWidthHint: Boolean get() = false
     }
 }
 
-@Composable
-private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modifier) {
-    // 提取表格的标题行和数据行
-    val headerNode = node.children.find { it.type == GFMElementTypes.HEADER }
-    val rowNodes = node.children.filter { it.type == GFMElementTypes.ROW }
+internal data class TablePlan(
+    val startOffset: Int,
+    val originalMarkdown: String,
+    val columnCount: Int,
+    val headers: List<String>,
+    val rows: List<List<String>>,
+    val headerCells: List<CellPlan>,
+    val bodyCells: List<List<CellPlan>>,
+)
 
-    // 计算列数（从标题行获取）
-    val columnCount = headerNode?.children?.count { it.type == GFMTokenTypes.CELL } ?: 0
+private val CELL_ORDERED_LIST_REGEX = Regex("^\\d{1,9}[.)](?:[ \\t]|$)")
+private val CELL_THEMATIC_BREAK_REGEX = Regex("^(?:-[ \\t]*){3,}$|^(?:\\*[ \\t]*){3,}$|^(?:_[ \\t]*){3,}$")
 
-    // 检查是否有足够的列来显示表格
-    if (columnCount == 0) return
+internal fun startsWithBlockLevelSyntax(raw: String): Boolean {
+    if (raw.isEmpty()) return false
+    val first = raw[0]
+    return when (first) {
+        '#', '>', '|' -> true
+        '`' -> raw.startsWith("```")
+        '~' -> raw.startsWith("~~~")
+        '-', '*', '+' -> raw.length == 1 || raw[1] == ' ' || raw[1] == '\t' || CELL_THEMATIC_BREAK_REGEX.matches(raw)
+        '_' -> CELL_THEMATIC_BREAK_REGEX.matches(raw)
+        in '0'..'9' -> CELL_ORDERED_LIST_REGEX.containsMatchIn(raw)
+        else -> false
+    }
+}
 
-    // 提取表头单元格文本
-    val headerCells =
-        headerNode?.children?.filter { it.type == GFMTokenTypes.CELL }?.map { it.getTextInNode(content).trim() }
-            ?: emptyList()
+private fun trimCellWhitespaceTokens(children: List<ASTNode>): List<ASTNode> {
+    var start = 0
+    var end = children.size
+    while (start < end && (children[start].type == MarkdownTokenTypes.WHITE_SPACE || children[start].type == MarkdownTokenTypes.EOL)) {
+        start++
+    }
+    while (end > start && (children[end - 1].type == MarkdownTokenTypes.WHITE_SPACE || children[end - 1].type == MarkdownTokenTypes.EOL)) {
+        end--
+    }
+    return if (start < end) children.subList(start, end) else emptyList()
+}
 
-    // 提取所有行的数据
+private fun buildCellPlan(
+    cellNode: ASTNode?,
+    content: String,
+    cellCache: MutableMap<String, CellPlan>,
+): CellPlan {
+    if (cellNode == null) return CellPlan.Empty
+    val raw = cellNode.getTextInNode(content).trim()
+    if (raw.isEmpty()) return CellPlan.Empty
+    cellCache[raw]?.let { return it }
+
+    if (hasLongProseLine(raw)) {
+        return CellPlan.LongPlain(raw).also { cellCache[raw] = it }
+    }
+
+    val hasComplexSyntax = "\$\$" in raw ||
+        "\\(" in raw ||
+        "\\[" in raw ||
+        "![" in raw ||
+        '\n' in raw ||
+        '\r' in raw ||
+        startsWithBlockLevelSyntax(raw) ||
+        cellNode.findChildOfTypeRecursive(
+            MarkdownElementTypes.IMAGE,
+            GFMElementTypes.BLOCK_MATH,
+            MarkdownElementTypes.HTML_BLOCK,
+            MarkdownTokenTypes.HTML_TAG,
+            MarkdownElementTypes.CODE_FENCE,
+            MarkdownElementTypes.CODE_BLOCK,
+            MarkdownElementTypes.UNORDERED_LIST,
+            MarkdownElementTypes.ORDERED_LIST,
+            MarkdownElementTypes.BLOCK_QUOTE,
+            GFMElementTypes.TABLE,
+        ) != null
+
+    if (!hasComplexSyntax) {
+        val trimmed = trimCellWhitespaceTokens(cellNode.children)
+        if (trimmed.isNotEmpty() &&
+            content.substring(trimmed.first().startOffset, trimmed.last().endOffset) == raw
+        ) {
+            val single = trimmed.singleOrNull()
+            val plan = if (single is LeafASTNode && single.type == MarkdownTokenTypes.TEXT) {
+                CellPlan.PlainText(raw = raw, localStart = 0)
+            } else {
+                val hasInlineMath = trimmed.any { it.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null }
+                CellPlan.InlineAst(
+                    raw = raw,
+                    content = content,
+                    inlineNodes = trimmed,
+                    hasInlineMath = hasInlineMath,
+                    localStart = 0,
+                )
+            }
+            cellCache[raw] = plan
+            return plan
+        }
+    }
+
+    // Fallback: parse standalone cell in the same background batch (never launch MarkdownBlock inside cells).
+    val parsed = parseMarkdown(raw)
+    val needsWidthHint = parsed.hasHtml ||
+        parsed.astTree.findChildOfTypeRecursive(
+            GFMElementTypes.TABLE,
+            MarkdownElementTypes.IMAGE,
+            GFMElementTypes.BLOCK_MATH,
+            MarkdownElementTypes.CODE_FENCE,
+            MarkdownElementTypes.HTML_BLOCK,
+        ) != null
+    return CellPlan.Parsed(raw = raw, parsed = parsed, needsWidthHint = needsWidthHint).also {
+        cellCache[raw] = it
+    }
+}
+
+internal fun buildTablePlan(
+    tableNode: ASTNode,
+    content: String,
+    baseOffset: Int = 0,
+    cellCache: MutableMap<String, CellPlan> = HashMap(),
+): TablePlan? {
+    val headerNode = tableNode.children.find { it.type == GFMElementTypes.HEADER }
+    val headerAstCells = headerNode?.children?.filter { it.type == GFMTokenTypes.CELL }.orEmpty()
+    val columnCount = headerAstCells.size
+    if (columnCount == 0) return null
+
+    val rowNodes = tableNode.children.filter { it.type == GFMElementTypes.ROW }
+    val headers = headerAstCells.map { it.getTextInNode(content).trim() }
     val rows = rowNodes.map { rowNode ->
         rowNode.children.filter { it.type == GFMTokenTypes.CELL }.map { it.getTextInNode(content).trim() }
     }
 
-    // 创建表头composable列表
+    val headerCells = List(columnCount) { col ->
+        buildCellPlan(headerAstCells.getOrNull(col), content, cellCache)
+    }
+    val bodyCells = rowNodes.map { rowNode ->
+        val astCells = rowNode.children.filter { it.type == GFMTokenTypes.CELL }
+        List(columnCount) { col ->
+            buildCellPlan(astCells.getOrNull(col), content, cellCache)
+        }
+    }
+
+    return TablePlan(
+        startOffset = baseOffset + tableNode.startOffset,
+        originalMarkdown = tableNode.getTextInNode(content).trim(),
+        columnCount = columnCount,
+        headers = headers,
+        rows = rows,
+        headerCells = headerCells,
+        bodyCells = bodyCells,
+    )
+}
+
+internal fun buildTablePlans(
+    astTree: ASTNode,
+    content: String,
+    baseOffset: Int = 0,
+): Map<Int, TablePlan> {
+    val plans = HashMap<Int, TablePlan>(0)
+    val cellCache = HashMap<String, CellPlan>()
+    fun walk(node: ASTNode) {
+        if (node.type == GFMElementTypes.TABLE) {
+            buildTablePlan(node, content, baseOffset, cellCache)?.let { plans[node.startOffset] = it }
+            return
+        }
+        node.children.fastForEach { walk(it) }
+    }
+    walk(astTree)
+    return if (plans.isEmpty()) emptyMap() else plans
+}
+
+@Composable
+private fun TableCellText(
+    cell: CellPlan,
+    onClickCitation: (String) -> Unit,
+) {
+    when (cell) {
+        CellPlan.Empty -> Unit
+
+        is CellPlan.LongPlain -> {
+            PlainBody(cell.raw, Modifier, LocalTextStyle.current, body = null)
+        }
+
+        is CellPlan.PlainText -> {
+            val quoteStyle = rememberQuotedTextStyle()
+            val findStyle = rememberFindHighlightStyle()
+            val annotated = remember(cell.raw, quoteStyle, findStyle) {
+                AnnotatedString(cell.raw.replaceBreakTags())
+                    .withQuotedTextHighlight(quoteStyle)
+                    .withFindHighlight(findStyle)
+            }
+            val block = rememberTextBlock(annotated, cell.localStart)
+            Text(
+                text = block.text,
+                modifier = Modifier.padding(horizontal = 4.dp).then(block.modifier),
+                onTextLayout = block.onTextLayout,
+                softWrap = true,
+                overflow = TextOverflow.Visible,
+                style = LocalTextStyle.current,
+            )
+        }
+
+        is CellPlan.InlineAst -> {
+            val latestOnClickCitation by rememberUpdatedState(onClickCitation)
+            val colorScheme = MaterialTheme.colorScheme
+            val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
+            val quoteStyle = rememberQuotedTextStyle()
+            val findStyle = rememberFindHighlightStyle()
+            val textStyle = LocalTextStyle.current
+            val density = LocalDensity.current
+            val latexColorArgb = LocalContentColor.current.toArgb()
+            val rendered = remember(
+                cell.raw,
+                enableLatexRendering,
+                latexColorArgb,
+                colorScheme,
+                textStyle,
+                density,
+                quoteStyle,
+                findStyle,
+            ) {
+                val localInlines = HashMap<String, InlineTextContent>(0)
+                val annotatedString = buildAnnotatedString {
+                    cell.inlineNodes.fastForEach { child ->
+                        appendMarkdownNodeContent(
+                            node = child,
+                            content = cell.content,
+                            inlineContents = localInlines,
+                            colorScheme = colorScheme,
+                            onClickCitation = { latestOnClickCitation(it) },
+                            style = textStyle,
+                            density = density,
+                            trim = false,
+                            enableLatexRendering = enableLatexRendering,
+                            latexColorArgb = latexColorArgb,
+                        )
+                    }
+                }.withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
+                ParagraphRendered(
+                    text = annotatedString,
+                    inlineContents = if (localInlines.isEmpty()) emptyMap() else localInlines,
+                    hasInlineMath = enableLatexRendering && cell.hasInlineMath,
+                )
+            }
+            val block = rememberTextBlock(rendered.text, cell.localStart)
+            Text(
+                text = block.text,
+                modifier = Modifier.padding(horizontal = 4.dp).then(block.modifier),
+                onTextLayout = block.onTextLayout,
+                inlineContent = rendered.inlineContents,
+                softWrap = true,
+                overflow = TextOverflow.Visible,
+                style = textStyle.copy(
+                    lineHeight = if (rendered.hasInlineMath) TextUnit.Unspecified else textStyle.lineHeight,
+                ),
+            )
+        }
+
+        is CellPlan.Parsed -> {
+            ParsedMarkdownContent(
+                parsed = cell.parsed,
+                modifier = Modifier,
+                style = LocalTextStyle.current,
+                onClickCitation = onClickCitation,
+                body = null,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TableNode(
+    node: ASTNode,
+    content: String,
+    modifier: Modifier = Modifier,
+    baseOffset: Int = 0,
+    plan: TablePlan? = null,
+    onClickCitation: (String) -> Unit = {},
+) {
+    val resolvedPlan = plan ?: remember(node, content, baseOffset) {
+        buildTablePlan(node, content, baseOffset)
+    } ?: return
+    val columnCount = resolvedPlan.columnCount
+    if (columnCount == 0) return
+
     val headers = List(columnCount) { columnIndex ->
         @Composable {
-            TextPath(node.startOffset, 0, columnIndex) {
-                MarkdownBlock(
-                    content = if (columnIndex < headerCells.size) headerCells[columnIndex] else "",
+            TextPath(resolvedPlan.startOffset, 0, columnIndex) {
+                TableCellText(
+                    cell = resolvedPlan.headerCells[columnIndex],
+                    onClickCitation = onClickCitation,
                 )
             }
         }
     }
 
-    // 创建行数据composable列表
-    val rowComposables = rows.mapIndexed { rowIndex, rowData ->
+    val rowComposables = resolvedPlan.bodyCells.mapIndexed { rowIndex, rowCells ->
         List(columnCount) { columnIndex ->
             @Composable {
-                TextPath(node.startOffset, rowIndex + 1, columnIndex) {
-                    MarkdownBlock(
-                        content = if (columnIndex < rowData.size) rowData[columnIndex] else "",
+                TextPath(resolvedPlan.startOffset, rowIndex + 1, columnIndex) {
+                    TableCellText(
+                        cell = rowCells[columnIndex],
+                        onClickCitation = onClickCitation,
                     )
                 }
             }
@@ -1261,27 +2581,8 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
 
     val clipboardManager = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-
-    // 表格原始markdown文本（用于复制）和CSV内容（用于下载）
-    val tableMarkdown = remember(node, content) { node.getTextInNode(content).trim() }
-    val tableCsv = remember(headerCells, rows) { buildTableCsv(headerCells, rows) }
-
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        uri?.let {
-            scope.launch {
-                try {
-                    context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(tableCsv.toByteArray())
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-        }
-    }
+    val tableExporter = LocalTableExport.current
+    val tableMarkdown = resolvedPlan.originalMarkdown
 
     // 渲染表格卡片（工具栏 + 表格）
     Column(
@@ -1328,22 +2629,28 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
                         .size(iconSize)
                 )
 
-                Icon(
-                    imageVector = HugeIcons.Download04,
-                    contentDescription = stringResource(R.string.editor_font_download),
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            createDocumentLauncher.launch(
-                                "table_${
-                                    Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                                }.csv"
-                            )
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
+                if (tableExporter != null) {
+                    Icon(
+                        imageVector = HugeIcons.Download04,
+                        contentDescription = stringResource(R.string.editor_font_download),
+                        tint = iconTint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .onClick {
+                                tableExporter.export(
+                                    TableExportPayload(
+                                        headers = resolvedPlan.headers,
+                                        rows = resolvedPlan.rows,
+                                        suggestedFileName = "table_${
+                                            Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                                        }.csv",
+                                    )
+                                )
+                            }
+                            .padding(4.dp)
+                            .size(iconSize)
+                    )
+                }
             }
         }
         // AMOLED 强劲模式下工具栏和表格同为纯黑，用分隔线分开
@@ -1358,12 +2665,20 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
             columnMaxWidths = List(columnCount) { 200.dp },
             outerBorder = null,
             shape = RectangleShape,
+            cellWidthHint = { row, col ->
+                val cell = if (row == -1) {
+                    resolvedPlan.headerCells.getOrNull(col)
+                } else {
+                    resolvedPlan.bodyCells.getOrNull(row)?.getOrNull(col)
+                }
+                if (cell?.needsWidthHint == true) 200.dp else null
+            },
         )
     }
 }
 
 // 构建CSV内容，对包含逗号/引号/换行的字段进行转义
-private fun buildTableCsv(headerCells: List<String>, rows: List<List<String>>): String {
+internal fun buildTableCsv(headerCells: List<String>, rows: List<List<String>>): String {
     fun escape(field: String): String {
         return if (field.any { it == ',' || it == '"' || it == '\n' }) {
             "\"${field.replace("\"", "\"\"")}\""

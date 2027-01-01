@@ -41,6 +41,14 @@ class ProviderSpendGuard(
         if (limit.blocked) throw ProviderSpendLimitException(message(provider.name, limit.limit))
     }
 
+    /** Awaits non-init settings before checking the provider spend limit on actual model dispatch. */
+    suspend fun checkWhenReady(provider: ProviderSetting) {
+        val settings = settingsStore.settingsFlow.value.takeUnless { it.init }
+            ?: settingsStore.settingsFlow.first { !it.init }
+        val limit = settings.providerSpendLimits[provider.id] ?: return
+        if (limit.blocked) throw ProviderSpendLimitException(message(provider.name, limit.limit))
+    }
+
     suspend fun evaluate(provider: ProviderSetting) {
         val settings = settingsStore.settingsFlow.first { !it.init }
         val limit = settings.providerSpendLimits[provider.id]?.takeIf { !it.blocked } ?: return

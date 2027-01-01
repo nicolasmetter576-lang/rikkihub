@@ -102,6 +102,7 @@ import me.rerere.rikkihub.data.distill.DistillTrialPieceEntity
 import me.rerere.rikkihub.data.distill.DistillTrialNoteEntity
 import me.rerere.rikkihub.data.distill.DistillDraftRecoveryEntity
 import me.rerere.rikkihub.data.distill.DistillJobEntity
+import me.rerere.rikkihub.data.distill.DistillJobPreviewEntity
 import me.rerere.rikkihub.data.distill.DistillJobSourceEntity
 import me.rerere.rikkihub.data.distill.DistillMaterialEntity
 import me.rerere.rikkihub.data.distill.DistillMaterialPageEntity
@@ -115,7 +116,7 @@ import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.data.distill.DistillWorkEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 71
+internal const val APP_DATABASE_VERSION = 72
 
 @Database(
     entities = [
@@ -183,6 +184,7 @@ internal const val APP_DATABASE_VERSION = 71
         DistillTemplateEntity::class,
         DistillConfigEntity::class,
         DistillJobEntity::class,
+        DistillJobPreviewEntity::class,
         DistillCandidateEntity::class,
         DistillOperationEntity::class,
         DistillDraftRecoveryEntity::class,
@@ -261,6 +263,7 @@ internal const val APP_DATABASE_VERSION = 71
         AutoMigration(from = 68, to = 69),
         AutoMigration(from = 69, to = 70),
         AutoMigration(from = 70, to = 71),
+        // 71→72 是手写的 Migration_71_72（distill_job_preview + 22 条索引，AppDatabaseFactory 注册；严禁 AutoMigration）
     ]
 )
 @TypeConverters(TokenUsageConverter::class, WorkspaceBackendKindConverter::class)

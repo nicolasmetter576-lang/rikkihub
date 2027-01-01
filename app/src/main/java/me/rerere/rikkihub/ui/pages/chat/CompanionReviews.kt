@@ -61,7 +61,6 @@ import me.rerere.rikkihub.data.board.CompanionReport
 import me.rerere.rikkihub.data.board.CompanionReport.ReferenceResult
 import me.rerere.rikkihub.data.board.CompanionReport.Severity
 import me.rerere.rikkihub.data.board.CompanionRevision
-import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.message.tools.SpecialistRunSheet
@@ -77,7 +76,9 @@ import kotlin.uuid.Uuid
 
 @Composable
 internal fun CompanionReviews(
-    conversation: Conversation,
+    conversationId: Uuid,
+    hasPendingApproval: Boolean,
+    lastSelectedMessageId: Uuid?,
     node: MessageNode,
     replyMessageId: Uuid?,
     reports: List<CompanionReport>,
@@ -87,7 +88,7 @@ internal fun CompanionReviews(
     engine: CompanionEngine,
     activity: CompanionActivity?,
 ) {
-    RevisionBadge(conversation, node, replyMessageId.takeIf { loading }, loading)
+    RevisionBadge(conversationId, hasPendingApproval, node, replyMessageId.takeIf { loading }, loading)
     if (activity != null) {
         val scope = koinInject<AppScope>()
         val taskId = activity.taskId
@@ -142,9 +143,9 @@ internal fun CompanionReviews(
                     scope.launch {
                         try {
                             if (activity.synchronous) {
-                                engine.stopQuestion(conversation.id, activity.startedAt, taskId = taskId)
+                                engine.stopQuestion(conversationId, activity.startedAt, taskId = taskId)
                             } else {
-                                engine.stopActivity(conversation.id, activity.startedAt, activity.anchor, taskId = taskId)
+                                engine.stopActivity(conversationId, activity.startedAt, activity.anchor, taskId = taskId)
                             }
                         } finally {
                             stopping = false
@@ -156,7 +157,7 @@ internal fun CompanionReviews(
     }
     reports.forEach { report ->
         androidx.compose.runtime.key(report.id) {
-            ReviewCard(report, conversation, loading, acceptsReport, onOpen, engine)
+            ReviewCard(report, conversationId, lastSelectedMessageId, loading, acceptsReport, onOpen, engine)
         }
     }
 }
@@ -182,7 +183,13 @@ private fun revisionLabel(revision: CompanionRevision, reply: UIMessage, generat
 }
 
 @Composable
-private fun RevisionBadge(conversation: Conversation, node: MessageNode, generatingId: Uuid?, loading: Boolean) {
+private fun RevisionBadge(
+    conversationId: Uuid,
+    hasPendingApproval: Boolean,
+    node: MessageNode,
+    generatingId: Uuid?,
+    loading: Boolean,
+) {
     val current = node.currentMessage
     val record = remember(current) { CompanionRevision.of(current) }
     if (record == null && node.messages.size < 2) return
@@ -208,7 +215,7 @@ private fun RevisionBadge(conversation: Conversation, node: MessageNode, generat
         )
         return
     }
-    var selected by remember(conversation.id, node.id, current.id) { mutableStateOf<Uuid?>(null) }
+    var selected by remember(conversationId, node.id, current.id) { mutableStateOf<Uuid?>(null) }
     val mainLabel = revisionLabel(primary.revision, primary.result, generatingId)
     val detail = stringResource(if (primary.result.id == current.id) R.string.revision_preserved else R.string.revision_viewing_original)
     Surface(
@@ -228,8 +235,8 @@ private fun RevisionBadge(conversation: Conversation, node: MessageNode, generat
     val pair = pairs.singleOrNull { it.result.id == selected } ?: return
     val service = koinInject<ChatService>()
     val approvals by service.specialistApprovals.pending.collectAsStateWithLifecycle()
-    val pending = conversation.hasPendingApproval || pair.source.getTools().any { it.isPending } ||
-        pair.result.getTools().any { it.isPending } || approvals.any { it.conversationId == conversation.id.toString() }
+    val pending = hasPendingApproval || pair.source.getTools().any { it.isPending } ||
+        pair.result.getTools().any { it.isPending } || approvals.any { it.conversationId == conversationId.toString() }
     val scope = rememberCoroutineScope()
     var switching by remember { mutableStateOf(false) }
     ModalBottomSheet(
@@ -297,7 +304,7 @@ private fun RevisionBadge(conversation: Conversation, node: MessageNode, generat
                             scope.launch {
                                 try {
                                     service.selectMessageNode(
-                                        conversation.id, node.id, node.messages.indexOfFirst { it.id == target.id },
+                                        conversationId, node.id, node.messages.indexOfFirst { it.id == target.id },
                                         expectedCurrentId = current.id, expectedTargetId = target.id,
                                     )
                                     selected = null
@@ -321,7 +328,8 @@ private fun RevisionBadge(conversation: Conversation, node: MessageNode, generat
 @Composable
 private fun ReviewCard(
     report: CompanionReport,
-    conversation: Conversation,
+    conversationId: Uuid,
+    lastSelectedMessageId: Uuid?,
     loading: Boolean,
     acceptsReport: ((String) -> Boolean)?,
     onOpen: (() -> Unit)?,
@@ -400,7 +408,7 @@ private fun ReviewCard(
                     }
                 }
                 val editable = !loading && acceptsReport != null && matches == true && report.findings.any { it.usable }
-                val current = conversation.currentMessages.lastOrNull()?.id?.toString() == report.anchor
+                val current = lastSelectedMessageId?.toString() == report.anchor
                 val notice = when (report.autoReference) {
                     CompanionReport.AutoReference.SUMMARIES -> R.string.review_auto_summaries
                     CompanionReport.AutoReference.FULL -> R.string.review_auto_full
@@ -465,13 +473,13 @@ private fun ReviewCard(
                     if (editable) {
                         if (current) FilledTonalButton(
                             onClick = { act {
-                                if (chat.reviseFromReport(conversation.id, report.id, selected)) null else R.string.review_unavailable
+                                if (chat.reviseFromReport(conversationId, report.id, selected)) null else R.string.review_unavailable
                             } },
                             enabled = !busy && selected.isNotEmpty(),
                         ) { Text(stringResource(R.string.review_revise)) }
                         TextButton(
                             onClick = { act {
-                                when (engine.referenceReport(conversation.id, report.id, selected)) {
+                                when (engine.referenceReport(conversationId, report.id, selected)) {
                                     ReferenceResult.QUEUED -> R.string.review_queued
                                     ReferenceResult.UNAVAILABLE -> R.string.review_unavailable
                                     ReferenceResult.FULL -> R.string.review_reference_full
@@ -484,7 +492,7 @@ private fun ReviewCard(
                     if (onOpen != null) TextButton(onClick = onOpen) { Text(stringResource(R.string.review_open)) }
                     TextButton(enabled = !busy, onClick = {
                         act {
-                            engine.dismissReport(conversation.id, report.id)
+                            engine.dismissReport(conversationId, report.id)
                             null
                         }
                     }) { Text(stringResource(R.string.review_ignore)) }

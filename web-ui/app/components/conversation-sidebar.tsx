@@ -83,11 +83,19 @@ import {
   SidebarIconTooltip,
 } from "~/components/sidebar-icon-mode";
 import { ConversationRail } from "~/components/conversation-rail";
-import { AppearanceDialog } from "~/components/appearance-dialog";
 import { AppearanceIcon } from "~/components/appearance-icon";
-import { CustomThemeDialog } from "~/components/custom-theme-dialog";
+import { LazyBoundary } from "~/components/lazy-boundary";
+
+const AppearanceDialog = React.lazy(() =>
+  import("~/components/appearance-dialog").then((m) => ({ default: m.AppearanceDialog })),
+);
+const CustomThemeDialog = React.lazy(() =>
+  import("~/components/custom-theme-dialog").then((m) => ({ default: m.CustomThemeDialog })),
+);
+const APPEARANCE_I18N_NAMESPACES = ["settings"] as const;
 import { useHorizontalWheelScroll } from "~/hooks/use-horizontal-wheel-scroll";
 import { getAssistantDisplayName } from "~/lib/display";
+import { switchI18nLanguage } from "~/i18n";
 import { hasCapability, hasLoadedCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
 import { logoutWebAuth } from "~/services/api";
@@ -581,9 +589,9 @@ const FOOTER_LINKS: Array<{
 }> = [
   { to: "/settings", labelKey: "conversation_sidebar.open_settings", icon: Settings },
   { to: "/workspaces", labelKey: "conversation_sidebar.open_workspaces", icon: FolderKanban, capability: "workspaces" },
-  { to: "/translator", labelKey: "settings:nav.translator", icon: Globe, capability: "translator" },
-  { to: "/storage", labelKey: "settings:nav.storage", icon: HardDrive, capability: "storage" },
-  { to: "/files", labelKey: "fileManager:title", icon: FolderOpen, capability: "fileManager" },
+  { to: "/translator", labelKey: "page_titles.translator", icon: Globe, capability: "translator" },
+  { to: "/storage", labelKey: "page_titles.storage", icon: HardDrive, capability: "storage" },
+  { to: "/files", labelKey: "page_titles.files", icon: FolderOpen, capability: "fileManager" },
 ];
 
 // 宽度按底部那一行算：7 个 32px 按钮 + 6 个 4px 间距 + 两组之间多留 4px + 左右内边距 1rem + 右边框 1px，
@@ -699,7 +707,7 @@ function DisplayMenu({ webAuthEnabled, onAppearance, onEditCustomCss, onWebLogou
                 <DropdownMenuItem
                   key={option.value}
                   onClick={() => {
-                    void i18n.changeLanguage(option.value);
+                    void switchI18nLanguage(option.value);
                   }}
                 >
                   <span className="flex-1">{option.label}</span>
@@ -1132,15 +1140,17 @@ export const ConversationSidebar = React.memo(
           </SidebarGroup>
 
           {/* 收成图标栏时：会话只显示标题首字，停留一秒浮出完整标题 */}
-          <SidebarGroup className="hidden min-h-0 flex-1 flex-col px-0 group-data-[collapsible=icon]:flex">
-            <ConversationRail
-              conversations={conversations}
-              activeId={activeId}
-              hasMore={hasMore}
-              loadMore={loadMore}
-              onSelect={onSelect}
-            />
-          </SidebarGroup>
+          {showRail ? (
+            <SidebarGroup className="hidden min-h-0 flex-1 flex-col px-0 group-data-[collapsible=icon]:flex">
+              <ConversationRail
+                conversations={conversations}
+                activeId={activeId}
+                hasMore={hasMore}
+                loadMore={loadMore}
+                onSelect={onSelect}
+              />
+            </SidebarGroup>
+          ) : null}
 
           <SidebarGroup
             className={cn("min-h-0 flex-1", pickerOpen ? "hidden" : SIDEBAR_ICON_MODE_HIDDEN_CLASS)}
@@ -1255,9 +1265,9 @@ export const ConversationSidebar = React.memo(
               }}
             >
               <div className="flex items-center gap-1">
-                <h2 className="min-w-0 flex-1 truncate px-1 text-sm font-semibold">{t("settings:assistants.title")}</h2>
+                <h2 className="min-w-0 flex-1 truncate px-1 text-sm font-semibold">{t("page_titles.assistants_title")}</h2>
                 <Button asChild variant="ghost" size="sm" className="h-7">
-                  <Link to="/settings/assistants?new=1"><Plus />{t("settings:common.create")}</Link>
+                  <Link to="/settings/assistants?new=1"><Plus />{t("page_titles.create")}</Link>
                 </Button>
                 <Button asChild variant="ghost" size="sm" className="h-7 px-2">
                   <Link to="/settings/assistants">{t("conversation_sidebar.manage_assistants")}</Link>
@@ -1391,20 +1401,28 @@ export const ConversationSidebar = React.memo(
             </SidebarIconTooltip>
           </ButtonGroup>
 
-          <AppearanceDialog open={appearanceOpen} onOpenChange={setAppearanceOpen} />
-          <CustomThemeDialog
-            open={customThemeOpen}
-            onOpenChange={setCustomThemeOpen}
-            initialCss={customThemeCss}
-            onSave={handleCustomThemeSave}
-          />
+          {appearanceOpen ? (
+            <LazyBoundary namespaces={APPEARANCE_I18N_NAMESPACES}>
+              <AppearanceDialog open={appearanceOpen} onOpenChange={setAppearanceOpen} />
+            </LazyBoundary>
+          ) : null}
+          {customThemeOpen ? (
+            <LazyBoundary>
+              <CustomThemeDialog
+                open={customThemeOpen}
+                onOpenChange={setCustomThemeOpen}
+                initialCss={customThemeCss}
+                onSave={handleCustomThemeSave}
+              />
+            </LazyBoundary>
+          ) : null}
 
           {canDistill && (
             <div
               data-testid="sidebar-distill-actions"
               className="flex items-center gap-1 group-data-[collapsible=icon]:flex-col"
             >
-              <SidebarIconTooltip label={t("settings:nav.distill")} collapsedOnly>
+              <SidebarIconTooltip label={t("page_titles.distill")} collapsedOnly>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1416,7 +1434,7 @@ export const ConversationSidebar = React.memo(
                 >
                   <Link
                     to="/distill"
-                    aria-label={t("settings:nav.distill")}
+                    aria-label={t("page_titles.distill")}
                     onClick={() => {
                       setPickerOpen(false);
                       if (isMobile) setOpenMobile(false);
@@ -1424,7 +1442,7 @@ export const ConversationSidebar = React.memo(
                   >
                     <AppearanceIcon slot="settings/distill_title" className="size-4 shrink-0" />
                     <span className={SIDEBAR_ICON_MODE_HIDDEN_CLASS}>
-                      {t("settings:nav.distill")}
+                      {t("page_titles.distill")}
                     </span>
                   </Link>
                 </Button>

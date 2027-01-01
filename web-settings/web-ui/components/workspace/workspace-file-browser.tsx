@@ -64,7 +64,13 @@ import {
   workspaceApi,
   workspaceFileUrl,
 } from "@overlay/lib/workspace";
-import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
+
+const WorkspaceTextEditor = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-text-editor").then((m) => ({
+    default: m.WorkspaceTextEditor,
+  })),
+);
 import type {
   WorkspaceFileContent,
   WorkspaceFileEntry,
@@ -723,28 +729,35 @@ export function WorkspaceFileBrowser({
             </details>
           </DialogHeader>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <WorkspaceTextEditor
-              workspaceSession={session}
-              readingKey={JSON.stringify([workspaceId, editor?.area === "LINUX" ? linuxTopologyKey : topologyKey, editor?.area, editor?.path])}
-              readingScene={session.editable && !staleEditorTopology ? "edit" : "preview"}
-              key={`${workspaceId}:${editor?.area}:${editor?.path}`}
-              value={editorDraft}
-              onChange={setEditorDraft}
-              readOnly={!session.editable || !session.revision || staleEditorTopology}
-              fileName={editor?.path}
-              tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
-              onOpenFile={file => void openEditorFile(file)}
-              className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
-              previewContext={
-                editor
-                  ? {
-                      workspaceId,
-                      area: editor.area,
-                      baseDir: parentWorkspacePath(editor.path),
-                    }
-                  : null
-              }
-            />
+            {editor != null ? (
+              <LazyBoundary
+                resetKey={`${workspaceId}:${editor.area}:${editor.path}`}
+                fallback={<LazyLoadingFallback />}
+              >
+                <WorkspaceTextEditor
+                  workspaceSession={session}
+                  readingKey={JSON.stringify([workspaceId, editor?.area === "LINUX" ? linuxTopologyKey : topologyKey, editor?.area, editor?.path])}
+                  readingScene={session.editable && !staleEditorTopology ? "edit" : "preview"}
+                  key={`${workspaceId}:${editor?.area}:${editor?.path}`}
+                  value={editorDraft}
+                  onChange={setEditorDraft}
+                  readOnly={!session.editable || !session.revision || staleEditorTopology}
+                  fileName={editor?.path}
+                  tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
+                  onOpenFile={file => void openEditorFile(file)}
+                  className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
+                  previewContext={
+                    editor
+                      ? {
+                          workspaceId,
+                          area: editor.area,
+                          baseDir: parentWorkspacePath(editor.path),
+                        }
+                      : null
+                  }
+                />
+              </LazyBoundary>
+            ) : null}
           </div>
           <WorkspaceEditorDialogFooter
             session={session}

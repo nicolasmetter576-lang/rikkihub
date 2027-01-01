@@ -103,7 +103,7 @@ export function WorkspaceSends({ owner, target, status, onReview, retryFork, wai
               </summary>
               <p className="my-1 select-text whitespace-pre-wrap wrap-anywhere">{draft.text}</p>
               {draft.parts.map((part, index) => <div key={index}>{part.type === "document" ? part.fileName :
-                t("tavern:scripts.recoverPart", { number: index + 1 })}</div>)}
+                t("common:chat_core.tavern_scripts_recover_part", { number: index + 1 })}</div>)}
             </details>
             {(phase === "unknown" || phase === "cancel_unknown") && (
               <Button size="sm" variant="outline" onClick={() => void checkPendingSend(id)}>

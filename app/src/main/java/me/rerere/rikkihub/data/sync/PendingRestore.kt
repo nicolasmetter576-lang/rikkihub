@@ -10,9 +10,13 @@ import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 internal fun restoreGeneration(noBackupFilesDir: File): String {
     val file = File(noBackupFilesDir, "backup-restore/generation")
@@ -39,13 +43,15 @@ internal class PendingRestore(
 
     fun hasPending(): Boolean = pending.isDirectory
 
-    fun createStagingDirectory(): File {
+    fun createStagingDirectory(): File = synchronized(stagingLock) {
         check(!pending.exists()) { "A backup restore is already pending. Restart the app first." }
         check(root.isDirectory || root.mkdirs()) { "Cannot create backup staging directory" }
-        return Files.createTempDirectory(root.toPath(), "preparing-").toFile()
+        val dir = Files.createTempDirectory(root.toPath(), "preparing-").toFile()
+        thisProcessStagingDirs.add(dir.absolutePath)
+        dir
     }
 
-    fun publish(staging: File) {
+    fun publish(staging: File) = synchronized(stagingLock) {
         check(!pending.exists()) { "A backup restore is already pending. Restart the app first." }
         move(staging, pending)
     }
@@ -373,8 +379,101 @@ internal class PendingRestore(
     @Serializable
     private data class RestoreEntry(val path: String, val install: Boolean, val hadOriginal: Boolean)
 
+    internal enum class PendingProbeResult {
+        ROOT_ABSENT,
+        PENDING_ABSENT,
+        PRESENT,
+        UNCERTAIN_OR_INVALID,
+    }
+
     companion object {
         const val RESTORE_META_FILE_NAME = "restore_meta.json"
+        private const val RESTORE_ROOT_NAME = "backup-restore"
+        private val stagingLock = Any()
+        private val thisProcessStagingDirs = ConcurrentHashMap.newKeySet<String>()
+
+        /**
+         * Constant-time O(1) NOFOLLOW probe for `noBackupFilesDir/backup-restore/pending`.
+         * Never checks `journal.json` alone because `publish` atomically moves the whole directory.
+         */
+        fun probePending(noBackupFilesDir: File): PendingProbeResult {
+            val root = File(noBackupFilesDir, RESTORE_ROOT_NAME)
+            try {
+                val rootAttrs = Files.readAttributes(
+                    root.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (rootAttrs.isSymbolicLink || !rootAttrs.isDirectory) {
+                    return PendingProbeResult.UNCERTAIN_OR_INVALID
+                }
+            } catch (_: NoSuchFileException) {
+                return PendingProbeResult.ROOT_ABSENT
+            } catch (_: Throwable) {
+                return PendingProbeResult.UNCERTAIN_OR_INVALID
+            }
+            val pending = File(root, "pending")
+            return try {
+                val pendingAttrs = Files.readAttributes(
+                    pending.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (pendingAttrs.isDirectory && !pendingAttrs.isSymbolicLink) {
+                    PendingProbeResult.PRESENT
+                } else {
+                    PendingProbeResult.UNCERTAIN_OR_INVALID
+                }
+            } catch (_: NoSuchFileException) {
+                PendingProbeResult.PENDING_ABSENT
+            } catch (_: Throwable) {
+                PendingProbeResult.UNCERTAIN_OR_INVALID
+            }
+        }
+
+        /**
+         * Cleans leftover `completed-*` and pre-startup `preparing-*` directories on the fast path
+         * without touching any staging directory created in this process or racing an active backup/restore.
+         */
+        fun cleanupStaleDirectories(
+            noBackupFilesDir: File,
+            createdBeforeMillis: Long,
+            canDelete: () -> Boolean,
+        ) {
+            if (!canDelete()) return
+            val root = File(noBackupFilesDir, RESTORE_ROOT_NAME)
+            val candidates = synchronized(stagingLock) {
+                if (!canDelete()) return
+                val rootAttrs = runCatching {
+                    Files.readAttributes(root.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                }.getOrNull() ?: return
+                if (rootAttrs.isSymbolicLink || !rootAttrs.isDirectory) return
+                root.listFiles().orEmpty().filter { entry ->
+                    val name = entry.name
+                    if (!name.startsWith("completed-") && !name.startsWith("preparing-")) return@filter false
+                    if (entry.absolutePath in thisProcessStagingDirs) return@filter false
+                    if (name.startsWith("preparing-")) {
+                        val mtime = runCatching {
+                            Files.readAttributes(
+                                entry.toPath(),
+                                BasicFileAttributes::class.java,
+                                LinkOption.NOFOLLOW_LINKS,
+                            ).lastModifiedTime().toMillis()
+                        }.getOrNull() ?: return@filter false
+                        mtime <= createdBeforeMillis
+                    } else {
+                        true
+                    }
+                }
+            }
+            for (entry in candidates) {
+                val allowed = synchronized(stagingLock) {
+                    canDelete() && entry.absolutePath !in thisProcessStagingDirs
+                }
+                if (!allowed) return
+                WorkspaceSafeDelete.deleteTreeNoFollow(entry)
+            }
+        }
 
         fun resolveInside(root: File, relativePath: String): File {
             require(relativePath.isNotBlank() && !relativePath.startsWith('/') &&

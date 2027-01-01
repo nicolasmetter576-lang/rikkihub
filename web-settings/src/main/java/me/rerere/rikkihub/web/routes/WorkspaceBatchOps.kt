@@ -5,9 +5,12 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receiveChannel
 import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -189,16 +192,18 @@ internal suspend fun writeArchiveToTempFile(
     tempDir: File,
     maxOutputBytes: Long = MAX_ARCHIVE_OUTPUT_BYTES,
     export: suspend (OutputStream) -> Unit,
-): File {
+): File = withContext(Dispatchers.IO) {
     tempDir.mkdirs()
     val tmp = File.createTempFile("workspace-archive-", ".zip", tempDir)
     try {
         WorkspaceBoundedOutputStream(tmp.outputStream().buffered(), maxOutputBytes).use { out ->
             export(out)
         }
-        return tmp
+        tmp
     } catch (error: Throwable) {
-        tmp.delete()
+        withContext(NonCancellable + Dispatchers.IO) {
+            tmp.delete()
+        }
         throw error
     }
 }

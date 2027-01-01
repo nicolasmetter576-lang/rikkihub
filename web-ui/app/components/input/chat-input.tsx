@@ -31,7 +31,7 @@ import { toast } from "sonner";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { sendOnEnterSetting } from "~/hooks/use-submit-key";
-import { AssistantQuickConfigDialog } from "./assistant-quick-config";
+import { LazyBoundary } from "~/components/lazy-boundary";
 import { useCurrentModel } from "~/hooks/use-current-model";
 import { useCodexControls, CodexNotice } from "./codex-controls";
 import { ModelList } from "~/components/input/model-list";
@@ -60,8 +60,20 @@ import { cn } from "~/lib/utils";
 import type { DraftEntry, InsertDraft, StoppedQuote } from "~/lib/draft-insertion";
 import { createLongPress } from "@overlay/lib/long-press";
 import { useStopPress } from "~/hooks/use-work";
-import { FileManagerPickDialog } from "@overlay/components/file-manager/file-manager-pick-dialog";
 import { updateQubaguConfig } from "@overlay/lib/qubagu";
+
+const FileManagerPickDialog = React.lazy(() =>
+  import("@overlay/components/file-manager/file-manager-pick-dialog").then((m) => ({
+    default: m.FileManagerPickDialog,
+  })),
+);
+const AssistantQuickConfigDialog = React.lazy(() =>
+  import("./assistant-quick-config").then((m) => ({
+    default: m.AssistantQuickConfigDialog,
+  })),
+);
+const FILE_MANAGER_PICK_I18N_NAMESPACES = ["fileManager", "workspace", "settings"] as const;
+const TAVERN_QUICK_I18N_NAMESPACES = ["tavern", "settings"] as const;
 import { useWorkspaceFileCompletion } from "@overlay/hooks/use-workspace-file-completion";
 import { WorkspaceCompletionPopup } from "@overlay/components/input/workspace-completion-popup";
 import {
@@ -622,7 +634,6 @@ function ChatInputInner({
   const cliAgentId = conversation ? conversation.cliSession?.agentId : homeCliAgentId;
   const isCliSession = Boolean(cliAgentId);
   const { currentProvider } = useCurrentModel();
-  const { t: settingsText } = useTranslation("settings");
   const planUnavailable = !isCliSession && !resolvingCli && currentProvider?.type === "siwc" && !settings?.canUseSiwc;
   const codex = useCodexControls(conversation?.id, isCliSession);
   const agy = !isEditing && cliAgentId === "builtin:agy";
@@ -669,7 +680,6 @@ function ChatInputInner({
   const [uploadMenuOpen, setUploadMenuOpen] = React.useState(false);
   const uploadMenuPointerDownRef = React.useRef(false);
   const [scriptManager,setScriptManager]=React.useState<string>();
-  const {t: tTavern}=useTranslation("tavern");
   const [fileManagerOpen, setFileManagerOpen] = React.useState(false);
   const [promptSwitchesOpen, setPromptSwitchesOpen] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -1488,7 +1498,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
-          {planUnavailable && <p className="text-sm text-muted-foreground">{settingsText("siwcPersonalChat")}</p>}
+          {planUnavailable && <p className="text-sm text-muted-foreground">{t("common:chat_core.siwc_personal_chat")}</p>}
           {codex && <CodexNotice key={conversation?.id} controls={codex} />}
           {notes}
           {attachments.length > 0 ? (
@@ -1818,7 +1828,7 @@ function ChatInputInner({
                       />
                     ) : null}
                     {hasScriptMenu && scriptOwner && (
-                      <MoreTile icon="tool/prompt" label={tTavern("scripts.title")} testId="chat-more-scripts"
+                      <MoreTile icon="tool/prompt" label={t("common:chat_core.tavern_scripts_title")} testId="chat-more-scripts"
                         disabled={!ready || disabled} onClick={()=>{
                           setUploadMenuOpen(false);
                           setScriptManager(scriptOwner.id);
@@ -1885,23 +1895,27 @@ function ChatInputInner({
                   )}
                 </PopoverContent>
               </Popover>
-              {canFileManager ? (
-                <FileManagerPickDialog
-                  open={fileManagerOpen}
-                  onOpenChange={setFileManagerOpen}
-                  onPicked={(files) => void toMessageParts(files, askCompress).then(onAddParts)}
-                />
+              {canFileManager && fileManagerOpen ? (
+                <LazyBoundary namespaces={FILE_MANAGER_PICK_I18N_NAMESPACES}>
+                  <FileManagerPickDialog
+                    open={fileManagerOpen}
+                    onOpenChange={setFileManagerOpen}
+                    onPicked={(files) => void toMessageParts(files, askCompress).then(onAddParts)}
+                  />
+                </LazyBoundary>
               ) : null}
               {imageSendDialog}
-              {canTavern ? (
-                <AssistantQuickConfigDialog
-                  open={promptSwitchesOpen}
-                  onClose={() => setPromptSwitchesOpen(false)}
-                  onOpenSettings={(assistantId) => {
-                    setPromptSwitchesOpen(false);
-                    navigate(`/settings/assistants/${assistantId}`);
-                  }}
-                />
+              {canTavern && promptSwitchesOpen ? (
+                <LazyBoundary namespaces={TAVERN_QUICK_I18N_NAMESPACES}>
+                  <AssistantQuickConfigDialog
+                    open={promptSwitchesOpen}
+                    onClose={() => setPromptSwitchesOpen(false)}
+                    onOpenSettings={(assistantId) => {
+                      setPromptSwitchesOpen(false);
+                      navigate(`/settings/assistants/${assistantId}`);
+                    }}
+                  />
+                </LazyBoundary>
               ) : null}
               {canSearch ? <SearchPickerButton codex={codex} disabled={!canSwitchModel} /> : null}
               {canMcp ? <McpPickerButton disabled={!canSwitchModel} /> : null}

@@ -22,69 +22,7 @@ import type { BoardPaneMode } from "~/lib/board-bridge";
 import { resolveBoardSurfaceBg, resolveDockVars } from "~/lib/board-theme";
 import { cn } from "~/lib/utils";
 
-export function BoardToggle({ controller }: { controller: BoardController }) {
-  const { t } = useTranslation("board");
-  const { board, paneOpen, setPaneOpen, hasUpdate } = controller;
-  if (!controller.conversationId && !controller.home) return null;
-  if (!board) {
-    const label = t(controller.error ? "banner.retry" : "tools.start");
-    return (
-      <Button
-        variant="ghost"
-        size="sm"
-        className="h-8 gap-1 px-2"
-        title={label}
-        aria-label={label}
-        disabled={controller.loading}
-        data-testid="board-toggle-button"
-        onClick={() =>
-          controller.error ? void controller.refetch() : controller.setTool("library")
-        }
-      >
-        {controller.loading ? (
-          <LoaderCircle className="size-4 animate-spin" />
-        ) : controller.error ? (
-          <RefreshCw className="size-4" />
-        ) : (
-          <LayoutDashboard className="size-4" />
-        )}
-        <span className="hidden sm:inline">{t("title")}</span>
-      </Button>
-    );
-  }
-  const maintaining = board.status.maintaining;
-  const stale = board.status.stale;
-  const label = paneOpen ? t("closeBoard") : t("openBoard");
-  return (
-    <Button
-      ref={controller.boardToggle}
-      type="button"
-      variant={paneOpen ? "secondary" : "ghost"}
-      size="sm"
-      className="relative h-8 max-w-36 shrink-0 gap-1 px-2"
-      title={board.name ? `${label} · ${board.name}` : label}
-      aria-label={label}
-      aria-expanded={paneOpen}
-      data-testid="board-toggle-button"
-      onClick={() => setPaneOpen(!paneOpen)}
-    >
-      {maintaining ? (
-        <LoaderCircle className="size-4 animate-spin text-primary" />
-      ) : (
-        <LayoutDashboard className="size-4" />
-      )}
-      <span className="hidden truncate sm:inline">{t("title")}</span>
-      {!paneOpen && (hasUpdate || stale) ? (
-        <span
-          className={cn(
-            "absolute top-1 right-1 size-2 rounded-full",
-            hasUpdate ? "bg-primary" : "bg-amber-500",
-          )}
-        />
-      ) : null}
-    </Button>
-  );
-}
+export { BoardToggle } from "~/components/board/board-toggle";
 
 export interface BoardPaneProps {
   controller: BoardController;

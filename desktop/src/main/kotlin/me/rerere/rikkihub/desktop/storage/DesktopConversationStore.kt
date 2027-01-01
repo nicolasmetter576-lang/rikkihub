@@ -21,6 +21,7 @@ import me.rerere.rikkihub.web.NotFoundException
 import java.security.MessageDigest
 import java.sql.Connection
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -250,6 +251,8 @@ class DesktopConversationStore(
     }
 
     private val undoEntries = ConcurrentHashMap<String, UndoEntry>()
+
+    internal val fullLoadCount = AtomicInteger(0)
 
     private val _events = MutableSharedFlow<DesktopStoreEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<DesktopStoreEvent> = _events.asSharedFlow()
@@ -528,7 +531,12 @@ class DesktopConversationStore(
             }
 
             if (initialNodes.isNotEmpty()) {
-                ftsIndex.indexConversationInTx(conn, id.toString(), title, now, initialNodes)
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = id.toString(),
+                    changedNodes = initialNodes,
+                    assumeAbsent = true,
+                )
             }
 
             val changeId = appendSyncChangeInTx(
@@ -608,7 +616,12 @@ class DesktopConversationStore(
                 }
                 val nodes = listOf(newNode)
                 upsertMessageNodeInTx(conn, conversationId, 0, newNode)
-                ftsIndex.indexConversationInTx(conn, conversationId.toString(), title, now, nodes)
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = conversationId.toString(),
+                    changedNodes = nodes,
+                    assumeAbsent = true,
+                )
                 val changeId = appendSyncChangeInTx(
                     conn = conn,
                     conversationId = conversationId,
@@ -648,7 +661,11 @@ class DesktopConversationStore(
                     revision = nextRevision,
                     replyEpoch = existing.replyEpoch,
                 )
-                ftsIndex.indexConversationInTx(conn, conversationId.toString(), existing.title, now, nextNodes)
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = conversationId.toString(),
+                    changedNodes = listOf(newNode),
+                )
                 val changeId = appendSyncChangeInTx(
                     conn = conn,
                     conversationId = conversationId,
@@ -691,6 +708,8 @@ class DesktopConversationStore(
 
             val mutableNodes = existing.messageNodes.toMutableList()
             val changedIds = mutableListOf<Uuid>()
+            val removedTailIds = mutableListOf<Uuid>()
+            val ftsChangedNode: DesktopMessageNode
             var nextReplyEpoch = existing.replyEpoch
 
             val targetIndex = when {
@@ -722,12 +741,14 @@ class DesktopConversationStore(
                 val updatedNode = target.copy(messages = nextMessages, selectIndex = nextSelectIndex)
                 mutableNodes[targetIndex] = updatedNode
                 changedIds.add(updatedNode.id)
+                ftsChangedNode = updatedNode
 
                 if (truncateAfterTargetNode && targetIndex + 1 < mutableNodes.size) {
                     val removedTail = mutableNodes.subList(targetIndex + 1, mutableNodes.size).toList()
                     for (removed in removedTail) {
-                        deleteMessageNodeInTx(conn, removed.id)
+                        deleteMessageNodeInTx(conn, conversationId, removed.id)
                         changedIds.add(removed.id)
+                        removedTailIds.add(removed.id)
                     }
                     mutableNodes.subList(targetIndex + 1, mutableNodes.size).clear()
                     if (removedTail.isNotEmpty() && nextReplyEpoch == existing.replyEpoch) {
@@ -744,6 +765,7 @@ class DesktopConversationStore(
                 val insertIndex = mutableNodes.size
                 mutableNodes.add(newNode)
                 changedIds.add(newNode.id)
+                ftsChangedNode = newNode
                 upsertMessageNodeInTx(conn, conversationId, insertIndex, newNode)
             }
 
@@ -755,7 +777,12 @@ class DesktopConversationStore(
                 revision = nextRevision,
                 replyEpoch = nextReplyEpoch,
             )
-            ftsIndex.indexConversationInTx(conn, conversationId.toString(), existing.title, now, mutableNodes)
+            ftsIndex.replaceNodesInTx(
+                conn = conn,
+                conversationId = conversationId.toString(),
+                changedNodes = listOf(ftsChangedNode),
+                removedNodeIds = removedTailIds,
+            )
             val changeId = appendSyncChangeInTx(
                 conn = conn,
                 conversationId = conversationId,
@@ -792,6 +819,7 @@ class DesktopConversationStore(
     ): DesktopEditMessageResult {
         val now = nowMillis()
         lateinit var result: DesktopEditMessageResult
+        lateinit var pendingUndo: UndoEntry.EditMessage
         database.writeTransaction { conn ->
             val existing = loadConversationInTx(conn, conversationId, includeDeleted = false)
                 ?: throw NotFoundException("Conversation not found")
@@ -815,12 +843,14 @@ class DesktopConversationStore(
             val mutableNodes = existing.messageNodes.toMutableList()
             mutableNodes[nodeIndex] = updatedNode
             val changedIds = mutableListOf(updatedNode.id)
+            val removedTailIds = mutableListOf<Uuid>()
 
             if (truncateFollowingNodes && nodeIndex + 1 < mutableNodes.size) {
                 val removedTail = mutableNodes.subList(nodeIndex + 1, mutableNodes.size).toList()
                 for (removed in removedTail) {
-                    deleteMessageNodeInTx(conn, removed.id)
+                    deleteMessageNodeInTx(conn, conversationId, removed.id)
                     changedIds.add(removed.id)
+                    removedTailIds.add(removed.id)
                 }
                 mutableNodes.subList(nodeIndex + 1, mutableNodes.size).clear()
             }
@@ -836,7 +866,12 @@ class DesktopConversationStore(
                 revision = nextRevision,
                 replyEpoch = nextReplyEpoch,
             )
-            ftsIndex.indexConversationInTx(conn, conversationId.toString(), existing.title, now, mutableNodes)
+            ftsIndex.replaceNodesInTx(
+                conn = conn,
+                conversationId = conversationId.toString(),
+                changedNodes = listOf(updatedNode),
+                removedNodeIds = removedTailIds,
+            )
             val changeId = appendSyncChangeInTx(
                 conn = conn,
                 conversationId = conversationId,
@@ -858,8 +893,7 @@ class DesktopConversationStore(
             )
 
             val undoToken = Uuid.random().toString()
-            pruneExpiredUndos(now)
-            undoEntries[undoToken] = UndoEntry.EditMessage(
+            pendingUndo = UndoEntry.EditMessage(
                 conversationId = conversationId,
                 expiresAt = now + UNDO_TTL_MILLIS,
                 nodeId = updatedNode.id,
@@ -877,6 +911,8 @@ class DesktopConversationStore(
                 replyPathKey = nextConversation.replyPathKey,
             )
         }
+        pruneExpiredUndos(now)
+        undoEntries[result.undoToken] = pendingUndo
         emitListAndChange(result.conversation.id, result.conversation.assistantId, CHANGE_EDIT, now)
         return result
     }
@@ -907,10 +943,14 @@ class DesktopConversationStore(
             val nextRevision = existing.revision + 1
             val nextReplyEpoch = existing.replyEpoch + 1
 
-            conn.prepareStatement("UPDATE message_node SET select_index = ? WHERE id = ?").use { ps ->
+            conn.prepareStatement(
+                "UPDATE message_node SET select_index = ? WHERE id = ? AND conversation_id = ?",
+            ).use { ps ->
                 ps.setInt(1, selectIndex)
                 ps.setString(2, nodeId.toString())
-                ps.executeUpdate()
+                ps.setString(3, conversationId.toString())
+                val updatedRows = ps.executeUpdate()
+                if (updatedRows != 1) throw ConflictException("Message node does not belong to conversation")
             }
             updateConversationHeaderInTx(
                 conn = conn,
@@ -952,6 +992,7 @@ class DesktopConversationStore(
     ): DesktopDeleteMessageResult {
         val now = nowMillis()
         lateinit var result: DesktopDeleteMessageResult
+        lateinit var pendingUndo: UndoEntry.DeleteMessage
         database.writeTransaction { conn ->
             val existing = loadConversationInTx(conn, conversationId, includeDeleted = false)
                 ?: throw NotFoundException("Conversation not found")
@@ -972,8 +1013,8 @@ class DesktopConversationStore(
                 removedWholeNode = true
                 mutableNodes.removeAt(nodeIndex)
                 removedNodeIds.add(node.id)
-                deleteMessageNodeInTx(conn, node.id)
-                reindexMessageNodesInTx(conn, mutableNodes)
+                deleteMessageNodeInTx(conn, conversationId, node.id)
+                reindexMessageNodesInTx(conn, conversationId, mutableNodes)
             } else {
                 removedWholeNode = false
                 val remaining = node.messages.filterIndexed { i, _ -> i != versionIndex }
@@ -1001,7 +1042,19 @@ class DesktopConversationStore(
                 revision = nextRevision,
                 replyEpoch = nextReplyEpoch,
             )
-            ftsIndex.indexConversationInTx(conn, conversationId.toString(), existing.title, now, mutableNodes)
+            if (removedWholeNode) {
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = conversationId.toString(),
+                    removedNodeIds = listOf(node.id),
+                )
+            } else {
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = conversationId.toString(),
+                    changedNodes = listOfNotNull(updatedNode),
+                )
+            }
             val changeId = appendSyncChangeInTx(
                 conn = conn,
                 conversationId = conversationId,
@@ -1023,8 +1076,7 @@ class DesktopConversationStore(
             )
 
             val undoToken = Uuid.random().toString()
-            pruneExpiredUndos(now)
-            undoEntries[undoToken] = UndoEntry.DeleteMessage(
+            pendingUndo = UndoEntry.DeleteMessage(
                 conversationId = conversationId,
                 expiresAt = now + UNDO_TTL_MILLIS,
                 nodeId = node.id,
@@ -1044,6 +1096,8 @@ class DesktopConversationStore(
                 updatedNodeIndex = updatedNodeIndex,
             )
         }
+        pruneExpiredUndos(now)
+        undoEntries[result.undoToken] = pendingUndo
         emitListAndChange(result.conversation.id, result.conversation.assistantId, CHANGE_DELETE_MESSAGE, now)
         return result
     }
@@ -1059,98 +1113,119 @@ class DesktopConversationStore(
         pruneExpiredUndos(now)
         val entry = undoEntries.remove(undoToken)
             ?: throw NotFoundException("Undo token not found or expired")
-        if (entry.conversationId != conversationId || now > entry.expiresAt) {
+        if (now > entry.expiresAt) {
+            throw ConflictException("Undo token expired or conversation mismatch")
+        }
+        if (entry.conversationId != conversationId) {
+            // Preserve the valid token for its owning conversation.
+            undoEntries.putIfAbsent(undoToken, entry)
             throw ConflictException("Undo token expired or conversation mismatch")
         }
 
-        val updated = database.writeTransaction { conn ->
-            val existing = loadConversationInTx(conn, conversationId, includeDeleted = false)
-                ?: throw NotFoundException("Conversation not found")
-            val mutableNodes = existing.messageNodes.toMutableList()
-            val changedNodeId: Uuid
+        val updated = try {
+            database.writeTransaction { conn ->
+                val existing = loadConversationInTx(conn, conversationId, includeDeleted = false)
+                    ?: throw NotFoundException("Conversation not found")
+                val mutableNodes = existing.messageNodes.toMutableList()
+                val changedNodeId: Uuid
+                val ftsChangedNode: DesktopMessageNode
 
-            when (entry) {
-                is UndoEntry.DeleteMessage -> {
-                    changedNodeId = entry.nodeId
-                    val existingIdx = mutableNodes.indexOfFirst { it.id == entry.nodeId }
-                    if (existingIdx >= 0) {
-                        val current = mutableNodes[existingIdx]
-                        val nextMsgs = current.messages.toMutableList()
-                        if (nextMsgs.none { it.id == entry.removedMessage.id }) {
-                            val insertAt = entry.removedVersionIndex.coerceIn(0, nextMsgs.size)
-                            nextMsgs.add(insertAt, entry.removedMessage)
-                        }
-                        val nextExt = if (entry.messageExtension != null) {
-                            current.storedExtensions + (entry.removedMessage.id to entry.messageExtension)
+                when (entry) {
+                    is UndoEntry.DeleteMessage -> {
+                        changedNodeId = entry.nodeId
+                        val existingIdx = mutableNodes.indexOfFirst { it.id == entry.nodeId }
+                        if (existingIdx >= 0) {
+                            val current = mutableNodes[existingIdx]
+                            val nextMsgs = current.messages.toMutableList()
+                            if (nextMsgs.none { it.id == entry.removedMessage.id }) {
+                                val insertAt = entry.removedVersionIndex.coerceIn(0, nextMsgs.size)
+                                nextMsgs.add(insertAt, entry.removedMessage)
+                            }
+                            val nextExt = if (entry.messageExtension != null) {
+                                current.storedExtensions + (entry.removedMessage.id to entry.messageExtension)
+                            } else {
+                                current.storedExtensions
+                            }
+                            val restoredNode = current.copy(
+                                messages = nextMsgs,
+                                selectIndex = entry.previousSelectIndex.coerceIn(0, nextMsgs.lastIndex),
+                                storedExtensions = nextExt,
+                            )
+                            mutableNodes[existingIdx] = restoredNode
+                            ftsChangedNode = restoredNode
+                            upsertMessageNodeInTx(conn, conversationId, existingIdx, restoredNode)
                         } else {
-                            current.storedExtensions
+                            val restoredExt = entry.messageExtension?.let { mapOf(entry.removedMessage.id to it) }.orEmpty()
+                            val restoredNode = DesktopMessageNode(
+                                id = entry.nodeId,
+                                messages = listOf(entry.removedMessage),
+                                selectIndex = 0,
+                                storedExtensions = restoredExt,
+                            )
+                            val insertAt = entry.nodeIndex.coerceIn(0, mutableNodes.size)
+                            mutableNodes.add(insertAt, restoredNode)
+                            ftsChangedNode = restoredNode
+                            upsertMessageNodeInTx(conn, conversationId, insertAt, restoredNode)
+                            reindexMessageNodesInTx(conn, conversationId, mutableNodes)
                         }
-                        val restoredNode = current.copy(
-                            messages = nextMsgs,
-                            selectIndex = entry.previousSelectIndex.coerceIn(0, nextMsgs.lastIndex),
-                            storedExtensions = nextExt,
+                    }
+
+                    is UndoEntry.EditMessage -> {
+                        changedNodeId = entry.nodeId
+                        val idx = mutableNodes.indexOfFirst { it.id == entry.nodeId }
+                        if (idx < 0) throw ConflictException("Edited node no longer exists")
+                        val current = mutableNodes[idx]
+                        val remaining = current.messages.filterNot { it.id == entry.addedMessageId }
+                        if (remaining.isEmpty()) throw ConflictException("Cannot revert only remaining version")
+                        val reverted = current.copy(
+                            messages = remaining,
+                            selectIndex = entry.previousSelectIndex.coerceIn(0, remaining.lastIndex),
                         )
-                        mutableNodes[existingIdx] = restoredNode
-                        upsertMessageNodeInTx(conn, conversationId, existingIdx, restoredNode)
-                    } else {
-                        val restoredExt = entry.messageExtension?.let { mapOf(entry.removedMessage.id to it) }.orEmpty()
-                        val restoredNode = DesktopMessageNode(
-                            id = entry.nodeId,
-                            messages = listOf(entry.removedMessage),
-                            selectIndex = 0,
-                            storedExtensions = restoredExt,
-                        )
-                        val insertAt = entry.nodeIndex.coerceIn(0, mutableNodes.size)
-                        mutableNodes.add(insertAt, restoredNode)
-                        upsertMessageNodeInTx(conn, conversationId, insertAt, restoredNode)
-                        reindexMessageNodesInTx(conn, mutableNodes)
+                        mutableNodes[idx] = reverted
+                        ftsChangedNode = reverted
+                        upsertMessageNodeInTx(conn, conversationId, idx, reverted)
                     }
                 }
 
-                is UndoEntry.EditMessage -> {
-                    changedNodeId = entry.nodeId
-                    val idx = mutableNodes.indexOfFirst { it.id == entry.nodeId }
-                    if (idx < 0) throw ConflictException("Edited node no longer exists")
-                    val current = mutableNodes[idx]
-                    val remaining = current.messages.filterNot { it.id == entry.addedMessageId }
-                    if (remaining.isEmpty()) throw ConflictException("Cannot revert only remaining version")
-                    val reverted = current.copy(
-                        messages = remaining,
-                        selectIndex = entry.previousSelectIndex.coerceIn(0, remaining.lastIndex),
-                    )
-                    mutableNodes[idx] = reverted
-                    upsertMessageNodeInTx(conn, conversationId, idx, reverted)
-                }
+                val nextRevision = existing.revision + 1
+                val nextReplyEpoch = existing.replyEpoch + 1
+                updateConversationHeaderInTx(
+                    conn = conn,
+                    id = conversationId,
+                    updateAt = now,
+                    revision = nextRevision,
+                    replyEpoch = nextReplyEpoch,
+                )
+                ftsIndex.replaceNodesInTx(
+                    conn = conn,
+                    conversationId = conversationId.toString(),
+                    changedNodes = listOf(ftsChangedNode),
+                )
+                val changeId = appendSyncChangeInTx(
+                    conn = conn,
+                    conversationId = conversationId,
+                    parentChangeId = existing.headChangeId,
+                    changeKind = CHANGE_RESTORE_MESSAGE,
+                    nodes = mutableNodes,
+                    changedNodeIds = listOf(changedNodeId),
+                    localRevision = nextRevision,
+                    localGeneration = existing.generation,
+                    now = now,
+                )
+                existing.copy(
+                    messageNodes = mutableNodes,
+                    updateAt = now,
+                    revision = nextRevision,
+                    replyEpoch = nextReplyEpoch,
+                    headChangeId = changeId,
+                )
             }
-
-            val nextRevision = existing.revision + 1
-            val nextReplyEpoch = existing.replyEpoch + 1
-            updateConversationHeaderInTx(
-                conn = conn,
-                id = conversationId,
-                updateAt = now,
-                revision = nextRevision,
-                replyEpoch = nextReplyEpoch,
-            )
-            ftsIndex.indexConversationInTx(conn, conversationId.toString(), existing.title, now, mutableNodes)
-            val changeId = appendSyncChangeInTx(
-                conn = conn,
-                conversationId = conversationId,
-                parentChangeId = existing.headChangeId,
-                changeKind = CHANGE_RESTORE_MESSAGE,
-                nodes = mutableNodes,
-                changedNodeIds = listOf(changedNodeId),
-                localRevision = nextRevision,
-                localGeneration = existing.generation,
-                now = now,
-            )
-            existing.copy(
-                messageNodes = mutableNodes,
-                updateAt = now,
-                revision = nextRevision,
-                replyEpoch = nextReplyEpoch,
-                headChangeId = changeId,
-            )
+        } catch (t: Throwable) {
+            // Release claimed token if the transaction rolled back and it is still unexpired.
+            if (nowMillis() <= entry.expiresAt) {
+                undoEntries.putIfAbsent(undoToken, entry)
+            }
+            throw t
         }
         emitListAndChange(updated.id, updated.assistantId, CHANGE_RESTORE_MESSAGE, now)
         return updated
@@ -1218,7 +1293,7 @@ class DesktopConversationStore(
                 ps.setString(3, id.toString())
                 ps.executeUpdate()
             }
-            ftsIndex.indexConversationInTx(conn, id.toString(), existing.title, now, existing.messageNodes)
+            ftsIndex.indexConversationInTx(conn, id.toString(), existing.messageNodes)
             val changeId = appendSyncChangeInTx(
                 conn = conn,
                 conversationId = id,
@@ -1519,6 +1594,7 @@ class DesktopConversationStore(
         id: Uuid,
         includeDeleted: Boolean,
     ): DesktopConversation? {
+        fullLoadCount.incrementAndGet()
         val deletedClause = if (includeDeleted) "" else "AND deleted_at IS NULL"
         val header = conn.prepareStatement(
             """
@@ -1587,10 +1663,17 @@ class DesktopConversationStore(
         nodeIndex: Int,
         node: DesktopMessageNode,
     ) {
-        val existingRaw = conn.prepareStatement("SELECT messages FROM message_node WHERE id = ?").use { ps ->
+        val convIdStr = conversationId.toString()
+        val existingRow = conn.prepareStatement("SELECT conversation_id, messages FROM message_node WHERE id = ?").use { ps ->
             ps.setString(1, node.id.toString())
-            ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+            ps.executeQuery().use { rs ->
+                if (rs.next()) rs.getString(1) to rs.getString(2) else null
+            }
         }
+        if (existingRow != null && existingRow.first != convIdStr) {
+            throw ConflictException("Message node ${node.id} belongs to another conversation")
+        }
+        val existingRaw = existingRow?.second
         val dbExtensions: Map<Uuid, JsonObject> = if (existingRaw != null) {
             var extracted: Map<Uuid, JsonObject> = emptyMap()
             runCatching { decodeStoredMessages(existingRaw) { extracted = it } }
@@ -1616,30 +1699,37 @@ class DesktopConversationStore(
                 node_index = excluded.node_index,
                 messages = excluded.messages,
                 select_index = excluded.select_index
+            WHERE message_node.conversation_id = excluded.conversation_id
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, node.id.toString())
-            ps.setString(2, conversationId.toString())
+            ps.setString(2, convIdStr)
             ps.setInt(3, nodeIndex)
             ps.setString(4, encoded)
             ps.setInt(5, node.selectIndex)
-            ps.executeUpdate()
+            val rows = ps.executeUpdate()
+            if (rows != 1) {
+                throw ConflictException("Message node ${node.id} write rejected due to conversation mismatch")
+            }
         }
     }
 
-    private fun deleteMessageNodeInTx(conn: Connection, nodeId: Uuid) {
-        conn.prepareStatement("DELETE FROM message_node WHERE id = ?").use { ps ->
+    private fun deleteMessageNodeInTx(conn: Connection, conversationId: Uuid, nodeId: Uuid) {
+        conn.prepareStatement("DELETE FROM message_node WHERE id = ? AND conversation_id = ?").use { ps ->
             ps.setString(1, nodeId.toString())
+            ps.setString(2, conversationId.toString())
             ps.executeUpdate()
         }
     }
 
-    private fun reindexMessageNodesInTx(conn: Connection, nodes: List<DesktopMessageNode>) {
+    private fun reindexMessageNodesInTx(conn: Connection, conversationId: Uuid, nodes: List<DesktopMessageNode>) {
         if (nodes.isEmpty()) return
-        conn.prepareStatement("UPDATE message_node SET node_index = ? WHERE id = ?").use { ps ->
+        val convIdStr = conversationId.toString()
+        conn.prepareStatement("UPDATE message_node SET node_index = ? WHERE id = ? AND conversation_id = ?").use { ps ->
             nodes.forEachIndexed { idx, node ->
                 ps.setInt(1, idx)
                 ps.setString(2, node.id.toString())
+                ps.setString(3, convIdStr)
                 ps.addBatch()
             }
             ps.executeBatch()

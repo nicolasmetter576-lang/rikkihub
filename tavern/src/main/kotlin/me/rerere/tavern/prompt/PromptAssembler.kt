@@ -15,6 +15,7 @@ object PromptAssembler {
 
     /** ST:script.js `MAX_INJECTION_DEPTH`（getExtensionPromptMaxDepth 恒返回它）。 */
     private const val MAX_INJECTION_DEPTH = 10000
+    private val INJECTION_ROLES = listOf(PromptRole.SYSTEM, PromptRole.USER, PromptRole.ASSISTANT)
     private val NON_WORD_CHAR_REGEX = Regex("\\W")
     private val START_TAG_REGEX = Regex("<START>", RegexOption.IGNORE_CASE)
     private val LAST_CHAT_MESSAGE_MACRO_REGEX = Regex("\\{\\{lastChatMessage\\}\\}", RegexOption.IGNORE_CASE)
@@ -40,10 +41,17 @@ object PromptAssembler {
             return t + 3 - 2
         }
 
-        fun makeMessage(role: PromptRole, content: String, identifier: String): PromptMessage =
+        fun makeMessage(
+            role: PromptRole,
+            content: String,
+            identifier: String,
+            presetTokens: Int? = null,
+        ): PromptMessage =
             PromptMessage(
-                role, content, identifier,
-                if (content.isNotEmpty()) tokensOf(role, content) else 0,
+                role,
+                content,
+                identifier,
+                presetTokens ?: if (content.isNotEmpty()) tokensOf(role, content) else 0,
             )
 
         private fun makeMessage(prompt: P): PromptMessage =
@@ -107,7 +115,7 @@ object PromptAssembler {
             }
 
             if (o.squashSystemMessages) {
-                chatCompletion.squashSystemMessages()
+                chatCompletion.squashSystemMessages(recountTokens = false)
             }
 
             val items = chatCompletion.getChat().map { m ->
@@ -636,19 +644,66 @@ object PromptAssembler {
             var totalInserted = 0
             val blocks = ArrayList<Pair<Int, List<HistoryMsg>>>()
 
-            for (i in 0..MAX_INJECTION_DEPTH) {
-                val depthPrompts = prompts.filter { it.injectionDepth == i && it.content.isNotEmpty() }
+            val promptsByDepth = HashMap<Int, ArrayList<P>>()
+            for (p in prompts) {
+                val depth = p.injectionDepth ?: continue
+                if (depth !in 0..MAX_INJECTION_DEPTH || p.content.isEmpty()) continue
+                promptsByDepth.getOrPut(depth) { ArrayList() }.add(p)
+            }
+
+            val sortedInChatExts = if (extensionPrompts.isEmpty()) {
+                emptyList()
+            } else {
+                extensionPrompts.keys.sorted()
+                    .map { extensionPrompts.getValue(it) }
+                    .filter { it.position == ExtensionPromptType.IN_CHAT && it.value.isNotEmpty() }
+            }
+
+            var hasWildcardDepthExt = false
+            val extByDepth = HashMap<Int, ArrayList<ExtensionPromptInput>>()
+            for (ep in sortedInChatExts) {
+                val depth = ep.depth
+                if (depth == null) {
+                    hasWildcardDepthExt = true
+                } else if (depth in 0..MAX_INJECTION_DEPTH) {
+                    extByDepth.getOrPut(depth) { ArrayList() }.add(ep)
+                }
+            }
+
+            if (!hasWildcardDepthExt && promptsByDepth.isEmpty() && extByDepth.isEmpty()) {
+                return InjectedMessages(messages, blocks)
+            }
+
+            val activeDepths: Iterable<Int> = if (hasWildcardDepthExt) {
+                0..MAX_INJECTION_DEPTH
+            } else {
+                val depths = HashSet<Int>(promptsByDepth.size + extByDepth.size)
+                depths.addAll(promptsByDepth.keys)
+                depths.addAll(extByDepth.keys)
+                depths.sorted()
+            }
+
+            for (i in activeDepths) {
+                val depthPrompts = promptsByDepth[i].orEmpty()
+                val depthExts = if (hasWildcardDepthExt) sortedInChatExts else extByDepth[i].orEmpty()
+                if (depthPrompts.isEmpty() && depthExts.isEmpty()) continue
+
                 val orderGroups = sortedMapOf<Int, MutableList<P>>(compareByDescending { it })
-                orderGroups[100] = ArrayList()
+                if (depthExts.isNotEmpty()) {
+                    orderGroups[DEFAULT_INJECTION_ORDER] = ArrayList()
+                }
                 for (p in depthPrompts) orderGroups.getOrPut(p.injectionOrder) { ArrayList() }.add(p)
 
                 val roleMessages = ArrayList<HistoryMsg>()
                 for ((order, orderPrompts) in orderGroups) {
-                    for (role in listOf(PromptRole.SYSTEM, PromptRole.USER, PromptRole.ASSISTANT)) {
+                    for (role in INJECTION_ROLES) {
                         val roleEntries = orderPrompts.filter { it.role == role }
-                        val extensionPrompt = if (order == 100)
-                            getExtensionPrompt(extensionPrompts, i, role)
-                        else ""
+                        val extensionPrompt = if (order == DEFAULT_INJECTION_ORDER && depthExts.isNotEmpty()) {
+                            resolveExtensionPrompt(depthExts, i, role, checkDepth = hasWildcardDepthExt)
+                        } else {
+                            ""
+                        }
+                        if (roleEntries.isEmpty() && extensionPrompt.isEmpty()) continue
                         if (roleEntries.none { it.literal || it.segments != null || it.layoutIndex in trackedEntries }) {
                             val rolePrompts = roleEntries.joinToString("\n") { it.content }
                             val joint = listOf(rolePrompts, extensionPrompt).filter { it.isNotEmpty() }
@@ -743,20 +798,27 @@ object PromptAssembler {
             }
         }
 
-        /** `getExtensionPrompt`（script.js:3301）：IN_CHAT + depth + role 过滤，键排序拼接，wrap=false，substitute。 */
-        private fun getExtensionPrompt(
-            extensionPrompts: Map<String, ExtensionPromptInput>,
+        /** `getExtensionPrompt`（script.js:3301）：对已按键排序且筛过 IN_CHAT 非空的候选按 depth + role + filter 拼接、substitute。 */
+        private fun resolveExtensionPrompt(
+            candidates: List<ExtensionPromptInput>,
             depth: Int,
-            role: PromptRole?,
+            role: PromptRole,
+            checkDepth: Boolean,
         ): String {
-            val values = extensionPrompts.keys.sorted()
-                .map { k -> extensionPrompts.getValue(k) }
-                .filter { it.position == ExtensionPromptType.IN_CHAT && it.value.isNotEmpty() }
-                .filter { it.depth == null || it.depth == depth }
-                .filter { role == null || it.role == null || it.role == role }
-                .filter { it.filter?.invoke() != false }
-                .joinToString("\n") { it.value.jsTrim() }
-            return if (values.isNotEmpty()) substitute(values) else values
+            var sb: StringBuilder? = null
+            for (ep in candidates) {
+                if (checkDepth && ep.depth != null && ep.depth != depth) continue
+                if (ep.role != null && ep.role != role) continue
+                if (ep.filter?.invoke() == false) continue
+                val trimmed = ep.value.jsTrim()
+                if (sb == null) {
+                    sb = StringBuilder(trimmed)
+                } else {
+                    sb.append('\n').append(trimmed)
+                }
+            }
+            if (sb == null || sb.isEmpty()) return ""
+            return substitute(sb.toString())
         }
 
         /**
@@ -840,9 +902,13 @@ object PromptAssembler {
                 // 上游对每条历史消息过 preparePrompt（substituteParams），含注入消息（二次求值，幂等）；
                 // 含字面条目的深度注入组按来源片段分别处理，跳过字面片段的二次求值。
                 val ranges = if (trackedEntries.isEmpty() || chatPrompt.contentSegments == null) null else mutableListOf<PromptEntryRange>()
-                val chatMessage = makeMessage(chatPrompt.role, resolveHistoryContent(chatPrompt, ranges), identifier)
+                val chatMessage = makeMessage(
+                    chatPrompt.role,
+                    resolveHistoryContent(chatPrompt, ranges),
+                    identifier,
+                    chatPrompt.presetTokens,
+                )
                 if (ranges != null) chatMessage.entryRanges = ranges
-                chatPrompt.presetTokens?.let { chatMessage.setTokens(it) }
                 val promptName = chatPrompt.name
                 if (namesInCompletion && promptName != null) {
                     val messageName = if (isValidApiName(promptName)) promptName else sanitizeApiName(promptName)

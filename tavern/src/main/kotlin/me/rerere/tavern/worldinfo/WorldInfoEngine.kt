@@ -267,8 +267,10 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
                 activatedNow.toMutableList()
             }
 
-            var newContent = ""
+            val newContent = StringBuilder()
             val textToScanTokens = stTextTokens(allActivatedText)
+            var estimatedNewContentTokens = 0
+            var unverifiedBoundaries = 0
 
             filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timed, settings, omitted)
 
@@ -288,12 +290,32 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
 
                 // Substitute macros inline, for both this checking and also future processing
                 scan.content = host.substitute(scan.content)
-                newContent += scan.content + "\n"
+                val wasEmpty = newContent.isEmpty()
+                val entryText = scan.content + "\n"
+                newContent.append(entryText)
 
-                if (!entry.ignoreBudget && (textToScanTokens + stTextTokens(newContent)) >= budget) {
-                    tokenBudgetOverflowed = true
-                    omitted[scan] = Omission.BUDGET
-                    continue
+                if (!tokenBudgetOverflowed) {
+                    estimatedNewContentTokens += host.countTokens(entryText)
+                    if (!wasEmpty) unverifiedBoundaries++
+                    if (!entry.ignoreBudget) {
+                        val margin = if (unverifiedBoundaries == 0) {
+                            0
+                        } else {
+                            maxOf(BUDGET_RECHECK_MIN_MARGIN, unverifiedBoundaries * BUDGET_RECHECK_PER_BOUNDARY)
+                        }
+                        var totalTokens = textToScanTokens + estimatedNewContentTokens + ST_TEXT_COUNT_OVERHEAD
+                        if (unverifiedBoundaries > 0 && totalTokens + margin >= budget) {
+                            val exactTokens = host.countTokens(newContent.toString())
+                            estimatedNewContentTokens = exactTokens
+                            unverifiedBoundaries = 0
+                            totalTokens = textToScanTokens + exactTokens + ST_TEXT_COUNT_OVERHEAD
+                        }
+                        if (totalTokens >= budget) {
+                            tokenBudgetOverflowed = true
+                            omitted[scan] = Omission.BUDGET
+                            continue
+                        }
+                    }
                 }
 
                 allActivatedEntries[timedKey(scan.world, entry.uid)] = scan
@@ -649,5 +671,8 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
     companion object {
         /** `getTokenCountAsync` 走 `{content}` 消息计数时多出的 token：消息 +3、整体 +3（ST:src/endpoints/tokenizers.js:998-1017）。 */
         const val ST_TEXT_COUNT_OVERHEAD = 6
+
+        private const val BUDGET_RECHECK_MIN_MARGIN = 16
+        private const val BUDGET_RECHECK_PER_BOUNDARY = 4
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -40,7 +41,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.utils.getActivity
@@ -169,16 +176,44 @@ internal val LocalDesign = compositionLocalOf { square }
 internal val LocalFinishes = compositionLocalOf { square.surfaces(androidx.compose.material3.lightColorScheme(), false, false) }
 internal val LocalAppearance = compositionLocalOf { Appearance() }
 
-private val cloth by lazy {
-    val random = Random(43)
-    val tile = android.graphics.Bitmap.createBitmap(192, 192, android.graphics.Bitmap.Config.ARGB_8888)
-    val pixels = IntArray(192 * 192) { index ->
-        val cross = (if (index % 8 == 0) 38 else 0) + (if (index / 192 % 8 == 0) 32 else 0)
-        val tone = random.nextInt(75, 230) - cross
-        android.graphics.Color.rgb(tone, tone, tone)
+private object ClothTextureCache {
+    @Volatile
+    private var ready: ShaderBrush? = null
+    private val started = AtomicBoolean(false)
+    private val readyState = mutableStateOf<ShaderBrush?>(null)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    fun currentOrRequest(): ShaderBrush? {
+        ready?.let { return it }
+        if (started.compareAndSet(false, true)) {
+            scope.launch {
+                val built = runCatching { buildClothBrush() }.getOrNull()
+                if (built != null) {
+                    ready = built
+                    runCatching {
+                        withContext(Dispatchers.Main.immediate) {
+                            readyState.value = built
+                        }
+                    }
+                } else {
+                    started.set(false)
+                }
+            }
+        }
+        return readyState.value
     }
-    tile.setPixels(pixels, 0, 192, 0, 0, 192, 192)
-    ShaderBrush(ImageShader(tile.asImageBitmap(), TileMode.Repeated, TileMode.Repeated))
+
+    private fun buildClothBrush(): ShaderBrush {
+        val random = Random(43)
+        val tile = android.graphics.Bitmap.createBitmap(192, 192, android.graphics.Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(192 * 192) { index ->
+            val cross = (if (index % 8 == 0) 38 else 0) + (if (index / 192 % 8 == 0) 32 else 0)
+            val tone = random.nextInt(75, 230) - cross
+            android.graphics.Color.rgb(tone, tone, tone)
+        }
+        tile.setPixels(pixels, 0, 192, 0, 0, 192, 192)
+        return ShaderBrush(ImageShader(tile.asImageBitmap(), TileMode.Repeated, TileMode.Repeated))
+    }
 }
 
 internal fun Modifier.finish(
@@ -187,15 +222,22 @@ internal fun Modifier.finish(
     grain: Float = 0f,
     rim: Color = Color.Transparent,
     light: Color = Color.Transparent,
-): Modifier = clip(shape).background(brush)
-    .then(if (rim.alpha > 0f) Modifier.border(.65.dp, rim, shape) else Modifier)
-    .drawWithCache {
+): Modifier {
+    var result = clip(shape).background(brush)
+    if (rim.alpha > 0f) result = result.border(.65.dp, rim, shape)
+    if (grain <= 0f && light.alpha <= 0f) return result
+    return result.drawWithCache {
         val highlight = .8.dp.toPx()
         onDrawBehind {
-            if (grain > 0f) drawRect(cloth, alpha = grain)
+            if (grain > 0f) {
+                ClothTextureCache.currentOrRequest()?.let { clothBrush ->
+                    drawRect(clothBrush, alpha = grain)
+                }
+            }
             if (light.alpha > 0f) drawLine(light, Offset(0f, highlight), Offset(size.width, highlight), highlight)
         }
     }
+}
 
 @Composable
 internal fun Modifier.panelEntrance(page: Any? = Unit): Modifier {

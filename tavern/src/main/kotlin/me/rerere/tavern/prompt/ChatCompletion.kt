@@ -144,39 +144,78 @@ internal class ChatCompletion(
     fun setOverriddenPrompts(list: List<String>) { overriddenPrompts = list }
 
     /** ST:openai.js:3922 squashSystemMessages（仅非 dry-run，由调用方决定）。 */
-    fun squashSystemMessages() {
-        val excludeList = setOf("newMainChat", "newChat", "groupNudge")
+    fun squashSystemMessages(recountTokens: Boolean = true) {
         val flat = ArrayList<PromptMessage>()
         for (c in root) c?.let { flat.addAll(it.flatten()) }
 
-        val squashed = ArrayList<PromptMessage>()
-        var lastMessage: PromptMessage? = null
+        val squashed = ArrayList<PromptMessage>(flat.size)
+        var pendingTarget: PromptMessage? = null
+        var pendingContent: StringBuilder? = null
+        var pendingRanges: ArrayList<PromptEntryRange>? = null
+        var pendingTokens = 0
+
         fun shouldSquash(m: PromptMessage) =
-            m.identifier !in excludeList && m.role == PromptRole.SYSTEM && m.name == null
+            m.identifier !in SQUASH_EXCLUDE_LIST && m.role == PromptRole.SYSTEM && m.name == null
+
+        fun flushPending() {
+            val target = pendingTarget ?: return
+            val sb = pendingContent
+            if (sb != null) {
+                val merged = sb.toString()
+                pendingRanges?.let { target.entryRanges = it }
+                if (recountTokens) {
+                    target.setContent(merged, countMessageTokens)
+                } else {
+                    target.content = merged
+                    target.setTokens(pendingTokens)
+                }
+            }
+            pendingTarget = null
+            pendingContent = null
+            pendingRanges = null
+            pendingTokens = 0
+        }
 
         for (message in flat) {
             // 强制排除空的 system
             if (message.role == PromptRole.SYSTEM && message.content.isEmpty()) continue
             if (shouldSquash(message)) {
-                if (lastMessage != null && shouldSquash(lastMessage!!)) {
-                    val previous = lastMessage!!
-                    if (message.entryRanges.isNotEmpty()) {
-                        val offset = previous.content.length + 1
-                        previous.entryRanges += message.entryRanges.map { it.copy(start = it.start + offset, end = it.end + offset) }
+                val target = pendingTarget
+                if (target != null) {
+                    val sb = pendingContent ?: StringBuilder(target.content.length + 1 + message.content.length).apply {
+                        append(target.content)
+                        pendingContent = this
+                        pendingTokens = target.getTokens()
                     }
-                    previous.setContent(previous.content + "\n" + message.content, countMessageTokens)
+                    if (message.entryRanges.isNotEmpty()) {
+                        val offset = sb.length + 1
+                        val ranges = pendingRanges ?: ArrayList<PromptEntryRange>(
+                            target.entryRanges.size + message.entryRanges.size,
+                        ).apply {
+                            addAll(target.entryRanges)
+                            pendingRanges = this
+                        }
+                        for (range in message.entryRanges) {
+                            ranges.add(range.copy(start = range.start + offset, end = range.end + offset))
+                        }
+                    }
+                    sb.append('\n').append(message.content)
+                    pendingTokens += message.getTokens()
                 } else {
                     squashed.add(message)
-                    lastMessage = message
+                    pendingTarget = message
                 }
             } else {
+                flushPending()
                 squashed.add(message)
-                lastMessage = message
             }
         }
+        flushPending()
 
         root.clear()
-        root.addAll(squashed.map { c -> MessageCollection(c.identifier).also { it.add(c) } })
+        for (message in squashed) {
+            root.add(MessageCollection(message.identifier).also { it.add(message) })
+        }
     }
 
     /** ST `getChat()`：跳过空内容消息（没有 tool_calls 的；1A 不做工具调用）。 */
@@ -192,4 +231,8 @@ internal class ChatCompletion(
     }
 
     fun collections(): List<MessageCollection> = root.filterNotNull()
+
+    private companion object {
+        val SQUASH_EXCLUDE_LIST = setOf("newMainChat", "newChat", "groupNudge")
+    }
 }

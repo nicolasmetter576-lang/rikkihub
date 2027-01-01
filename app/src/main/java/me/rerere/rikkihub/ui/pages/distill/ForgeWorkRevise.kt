@@ -143,7 +143,9 @@ internal fun ForgeCondenseWork(
         draft.resultId?.let { id -> reviseSteps.firstOrNull { it.id == id } }
             ?: reviseSteps.lastOrNull()
     }
-    val activeResult = remember(steps, draft.resultId) { steps.resolveTerminalResult(draft) }
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
+    }
     var extraOpen by remember(activeResult != null) { mutableStateOf(activeResult == null) }
 
     Column(
@@ -466,7 +468,9 @@ internal fun ForgeGeneralizeWork(
         draft.resultId?.let { id -> reviseSteps.firstOrNull { it.id == id } }
             ?: reviseSteps.lastOrNull()
     }
-    val activeResult = remember(steps, draft.resultId) { steps.resolveTerminalResult(draft) }
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
+    }
     var extraOpen by remember(activeResult != null) { mutableStateOf(activeResult == null) }
 
     Column(
@@ -683,7 +687,9 @@ internal fun ForgeBranchWork(
 ) {
     val colors = MaterialTheme.colorScheme
     val inputWork = ui.workFor(null)
-    val activeResult = remember(steps, draft.resultId) { steps.resolveTerminalResult(draft) }
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
+    }
     val latestRevAttempt = remember(steps) { steps.latestAttemptOfKinds(setOf("revise")) }
 
     val quickDirs = listOf(

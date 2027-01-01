@@ -80,13 +80,15 @@ class DevinProvider(
         params: TextGenerationParams,
     ): TextGenerationResult {
         val handler = StreamChunkHandler(params.model)
-        var response = listOf(UIMessage.user(""))
+        val base = listOf(UIMessage.user(""))
+        var hasIngested = false
         var finish: StreamChunk.Finish? = null
         streamText(providerSetting, messages, params).collect { chunk ->
             if (chunk is StreamChunk.Finish) finish = chunk
-            response = handler.handle(response, chunk)
+            handler.ingest(base, chunk)
+            hasIngested = true
         }
-        val message = response.last()
+        val message = if (hasIngested) handler.snapshot().last() else base.last()
         return TextGenerationResult(
             id = finish?.responseId ?: message.id.toString(),
             model = params.model.modelId,

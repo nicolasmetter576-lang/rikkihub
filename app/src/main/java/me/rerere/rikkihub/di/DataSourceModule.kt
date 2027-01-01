@@ -20,6 +20,7 @@ import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
 import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import me.rerere.rikkihub.utils.fromAndroid
+import me.rerere.rikkihub.AppForegroundSignal
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
 import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
@@ -216,11 +217,34 @@ val dataSourceModule = module {
         get<AppDatabase>().distillDao()
     }
 
-    single { UsageRecorder(dao = get(), scope = get<AppScope>()) }
+    single {
+        val koin = this
+        UsageRecorder(
+            dao = get(),
+            scope = get<AppScope>(),
+            onAccountUsage = { key ->
+                koin.get<QuotaTracker>().onAccountUsage(key)
+            },
+            spendGuard = me.rerere.rikkihub.data.ai.ProviderSpendGuard(
+                context = get(),
+                settingsStore = get(),
+                stats = get(),
+                eventBus = get(),
+            ),
+            quotaDispatcher = kotlinx.coroutines.Dispatchers.IO,
+        ).apply {
+            onQuotaReadingsSuspend = { readings ->
+                koin.get<QuotaTracker>().onRequestQuotaSync(readings)
+            }
+        }
+    }
 
     single {
-        val tracker = get<QuotaTracker>()
-        me.rerere.rikkihub.data.ai.UsageStatsService(dao = get(), currentSnapshots = tracker::currentSnapshots)
+        val koin = this
+        me.rerere.rikkihub.data.ai.UsageStatsService(
+            dao = get(),
+            currentSnapshots = { koin.get<QuotaTracker>().currentSnapshots() },
+        )
     }
 
     single {
@@ -261,7 +285,11 @@ val dataSourceModule = module {
                     (WebServerManager.hasCreatedInstance &&
                         getOrNull<WebServerManager>()?.state?.value?.isRunning == true)
             },
-        )
+        ).also { manager ->
+            get<AppForegroundSignal>().attachForeground { inForeground ->
+                manager.onAppForegroundChanged(inForeground)
+            }
+        }
     }
 
     // T0 公共运行准入：workspace 级 gate/epoch/登记/cancel+join（纯内存，无 Context/DB）
@@ -426,14 +454,18 @@ val dataSourceModule = module {
                     chain.proceed(request)
                 }
             }
-            .addNetworkInterceptor(RequestLoggingInterceptor())
             .addNetworkInterceptor(TextRequestCapture)
+            .addNetworkInterceptor(RequestLoggingInterceptor())
             .addInterceptor(AIRequestInterceptor())
-            .addInterceptor(HttpLoggingInterceptor().apply {
-                SENSITIVE_HEADER_NAMES.forEach(::redactHeader)
-                redactQueryParams(*SENSITIVE_QUERY_PARAMS.toTypedArray())
-                level = HttpLoggingInterceptor.Level.HEADERS
-            })
+            .apply {
+                if (BuildConfig.DEBUG) {
+                    addInterceptor(HttpLoggingInterceptor().apply {
+                        SENSITIVE_HEADER_NAMES.forEach(::redactHeader)
+                        redactQueryParams(*SENSITIVE_QUERY_PARAMS.toTypedArray())
+                        level = HttpLoggingInterceptor.Level.HEADERS
+                    })
+                }
+            }
             .build()
         client.also { SearchService.init(it, get()) }
     }
@@ -461,6 +493,9 @@ val dataSourceModule = module {
         scope.launch(kotlinx.coroutines.Dispatchers.Default) {
             accounts.accounts.collect { sockets.accountsChanged(it) }
         }
+        val signal = get<AppForegroundSignal>()
+        signal.attachForeground { inForeground -> sockets.foreground(inForeground) }
+        signal.attachNetworkReset { sockets.clearIdle() }
         sockets
     }
 
@@ -541,7 +576,7 @@ val dataSourceModule = module {
         )
     }
 
-    single(createdAtStart = true) { AntigravityCliRuntime(get(), get(), get(), get(), get<AppScope>()) }
+    single { AntigravityCliRuntime(get(), get(), get(), get(), get<AppScope>()) }
 
     single {
         val codexRepository: CodexAccountRepository = get()
@@ -667,7 +702,7 @@ val dataSourceModule = module {
 }
 
 /** Shares the main client's proxy selector/authenticator, timeouts and connection pool. */
-private fun OkHttpClient.newChildClient(): OkHttpClient =
+internal fun OkHttpClient.newChildClient(): OkHttpClient =
     newBuilder()
         .apply {
             interceptors().removeAll { it is HttpLoggingInterceptor }

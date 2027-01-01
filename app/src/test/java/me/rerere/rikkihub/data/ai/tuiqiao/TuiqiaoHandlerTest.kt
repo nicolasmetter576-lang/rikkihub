@@ -132,4 +132,46 @@ class TuiqiaoHandlerTest {
         val failed = handler(PromptProvider()).events(settings, prepared).toList().single() as TuiqiaoEvent.SlotFailed
         assertEquals(TuiqiaoException.Reason.NO_MODEL, failed.reason)
     }
+
+    @Test
+    fun rapidCharacterByCharacterDeltasFlushCompleteCandidatesAtStreamEnd() = runBlocking {
+        val charProvider = object : Provider<ProviderSetting> {
+            override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
+            override suspend fun generateText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): TextGenerationResult = error("not used")
+
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> = flow {
+                val payload = """{"text":"他拉开门。","tone":"平","why":"a"}""" + "\n" +
+                    """{"text":"他撞开门。","tone":"急","why":"b"}"""
+                emit(StreamChunk.TextStart(id = "t"))
+                payload.forEach { ch -> emit(StreamChunk.TextDelta(id = "t", text = ch.toString())) }
+                emit(StreamChunk.TextEnd(id = "t"))
+                emit(StreamChunk.Finish(finishReason = "stop"))
+            }
+
+            override suspend fun generateEmbedding(
+                providerSetting: ProviderSetting,
+                params: EmbeddingGenerationParams,
+            ): EmbeddingGenerationResult = error("not used")
+        }
+        val settings = settings(emptyList()).copy(tuiqiao = TuiqiaoConfig(candidateCount = 2))
+        val prepared = TuiqiaoPreparer.prepare(settings.tuiqiao, TuiqiaoRequest("a.txt", "他推开门。", 0, 5))
+        val context = FakeContext(Files.createTempDirectory("tuiqiao-char").toFile())
+        val tuiqiaoHandler = TuiqiaoHandler(
+            ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
+                registerProvider("openai", charProvider)
+            }
+        )
+        val candidates = tuiqiaoHandler.events(settings, prepared).toList()
+            .filterIsInstance<TuiqiaoEvent.Candidate>()
+            .map { it.candidate.text }
+        assertEquals(listOf("他拉开门。", "他撞开门。"), candidates)
+    }
 }

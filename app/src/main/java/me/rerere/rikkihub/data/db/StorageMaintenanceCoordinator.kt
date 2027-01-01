@@ -2,17 +2,22 @@ package me.rerere.rikkihub.data.db
 
 import android.content.Context
 import android.util.Log
+import androidx.room.withTransaction
 import com.petterp.floatingx.core.FloatingX
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
+import me.rerere.rikkihub.data.distill.DistillChunkCodec
 import me.rerere.rikkihub.data.management.common.sha256Hex
 import me.rerere.rikkihub.data.management.persistence.FileBackedManagementStore
 import me.rerere.rikkihub.data.management.proposal.ProposalStatus
@@ -44,6 +49,7 @@ object StorageMaintenanceCoordinator {
     internal const val DAY_MILLIS = 86_400_000L
     internal const val RECEIPT_RETENTION_MILLIS = 30L * DAY_MILLIS
     internal const val QUOTA_SNAPSHOT_RETENTION_MILLIS = 90L * DAY_MILLIS
+    internal const val STYLE_UPDATE_RECEIPT_PRUNE_BATCH_SIZE = 32
     internal const val MAIN_WAL_TRUNCATE_THRESHOLD_BYTES = 8L * 1024 * 1024
 
     private val checkpointMutex = Mutex()
@@ -140,7 +146,58 @@ object StorageMaintenanceCoordinator {
                     usageDao.pruneSnapshotsBefore(nowMillis - QUOTA_SNAPSHOT_RETENTION_MILLIS)
                 }
             }
+
+            if (appDatabase != null) {
+                val backupManager = koin.getOrNull<BackupManager>()
+                if (backupManager?.isBusy != true && backupManager?.hasPendingRestore() != true) {
+                    runIsolated("DistillDao.pruneExpiredStyleUpdateReceipts") {
+                        pruneExpiredStyleUpdateReceipts(
+                            database = appDatabase,
+                            cutoff = nowMillis - RECEIPT_RETENTION_MILLIS,
+                            shouldAbort = {
+                                backupManager?.isBusy == true ||
+                                    backupManager?.hasPendingRestore() == true
+                            },
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    internal suspend fun pruneExpiredStyleUpdateReceipts(
+        database: AppDatabase,
+        cutoff: Long,
+        batchSize: Int = STYLE_UPDATE_RECEIPT_PRUNE_BATCH_SIZE,
+        shouldAbort: () -> Boolean = { false },
+    ): Int {
+        if (batchSize <= 0) return 0
+        val dao = database.distillDao()
+        var totalCleared = 0
+        while (!shouldAbort()) {
+            currentCoroutineContext().ensureActive()
+            val (clearedInBatch, hasMore) = database.withTransaction {
+                val batch = dao.listPrunableStyleUpdateOperations(cutoff = cutoff, limit = batchSize)
+                if (batch.isEmpty()) return@withTransaction 0 to false
+                val blobsToGc = LinkedHashSet<String>()
+                var cleared = 0
+                for (op in batch) {
+                    if (op.payloadBlobId.isBlank()) continue
+                    if (dao.clearOperationPayloadBlob(op.operationId, op.payloadBlobId) > 0) {
+                        blobsToGc.add(op.payloadBlobId)
+                        cleared++
+                    }
+                }
+                for (blobId in blobsToGc) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
+                }
+                cleared to (batch.size == batchSize)
+            }
+            totalCleared += clearedInBatch
+            if (!hasMore || clearedInBatch == 0) break
+            yield()
+        }
+        return totalCleared
     }
 
     suspend fun runPassiveWalCheckpoint(koin: Koin) = withContext(Dispatchers.IO) {

@@ -5,9 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -23,6 +21,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /** The item is no longer what we last saw: scan it again before deciding anything. */
@@ -229,7 +228,13 @@ class FolderIo(
  * while blocks are fetched. Every change is decided again under it: if the name's global version, our record, the
  * folder's [running] state or the app's permission changed meanwhile, the item waits for the next round.
  */
-class Puller(
+internal class ByteArrayKey(val bytes: ByteArray) {
+    private val hash: Int = bytes.contentHashCode()
+    override fun equals(other: Any?): Boolean = other is ByteArrayKey && bytes.contentEquals(other.bytes)
+    override fun hashCode(): Int = hash
+}
+
+class Puller internal constructor(
     private val index: FolderIndex,
     private val mutex: Mutex,
     private val io: FolderIo,
@@ -240,7 +245,57 @@ class Puller(
     /** False once the folder is paused or replaced: stop changing anything. */
     private val running: () -> Boolean = { true },
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    /** Blocks of our files by hash, so a renamed or copied file is assembled locally (Syncthing's copier). */
+    private val localBlocks: LocalBlockCache,
 ) {
+    constructor(
+        index: FolderIndex,
+        mutex: Mutex,
+        io: FolderIo,
+        myShort: Long,
+        type: FolderType,
+        request: suspend (device: DeviceId, file: FileInfo, block: BlockInfo, blockNo: Int) -> ByteArray?,
+        running: () -> Boolean = { true },
+        nowMillis: () -> Long = System::currentTimeMillis,
+    ) : this(index, mutex, io, myShort, type, request, running, nowMillis, LocalBlockCache())
+
+    /** Incrementally maintained hash -> (file, block) cache reused across consecutive pull rounds. */
+    internal class LocalBlockCache {
+        private val blocks = HashMap<ByteArrayKey, Pair<String, BlockInfo>>()
+        private var syncedSequence: Long = -1L
+
+        /** Updates the cache from local records newer than the last synced sequence; caller must hold [mutex]. */
+        fun sync(index: FolderIndex) {
+            val currentSeq = index.sequence
+            if (syncedSequence == currentSeq) return
+            val full = syncedSequence < 0L || currentSeq < syncedSequence
+            if (full) blocks.clear()
+            for (record in index.localRecords()) {
+                if (!full && record.file.sequence <= syncedSequence) continue
+                indexRecord(record, replaceExisting = !full)
+            }
+            syncedSequence = currentSeq
+        }
+
+        fun indexRecord(record: FolderIndex.Local, replaceExisting: Boolean = true) {
+            if (record.file.deleted || record.flags and CONFLICT_FLAGS != 0 ||
+                record.file.type != FileInfoType.FILE || record.disk == null
+            ) return
+            for (block in record.file.blocks) {
+                val key = ByteArrayKey(block.hash)
+                if (replaceExisting) {
+                    blocks[key] = record.file.name to block
+                } else {
+                    blocks.putIfAbsent(key, record.file.name to block)
+                }
+            }
+        }
+
+        operator fun get(hash: ByteArray): Pair<String, BlockInfo>? = blocks[ByteArrayKey(hash)]
+
+        val size: Int get() = blocks.size
+    }
+
     class Result(
         /** New records of ours, as they go on the wire. */
         val changed: List<FileInfo>,
@@ -261,16 +316,11 @@ class Puller(
     private val deferred = LinkedHashSet<String>()
     private val created = LinkedHashSet<String>()
     private var retry = false
-    /** Blocks of our files by hash, so a renamed or copied file is assembled locally (Syncthing's copier). */
-    private val localBlocks = HashMap<String, Pair<String, BlockInfo>>()
 
     suspend fun pull(ignores: Ignores): Result {
         val needed = mutex.withLock {
-            for (record in index.localRecords()) {
-                if (record.file.deleted || record.flags and CONFLICT_FLAGS != 0 || record.file.type != FileInfoType.FILE || record.disk == null) continue
-                record.file.blocks.forEach { localBlocks.putIfAbsent(it.hash.toHex(), record.file.name to it) }
-            }
-            index.needed().mapNotNull { index.global(it)?.file }
+            localBlocks.sync(index)
+            index.neededFiles()
         }
         for (global in needed.sortedWith(ORDER)) {
             if (!running()) break
@@ -368,7 +418,9 @@ class Puller(
             created += copy
         }
         val resolved = local.file.copy(version = local.file.version.merge(global.version).update(myShort, nowMillis() / 1000), modifiedBy = myShort)
-        changed += index.putLocal(resolved, local.flags, local.disk).wire
+        val stored = index.putLocal(resolved, local.flags, local.disk)
+        changed += stored.wire
+        localBlocks.indexRecord(stored, replaceExisting = true)
     }
 
     /** Same blocks as our copy: only the record (and modification time) has to change. */
@@ -390,7 +442,9 @@ class Puller(
     }
 
     private fun record(file: FileInfo, flags: Int, disk: DiskStamp?) {
-        changed += index.putLocal(file, flags, disk).wire
+        val stored = index.putLocal(file, flags, disk)
+        changed += stored.wire
+        localBlocks.indexRecord(stored, replaceExisting = true)
     }
 
     /** A file we just wrote with a recent modification time is as ambiguous as one we scanned. */
@@ -398,30 +452,47 @@ class Puller(
         if (stamp != null && !stamp.isDirectory && nowMillis() - stamp.mtimeNanos / 1_000_000 < RACY_WINDOW_MS) LocalFlags.AMBIGUOUS else 0
 
     private suspend fun download(global: FileInfo): File {
+        val blocks = global.blocks
+        val offsets = LongArray(blocks.size)
+        var totalSize = 0L
+        for (i in blocks.indices) {
+            offsets[i] = totalSize
+            totalSize += blocks[i].size
+        }
+        if (totalSize != global.size) {
+            throw IOException("${global.name}: blocks add up to $totalSize, not ${global.size}")
+        }
         val tmp = io.newTemp()
         try {
             val holders = mutex.withLock { index.holders(global) }
-            val parallel = Semaphore((MAX_IN_FLIGHT_BYTES / maxOf(global.blockSize, BlockSizes.MIN)).coerceIn(1, 16))
+            val permits = (MAX_IN_FLIGHT_BYTES / maxOf(global.blockSize, BlockSizes.MIN)).coerceIn(1, 16)
+            val workerCount = minOf(permits, blocks.size)
+            val nextBlock = AtomicInteger(0)
             RandomAccessFile(tmp, "rw").use { out ->
                 out.setLength(global.size)
                 val writing = Mutex()
-                coroutineScope {
-                    var offset = 0L
-                    global.blocks.forEachIndexed { i, block ->
-                        val at = offset
-                        offset += block.size
-                        launch(Dispatchers.IO) {
-                            val data = parallel.withPermit {
-                                if (block.size == 0) ByteArray(0)
-                                else localBlocks[block.hash.toHex()]?.let { (name, at) -> readLocal(name, at) } ?: fetch(holders, global, block, i)
-                            }
-                            writing.withLock {
-                                out.seek(at)
-                                out.write(data)
+                if (workerCount > 0) {
+                    coroutineScope {
+                        repeat(workerCount) {
+                            launch(Dispatchers.IO) {
+                                while (true) {
+                                    val i = nextBlock.getAndIncrement()
+                                    if (i >= blocks.size) break
+                                    val block = blocks[i]
+                                    val data = if (block.size == 0) {
+                                        ByteArray(0)
+                                    } else {
+                                        localBlocks[block.hash]?.let { (name, localBlock) -> readLocal(name, localBlock) }
+                                            ?: fetch(holders, global, block, i)
+                                    }
+                                    writing.withLock {
+                                        out.seek(offsets[i])
+                                        out.write(data)
+                                    }
+                                }
                             }
                         }
                     }
-                    if (offset != global.size) throw IOException("${global.name}: blocks add up to $offset, not ${global.size}")
                 }
                 out.fd.sync()
             }
@@ -454,7 +525,7 @@ class Puller(
     }
 
     private fun valid(data: ByteArray, block: BlockInfo) =
-        data.size == block.size && MessageDigest.getInstance("SHA-256").digest(data).contentEquals(block.hash)
+        data.size == block.size && sha256.get()!!.apply { reset() }.digest(data).contentEquals(block.hash)
 
     private fun expectOf(local: FolderIndex.Local?): DiskStamp? = local?.takeIf { !it.file.deleted }?.disk
 
@@ -469,6 +540,10 @@ class Puller(
         private const val MOD_TIME_WINDOW_NANOS = 2_000_000_000L
         private const val RACY_WINDOW_MS = 2_000L
         private const val CONFLICT_FLAGS = LocalFlags.IGNORED or LocalFlags.UNSUPPORTED
+        private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+        private val sha256 = object : ThreadLocal<MessageDigest>() {
+            override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+        }
 
         private val ORDER = compareBy<FileInfo>(
             {
@@ -495,6 +570,14 @@ class Puller(
             return name.dropLast(ext.length) + ".sync-conflict-" + time + "-" + DeviceId.shortString(modifiedBy) + ext
         }
 
-        private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
+        internal fun ByteArray.toHex(): String {
+            val out = CharArray(size * 2)
+            for (i in indices) {
+                val b = this[i].toInt() and 0xFF
+                out[i * 2] = HEX_DIGITS[b ushr 4]
+                out[i * 2 + 1] = HEX_DIGITS[b and 0x0F]
+            }
+            return String(out)
+        }
     }
 }

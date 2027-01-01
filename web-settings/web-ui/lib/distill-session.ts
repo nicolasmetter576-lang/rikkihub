@@ -2052,10 +2052,59 @@ function clearForgeKeysForLoginScope(loginScope: string): void {
   }
 }
 
+export const FORGE_EMPTY_POLL_HEARTBEAT_EVERY = 9;
+export const FORGE_METHOD_STATUS_ACTIVE_POLL_MS = 10_000;
+export const FORGE_METHOD_STATUS_IDLE_POLL_MS = 60_000;
+export const FORGE_LOCAL_DRAFT_DEBOUNCE_MS = 350;
+
+export function shouldRefreshForgeSessionOnEmptyDelta(
+  emptyPollCount: number,
+  reconnected: boolean,
+): boolean {
+  return reconnected || emptyPollCount >= FORGE_EMPTY_POLL_HEARTBEAT_EVERY;
+}
+
+export function resolveForgeMethodStatusPollInterval(options: {
+  visible: boolean;
+  online: boolean;
+  disabled: boolean;
+  hasActiveRun: boolean;
+}): number | false {
+  if (!options.visible || !options.online || options.disabled) return false;
+  return options.hasActiveRun
+    ? FORGE_METHOD_STATUS_ACTIVE_POLL_MS
+    : FORGE_METHOD_STATUS_IDLE_POLL_MS;
+}
+
+interface PendingLocalForgeDraft {
+  method: string;
+  sessionId: string | null;
+  record: PersistedForgeDraft;
+  epoch: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const pendingLocalForgeDrafts = new Map<string, PendingLocalForgeDraft>();
+
+function clearPendingLocalForgeDraft(memKey: string): void {
+  const existing = pendingLocalForgeDrafts.get(memKey);
+  if (!existing) return;
+  if (existing.timer !== null) clearTimeout(existing.timer);
+  pendingLocalForgeDrafts.delete(memKey);
+}
+
+export function cancelPendingLocalForgeDrafts(): void {
+  for (const entry of pendingLocalForgeDrafts.values()) {
+    if (entry.timer !== null) clearTimeout(entry.timer);
+  }
+  pendingLocalForgeDrafts.clear();
+}
+
 function handleForgeAuthReset(rotateScope: boolean): void {
   // invalidate write token first, clear in-memory caches, erase current login's forge keys,
   // then notify listeners and peer tabs.
   forgeWriteEpoch += 1;
+  cancelPendingLocalForgeDrafts();
   const oldScope = observedForgeLoginScope;
   inMemoryDrafts.clear();
   inMemoryLostOps.clear();
@@ -2076,6 +2125,13 @@ if (typeof window !== "undefined") {
   onWebAuthRequired(() => handleForgeAuthReset(true));
   window.addEventListener(WEB_LOGOUT_EVENT, () => handleForgeAuthReset(true));
   window.addEventListener(WEB_SESSION_CHANGED_EVENT, () => handleForgeAuthReset(true));
+  window.addEventListener("pagehide", () => flushLocalForgeDraft());
+  window.addEventListener("beforeunload", () => flushLocalForgeDraft());
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushLocalForgeDraft();
+    });
+  }
   window.addEventListener("storage", (event) => {
     if (event.key === FORGE_LOGIN_SCOPE_KEY) {
       const current = readOrCreateForgeLoginScope();
@@ -2327,6 +2383,7 @@ export function deleteForgeLocalCopy(storageKey: string): void {
 }
 
 export function clearAllForgeLocalCopies(): void {
+  cancelPendingLocalForgeDrafts();
   inMemoryDrafts.clear();
   inMemoryLostOps.clear();
   clearForgeKeysForLoginScope(observedForgeLoginScope);
@@ -2439,6 +2496,7 @@ export function writeLocalForgeDraft(
   record: PersistedForgeDraft | undefined,
 ): void {
   const memKey = forgeDraftStorageKey(method, sessionId);
+  clearPendingLocalForgeDraft(memKey);
 
   if (record === undefined) {
     inMemoryDrafts.delete(memKey);
@@ -2534,6 +2592,66 @@ export function writeLocalForgeDraft(
     setForgeStorageStatus("session_only");
   } catch {
     setForgeStorageStatus("memory_only");
+  }
+}
+
+export function scheduleLocalForgeDraft(
+  method: string,
+  sessionId: string | null,
+  record: PersistedForgeDraft | undefined,
+  delayMs = FORGE_LOCAL_DRAFT_DEBOUNCE_MS,
+): void {
+  if (record === undefined) {
+    writeLocalForgeDraft(method, sessionId, undefined);
+    return;
+  }
+  if (
+    (record.storageScopeId ?? boundForgeInstanceId) !== boundForgeInstanceId ||
+    (boundForgeRestoreGen !== null &&
+      record.restoreGeneration != null &&
+      record.restoreGeneration !== boundForgeRestoreGen)
+  ) {
+    return;
+  }
+  const normalized: PersistedForgeDraft = {
+    ...record,
+    storageScopeId: boundForgeInstanceId,
+    restoreGeneration: record.restoreGeneration ?? boundForgeRestoreGen,
+  };
+  const memKey = forgeDraftStorageKey(method, sessionId);
+  inMemoryDrafts.set(memKey, normalized);
+  clearPendingLocalForgeDraft(memKey);
+  const epoch = forgeWriteEpoch;
+  const timer = setTimeout(() => {
+    flushLocalForgeDraft(method, sessionId);
+  }, delayMs);
+  pendingLocalForgeDrafts.set(memKey, {
+    method,
+    sessionId,
+    record: normalized,
+    epoch,
+    timer,
+  });
+}
+
+export function flushLocalForgeDraft(method?: string, sessionId?: string | null): void {
+  if (method !== undefined) {
+    const memKey = forgeDraftStorageKey(method, sessionId ?? null);
+    const entry = pendingLocalForgeDrafts.get(memKey);
+    if (!entry) return;
+    clearPendingLocalForgeDraft(memKey);
+    if (entry.epoch === forgeWriteEpoch) {
+      writeLocalForgeDraft(entry.method, entry.sessionId, entry.record);
+    }
+    return;
+  }
+  if (pendingLocalForgeDrafts.size === 0) return;
+  const entries = Array.from(pendingLocalForgeDrafts.values());
+  cancelPendingLocalForgeDrafts();
+  for (const entry of entries) {
+    if (entry.epoch === forgeWriteEpoch) {
+      writeLocalForgeDraft(entry.method, entry.sessionId, entry.record);
+    }
   }
 }
 

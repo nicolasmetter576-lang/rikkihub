@@ -303,8 +303,8 @@ class QubaguRefiner(
             ?: throw QubaguRefineException(QubaguRefineException.Reason.NO_MODEL)
         val provider = model.findProvider(settings.providers) ?: throw QubaguRefineException(QubaguRefineException.Reason.NO_MODEL)
         val handler = usageRecorder.wrapOrSelf(providerManager.getProviderByType(provider), tag)
-        var conversation = messages
         val chunks = StreamChunkHandler(model)
+        var hasIngested = false
         handler.streamText(
             providerSetting = provider,
             messages = messages,
@@ -312,7 +312,11 @@ class QubaguRefiner(
                 cliEffort = if (settings.qubagu.refineModelId == model.id) settings.qubagu.refineCliEffort else settings.chatEffort(),
                 cliBackground = tag.conversationId != null,
             ),
-        ).collect { conversation = chunks.handle(conversation, it) }
+        ).collect {
+            chunks.ingest(messages, it)
+            hasIngested = true
+        }
+        val conversation = if (hasIngested) chunks.snapshot() else messages
         return conversation.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()
     }
 }

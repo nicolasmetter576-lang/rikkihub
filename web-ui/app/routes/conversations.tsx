@@ -12,19 +12,10 @@ import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 
-import { BoardTools } from "~/components/board/board-tools";
 import { BoardBackgroundLayer } from "~/components/board/board-background-layer";
 import { BoardDock } from "~/components/board/board-dock";
-import { BoardEntityDossier } from "~/components/board/board-entity-dossier";
-import { BoardFloatWindow } from "~/components/board/board-float-window";
-import { BoardLightbox } from "~/components/board/board-lightbox";
-import { BoardLinkDialog } from "~/components/board/board-link-dialog";
-import {
-  BoardFullscreenOverlay,
-  BoardPaneContent,
-  BoardPaneSheet,
-  BoardToggle,
-} from "~/components/board/board-pane";
+import { BoardToggle } from "~/components/board/board-toggle";
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
 import { useBoard } from "~/hooks/use-board";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import type { InsertDraft } from "~/lib/draft-insertion";
@@ -42,7 +33,7 @@ import {
 } from "~/components/companion-panel";
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
 import { useCompanion } from "~/hooks/use-companion";
-import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
+import { WorkProgress, WorkToggle } from "~/components/work-controls";
 import { useWork, WorkContactContext, type WorkDetail, type WorkVersion } from "~/hooks/use-work";
 import { ReadingSurface } from "~/components/reading-surface";
 import { ReplyNotesChip, ReplyNotesLayer } from "~/components/reply-notes";
@@ -80,11 +71,9 @@ import { IncomingDraft } from "~/components/input/draft-handoffs";
 import { useDraftHandoffs } from "~/lib/draft-handoff";
 import { EditRecovery, rawMessageText } from "~/components/edit-recovery";
 import { CliPicker } from "~/components/cli-picker";
-import { CompressDialog, CompressReviewDialog, compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/components/compress-dialog";
-import { ContextRecordsDialog } from "~/components/context-records-dialog";
-import { ContextUsageDialog } from "~/components/context-usage-dialog";
+import { compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/lib/compress-helpers";
 import { OpenWorkingCopyContext } from "~/components/message/parts/tool-part";
-import { ContextManager, type ContextTarget } from "~/components/context-manager";
+import type { ContextTarget } from "~/components/context-manager";
 import {
   Dialog,
   DialogContent,
@@ -214,7 +203,12 @@ import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuidv4 } from "uuid";
-import i18n from "~/i18n";
+import i18n, { ensureI18nNamespaces } from "~/i18n";
+
+const BOARD_I18N_NAMESPACES = ["board", "boardManagement"] as const;
+const WORKSPACE_CHAT_I18N_NAMESPACES = ["workspace", "settings", "translator"] as const;
+const CONTEXT_MANAGER_I18N_NAMESPACES = ["tavern", "settings"] as const;
+const COMPRESS_I18N_NAMESPACES = ["settings"] as const;
 
 /** 专注模式：聊天 | 编辑器（居中）| 文件列表，百分比 */
 const FOCUS_LAYOUT = { chat: 28, workspace: 50, "focus-list": 22 };
@@ -233,6 +227,90 @@ const WorkspaceChatPanel = React.lazy(() =>
 const WorkbenchHost = React.lazy(() =>
   import("~/components/workbench/workbench-host").then((module) => ({
     default: module.WorkbenchHost,
+  })),
+);
+
+const WorkPanel = React.lazy(() =>
+  import("~/components/work-panel").then((module) => ({
+    default: module.WorkPanel,
+  })),
+);
+
+const BoardPaneContent = React.lazy(() =>
+  import("~/components/board/board-pane").then((module) => ({
+    default: module.BoardPaneContent,
+  })),
+);
+
+const BoardPaneSheet = React.lazy(() =>
+  import("~/components/board/board-pane").then((module) => ({
+    default: module.BoardPaneSheet,
+  })),
+);
+
+const BoardFullscreenOverlay = React.lazy(() =>
+  import("~/components/board/board-pane").then((module) => ({
+    default: module.BoardFullscreenOverlay,
+  })),
+);
+
+const BoardTools = React.lazy(() =>
+  import("~/components/board/board-tools").then((module) => ({
+    default: module.BoardTools,
+  })),
+);
+
+const BoardEntityDossier = React.lazy(() =>
+  import("~/components/board/board-entity-dossier").then((module) => ({
+    default: module.BoardEntityDossier,
+  })),
+);
+
+const BoardFloatWindow = React.lazy(() =>
+  import("~/components/board/board-float-window").then((module) => ({
+    default: module.BoardFloatWindow,
+  })),
+);
+
+const BoardLightbox = React.lazy(() =>
+  import("~/components/board/board-lightbox").then((module) => ({
+    default: module.BoardLightbox,
+  })),
+);
+
+const BoardLinkDialog = React.lazy(() =>
+  import("~/components/board/board-link-dialog").then((module) => ({
+    default: module.BoardLinkDialog,
+  })),
+);
+
+const ContextManager = React.lazy(() =>
+  import("~/components/context-manager").then((module) => ({
+    default: module.ContextManager,
+  })),
+);
+
+const CompressDialog = React.lazy(() =>
+  import("~/components/compress-dialog").then((module) => ({
+    default: module.CompressDialog,
+  })),
+);
+
+const CompressReviewDialog = React.lazy(() =>
+  import("~/components/compress-dialog").then((module) => ({
+    default: module.CompressReviewDialog,
+  })),
+);
+
+const ContextRecordsDialog = React.lazy(() =>
+  import("~/components/context-records-dialog").then((module) => ({
+    default: module.ContextRecordsDialog,
+  })),
+);
+
+const ContextUsageDialog = React.lazy(() =>
+  import("~/components/context-usage-dialog").then((module) => ({
+    default: module.ContextUsageDialog,
   })),
 );
 
@@ -665,6 +743,87 @@ function useConversationDetail(
     return stream.stop;
   }, [stream]);
 
+  // Pause idle `/conversations/{id}/stream` after the tab stays hidden > 20s while NOT
+  // generating, freeing an HTTP/1.1 connection slot; reconnect immediately on foreground.
+  const isGeneratingRef = React.useRef(false);
+  isGeneratingRef.current = Boolean(state.detail?.isGenerating);
+  React.useEffect(() => {
+    if (!activeId || typeof document === "undefined") return;
+    const HIDDEN_STREAM_PAUSE_MS = 20_000;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    let pausedWhileHidden = false;
+
+    const clearHideTimer = () => {
+      if (hideTimer !== null) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    };
+
+    const schedulePauseIfHidden = () => {
+      clearHideTimer();
+      if (document.visibilityState !== "hidden" || pausedWhileHidden || isGeneratingRef.current) {
+        return;
+      }
+      const status = stream.getSnapshot().status;
+      if (status === "unauthorized" || status === "forbidden" || status === "not-found") {
+        return;
+      }
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        if (document.visibilityState !== "hidden" || isGeneratingRef.current) return;
+        const currentStatus = stream.getSnapshot().status;
+        if (
+          currentStatus === "unauthorized" ||
+          currentStatus === "forbidden" ||
+          currentStatus === "not-found"
+        ) {
+          return;
+        }
+        pausedWhileHidden = true;
+        stream.stop();
+      }, HIDDEN_STREAM_PAUSE_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        schedulePauseIfHidden();
+      } else {
+        clearHideTimer();
+        if (pausedWhileHidden) {
+          pausedWhileHidden = false;
+          stream.start();
+        }
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribeStream = stream.subscribe(() => {
+      const generating = Boolean(stream.getSnapshot().detail?.isGenerating);
+      isGeneratingRef.current = generating;
+      if (
+        document.visibilityState === "hidden" &&
+        !generating &&
+        !pausedWhileHidden &&
+        hideTimer === null
+      ) {
+        schedulePauseIfHidden();
+      } else if (generating && hideTimer !== null) {
+        clearHideTimer();
+      }
+    });
+
+    if (document.visibilityState === "hidden") {
+      schedulePauseIfHidden();
+    }
+
+    return () => {
+      clearHideTimer();
+      unsubscribeStream();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [activeId, stream]);
+
   const { detail } = state;
   const detailAssistantId = detail?.assistantId ?? null;
   const displaySignature = useSettingsStore((store) => displayScriptsSignature(store.settings, detailAssistantId));
@@ -891,7 +1050,7 @@ function useDraftInputController({
       if (current?.webAttempt?.operation !== old.operation) return;
       const same = !current.webAttempt.replaced && current.text === old.text && current.parts === old.parts;
       state.finishDraftSubmission(draftKey, draftKey, same ? current : { text: old.text, parts: old.parts, webAttempt: old });
-      toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+      toast.info(i18n.t("common:chat_core.tavern_scripts_already_received"));
     };
     void check();
     window.addEventListener("online", check);
@@ -1125,7 +1284,7 @@ function useDraftInputController({
           const received = await checkDelivery();
           if (received === null) return false;
           if (received) {
-            toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+            toast.info(i18n.t("common:chat_core.tavern_scripts_already_received"));
             return true;
           }
           store.keepPrevious(draftKey, webOperation, submitted, received === undefined ? "unknown" : "missing");
@@ -1136,12 +1295,12 @@ function useDraftInputController({
               current.clearDraft("previous:" + webOperation);
               if (current.drafts[draftKey]?.webAttempt?.operation !== webOperation) return;
               current.finishDraftSubmission(draftKey, draftKey, submitted);
-              toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+              toast.info(i18n.t("common:chat_core.tavern_scripts_already_received"));
               refreshList();
             };
             window.addEventListener("online", reconcile, { once: true });
           }
-          throw new Error(i18n.t("tavern:scripts.checkDelivery"));
+          throw new Error(i18n.t("common:chat_core.tavern_scripts_check_delivery"));
         }
         if (!staged && webOperation && !recovery) store.keepPrevious(draftKey, webOperation, submitted, "missing");
         if (error instanceof ApiError && error.errorCode === "BRANCH_CHANGED") {
@@ -1260,7 +1419,7 @@ function useDraftInputController({
   ) => {
     const source = visit.current;
     if (!source || source.sends || source.changing || editKey || inputBusy) {
-      throw new Error(i18n.t("board:toast.inputUnavailable"));
+      throw new Error(i18n.t("common:chat_core.board_input_unavailable"));
     }
     const store = useChatInputStore.getState();
     const submitted = store.drafts[homeDraftId];
@@ -1928,6 +2087,8 @@ function ReadingPosition({
   return null;
 }
 
+const EMPTY_TIMELINE_NODES: readonly MessageNodeDto[] = [];
+
 const ConversationTimeline = React.memo(
   ({
     activeId,
@@ -2096,7 +2257,22 @@ const ConversationTimeline = React.memo(
 
       return map;
     }, [settings]);
-    const timelineNodes = React.useMemo(() => selectedNodeMessages.map((entry) => entry.node), [selectedNodeMessages]);
+    const selectedNodeMessagesRef = React.useRef(selectedNodeMessages);
+    selectedNodeMessagesRef.current = selectedNodeMessages;
+    const timelineNodesCacheRef = React.useRef<{
+      source: SelectedNodeMessage[] | null;
+      nodes: readonly MessageNodeDto[];
+    }>({ source: null, nodes: EMPTY_TIMELINE_NODES });
+    const getTimelineNodes = React.useCallback((): readonly MessageNodeDto[] => {
+      const current = selectedNodeMessagesRef.current;
+      if (timelineNodesCacheRef.current.source !== current) {
+        timelineNodesCacheRef.current = {
+          source: current,
+          nodes: current.map((entry) => entry.node),
+        };
+      }
+      return timelineNodesCacheRef.current.nodes;
+    }, []);
     const affectedMessageIds = React.useMemo(() => {
       const affected = new Set<string>();
       let laterCheckpoint = false;
@@ -2192,7 +2368,7 @@ const ConversationTimeline = React.memo(
                         onInsertDraft={onInsertDraft}
                         expectedWorkspace={expectedWorkspace}
                         node={node}
-                        timelineNodes={timelineNodes}
+                        getTimelineNodes={getTimelineNodes}
                         message={message}
                         loading={isGenerating && index === selectedNodeMessages.length - 1}
                         codexGenerating={replyMessageId === message.id}
@@ -2489,8 +2665,8 @@ export function ChatTitle({ title, fallback, onSave, cli, disabled }: {
           }
           if (event.key === "Escape" && !event.nativeEvent.isComposing) setValue(null);
         }}/>
-      <Button type="submit" size="icon-sm" disabled={saving} aria-label={t("settings:common.save")}><Check /></Button>
-      <Button type="button" variant="ghost" size="icon-sm" disabled={saving} aria-label={t("settings:common.cancel")} onClick={() => setValue(null)}><X /></Button>
+      <Button type="submit" size="icon-sm" disabled={saving} aria-label={t("common:chat_core.save")}><Check /></Button>
+      <Button type="button" variant="ghost" size="icon-sm" disabled={saving} aria-label={t("common:chat_core.cancel")} onClick={() => setValue(null)}><X /></Button>
     </form>
   );
 }
@@ -5119,7 +5295,7 @@ function ConversationsPageInner() {
   const handleBoardFill = React.useCallback(
     (text: string): boolean => {
       if (editingSession || !draftKey) {
-        toast.info(i18n.t("board:toast.inputUnavailable"));
+        toast.info(i18n.t("common:chat_core.board_input_unavailable"));
         return false;
       }
       const current = useChatInputStore.getState().drafts[draftKey]?.text;
@@ -5133,7 +5309,7 @@ function ConversationsPageInner() {
     async (text: string) => {
       const targetId = boardConversationId;
       if (!targetId || editingSession) {
-        toast.info(i18n.t("board:toast.inputUnavailable"));
+        toast.info(i18n.t("common:chat_core.board_input_unavailable"));
         return false;
       }
       if (
@@ -5143,7 +5319,7 @@ function ConversationsPageInner() {
         compressState?.status === "awaiting_review"
       ) {
         handleBoardFill(text);
-        toast.info(i18n.t("board:toast.sendBusyFallback"));
+        toast.info(i18n.t("common:chat_core.board_send_busy_fallback"));
         return true;
       }
       const clientMessageId = uuidv4();
@@ -5190,11 +5366,11 @@ function ConversationsPageInner() {
           handleCliConflict();
           toast.info(i18n.t("input:chat.cli_send_changed"));
         } else if (err instanceof ApiError && err.code === 409) {
-          toast.info(i18n.t("board:toast.sendBusyFallback"));
+          toast.info(i18n.t("common:chat_core.board_send_busy_fallback"));
         } else if (err instanceof ApiError && err.code === 403) {
-          toast.info(i18n.t("board:toast.sendForbiddenFallback"));
+          toast.info(i18n.t("common:chat_core.board_send_forbidden_fallback"));
         } else {
-          toast.error(i18n.t("board:toast.sendFailed"));
+          toast.error(i18n.t("common:chat_core.board_send_failed"));
         }
         return true;
       }
@@ -5225,8 +5401,8 @@ function ConversationsPageInner() {
 
   const handleBoardCopy = React.useCallback((text: string) => {
     void copyTextToClipboard(text)
-      .then(() => toast.success(i18n.t("board:toast.copied")))
-      .catch(() => toast.error(i18n.t("board:toast.copyFailed")));
+      .then(() => toast.success(i18n.t("common:chat_core.board_copied")))
+      .catch(() => toast.error(i18n.t("common:chat_core.board_copy_failed")));
   }, []);
 
   const handleBoardOpenPane = React.useCallback(() => {
@@ -5447,6 +5623,41 @@ function ConversationsPageInner() {
       ? t("conversations.desktop.disconnected_retrying")
       : detailError;
 
+  const boardRef = React.useRef(board);
+  boardRef.current = board;
+  const ambientBoardController = React.useMemo(
+    () => ({
+      ...boardRef.current,
+      conversationId: board.conversationId,
+      board: board.board,
+      icons: board.icons,
+      inlineAssets: board.inlineAssets,
+      frameOwner: board.frameOwner,
+      hostTheme: board.hostTheme,
+      resolvedTheme: board.resolvedTheme,
+      labels: board.labels,
+      hasBackgroundPanel: board.hasBackgroundPanel,
+    }),
+    [
+      board.conversationId,
+      board.board,
+      board.icons,
+      board.inlineAssets,
+      board.frameOwner,
+      board.hostTheme,
+      board.resolvedTheme,
+      board.labels,
+      board.hasBackgroundPanel,
+    ],
+  );
+  const renderAmbientBackground = React.useCallback(
+    ({ showImage, pureBlack }: { showImage: boolean; pureBlack: boolean }) => (
+      <BoardBackgroundLayer controller={ambientBoardController} suppressed={showImage || pureBlack} />
+    ),
+    [ambientBoardController],
+  );
+  const ambientBackground = canBoard ? renderAmbientBackground : undefined;
+
   const chatContent = (
     <div
       className={cn("flex flex-1 flex-col min-h-0 overflow-hidden", isNewChat && "justify-center")}
@@ -5502,13 +5713,7 @@ function ConversationsPageInner() {
                 onClearTranslation={canTranslate ? handleClearTranslation : undefined}
                 onToolApproval={handleToolApproval}
                 onOpenContextUsage={detail && contextAvailable ? inspectReply : undefined}
-                ambientBackground={
-                  canBoard
-                    ? ({ showImage, pureBlack }) => (
-                        <BoardBackgroundLayer controller={board} suppressed={showImage || pureBlack} />
-                      )
-                    : undefined
-                }
+                ambientBackground={ambientBackground}
               />
             </ActiveCharacterContext.Provider>
         </div>
@@ -5780,96 +5985,106 @@ function ConversationsPageInner() {
           />
         )}
         {activeId && detail?.id === activeId && contextAvailable && contextTarget && (
-          <ContextManager
-            key={`context/${activeId}`}
-            conversationId={activeId}
-            branch={branch}
-            target={contextTarget}
-            expectedWorkspace={expectedWorkspace}
-            binding={binding}
-            historyStatus={detail.historyStatus}
-            historyChoice={draftHistory?.choice}
-            reviewingQuestion={!!draftHistory?.operation}
-            historyItemChanged={!!historyItemChanged}
-            onReviewPending={waitingForHistory ? reviewHistory : undefined}
-            onCancelSend={reviewedSend ? async () => {
-              if (historyItemChanged) throw new Error(t("input:workspace.item_changed"));
-              if ("messageId" in reviewedSend) await cancelAttached(reviewedSend.messageId, reviewedSend.runId);
-              else if (!await withdrawQueued(reviewedSend.id, reviewedSend)) throw new Error(t("input:workspace.cancel_unconfirmed"));
-              setContextTargetState(current => current?.target === contextTarget ? null : current);
-            } : undefined}
-            onHistoryChoice={expectedWorkspace && cliAgent === "builtin:agy" && !editingSession && mainKey
-              ? submitHistory : undefined}
-            nodes={detail.messages}
-            draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
-            busy={contextBusy}
-            freehandAgy={effectiveFreehand}
-            compactSupported={cliSnapshot?.compactSupported === true}
-            onAppSummary={cliAgent === "builtin:agy" && cliSnapshot && detail.messages.length > 0
-              ? async () => { if (await compactCli(true, { expectedWorkspace, appSummary: true })) setContextTarget(null); }
-              : undefined}
-            close={() => setContextTargetState(current => current?.target === contextTarget ? null : current)}
-            onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
-            onCompress={canCompress || canCompact ? openContextCompression : undefined}
-            onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
-            onUsage={() => { setContextTarget(null); setContextUsageOpen(true); }}
-            onJump={id => {
-              if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
-                toast.info(t("context.otherVersion"));
-                return;
-              }
-              setContextTarget(null);
-              scrollToConversationMessage(id);
-            }}
-          />
+          <LazyBoundary namespaces={CONTEXT_MANAGER_I18N_NAMESPACES}>
+            <ContextManager
+              key={`context/${activeId}`}
+              conversationId={activeId}
+              branch={branch}
+              target={contextTarget}
+              expectedWorkspace={expectedWorkspace}
+              binding={binding}
+              historyStatus={detail.historyStatus}
+              historyChoice={draftHistory?.choice}
+              reviewingQuestion={!!draftHistory?.operation}
+              historyItemChanged={!!historyItemChanged}
+              onReviewPending={waitingForHistory ? reviewHistory : undefined}
+              onCancelSend={reviewedSend ? async () => {
+                if (historyItemChanged) throw new Error(t("input:workspace.item_changed"));
+                if ("messageId" in reviewedSend) await cancelAttached(reviewedSend.messageId, reviewedSend.runId);
+                else if (!await withdrawQueued(reviewedSend.id, reviewedSend)) throw new Error(t("input:workspace.cancel_unconfirmed"));
+                setContextTargetState(current => current?.target === contextTarget ? null : current);
+              } : undefined}
+              onHistoryChoice={expectedWorkspace && cliAgent === "builtin:agy" && !editingSession && mainKey
+                ? submitHistory : undefined}
+              nodes={detail.messages}
+              draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
+              busy={contextBusy}
+              freehandAgy={effectiveFreehand}
+              compactSupported={cliSnapshot?.compactSupported === true}
+              onAppSummary={cliAgent === "builtin:agy" && cliSnapshot && detail.messages.length > 0
+                ? async () => { if (await compactCli(true, { expectedWorkspace, appSummary: true })) setContextTarget(null); }
+                : undefined}
+              close={() => setContextTargetState(current => current?.target === contextTarget ? null : current)}
+              onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
+              onCompress={canCompress || canCompact ? openContextCompression : undefined}
+              onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
+              onUsage={() => { setContextTarget(null); setContextUsageOpen(true); }}
+              onJump={id => {
+                if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
+                  toast.info(t("context.otherVersion"));
+                  return;
+                }
+                setContextTarget(null);
+                scrollToConversationMessage(id);
+              }}
+            />
+          </LazyBoundary>
         )}
-        {activeId && !isCliSession ? (
-          <CompressDialog
-            key={`compression/${activeId}`}
-            state={compressState}
-            conversationId={activeId}
-            open={compressDialogFor === activeId && detail?.id === activeId}
-            onOpenChange={open => setCompressDialogFor(open ? activeId : null)}
-            contextTokens={contextTokens}
-            contextLength={currentModel?.contextLength ?? null}
-            nodes={detail?.messages ?? []}
-            override={detail?.compression}
-          />
+        {activeId && !isCliSession && compressDialogFor === activeId && detail?.id === activeId ? (
+          <LazyBoundary namespaces={COMPRESS_I18N_NAMESPACES}>
+            <CompressDialog
+              key={`compression/${activeId}`}
+              state={compressState}
+              conversationId={activeId}
+              open
+              onOpenChange={open => setCompressDialogFor(open ? activeId : null)}
+              contextTokens={contextTokens}
+              contextLength={currentModel?.contextLength ?? null}
+              nodes={detail?.messages ?? []}
+              override={detail?.compression}
+            />
+          </LazyBoundary>
         ) : null}
-        {activeId && compressState?.status === "awaiting_review" && compressState.reviewSummary ? (
-          <CompressReviewDialog
-            key={`compression-review/${compressOperation}`}
-            conversationId={activeId}
-            summary={compressState.reviewSummary}
-            compressState={compressState}
-            open={reviewFor === compressOperation}
-            onOpenChange={open => setReviewFor(open ? compressOperation : null)}
-          />
+        {activeId && compressState?.status === "awaiting_review" && compressState.reviewSummary && reviewFor === compressOperation ? (
+          <LazyBoundary namespaces={COMPRESS_I18N_NAMESPACES}>
+            <CompressReviewDialog
+              key={`compression-review/${compressOperation}`}
+              conversationId={activeId}
+              summary={compressState.reviewSummary}
+              compressState={compressState}
+              open
+              onOpenChange={open => setReviewFor(open ? compressOperation : null)}
+            />
+          </LazyBoundary>
         ) : null}
         {activeId && contextAvailable && contextRecordsFor === activeId && detail?.id === activeId ? (
-          <ContextRecordsDialog
-            key={`context-records/${activeId}`}
-            conversationId={activeId}
-            open
-            onOpenChange={setContextRecordsOpen}
-            refreshKey={detail.messages.length}
-            isBusy={Boolean(detail.isGenerating) || compressRunning}
-            onJumpToMessage={(_nodeId, messageId) => {
-              setContextTarget(null);
-              scrollToConversationMessage(messageId);
-            }}
-          />
+          <LazyBoundary>
+            <ContextRecordsDialog
+              key={`context-records/${activeId}`}
+              conversationId={activeId}
+              open
+              onOpenChange={setContextRecordsOpen}
+              refreshKey={detail.messages.length}
+              isBusy={Boolean(detail.isGenerating) || compressRunning}
+              onJumpToMessage={(_nodeId, messageId) => {
+                setContextTarget(null);
+                scrollToConversationMessage(messageId);
+              }}
+            />
+          </LazyBoundary>
         ) : null}
         {activeId && contextAvailable && contextUsageFor === activeId && detail?.id === activeId ? (
-          <ContextUsageDialog
-            key={`context-usage/${activeId}`}
-            conversationId={activeId}
-            open
-            onOpenChange={setContextUsageOpen}
-            draftText={inputText}
-            draftImageCount={inputAttachments.filter((part) => part.type === "image").length}
-            onOpenCompress={openContextCompression}
-          />
+          <LazyBoundary>
+            <ContextUsageDialog
+              key={`context-usage/${activeId}`}
+              conversationId={activeId}
+              open
+              onOpenChange={setContextUsageOpen}
+              draftText={inputText}
+              draftImageCount={inputAttachments.filter((part) => part.type === "image").length}
+              onOpenCompress={openContextCompression}
+            />
+          </LazyBoundary>
         ) : null}
         <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
           <DialogContent data-testid="context-clear-confirm-dialog">
@@ -6339,7 +6554,7 @@ function ConversationsPageInner() {
             <PopoverTrigger asChild>
               <Button type="button" variant="ghost" size="icon-sm"
                 disabled={!draftKey || changing || inputBusy || resolvingCli}
-                title={t("workspace:collaboration.title")} aria-label={t("workspace:collaboration.title")}>
+                title={t("common:chat_core.workspace_collaboration_title")} aria-label={t("common:chat_core.workspace_collaboration_title")}>
                 <UsersRound />
               </Button>
             </PopoverTrigger>
@@ -6429,6 +6644,22 @@ function ConversationsPageInner() {
     </div>
   );
 
+  // Keep WorkPanel out of the initial chat chunk until the user opens it; once
+  // opened, preserve its mounted state so open sub-dialogs and drafts stay intact.
+  const [workPanelMounted, setWorkPanelMounted] = React.useState(false);
+  React.useEffect(() => {
+    if (work.tab || work.preview) {
+      setWorkPanelMounted(true);
+    }
+  }, [work.tab, work.preview]);
+
+  // Preload board i18n bundles once a board is active or opened so toasts and layers stay flicker-free.
+  React.useEffect(() => {
+    if (canBoard && (board.board || board.paneOpen || board.tool)) {
+      void ensureI18nNamespaces(BOARD_I18N_NAMESPACES);
+    }
+  }, [canBoard, board.board, board.paneOpen, board.tool]);
+
   return (
     <WorkspaceImageProvider value={workspaceImages}>
     <SidebarProvider
@@ -6437,15 +6668,17 @@ function ConversationsPageInner() {
       className="h-svh overflow-hidden"
       style={CONVERSATION_SIDEBAR_STYLE}
     >
-      {canWork ? (
-        <WorkPanel
-          work={work}
-          onLocate={handleSelect}
-          chats={conversations}
-          companion={companion}
-          onInsertMainDraft={handleWorkInsertMainDraft}
-          onUndoMainDraft={handleWorkUndoMainDraft}
-        />
+      {canWork && (workPanelMounted || Boolean(work.tab || work.preview)) ? (
+        <LazyBoundary>
+          <WorkPanel
+            work={work}
+            onLocate={handleSelect}
+            chats={conversations}
+            companion={companion}
+            onInsertMainDraft={handleWorkInsertMainDraft}
+            onUndoMainDraft={handleWorkUndoMainDraft}
+          />
+        </LazyBoundary>
       ) : null}
       <ConversationSidebar
         conversations={conversations}
@@ -6504,9 +6737,9 @@ function ConversationsPageInner() {
                   minSize="20%"
                   className="flex min-h-0 flex-col"
                 >
-                  <React.Suspense fallback={null}>
+                  <LazyBoundary fallback={<LazyLoadingFallback />}>
                     <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-                  </React.Suspense>
+                  </LazyBoundary>
                 </ResizablePanel>
               </>
             ) : null}
@@ -6519,25 +6752,30 @@ function ConversationsPageInner() {
                   minSize="22%"
                   className="flex min-h-0 flex-col border-l"
                 >
-                  <BoardPaneContent
-                    controller={board}
-                    canFullscreen
-                    onMaintain={
-                      companion.data
-                        ? () =>
-                            void companion.submit({
-                              action: "board",
-                              text: t("companion.defaultBoardTask"),
-                            })
-                        : undefined
-                    }
-                    onStopMaintain={
-                      companion.data
-                        ? () => void companion.submit({ action: "stop" })
-                        : undefined
-                    }
-                    maintainBusy={companion.busy}
-                  />
+                  <LazyBoundary
+                    namespaces={BOARD_I18N_NAMESPACES}
+                    fallback={<LazyLoadingFallback />}
+                  >
+                    <BoardPaneContent
+                      controller={board}
+                      canFullscreen
+                      onMaintain={
+                        companion.data
+                          ? () =>
+                              void companion.submit({
+                                action: "board",
+                                text: t("companion.defaultBoardTask"),
+                              })
+                          : undefined
+                      }
+                      onStopMaintain={
+                        companion.data
+                          ? () => void companion.submit({ action: "stop" })
+                          : undefined
+                      }
+                      maintainBusy={companion.busy}
+                    />
+                  </LazyBoundary>
                 </ResizablePanel>
               </>
             ) : null}
@@ -6586,9 +6824,9 @@ function ConversationsPageInner() {
           >
             <SheetContent side="right" showCloseButton={false} className="w-[min(760px,90vw)] p-0 sm:max-w-none">
               <SheetTitle className="sr-only">{t("conversations.header.open_workspace")}</SheetTitle>
-              <React.Suspense fallback={null}>
+              <LazyBoundary fallback={<LazyLoadingFallback />}>
                 <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-              </React.Suspense>
+              </LazyBoundary>
             </SheetContent>
           </Sheet>
         ) : null}
@@ -6605,15 +6843,19 @@ function ConversationsPageInner() {
           >
             <DrawerContent className="h-[85vh] max-h-[85vh]">
               <DrawerTitle className="sr-only">{panel.title}</DrawerTitle>
-              <React.Suspense fallback={null}>
+              <LazyBoundary fallback={<LazyLoadingFallback />}>
                 <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
-              </React.Suspense>
+              </LazyBoundary>
             </DrawerContent>
           </Drawer>
         ) : null}
 
         {workspaceId && workspaceHost ? createPortal(
-          <React.Suspense fallback={null}>
+          <LazyBoundary
+            resetKey={workspaceId}
+            namespaces={WORKSPACE_CHAT_I18N_NAMESPACES}
+            fallback={<LazyLoadingFallback />}
+          >
             <WorkspaceChatPanel
               key={workspaceId}
               workspaceId={workspaceId}
@@ -6625,7 +6867,7 @@ function ConversationsPageInner() {
               onFocusChange={isMobile ? undefined : setFocusMode}
               onSplitChange={setWorkspaceSplit}
             />
-          </React.Suspense>,
+          </LazyBoundary>,
           workspaceHost,
         ) : null}
         {isMobile && workspaceId ? (
@@ -6642,51 +6884,77 @@ function ConversationsPageInner() {
             </DrawerContent>
           </Drawer>
         ) : null}
-        {showBoardSheet ? (
-          <BoardPaneSheet
-            controller={board}
-            onMaintain={
-              companion.data
-                ? () =>
-                    void companion.submit({
-                      action: "board",
-                      text: t("companion.defaultBoardTask"),
-                    })
-                : undefined
-            }
-            onStopMaintain={
-              companion.data
-                ? () => void companion.submit({ action: "stop" })
-                : undefined
-            }
-            maintainBusy={companion.busy}
-          />
+        {showBoardSheet && board.board && board.paneOpen ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardPaneSheet
+              controller={board}
+              onMaintain={
+                companion.data
+                  ? () =>
+                      void companion.submit({
+                        action: "board",
+                        text: t("companion.defaultBoardTask"),
+                      })
+                  : undefined
+              }
+              onStopMaintain={
+                companion.data
+                  ? () => void companion.submit({ action: "stop" })
+                  : undefined
+              }
+              maintainBusy={companion.busy}
+            />
+          </LazyBoundary>
         ) : null}
 
-        <BoardFullscreenOverlay
-          controller={board}
-          onMaintain={
-            companion.data
-              ? () =>
-                  void companion.submit({
-                    action: "board",
-                    text: t("companion.defaultBoardTask"),
-                  })
-              : undefined
-          }
-          onStopMaintain={
-            companion.data
-              ? () => void companion.submit({ action: "stop" })
-              : undefined
-          }
-          maintainBusy={companion.busy}
-        />
+        {board.board && board.paneOpen && board.fullscreen ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardFullscreenOverlay
+              controller={board}
+              onMaintain={
+                companion.data
+                  ? () =>
+                      void companion.submit({
+                        action: "board",
+                        text: t("companion.defaultBoardTask"),
+                      })
+                  : undefined
+              }
+              onStopMaintain={
+                companion.data
+                  ? () => void companion.submit({ action: "stop" })
+                  : undefined
+              }
+              maintainBusy={companion.busy}
+            />
+          </LazyBoundary>
+        ) : null}
 
-        <BoardFloatWindow controller={board} isMobile={isMobile || showBoardSheet} />
-        <BoardTools controller={board} />
-        <BoardEntityDossier controller={board} />
-        <BoardLightbox controller={board} />
-        <BoardLinkDialog controller={board} />
+        {board.board && board.floatPanelId ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardFloatWindow controller={board} isMobile={isMobile || showBoardSheet} />
+          </LazyBoundary>
+        ) : null}
+        {board.tool ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardTools controller={board} />
+          </LazyBoundary>
+        ) : null}
+        {board.activeEntity ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardEntityDossier controller={board} />
+          </LazyBoundary>
+        ) : null}
+        {board.activeLightbox ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardLightbox controller={board} />
+          </LazyBoundary>
+        ) : null}
+        {board.pendingLink ? (
+          <LazyBoundary namespaces={BOARD_I18N_NAMESPACES}>
+            <BoardLinkDialog controller={board} />
+          </LazyBoundary>
+        ) : null}
       </SidebarInset>
     </SidebarProvider>
     </WorkspaceImageProvider>

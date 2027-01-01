@@ -9,6 +9,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import me.rerere.rikkihub.data.repository.BoardView
+import me.rerere.rikkihub.utils.JsonInstant
 
 enum class BoardMode(val wire: String) {
     FOCUS("focus"),
@@ -430,6 +431,99 @@ internal fun filterLocalForViewer(
     return JsonObject(filtered)
 }
 
+private class ViewerProjectionEntry(
+    val snapshot: BoardSnapshot,
+    val blobs: Map<String, String>,
+    val revealHidden: Boolean,
+    val blobsSize: Int,
+    val omittedEntityIds: Set<String>,
+    val fogFilteredState: JsonObject,
+    val projectedComponentBlobs: Map<String, String>,
+    @Volatile var liveReachableAssets: Set<String>? = null,
+)
+
+private const val VIEWER_PROJECTION_CACHE_MAX = 8
+private val viewerProjectionCache = ArrayDeque<ViewerProjectionEntry>(VIEWER_PROJECTION_CACHE_MAX)
+
+private fun getOrComputeViewerProjection(
+    snapshot: BoardSnapshot,
+    blobs: Map<String, String>,
+    revealHidden: Boolean,
+): ViewerProjectionEntry {
+    val size = blobs.size
+    synchronized(viewerProjectionCache) {
+        for (i in viewerProjectionCache.indices) {
+            val entry = viewerProjectionCache[i]
+            if (entry.snapshot === snapshot &&
+                entry.blobs === blobs &&
+                entry.revealHidden == revealHidden &&
+                entry.blobsSize == size
+            ) {
+                if (i != viewerProjectionCache.lastIndex) {
+                    viewerProjectionCache.removeAt(i)
+                    viewerProjectionCache.addLast(entry)
+                }
+                return entry
+            }
+        }
+    }
+    val filtered = BoardStateFilter.filterForViewer(
+        state = snapshot.state,
+        revealHidden = revealHidden,
+        emitRedactedFlags = true,
+    )
+    val fogFiltered = BoardMap.fogFilterState(
+        snapshot = snapshot,
+        blobs = blobs,
+        state = filtered.state,
+        revealHidden = revealHidden,
+        omittedEntityIds = filtered.omittedEntityIds,
+    )
+    val projectedBlobs = if (revealHidden) {
+        emptyMap()
+    } else {
+        buildMap {
+            for (panel in snapshot.panels) {
+                if (panel.type != BoardPanelType.COMPONENT) continue
+                val contentHash = panel.contentHash
+                if (contentHash !in this) {
+                    blobs[contentHash]?.let { put(contentHash, BoardMap.projectMapForViewer(it, revealHidden = false)) }
+                }
+                val dockHash = panel.dockHash
+                if (dockHash != null && dockHash !in this) {
+                    blobs[dockHash]?.let { put(dockHash, BoardMap.projectMapForViewer(it, revealHidden = false)) }
+                }
+            }
+        }
+    }
+    val created = ViewerProjectionEntry(
+        snapshot = snapshot,
+        blobs = blobs,
+        revealHidden = revealHidden,
+        blobsSize = size,
+        omittedEntityIds = filtered.omittedEntityIds,
+        fogFilteredState = fogFiltered,
+        projectedComponentBlobs = projectedBlobs,
+    )
+    synchronized(viewerProjectionCache) {
+        for (i in viewerProjectionCache.indices) {
+            val existing = viewerProjectionCache[i]
+            if (existing.snapshot === snapshot &&
+                existing.blobs === blobs &&
+                existing.revealHidden == revealHidden &&
+                existing.blobsSize == size
+            ) {
+                return existing
+            }
+        }
+        if (viewerProjectionCache.size >= VIEWER_PROJECTION_CACHE_MAX) {
+            viewerProjectionCache.removeFirst()
+        }
+        viewerProjectionCache.addLast(created)
+    }
+    return created
+}
+
 fun boardPayload(
     view: BoardView,
     mode: BoardMode,
@@ -442,29 +536,19 @@ fun boardPayload(
     activeMediaGenRequestIds: Set<String>? = null,
 ): JsonObject {
     val revealHidden = view.settings.revealHidden
-    val filtered = BoardStateFilter.filterForViewer(
-        state = view.snapshot.state,
-        revealHidden = revealHidden,
-        emitRedactedFlags = true,
-    )
-    val fogFiltered = BoardMap.fogFilterState(
-        snapshot = view.snapshot,
-        blobs = view.blobs,
-        state = filtered.state,
-        revealHidden = revealHidden,
-        omittedEntityIds = filtered.omittedEntityIds,
-    )
+    val projection = getOrComputeViewerProjection(view.snapshot, view.blobs, revealHidden)
     val viewerState = if (activeMediaGenRequestIds != null) {
-        projectStaleGeneratingSlots(fogFiltered, activeMediaGenRequestIds)
+        projectStaleGeneratingSlots(projection.fogFilteredState, activeMediaGenRequestIds)
     } else {
-        fogFiltered
+        projection.fogFilteredState
     }
     val viewerLocal = filterLocalForViewer(
         local = view.layout.local,
         viewerState = viewerState,
         revealHidden = revealHidden,
-        omittedEntityIds = filtered.omittedEntityIds,
+        omittedEntityIds = projection.omittedEntityIds,
     )
+    val panelRecordsById = if (!revealHidden) view.snapshot.panels.associateBy { it.id } else emptyMap()
     return JsonObject(
         mapOf(
             "mode" to JsonPrimitive(mode.wire),
@@ -478,13 +562,14 @@ fun boardPayload(
             "ambientEnabled" to JsonPrimitive(view.settings.ambientEnabled && !powerSaveMode),
             "dice" to recentDice,
             "panels" to JsonArray(view.displayPanels().map { p ->
-                val projectedContent = if (!revealHidden && p.type == BoardPanelType.COMPONENT) {
-                    BoardMap.projectMapForViewer(p.content, revealHidden = false)
+                val panelRecord = panelRecordsById[p.id]
+                val projectedContent = if (!revealHidden && p.type == BoardPanelType.COMPONENT && panelRecord != null) {
+                    projection.projectedComponentBlobs[panelRecord.contentHash].orEmpty()
                 } else {
                     p.content
                 }
-                val projectedDock = if (!revealHidden && p.type == BoardPanelType.COMPONENT && p.dock != null) {
-                    BoardMap.projectMapForViewer(p.dock, revealHidden = false)
+                val projectedDock = if (!revealHidden && p.type == BoardPanelType.COMPONENT && p.dock != null && panelRecord?.dockHash != null) {
+                    projection.projectedComponentBlobs[panelRecord.dockHash] ?: p.dock
                 } else {
                     p.dock
                 }
@@ -654,6 +739,37 @@ private fun collectFreeExplicitAssetRefs(snapshot: BoardSnapshot, blobs: Map<Str
     return out
 }
 
+private fun collectAssetsFromJson(element: JsonElement, out: MutableSet<String>) {
+    when (element) {
+        is JsonPrimitive -> if (element.isString) collectAssetMatches(element.content, LIVE_ASSET_REF_REGEX, out)
+        is JsonArray -> element.forEach { collectAssetsFromJson(it, out) }
+        is JsonObject -> element.values.forEach { collectAssetsFromJson(it, out) }
+    }
+}
+
+private fun collectAssetsFromJsonOrText(raw: String, out: MutableSet<String>) {
+    val parsed = runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()
+    if (parsed != null) {
+        collectAssetsFromJson(parsed, out)
+    } else {
+        collectAssetMatches(raw, LIVE_ASSET_REF_REGEX, out)
+    }
+}
+
+private fun collectReferencedAssetNamesFromProjection(
+    snapshot: BoardSnapshot,
+    projection: ViewerProjectionEntry,
+): Set<String> {
+    val out = LinkedHashSet<String>()
+    collectAssetsFromJson(projection.fogFilteredState, out)
+    for (panel in snapshot.panels) {
+        if (panel.type != BoardPanelType.COMPONENT) continue
+        projection.projectedComponentBlobs[panel.contentHash]?.let { collectAssetsFromJsonOrText(it, out) }
+        panel.dockHash?.let(projection.projectedComponentBlobs::get)?.let { collectAssetsFromJsonOrText(it, out) }
+    }
+    return out
+}
+
 /**
  * Computes viewer-reachable board assets for a LIVE web view (where FREE panels are rendered in
  * sandboxed iframes). Uses set algebra so assets shared between a visible panel and a hidden entity
@@ -668,22 +784,29 @@ internal fun collectLiveReachableAssetNames(
     if (revealHidden) {
         return BoardReachableAssets.collectReferencedAssetNames(snapshot, blobs, revealHidden = true)
     }
-    val visibleBase = BoardReachableAssets.collectReferencedAssetNames(snapshot, blobs, revealHidden = false)
+    val projection = getOrComputeViewerProjection(snapshot, blobs, revealHidden = false)
+    projection.liveReachableAssets?.let { return it }
+    val visibleBase = collectReferencedAssetNamesFromProjection(snapshot, projection)
     val freeExplicit = collectFreeExplicitAssetRefs(snapshot, blobs)
-    if (freeExplicit.isEmpty()) return visibleBase
-    // Collect assets referenced anywhere in non-FREE state/component sources (including hidden/fogged)
-    val componentAndStateAll = BoardReachableAssets.collectReferencedAssetNames(
-        snapshot = snapshot.copy(panels = snapshot.panels.filter { it.type != BoardPanelType.FREE }),
-        blobs = blobs,
-        revealHidden = true,
-    )
-    val hiddenOnlyStrict = componentAndStateAll - visibleBase
-    val out = LinkedHashSet<String>(visibleBase.size + freeExplicit.size)
-    out.addAll(visibleBase)
-    for (name in freeExplicit) {
-        if (name !in hiddenOnlyStrict) out.add(name)
+    val result = if (freeExplicit.isEmpty()) {
+        visibleBase
+    } else {
+        // Collect assets referenced anywhere in non-FREE state/component sources (including hidden/fogged)
+        val componentAndStateAll = BoardReachableAssets.collectReferencedAssetNames(
+            snapshot = snapshot.copy(panels = snapshot.panels.filter { it.type != BoardPanelType.FREE }),
+            blobs = blobs,
+            revealHidden = true,
+        )
+        val hiddenOnlyStrict = componentAndStateAll - visibleBase
+        LinkedHashSet<String>(visibleBase.size + freeExplicit.size).apply {
+            addAll(visibleBase)
+            for (name in freeExplicit) {
+                if (name !in hiddenOnlyStrict) add(name)
+            }
+        }
     }
-    return out
+    projection.liveReachableAssets = result
+    return result
 }
 
 internal data class StateField(

@@ -118,26 +118,81 @@ class DistillCoverStore internal constructor(
         contentResolverProvider = { context.applicationContext.contentResolver },
     )
 
+    private sealed interface CoverFileCacheEntry {
+        data class Present(val file: File) : CoverFileCacheEntry
+        data object Missing : CoverFileCacheEntry
+    }
+
     private val maintenanceMutex = Mutex()
     private val pinLock = Any()
     private val handoffPins = mutableMapOf<String, Long>()
     private val retainedPins = mutableMapOf<String, MutableSet<String>>()
     private val backupPins = mutableMapOf<String, Set<String>>()
     private val activeTempFiles = mutableSetOf<String>()
+    private val coverFileCacheLock = Any()
+    private var coverFileCacheEpoch = 0L
+    private val coverFileCache = object : LinkedHashMap<String, CoverFileCacheEntry>(
+        MAX_COVER_FILE_CACHE_ENTRIES,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, CoverFileCacheEntry>?,
+        ): Boolean = size > MAX_COVER_FILE_CACHE_ENTRIES
+    }
 
     fun directory(): File = coverDir
 
     fun resolveCoverFile(coverId: String?): File? {
         if (coverId.isNullOrBlank() || !DistillCoverFiles.isValidCoverId(coverId)) return null
+        val epoch = synchronized(coverFileCacheLock) {
+            when (val cached = coverFileCache[coverId]) {
+                is CoverFileCacheEntry.Present -> return cached.file
+                CoverFileCacheEntry.Missing -> return null
+                null -> coverFileCacheEpoch
+            }
+        }
+        val resolved = resolveCoverFileUncached(coverId)
+        synchronized(coverFileCacheLock) {
+            if (coverFileCacheEpoch == epoch) {
+                coverFileCache[coverId] = if (resolved != null) {
+                    CoverFileCacheEntry.Present(resolved)
+                } else {
+                    CoverFileCacheEntry.Missing
+                }
+            }
+        }
+        return resolved
+    }
+
+    fun invalidateCoverCache(coverId: String? = null) {
+        synchronized(coverFileCacheLock) {
+            coverFileCacheEpoch++
+            if (coverId == null) {
+                coverFileCache.clear()
+            } else {
+                coverFileCache.remove(coverId)
+            }
+        }
+    }
+
+    private fun resolveCoverFileUncached(coverId: String): File? {
         val file = FileUtils.resolveChildWithin(coverDir, coverId) ?: return null
         return file.takeIf { it.isFile && it.length() > 0L }
     }
 
     suspend fun resolveReadableCover(coverId: String?): DistillCoverHandle? = withContext(Dispatchers.IO) {
         val file = resolveCoverFile(coverId) ?: return@withContext null
+        if (!file.isFile || file.length() <= 0L) {
+            invalidateCoverCache(coverId)
+            return@withContext null
+        }
         val valid = runCatching { validateExistingCoverFile(file) }.getOrNull() ?: return@withContext null
         val size = file.length()
-        if (size <= 0L) return@withContext null
+        if (size <= 0L) {
+            invalidateCoverCache(coverId)
+            return@withContext null
+        }
         DistillCoverHandle(
             coverId = file.name,
             file = file,
@@ -149,7 +204,10 @@ class DistillCoverStore internal constructor(
     suspend fun readCoverBytes(coverId: String?): DistillCoverBytes? = withContext(Dispatchers.IO) {
         val file = resolveCoverFile(coverId) ?: return@withContext null
         val length = file.length()
-        if (length <= 0L) return@withContext null
+        if (!file.isFile || length <= 0L) {
+            invalidateCoverCache(coverId)
+            return@withContext null
+        }
         if (length <= MAX_IN_MEMORY_VALIDATION_BYTES) {
             val bytes = runCatching { file.readBytes() }.getOrNull()?.takeIf { it.isNotEmpty() }
                 ?: return@withContext null
@@ -241,11 +299,20 @@ class DistillCoverStore internal constructor(
                 rollbackPublishPins(coverId, ownerPin)
                 throw error
             }
+            val sizeBytes = target.length()
+            synchronized(coverFileCacheLock) {
+                coverFileCacheEpoch++
+                if (sizeBytes > 0L) {
+                    coverFileCache[coverId] = CoverFileCacheEntry.Present(target)
+                } else {
+                    coverFileCache.remove(coverId)
+                }
+            }
             PublishedDistillCover(
                 coverId = coverId,
                 file = target,
                 mimeType = prepared.mimeType,
-                sizeBytes = target.length(),
+                sizeBytes = sizeBytes,
             )
         } finally {
             cleanupTrackedTempFile(rawTemp)
@@ -329,7 +396,10 @@ class DistillCoverStore internal constructor(
                     pruneExpiredHandoffsLocked(now)
                     if (isPinnedLocked(name)) false else resolved.delete()
                 }
-                if (removed) deleted++
+                if (removed) {
+                    invalidateCoverCache(name)
+                    deleted++
+                }
             }
             deleted
         }
@@ -582,6 +652,7 @@ class DistillCoverStore internal constructor(
     companion object {
         const val DEFAULT_HANDOFF_TTL_MILLIS: Long = 5L * 60L * 1000L
         private const val IO_BUFFER_BYTES = 64 * 1024
+        private const val MAX_COVER_FILE_CACHE_ENTRIES = 256
         private const val MAX_IN_MEMORY_VALIDATION_BYTES = 16L * 1024L * 1024L
         private const val MAX_TRANSCODE_EDGE = 2048
         private const val TEMP_PREFIX = ".tmp-cover-"

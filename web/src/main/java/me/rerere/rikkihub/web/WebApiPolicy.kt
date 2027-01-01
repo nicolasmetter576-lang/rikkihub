@@ -21,6 +21,20 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.sse.ServerSSESession
+import io.ktor.util.AttributeKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.web.dto.ErrorResponse
@@ -143,6 +157,134 @@ data class WebAuthConfig(
     /** Production listener is TLS-only. False exists for explicit loopback test/dev fixtures. */
     val requireHttps: Boolean = false,
 )
+
+val WEB_AUTH_MONITOR_KEY: AttributeKey<WebAuthMonitor> = AttributeKey("RikkiHubWebAuthMonitor")
+
+/**
+ * Coordinates real-time SSE revocation across auth config changes (password rotation,
+ * enabling/disabling JWT, HTTPS enforcement toggles) and per-session `jti` logouts.
+ */
+class WebAuthMonitor(
+    val security: WebAuthSecurity,
+    val currentConfig: () -> WebAuthConfig,
+    val configChanges: Flow<WebAuthConfig> = emptyFlow(),
+    val pollFallbackMillis: Long = DEFAULT_AUTH_POLL_FALLBACK_MS,
+) {
+    private val manualConfigSignals = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
+
+    /** Notifies active SSE streams immediately when auth config changes outside [configChanges]. */
+    fun notifyConfigChanged() {
+        manualConfigSignals.tryEmit(Unit)
+    }
+
+    internal fun revocationSignals(): Flow<Unit> = merge(
+        security.revocationEvents.map { },
+        configChanges.map { },
+        manualConfigSignals,
+        flow {
+            if (pollFallbackMillis <= 0L) return@flow
+            while (true) {
+                delay(pollFallbackMillis)
+                emit(Unit)
+            }
+        },
+    )
+
+    companion object {
+        const val DEFAULT_AUTH_POLL_FALLBACK_MS: Long = 5_000L
+    }
+}
+
+/**
+ * Installs [WebAuthMonitor] onto the Ktor [Application] so every SSE route can enforce
+ * real-time auth revocation via [runWhileAuthValid].
+ */
+fun Application.installWebAuthMonitor(
+    security: WebAuthSecurity,
+    currentConfig: () -> WebAuthConfig,
+    configChanges: Flow<WebAuthConfig> = emptyFlow(),
+    pollFallbackMillis: Long = WebAuthMonitor.DEFAULT_AUTH_POLL_FALLBACK_MS,
+): WebAuthMonitor {
+    val monitor = WebAuthMonitor(
+        security = security,
+        currentConfig = currentConfig,
+        configChanges = configChanges,
+        pollFallbackMillis = pollFallbackMillis,
+    )
+    attributes.put(WEB_AUTH_MONITOR_KEY, monitor)
+    return monitor
+}
+
+/**
+ * Runs an SSE body while the connection's auth context remains valid.
+ *
+ * Immediately closes the SSE stream when:
+ * - auth mode flips (disabled <-> active <-> password_missing),
+ * - the access password rotates (changing the derived auth epoch),
+ * - `requireHttps` changes or turns on over a plain-HTTP connection,
+ * - the caller's session `jti` is revoked via `/api/auth/logout` or revocation overflow, or
+ * - the session JWT expires.
+ */
+suspend fun ServerSSESession.runWhileAuthValid(
+    monitor: WebAuthMonitor? = call.application.attributes.getOrNull(WEB_AUTH_MONITOR_KEY),
+    block: suspend CoroutineScope.() -> Unit,
+) {
+    if (monitor == null) {
+        coroutineScope { block() }
+        return
+    }
+
+    val security = monitor.security
+    val initialConfig = monitor.currentConfig()
+    val initialState = webAuthState(initialConfig.jwtEnabled, initialConfig.accessPassword)
+    val initialEpoch = if (initialState == WebAuthState.ACTIVE) security.currentEpoch(initialConfig) else null
+    val principalJwt = call.principal<WebJwt>()
+    val isSecureTransport = call.request.local.scheme.equals("https", ignoreCase = true)
+
+    fun isStillAuthorized(): Boolean {
+        val nowConfig = monitor.currentConfig()
+        if (nowConfig.requireHttps && !isSecureTransport) return false
+        if (nowConfig.requireHttps != initialConfig.requireHttps) return false
+        val nowState = webAuthState(nowConfig.jwtEnabled, nowConfig.accessPassword)
+        if (nowState != initialState || nowState == WebAuthState.PASSWORD_MISSING) return false
+        if (nowState == WebAuthState.ACTIVE && principalJwt == null) return false
+        if (principalJwt != null) {
+            if (initialEpoch != null && security.currentEpoch(nowConfig) != initialEpoch) return false
+            if (!security.validateSessionJwt(principalJwt, nowConfig)) return false
+            val exp = principalJwt.expiresAtMillis
+            if (exp != null && security.currentTimeMillis() >= exp) return false
+        }
+        return true
+    }
+
+    if (!isStillAuthorized()) {
+        runCatching { close() }
+        return
+    }
+
+    coroutineScope {
+        val streamJob = launch { block() }
+        val authWatchJob = launch {
+            try {
+                monitor.revocationSignals().first { !isStillAuthorized() }
+                streamJob.cancel(CancellationException("Web authentication invalidated"))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                // Fail-closed: if auth watch fails unexpectedly, close the stream.
+                streamJob.cancel(CancellationException("Web authentication monitor failed"))
+            }
+        }
+        try {
+            streamJob.join()
+        } finally {
+            authWatchJob.cancel()
+        }
+    }
+    if (!isStillAuthorized()) {
+        runCatching { close() }
+    }
+}
 
 /**
  * Error serialization for the web API: stable JSON `{error, code, errorCode}`
@@ -298,6 +440,7 @@ fun io.ktor.server.auth.AuthenticationConfig.installWebJwtAuth(
             val wsUpgrade = call.request.headers[HttpHeaders.Upgrade]?.equals("websocket", true) == true
             val ticket = call.request.queryParameters[WEB_TICKET_QUERY_KEY]?.trim()?.takeIf { it.isNotEmpty() }
             val token = if (wsUpgrade && config.requireHttps) ticket else ticket ?: cookie ?: bearer
+            if (token != null) security.ensureSecretInitialized()
             val jwt = token?.let(security::verify)
             val admitted = jwt != null &&
                 webAuthState(config.jwtEnabled, config.accessPassword) == WebAuthState.ACTIVE &&
@@ -367,6 +510,7 @@ fun Route.publicWebApiRoutes(
             throw WebAuthInvalidCredentialsException()
         }
         rateLimiter.recordSuccess(remoteHost)
+        security.ensureSecretInitialized()
         val (token, expiresAt) = security.issueSession(config)
         val secureTransport = call.request.local.scheme.equals("https", true)
         if (config.requireHttps && !secureTransport) throw WebTlsRequiredException()

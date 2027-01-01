@@ -11,6 +11,10 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.BUILTIN_AI_ICON_KEYS
 import me.rerere.rikkihub.utils.computeAIIconByName
 import me.rerere.rikkihub.web.BadRequestException
@@ -37,15 +41,29 @@ fun Route.aiIconRoutes(context: Context) {
 
             if (iconPath != null) {
                 val assetPath = "icons/$iconPath"
-                runCatching {
-                    context.assets.open(assetPath).use { input ->
-                        call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
-                        call.response.header(HttpHeaders.ContentType, resolveContentType(iconPath).toString())
-                        call.respondOutputStream {
-                            input.copyTo(this)
+                val opened = try {
+                    withContext(Dispatchers.IO) { context.assets.open(assetPath) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    null
+                }
+                if (opened != null) {
+                    val contentType = resolveContentType(iconPath)
+                    call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+                    call.response.header(HttpHeaders.ContentType, contentType.toString())
+                    try {
+                        call.respondOutputStream(contentType) {
+                            withContext(Dispatchers.IO) {
+                                opened.use { it.copyTo(this@respondOutputStream) }
+                            }
                         }
+                    } catch (t: Throwable) {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { opened.close() }
+                        }
+                        throw t
                     }
-                }.onSuccess {
                     return@get
                 }
             }

@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.FileObserver
 import android.util.Log
 import androidx.core.net.toUri
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rerere.workspace.WorkspaceUrlHandoff
 import java.io.File
 
@@ -17,6 +20,11 @@ class WorkspaceUrlOpener(
     private val context: Context,
     val dir: File,
 ) {
+    private val startLock = Any()
+    @Volatile
+    private var started = false
+    private val ready = CompletableDeferred<Unit>()
+
     @Suppress("DEPRECATION") // FileObserver(File, Int) needs API 29
     private val observer = object : FileObserver(dir.absolutePath, MOVED_TO or CLOSE_WRITE) {
         override fun onEvent(event: Int, path: String?) {
@@ -25,9 +33,24 @@ class WorkspaceUrlOpener(
         }
     }
 
+    /** Idempotently clears stale request files and starts watching before any new xdg-open runs. */
     fun start() {
-        dir.listFiles()?.forEach { it.delete() }
-        observer.startWatching()
+        if (started) return
+        synchronized(startLock) {
+            if (started) return
+            dir.mkdirs()
+            dir.listFiles()?.forEach { it.delete() }
+            observer.startWatching()
+            started = true
+        }
+        ready.complete(Unit)
+    }
+
+    /** Ensures stale cleanup + [FileObserver.startWatching] finish on IO before allowing commands. */
+    suspend fun ensureStarted() {
+        if (started) return
+        withContext(Dispatchers.IO) { start() }
+        ready.await()
     }
 
     private fun handle(request: File) {

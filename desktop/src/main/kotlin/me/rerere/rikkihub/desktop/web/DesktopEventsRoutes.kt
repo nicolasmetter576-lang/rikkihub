@@ -9,7 +9,6 @@ import io.ktor.server.routing.get
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -24,6 +23,7 @@ import me.rerere.rikkihub.desktop.chat.DesktopChatCoordinator
 import me.rerere.rikkihub.desktop.storage.DesktopConversationStore
 import me.rerere.rikkihub.desktop.storage.DesktopSettingsStore
 import me.rerere.rikkihub.desktop.storage.DesktopStoreEvent
+import me.rerere.rikkihub.web.runWhileAuthValid
 import kotlin.time.Duration.Companion.seconds
 
 private data class DesktopSseEventPayload(
@@ -133,7 +133,7 @@ fun Route.desktopEventsRoutes(
                 merge(initial, updates)
             }
 
-        coroutineScope {
+        runWhileAuthValid {
             val streamJob = launch {
                 merge(settingsEvents, listInvalidateEvents, folderEvents).collect { payload ->
                     send(data = payload.json, event = payload.event)
@@ -143,8 +143,11 @@ fun Route.desktopEventsRoutes(
                 shutdownSignal.first { it }
                 streamJob.cancel()
             }
-            streamJob.join()
-            shutdownJob.cancel()
+            try {
+                streamJob.join()
+            } finally {
+                shutdownJob.cancel()
+            }
         }
     }
 }

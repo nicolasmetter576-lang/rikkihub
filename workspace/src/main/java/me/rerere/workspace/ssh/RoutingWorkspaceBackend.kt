@@ -181,6 +181,9 @@ class RoutingWorkspaceBackend(
         root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
     ): T = backendFor(root).readRootfsFileBounded(root, path, maxBytes, mounts, read)
 
+    override fun rootfsFileSha256OrNull(root: String, path: String, mounts: WorkspaceMountSelection): String? =
+        backendFor(root).rootfsFileSha256OrNull(root, path, mounts)
+
     override fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection): WorkspacePathInfo =
         backendFor(root).rootfsStat(root, path, mounts)
 

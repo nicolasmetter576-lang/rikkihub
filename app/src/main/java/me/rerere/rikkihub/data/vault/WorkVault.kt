@@ -6,14 +6,23 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,6 +75,13 @@ class WorkVault(
         }
     }
 
+    private val maintenance = VaultMaintenanceController(
+        scope = scope,
+        stateFlow = _state,
+        onRefresh = { transfer.refresh() },
+        onClean = { clean() },
+    )
+
     init {
         scope.launch {
             while (true) {
@@ -84,22 +100,7 @@ class WorkVault(
         scope.launch {
             try {
                 loaded.await()
-                var lastClean = 0L
-                while (true) {
-                    delay(45_000)
-                    try {
-                        if (current.entries.any { e -> e.links.any { it.continuous } }) transfer.refresh()
-                        val now = System.currentTimeMillis()
-                        if (now - lastClean >= 3_600_000 && current.entries.isNotEmpty()) {
-                            clean()
-                            lastClean = now
-                        }
-                    } catch (e: CancellationException) {
-                        currentCoroutineContext().ensureActive()
-                    } catch (e: Exception) {
-                        Log.w("WorkVault", "Deferred vault maintenance", e)
-                    }
-                }
+                maintenance.start()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -605,12 +606,175 @@ class WorkVault(
 
     internal companion object {
         const val DIRECTORY = "work-vault"
+        internal const val REFRESH_INTERVAL_MS = 45_000L
+        internal const val INITIAL_CLEAN_DELAY_MS = 45_000L
+        internal const val CLEAN_INTERVAL_MS = 3_600_000L
         val storage = Mutex()
 
         fun documentName(label: String): String {
             val name = label.substringAfterLast('/').map { if (it.isISOControl() || it == '\\') '_' else it }
                 .joinToString("").take(72).trim().takeUnless { it.isBlank() || it == "." || it == ".." } ?: "document"
             return if ('.' in name) name else "$name.md"
+        }
+    }
+}
+
+/** True when at least one continuous link is eligible for periodic background refresh. */
+internal fun VaultState.hasEligibleContinuousLinks(): Boolean = entries.any { entry ->
+    entry.links.any { link ->
+        link.continuous &&
+            !link.paused &&
+            !(entry.folder && link.folderLink != null) &&
+            (visible(entry) || (entry.trashed && link.propagateDelete && !entry.folder))
+    }
+}
+
+/** True when at least one ONCE link still has pending work left from an earlier run. */
+internal fun VaultState.hasPendingOnceLinks(): Boolean = entries.any { entry ->
+    entry.links.any { link ->
+        link.mode == VaultMode.ONCE &&
+            link.pending &&
+            !link.paused &&
+            !(entry.folder && link.folderLink != null) &&
+            (visible(entry) || (entry.trashed && link.propagateDelete && !entry.folder))
+    }
+}
+
+/**
+ * Emits a tick every [intervalMs] ONLY while [stateFlow] contains at least one eligible continuous link;
+ * emits [emptyFlow] otherwise so empty/local-only vaults schedule zero 45s timers.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun continuousRefreshTicker(
+    stateFlow: Flow<VaultState>,
+    intervalMs: Long = WorkVault.REFRESH_INTERVAL_MS,
+    delayFn: suspend (Long) -> Unit = { delay(it) },
+): Flow<Unit> = stateFlow
+    .map { it.hasEligibleContinuousLinks() }
+    .distinctUntilChanged()
+    .flatMapLatest { eligible ->
+        if (!eligible) {
+            emptyFlow()
+        } else {
+            flow {
+                while (true) {
+                    delayFn(intervalMs)
+                    emit(Unit)
+                }
+            }
+        }
+    }
+
+/**
+ * On-demand background scheduler for [WorkVault]:
+ * 1. Recovers pending `ONCE` links once on startup without polling them every 45s.
+ * 2. Runs 45s refresh ticks ONLY while eligible `continuous` links exist, executing [onRefresh]
+ *    in a downstream conflated collector so stopping the ticker never aborts an in-flight commit.
+ * 3. Runs [onClean] via an independent content-gated due timer (first due after 45s when non-empty,
+ *    then at most hourly; cancelled when the vault becomes empty; coalesced across writes without
+ *    pushing back the due deadline).
+ */
+internal class VaultMaintenanceController(
+    private val scope: CoroutineScope,
+    private val stateFlow: StateFlow<VaultState>,
+    private val onRefresh: suspend () -> Unit,
+    private val onClean: suspend () -> Unit,
+    private val refreshIntervalMs: Long = WorkVault.REFRESH_INTERVAL_MS,
+    private val initialCleanDelayMs: Long = WorkVault.INITIAL_CLEAN_DELAY_MS,
+    private val cleanIntervalMs: Long = WorkVault.CLEAN_INTERVAL_MS,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    private val cleanLock = Any()
+    private var lastCleanAtMs: Long? = null
+    private var cleanJob: Job? = null
+    private var refreshLoopJob: Job? = null
+    private var cleanObserverJob: Job? = null
+
+    fun start() {
+        if (refreshLoopJob?.isActive == true) return
+        refreshLoopJob = scope.launch {
+            if (stateFlow.value.hasPendingOnceLinks()) {
+                runRefreshSafely()
+            }
+            continuousRefreshTicker(stateFlow, refreshIntervalMs, delayFn)
+                .conflate()
+                .collect {
+                    runRefreshSafely()
+                }
+        }
+        cleanObserverJob = scope.launch {
+            stateFlow
+                .map { it.entries.isNotEmpty() }
+                .distinctUntilChanged()
+                .collect { hasEntries ->
+                    updateCleanSchedule(hasEntries)
+                }
+        }
+    }
+
+    fun stop() {
+        refreshLoopJob?.cancel()
+        refreshLoopJob = null
+        cleanObserverJob?.cancel()
+        cleanObserverJob = null
+        synchronized(cleanLock) {
+            cleanJob?.cancel()
+            cleanJob = null
+        }
+    }
+
+    private suspend fun runRefreshSafely() {
+        try {
+            onRefresh()
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+        } catch (e: Exception) {
+            runCatching { Log.w("WorkVault", "Deferred vault maintenance", e) }
+        }
+    }
+
+    private fun updateCleanSchedule(hasEntries: Boolean) {
+        synchronized(cleanLock) {
+            if (!hasEntries) {
+                cleanJob?.cancel()
+                cleanJob = null
+                return
+            }
+            if (cleanJob?.isActive == true) {
+                // Coalesce subsequent writes without pushing back the active deadline.
+                return
+            }
+            val now = clock()
+            val last = lastCleanAtMs
+            val targetDeadline = if (last == null) {
+                now + initialCleanDelayMs
+            } else {
+                maxOf(now + initialCleanDelayMs, last + cleanIntervalMs)
+            }
+            val initialWait = (targetDeadline - now).coerceAtLeast(0L)
+            cleanJob = scope.launch {
+                if (initialWait > 0L) delayFn(initialWait)
+                while (stateFlow.value.entries.isNotEmpty()) {
+                    try {
+                        onClean()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        runCatching { Log.w("WorkVault", "Deferred vault clean", e) }
+                    }
+                    val finishedAt = clock()
+                    synchronized(cleanLock) {
+                        lastCleanAtMs = finishedAt
+                    }
+                    if (stateFlow.value.entries.isEmpty()) break
+                    delayFn(cleanIntervalMs)
+                }
+                val self = currentCoroutineContext()[Job]
+                synchronized(cleanLock) {
+                    if (cleanJob === self) cleanJob = null
+                }
+            }
         }
     }
 }

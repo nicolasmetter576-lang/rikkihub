@@ -117,6 +117,8 @@ import me.rerere.rikkihub.ui.components.ui.TTSController
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.pages.backup.components.BackupDialog
 import me.rerere.rikkihub.ui.pages.backup.components.RestoreReceiptDialog
+import me.rerere.rikkihub.ui.components.richtext.LocalTableExport
+import me.rerere.rikkihub.ui.components.richtext.rememberTableExporter
 import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
@@ -679,6 +681,7 @@ class RouteActivity : ComponentActivity() {
         }
 
         val rootUriHandler = rememberSafeUriHandler(toaster = toastState)
+        val tableExporter = rememberTableExporter(toaster = toastState)
         SharedTransitionLayout {
             CompositionLocalProvider(
                 LocalNavController provides navigator,
@@ -688,6 +691,7 @@ class RouteActivity : ComponentActivity() {
                 LocalUriHandler provides rootUriHandler,
                 LocalTTSState provides tts,
                 LocalASRState provides asr,
+                LocalTableExport provides tableExporter,
             ) {
                 TTSController()
                 Box(

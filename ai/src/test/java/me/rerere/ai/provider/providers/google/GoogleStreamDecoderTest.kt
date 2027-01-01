@@ -344,6 +344,24 @@ class GoogleStreamDecoderTest {
         }
     }
 
+    @Test
+    fun `accept JsonObject overload matches SseEvent decoding and terminates cleanly on error`() {
+        val frames = listOf(
+            frame(textPart("Hel")),
+            frame(textPart("lo"), finishReason = "STOP"),
+        )
+        val viaSse = decodeAll(decoder(), frames)
+        val directDecoder = decoder()
+        val viaObject = frames.flatMap { directDecoder.accept(json.parseToJsonElement(it.data).jsonObject).chunks } +
+            directDecoder.onClosed()
+        assertEquals(viaSse, viaObject)
+
+        val errDecoder = decoder()
+        val errPayload = json.parseToJsonElement("""{"error":{"code":400,"status":"INVALID_ARGUMENT"}}""").jsonObject
+        assertThrows(ToolStreamProtocolException::class.java) { errDecoder.accept(errPayload) }
+        assertTrue(errDecoder.onClosed().isEmpty())
+    }
+
     private fun decodeAll(decoder: GoogleStreamDecoder, events: List<SseEvent>): List<StreamChunk> =
         events.flatMap { decoder.accept(it).chunks } + decoder.onClosed()
 

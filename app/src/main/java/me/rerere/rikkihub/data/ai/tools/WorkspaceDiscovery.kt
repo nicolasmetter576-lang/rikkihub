@@ -158,6 +158,14 @@ private class DiscoveryPage(val key: String, val root: String, cursor: String?) 
     fun ahead(offset: Long): Boolean =
         after == null || position > after || position == after && offset > afterOffset
 
+    fun isStrictlyBeforeCursor(): Boolean = after != null && position < after
+
+    fun previousValidDigest(path: String): String? {
+        if (after == null || position >= after) return null
+        val prev = previous?.get(path) ?: return null
+        return prev.takeIf(::isSha256Hex)
+    }
+
     fun add(row: JsonObject) {
         val offset = row["offset"]?.jsonPrimitive?.longOrNull ?: -1L
         if (!ahead(offset)) return
@@ -273,6 +281,9 @@ private class DiscoveryChanges(
 private fun fingerprint(value: String) =
     MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).toHexString()
 
+private fun isSha256Hex(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
 internal suspend fun WorkspaceRepository.discover(
     workspaceId: String,
     path: String,
@@ -325,63 +336,76 @@ internal suspend fun WorkspaceRepository.discover(
                         for (child in children.asReversed()) pending.addLast(child)
                     }
                 } else if (query != null) {
-                    val hash = MessageDigest.getInstance("SHA-256")
-                    val matches = mutableListOf<JsonObject>()
-                    var collected = 0
-                    readRootfsBounded(workspaceId, name, Long.MAX_VALUE, scope, backgroundLogOwnerDir = backgroundLogOwnerDir) { raw ->
-                        val reader = InputStreamReader(DigestInputStream(raw, hash), Charsets.UTF_8.newDecoder())
-                        val buffer = CharArray(8192)
-                        var carry = ""
-                        var offset = 0L
-                        var line = 1L
-                        var last = '\u0000'
-                        var nextMatch = 0L
-                        while (true) {
-                            context.ensureActive()
-                            val count = reader.read(buffer)
-                            if (count < 0) break
-                            require(buffer.indexOf('\u0000').let { it < 0 || it >= count }) { "Binary file" }
-                            if (collected > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) continue
-                            val text = carry + buffer.concatToString(0, count)
-                            val end = (text.length - query.length + 1).coerceAtLeast(0)
-                            var i = 0
-                            fun advance(to: Int) {
-                                while (i < to) {
-                                    val c = text[i++]
-                                    if (c == '\r' || c == '\n' && last != '\r') line++
-                                    last = c
-                                }
-                            }
-                            var pos = text.indexOf(query, (nextMatch - offset).coerceAtLeast(0).toInt(), ignoreCase = true)
-                            while (pos >= 0 && collected <= WORKSPACE_READ_FILE_HARD_JSON_LIMIT) {
-                                advance(pos)
-                                if (page.ahead(offset + pos)) {
-                                    val begin = (pos - 72).coerceAtLeast(0)
-                                    val finish = minOf(text.length, pos + minOf(query.length, 256) + 96)
-                                    val snippet = text.substring(begin, finish).trimStart { it.isLowSurrogate() }.trimEnd { it.isHighSurrogate() }
-                                    matches += buildJsonObject {
-                                        put("path", name)
-                                        put("type", "match")
-                                        put("line", line)
-                                        put("offset", offset + pos)
-                                        put("text", snippet)
-                                    }
-                                    collected += matches.last().toString().length + 1
-                                }
-                                nextMatch = offset + pos + query.length
-                                pos = text.indexOf(query, pos + query.length, ignoreCase = true)
-                            }
-                            advance(end)
-                            offset += end
-                            carry = text.substring(end)
-                        }
+                    val previousDigest = page.previousValidDigest(name)
+                    val remoteDigest = if (previousDigest != null) {
+                        rootfsFileSha256OrNull(workspaceId, name, scope, backgroundLogOwnerDir)
+                            ?.takeIf(::isSha256Hex)
+                    } else {
+                        null
                     }
-                    val digest = hash.digest().toHexString()
-                    review?.checkReviewSource(workspaceId, name, digest)
-                    page.record(name, digest)
-                    for (match in matches) {
-                        if (page.more) break
-                        page.add(match)
+                    if (previousDigest != null && remoteDigest == previousDigest) {
+                        review?.checkReviewSource(workspaceId, name, remoteDigest)
+                        page.record(name, remoteDigest)
+                    } else {
+                        val skipMatches = page.isStrictlyBeforeCursor()
+                        val hash = MessageDigest.getInstance("SHA-256")
+                        val matches = mutableListOf<JsonObject>()
+                        var collected = 0
+                        readRootfsBounded(workspaceId, name, Long.MAX_VALUE, scope, backgroundLogOwnerDir = backgroundLogOwnerDir) { raw ->
+                            val reader = InputStreamReader(DigestInputStream(raw, hash), Charsets.UTF_8.newDecoder())
+                            val buffer = CharArray(8192)
+                            var carry = ""
+                            var offset = 0L
+                            var line = 1L
+                            var last = '\u0000'
+                            var nextMatch = 0L
+                            while (true) {
+                                context.ensureActive()
+                                val count = reader.read(buffer)
+                                if (count < 0) break
+                                require(buffer.indexOf('\u0000').let { it < 0 || it >= count }) { "Binary file" }
+                                if (skipMatches || collected > WORKSPACE_READ_FILE_HARD_JSON_LIMIT) continue
+                                val text = carry + buffer.concatToString(0, count)
+                                val end = (text.length - query.length + 1).coerceAtLeast(0)
+                                var i = 0
+                                fun advance(to: Int) {
+                                    while (i < to) {
+                                        val c = text[i++]
+                                        if (c == '\r' || c == '\n' && last != '\r') line++
+                                        last = c
+                                    }
+                                }
+                                var pos = text.indexOf(query, (nextMatch - offset).coerceAtLeast(0).toInt(), ignoreCase = true)
+                                while (pos >= 0 && collected <= WORKSPACE_READ_FILE_HARD_JSON_LIMIT) {
+                                    advance(pos)
+                                    if (page.ahead(offset + pos)) {
+                                        val begin = (pos - 72).coerceAtLeast(0)
+                                        val finish = minOf(text.length, pos + minOf(query.length, 256) + 96)
+                                        val snippet = text.substring(begin, finish).trimStart { it.isLowSurrogate() }.trimEnd { it.isHighSurrogate() }
+                                        matches += buildJsonObject {
+                                            put("path", name)
+                                            put("type", "match")
+                                            put("line", line)
+                                            put("offset", offset + pos)
+                                            put("text", snippet)
+                                        }
+                                        collected += matches.last().toString().length + 1
+                                    }
+                                    nextMatch = offset + pos + query.length
+                                    pos = text.indexOf(query, pos + query.length, ignoreCase = true)
+                                }
+                                advance(end)
+                                offset += end
+                                carry = text.substring(end)
+                            }
+                        }
+                        val digest = hash.digest().toHexString()
+                        review?.checkReviewSource(workspaceId, name, digest)
+                        page.record(name, digest)
+                        for (match in matches) {
+                            if (page.more) break
+                            page.add(match)
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {

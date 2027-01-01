@@ -1511,19 +1511,22 @@ fun Route.workspaceRoutes(
                     if (part is PartData.FileItem) {
                         val originalFileName = part.originalFileName?.takeIf { it.isNotBlank() } ?: "file"
                         val fileName = sanitizeDisplayName(originalFileName)
-                        // 直传 InputStream, 不整段进内存; 超限由 SizeLimitedInputStream 在流式拷贝中断掉
-                        val rawInput = PushbackInputStream(part.provider().toInputStream(), 1)
-                        val first = rawInput.read()
-                        if (first < 0) throw BadRequestException("Uploaded file is empty")
-                        rawInput.unread(first)
-                        uploaded = workspaceFileApiOperation {
-                            workspaceRepository.importFile(
-                                id = id,
-                                area = area,
-                                destinationPath = destination,
-                                fileName = fileName,
-                                inputStream = SizeLimitedInputStream(rawInput, MAX_UPLOAD_FILE_SIZE_BYTES),
-                            )
+                        // 直传 InputStream, 不整段进内存; 首读与导入均在 Dispatchers.IO 下沉避免阻塞 Ktor call 线程
+                        uploaded = withContext(Dispatchers.IO) {
+                            PushbackInputStream(part.provider().toInputStream(), 1).use { rawInput ->
+                                val first = rawInput.read()
+                                if (first < 0) throw BadRequestException("Uploaded file is empty")
+                                rawInput.unread(first)
+                                workspaceFileApiOperation {
+                                    workspaceRepository.importFile(
+                                        id = id,
+                                        area = area,
+                                        destinationPath = destination,
+                                        fileName = fileName,
+                                        inputStream = SizeLimitedInputStream(rawInput, MAX_UPLOAD_FILE_SIZE_BYTES),
+                                    )
+                                }
+                            }
                         }
                     }
                 } finally {
@@ -1766,7 +1769,9 @@ fun Route.workspaceRoutes(
                         // finally 才回收临时文件, 失败/取消也一样走这里
                         call.respond(LocalFileContent(tmp, ContentType.Application.Zip))
                     } finally {
-                        tmp.delete()
+                        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                            tmp.delete()
+                        }
                     }
                 }
             } catch (error: CancellationException) {
@@ -1950,11 +1955,25 @@ private suspend fun DefaultWebSocketServerSession.relayTerminal(
                 runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
                 writer.cancel()
             }
+            // 独立监听 WS 关闭: 即使 writer 卡在阻塞的 pty.write() 中, 也立刻幂等关闭 PTY
+            // 双向解除 read/write, 绝不卡死在 writer.join() 之后才 close.
+            val closeWatcher = launch {
+                runCatching { closeReason.await() }
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { live.pty.close() }
+                }
+                writer.cancel()
+                reader.cancel()
+            }
             try {
                 writer.join()
             } finally {
-                // 先关 PTY 解除 reader 里的阻塞 read, 再 cancel, 否则 coroutineScope 永不返回
-                runCatching { live.pty.close() }
+                // 先在 IO 幂等关 PTY 解除 reader/writer 的阻塞句柄, 再 cancel, 否则 coroutineScope 永不返回
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { live.pty.close() }
+                }
+                closeWatcher.cancel()
+                writer.cancel()
                 reader.cancel()
             }
         }
@@ -1967,16 +1986,19 @@ private suspend fun DefaultWebSocketServerSession.relayTerminal(
     }
 }
 
-private fun handleControlFrame(
+private suspend fun handleControlFrame(
     live: WebWorkspaceTerminalManager.LiveSession,
     text: String,
 ) {
-    runCatching {
+    val parsed = runCatching {
         val json = Json.parseToJsonElement(text).jsonObject
         if (json["type"]?.jsonPrimitive?.content != "resize") return
         val cols = json["cols"]?.jsonPrimitive?.intOrNull ?: return
         val rows = json["rows"]?.jsonPrimitive?.intOrNull ?: return
-        live.pty.resize(rows.coerceIn(8, 120), cols.coerceIn(20, 300))
+        rows.coerceIn(8, 120) to cols.coerceIn(20, 300)
+    }.getOrNull() ?: return
+    withContext(Dispatchers.IO) {
+        runCatching { live.pty.resize(parsed.first, parsed.second) }
     }
 }
 

@@ -31,6 +31,8 @@ data class DistillTextChunkEntity(
         Index(value = ["favorite", "updated_at"]),
         Index("cover_id"),
         Index("active_job_id"),
+        Index("template_snapshot_blob_id"),
+        Index("supplement_blob_id"),
     ],
 )
 data class DistillStyleEntity(
@@ -290,6 +292,9 @@ data class DistillConfigEntity(
         Index(value = ["style_id", "updated_at"]),
         Index(value = ["status", "updated_at"]),
         Index("source_blob_id"),
+        Index("template_snapshot_blob_id"),
+        Index("streaming_preview_blob_id"),
+        Index("output_blob_id"),
     ],
 )
 data class DistillJobEntity(
@@ -369,6 +374,40 @@ data class DistillJobEntity(
 )
 
 @Entity(
+    tableName = "distill_job_preview",
+    foreignKeys = [
+        ForeignKey(
+            entity = DistillJobEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["job_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index("preview_blob_id"),
+    ],
+)
+data class DistillJobPreviewEntity(
+    @PrimaryKey
+    @ColumnInfo("job_id")
+    val jobId: String,
+    @ColumnInfo("attempt")
+    val attempt: Int,
+    @ColumnInfo("restore_generation")
+    val restoreGeneration: String,
+    @ColumnInfo("process_token")
+    val processToken: String,
+    @ColumnInfo("seq")
+    val seq: Long,
+    @ColumnInfo("preview_blob_id")
+    val previewBlobId: String,
+    @ColumnInfo("usage_json")
+    val usageJson: String,
+    @ColumnInfo("updated_at")
+    val updatedAt: Long,
+)
+
+@Entity(
     tableName = "distill_candidate",
     foreignKeys = [
         ForeignKey(
@@ -381,6 +420,8 @@ data class DistillJobEntity(
     indices = [
         Index(value = ["style_id", "created_at"]),
         Index("job_id"),
+        Index("raw_text_blob_id"),
+        Index("payload_blob_id"),
     ],
 )
 data class DistillCandidateEntity(
@@ -414,6 +455,7 @@ data class DistillCandidateEntity(
     indices = [
         Index(value = ["domain", "target_id", "created_at"]),
         Index("created_at"),
+        Index("payload_blob_id"),
     ],
 )
 data class DistillOperationEntity(
@@ -446,6 +488,7 @@ data class DistillOperationEntity(
     indices = [
         Index("client_key"),
         Index("updated_at"),
+        Index("payload_blob_id"),
     ],
 )
 data class DistillDraftRecoveryEntity(

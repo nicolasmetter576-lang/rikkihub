@@ -3,6 +3,7 @@ package me.rerere.rikkihub.web
 import android.content.Context
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -18,6 +19,15 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.data.ai.TranslationHandler
@@ -146,6 +156,46 @@ fun Application.configureWebApi(
     // immediately on a running server and revokes previously-issued tokens —
     // no restart is required.
     installWebApiBoundary(currentAuthConfig)
+    installWebAuthMonitor(
+        security = security,
+        currentConfig = currentAuthConfig,
+        configChanges = settingsStore.settingsFlow
+            .map { current ->
+                WebAuthConfig(
+                    jwtEnabled = current.webServerJwtEnabled,
+                    accessPassword = current.webServerAccessPassword,
+                    requireHttps = current.webServerHttpsEnabled,
+                )
+            }
+            .distinctUntilChanged(),
+    )
+
+    val mermaidMetaCache = AtomicReference<Pair<String, Long>?>(null)
+    val mermaidMetaMutex = Mutex()
+    suspend fun loadMermaidMeta(): Pair<String, Long> {
+        mermaidMetaCache.get()?.let { return it }
+        return mermaidMetaMutex.withLock {
+            mermaidMetaCache.get()?.let { return@withLock it }
+            val computed = withContext(Dispatchers.IO) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                val buffer = ByteArray(16 * 1024)
+                context.assets.open("html/mermaid.min.js").use { raw ->
+                    DigestInputStream(raw, digest).use { dis ->
+                        while (true) {
+                            val read = dis.read(buffer)
+                            if (read <= 0) break
+                            totalBytes += read
+                        }
+                    }
+                }
+                val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                "W/\"$hex\"" to totalBytes
+            }
+            mermaidMetaCache.set(computed)
+            computed
+        }
+    }
 
     routing {
         route("/api") {
@@ -158,12 +208,22 @@ fun Application.configureWebApi(
             aiIconRoutes(context)
 
             get("/vendor/mermaid.min.js") {
-                context.assets.open("html/mermaid.min.js").use { input ->
-                    call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
-                    call.respondOutputStream(
-                        contentType = ContentType.Text.JavaScript.withCharset(Charsets.UTF_8),
-                    ) {
-                        input.copyTo(this)
+                val (etag, contentLength) = loadMermaidMeta()
+                call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+                call.response.header(HttpHeaders.ETag, etag)
+                call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+                if (matchesIfNoneMatch(call.request.headers[HttpHeaders.IfNoneMatch], etag)) {
+                    call.respond(HttpStatusCode.NotModified)
+                    return@get
+                }
+                call.respondOutputStream(
+                    contentType = ContentType.Text.JavaScript.withCharset(Charsets.UTF_8),
+                    contentLength = contentLength,
+                ) {
+                    withContext(Dispatchers.IO) {
+                        context.assets.open("html/mermaid.min.js").use { input ->
+                            input.copyTo(this@respondOutputStream)
+                        }
                     }
                 }
             }

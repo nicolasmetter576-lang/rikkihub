@@ -40,6 +40,7 @@ import me.rerere.rikkihub.data.repository.TranslationHistoryRepository
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.runWhileAuthValid
 import java.util.Locale
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -320,23 +321,25 @@ fun Route.translatorRoutes(
                 SSEServerContent(
                     call = call,
                     handle = {
-                        serveTranslatorStream(
-                            settings = effectiveSettings,
-                            request = request,
-                            cli = cli,
-                            sourceText = sourceText,
-                            targetLocale = targetLocale,
-                            translationHandler = translationHandler,
-                            editorFormat = request.editorFormat,
-                            onDone = { translated ->
-                                history?.add(
-                                    sourceText = sourceText,
-                                    translatedText = translated,
-                                    targetLanguage = targetLocale.toLanguageTag(),
-                                    modelId = model.id,
-                                )
-                            },
-                        )
+                        runWhileAuthValid {
+                            serveTranslatorStream(
+                                settings = effectiveSettings,
+                                request = request,
+                                cli = cli,
+                                sourceText = sourceText,
+                                targetLocale = targetLocale,
+                                translationHandler = translationHandler,
+                                editorFormat = request.editorFormat,
+                                onDone = { translated ->
+                                    history?.add(
+                                        sourceText = sourceText,
+                                        translatedText = translated,
+                                        targetLanguage = targetLocale.toLanguageTag(),
+                                        modelId = model.id,
+                                    )
+                                },
+                            )
+                        }
                     },
                 )
             )

@@ -405,7 +405,7 @@ private val OPEN_QUOTE_CHARS = setOf('“', '‘', '「', '『', '《', '【', '
 private val CLOSE_QUOTE_CHARS = setOf('”', '’', '」', '』', '》', '】', ')')
 private val WINGDING_BULLETS = setOf(0xF0B7, 0xF0A7, 0xF076, 0xF0D8, 0xF0FC, 0xF06E, 0xF0A8)
 
-private class RawLine(
+internal class RawLine(
     val text: String,
     val x0: Float,
     val y0: Float,
@@ -418,7 +418,7 @@ private class RawLine(
     val garbledChars: Int,
 )
 
-private class RawPage(
+internal class RawPage(
     val pageNumber: Int,
     val width: Float,
     val height: Float,
@@ -1197,15 +1197,32 @@ private fun findTitleOffset(
     return null
 }
 
-private fun pageNumberAtOffset(pages: List<BookPage>, offset: Int): Int {
+internal fun pageNumberAtOffset(pages: List<BookPage>, offset: Int): Int {
     if (pages.isEmpty()) return 1
-    for (page in pages) {
-        if (page.start < page.end && offset in page.start until page.end) return page.pageNumber
+
+    // Pages have non-decreasing [start, end) intervals with empty pages anchored at their next non-empty start.
+    // Pass 1: find the unique non-empty page whose [start, end) contains offset (first page with end > offset).
+    var lo = 0
+    var hi = pages.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (pages[mid].end <= offset) lo = mid + 1 else hi = mid
     }
-    for (page in pages) {
-        if (offset <= page.start) return page.pageNumber
+    if (lo < pages.size) {
+        val candidate = pages[lo]
+        if (candidate.start < candidate.end && offset >= candidate.start) {
+            return candidate.pageNumber
+        }
     }
-    return pages.last().pageNumber
+
+    // Pass 2: first page with offset <= page.start, else fall back to the last page.
+    lo = 0
+    hi = pages.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (pages[mid].start < offset) lo = mid + 1 else hi = mid
+    }
+    return if (lo < pages.size) pages[lo].pageNumber else pages.last().pageNumber
 }
 
 private fun estimateDocumentBodyFontSize(pages: List<RawPage>): Float {
@@ -1226,7 +1243,7 @@ private fun estimateDocumentBodyFontSize(pages: List<RawPage>): Float {
  * Conservatively identifies line indices per page to strip as repeating headers/footers or
  * unmistakable standalone page numbers. Ambiguous lines are always retained.
  */
-private fun detectHeadersFootersAndPageNumbers(
+internal fun detectHeadersFootersAndPageNumbers(
     pages: List<RawPage>,
     docBodyFontSize: Float,
 ): Map<Int, Set<Int>> {
@@ -1317,13 +1334,17 @@ private fun detectHeadersFootersAndPageNumbers(
             val alignedPages = aligned.map { it.pageNumber }.distinct().sorted()
             if (alignedPages.size < 3) continue
             val exactCounts = aligned.groupingBy { it.rawText }.eachCount()
+            val qualifiesGlobal = alignedPages.size >= globalThreshold
+            val localQualifyingPages = if (qualifiesGlobal) {
+                emptySet()
+            } else {
+                localClusterPages(alignedPages)
+            }
 
             for (candidate in aligned) {
                 val endsLikeSentence = candidate.rawText.lastOrNull() in SENTENCE_END_CHARS
                 if (endsLikeSentence && (exactCounts[candidate.rawText] ?: 0) < 4) continue
-                val qualifiesGlobal = alignedPages.size >= globalThreshold
-                val qualifiesLocal = alignedPages.count { abs(it - candidate.pageNumber) <= 10 } >= 3
-                if (qualifiesGlobal || qualifiesLocal) {
+                if (qualifiesGlobal || candidate.pageNumber in localQualifyingPages) {
                     markStripped(candidate.pageNumber, candidate.lineIndex)
                 }
             }
@@ -1384,6 +1405,26 @@ private fun detectHeadersFootersAndPageNumbers(
     }
 
     return stripped
+}
+
+/**
+ * Returns every page in sorted [sortedPages] that has at least 3 pages (including itself)
+ * within `abs(other - page) <= 10`, in O(P) time via a two-pointer sliding window.
+ */
+private fun localClusterPages(sortedPages: List<Int>): Set<Int> {
+    val result = HashSet<Int>()
+    val n = sortedPages.size
+    var left = 0
+    var right = 0
+    for (i in 0 until n) {
+        val page = sortedPages[i]
+        while (page - sortedPages[left] > 10) left++
+        while (right < n && sortedPages[right] - page <= 10) right++
+        if (right - left >= 3) {
+            result.add(page)
+        }
+    }
+    return result
 }
 
 private fun normalizeMarginText(raw: String): String {

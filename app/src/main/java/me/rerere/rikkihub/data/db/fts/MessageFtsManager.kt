@@ -168,6 +168,17 @@ class MessageFtsManager(private val database: AppDatabase) {
 
     private val db get() = database.openHelper.writableDatabase
 
+    @Volatile
+    private var pendingBackfillBarrier: (suspend () -> Unit)? = null
+
+    internal fun registerPendingBackfillBarrier(barrier: suspend () -> Unit) {
+        pendingBackfillBarrier = barrier
+    }
+
+    internal suspend fun awaitPendingBackfills() {
+        pendingBackfillBarrier?.invoke()
+    }
+
     suspend fun indexConversation(conversation: Conversation) = database.withTransaction {
         indexConversationSync(conversation)
         Unit
@@ -800,6 +811,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         if (query.isEmpty() || limit <= 0 || (assistantIds != null && assistantIds.isEmpty())) {
             return@withContext results
         }
+        awaitPendingBackfills()
         val safeOffset = offset.coerceAtLeast(0)
         SimpleDictManager.ensureExtractedForDatabase(database)
         val assistantList = assistantIds?.toList().orEmpty()

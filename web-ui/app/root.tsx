@@ -9,9 +9,9 @@ import {
   useMatches,
 } from "react-router";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { connectDraftStorage } from "~/stores/app-store";
+import { connectDraftStorage, type AppStoreState, type Draft } from "~/stores/app-store";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Route } from "./+types/root";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
@@ -22,6 +22,7 @@ import { useChatInputStore, useSettingsStore, useSettingsSubscription } from "~/
 import "./app.css";
 import "./navigation.css";
 import "./i18n";
+import { useI18nCoreReady } from "./i18n";
 import { useTranslation } from "react-i18next";
 import { Button } from "./components/ui/button";
 import { Toaster } from "./components/ui/sonner";
@@ -59,29 +60,36 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
-const pageTitles: Record<string, string> = {
-  "routes/settings.index": "settings:nav.title",
+export const pageTitles: Record<string, string> = {
+  "routes/settings.index": "page_titles.settings",
   "routes/settings.assistants.$id": "web_navigation.assistant_details",
   "routes/settings.providers.$id": "web_navigation.provider_details",
   "routes/settings.characters.$id": "web_navigation.character_details",
   "routes/settings.skills.$name": "web_navigation.skill_details",
-  "routes/settings.lorebooks.$id": "settings:assistants.fields.lorebooks",
-  "routes/settings.world-info": "tavern:worldinfo.globalSettings",
-  "routes/workspaces.index": "workspace:nav.title",
+  "routes/settings.lorebooks.$id": "page_titles.lorebooks",
+  "routes/settings.world-info": "page_titles.world_info",
+  "routes/workspaces.index": "page_titles.workspaces",
   "routes/workspaces.$id": "web_navigation.workspace_details",
-  "routes/translator": "translator:nav.title",
-  "routes/distill": "distill:nav.title",
-  "routes/storage": "storage:nav.title",
-  "routes/files": "fileManager:title",
+  "routes/translator": "page_titles.translator",
+  "routes/distill": "page_titles.distill",
+  "routes/storage": "page_titles.storage",
+  "routes/files": "page_titles.files",
 };
+
+export function resolvePageTitleKey(route: string): string | null {
+  return (
+    pageTitles[route] ??
+    (route.startsWith("routes/settings.")
+      ? `page_titles.settings_nav.${route.slice("routes/settings.".length).replaceAll("-", "_")}`
+      : null)
+  );
+}
 
 function PageTitle({ error }: { error?: string }) {
   const { t } = useTranslation();
   const isDesktop = useSettingsStore((state) => isDesktopHost(state.settings));
   const route = useMatches().at(-1)?.id ?? "";
-  const key = pageTitles[route] ?? (route.startsWith("routes/settings.")
-    ? `settings:nav.${route.slice("routes/settings.".length).replaceAll("-", "_")}`
-    : null);
+  const key = resolvePageTitleKey(route);
   const name = error ?? (key && t(key));
   const brand = t(isDesktop ? "page:conversations.meta.desktop_title" : "page:conversations.meta.title");
   const title = name && `${name} · ${brand}`;
@@ -93,18 +101,111 @@ function PageTitle({ error }: { error?: string }) {
   return title ? <title>{title}</title> : null;
 }
 
+function draftHasParts(draft: Draft | undefined): boolean {
+  if (!draft) return false;
+  return draft.parts.length > 0 || (draft.webAttempt?.parts.length ?? 0) > 0;
+}
+
+export function haveDraftAttachmentPartsChanged(
+  prevDrafts: Record<string, Draft>,
+  nextDrafts: Record<string, Draft>,
+  prevFirstSends: AppStoreState["firstSends"],
+  nextFirstSends: AppStoreState["firstSends"],
+): boolean {
+  if (prevDrafts !== nextDrafts) {
+    for (const key in nextDrafts) {
+      const next = nextDrafts[key];
+      const prev = prevDrafts[key];
+      if (prev === next) continue;
+      if (!prev) {
+        if (draftHasParts(next)) return true;
+        continue;
+      }
+      if (prev.parts !== next.parts || prev.webAttempt?.parts !== next.webAttempt?.parts) {
+        return true;
+      }
+    }
+    for (const key in prevDrafts) {
+      if (!(key in nextDrafts) && draftHasParts(prevDrafts[key])) {
+        return true;
+      }
+    }
+  }
+  if (prevFirstSends !== nextFirstSends) {
+    for (const key in nextFirstSends) {
+      const next = nextFirstSends[key];
+      const prev = prevFirstSends[key];
+      if (prev === next) continue;
+      if (!prev) {
+        if (next.draft.parts.length > 0) return true;
+        continue;
+      }
+      if (prev.draft.parts !== next.draft.parts) return true;
+    }
+    for (const key in prevFirstSends) {
+      if (!(key in nextFirstSends) && prevFirstSends[key].draft.parts.length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function collectDraftLocalAttachmentUrls(
+  drafts: Record<string, Draft>,
+  firstSends: AppStoreState["firstSends"],
+): string[] {
+  return collectLocalAttachmentUrls([
+    ...Object.values(drafts).flatMap((draft) =>
+      draft.webAttempt ? draft.parts.concat(draft.webAttempt.parts) : draft.parts,
+    ),
+    ...Object.values(firstSends).flatMap((send) => send.draft.parts),
+  ]);
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function DraftLeases() {
-  const drafts = useChatInputStore(state => state.drafts);
-  const firstSends = useChatInputStore(state => state.firstSends);
-  useAttachmentDraftLeases(collectLocalAttachmentUrls([
-    ...Object.values(drafts).flatMap(draft => draft.webAttempt ? draft.parts.concat(draft.webAttempt.parts) : draft.parts),
-    ...Object.values(firstSends).flatMap(send => send.draft.parts),
-  ]));
+  const [urls, setUrls] = useState<readonly string[]>(() => {
+    const state = useChatInputStore.getState();
+    return collectDraftLocalAttachmentUrls(state.drafts, state.firstSends);
+  });
+
+  useEffect(() => {
+    const sync = (drafts: Record<string, Draft>, firstSends: AppStoreState["firstSends"]) => {
+      const next = collectDraftLocalAttachmentUrls(drafts, firstSends);
+      setUrls((prev) => (sameStringList(prev, next) ? prev : next));
+    };
+    const current = useChatInputStore.getState();
+    sync(current.drafts, current.firstSends);
+    return useChatInputStore.subscribe((state, previous) => {
+      if (
+        !haveDraftAttachmentPartsChanged(
+          previous.drafts,
+          state.drafts,
+          previous.firstSends,
+          state.firstSends,
+        )
+      ) {
+        return;
+      }
+      sync(state.drafts, state.firstSends);
+    });
+  }, []);
+
+  useAttachmentDraftLeases(urls);
   return null;
 }
 
 function AppContent() {
   const { i18n } = useTranslation();
+  const coreI18nReady = useI18nCoreReady();
   const settingsPage = useMatch("/settings/*");
   const draftMode = useSettingsStore((state) =>
     state.settings === null ? "pending" : usesServerDraftStorage(state.settings) ? "server" : "indexeddb",
@@ -117,6 +218,9 @@ function AppContent() {
       ? connectDesktopDraftStorage(onError)
       : connectDraftStorage(onError);
   }, [draftMode, i18n]);
+  if (!coreI18nReady) {
+    return <HydrateFallback />;
+  }
   return (
     <ThemeProvider defaultTheme="system">
       <PageTitle />

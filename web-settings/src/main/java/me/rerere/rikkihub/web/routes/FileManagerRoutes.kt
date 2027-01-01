@@ -14,6 +14,7 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -168,13 +169,15 @@ fun Route.fileManagerRoutes(
         get("/file") {
             val root = parseRoot(call.request.queryParameters["root"])
             val path = call.request.queryParameters["path"] ?: throw BadRequestException("Missing path")
-            val file = fileOperation { requireFile(service.file(root, path), path) }
+            val file = fileOperation { withContext(Dispatchers.IO) { requireFile(service.file(root, path), path) } }
             val disposition = if (call.request.queryParameters["download"] == "1") "attachment" else "inline"
             call.response.header("Content-Disposition", "$disposition; filename*=UTF-8''${encodeName(file.name)}")
             // Shown inline from the app origin: never let a served file run script.
             call.response.header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox")
             call.respondOutputStream(io.ktor.http.ContentType.parse(guessWebFileMime(file.name))) {
-                file.inputStream().use { it.copyTo(this) }
+                withContext(Dispatchers.IO) {
+                    file.inputStream().use { it.copyTo(this@respondOutputStream) }
+                }
             }
         }
 
@@ -183,12 +186,23 @@ fun Route.fileManagerRoutes(
             val body = readWorkspaceSelectionBody(call)
             val root = parseRoot(body.string("root"))
             // Named as listed: a workspace folder's files area is named after the workspace, not its own folder.
-            val files = fileOperation { body.paths().map { it.trimEnd('/').substringAfterLast('/') to service.file(root, it) } }
-            files.forEach { (_, file) -> if (!file.exists()) throw CodedApiException(HttpStatusCode.NotFound, WorkspaceFileOperationException.FILE_NOT_FOUND, "Not found") }
+            val files = fileOperation {
+                withContext(Dispatchers.IO) {
+                    body.paths().map { it.trimEnd('/').substringAfterLast('/') to service.file(root, it) }.also { resolved ->
+                        resolved.forEach { (_, file) ->
+                            if (!file.exists()) {
+                                throw CodedApiException(HttpStatusCode.NotFound, WorkspaceFileOperationException.FILE_NOT_FOUND, "Not found")
+                            }
+                        }
+                    }
+                }
+            }
             call.response.header("Content-Disposition", "attachment; filename*=UTF-8''${encodeName(body.string("name") ?: "files.zip")}")
             call.respondOutputStream(io.ktor.http.ContentType.Application.Zip) {
-                ZipOutputStream(this).use { zip ->
-                    for ((name, file) in files) addToZip(zip, file, name)
+                withContext(Dispatchers.IO) {
+                    ZipOutputStream(this@respondOutputStream).use { zip ->
+                        for ((name, file) in files) addToZip(zip, file, name)
+                    }
                 }
             }
         }
@@ -205,7 +219,13 @@ fun Route.fileManagerRoutes(
                     if (++parts > MAX_UPLOAD_PARTS) throw BadRequestException("Too many upload parts (max $MAX_UPLOAD_PARTS)")
                     if (part is PartData.FileItem) {
                         val name = part.originalFileName?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() } ?: "file"
-                        uploaded += fileOperation { service.import(root, dir, name, part.provider().toInputStream()) }
+                        uploaded += fileOperation {
+                            withContext(Dispatchers.IO) {
+                                part.provider().toInputStream().use { input ->
+                                    service.import(root, dir, name, input)
+                                }
+                            }
+                        }
                     }
                 } finally {
                     part.dispose()
@@ -221,7 +241,9 @@ fun Route.fileManagerRoutes(
             val root = parseRoot(body.string("root"))
             val paths = body.paths()
             if (paths.size > MAX_ATTACH_FILES) throw BadRequestException("Too many files (max $MAX_ATTACH_FILES)")
-            val files = fileOperation { paths.map { requireFile(service.file(root, it), it) } }
+            val files = fileOperation {
+                withContext(Dispatchers.IO) { paths.map { requireFile(service.file(root, it), it) } }
+            }
             val result = filesManager.createChatPartsFromLocalFiles(files)
             val imageSend = settingsStore.settingsFlow.value.displaySetting.imageSend
             call.respond(FileManagerAttachDto(

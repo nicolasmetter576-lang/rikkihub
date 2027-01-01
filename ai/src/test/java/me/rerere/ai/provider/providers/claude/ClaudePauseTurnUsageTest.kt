@@ -3,14 +3,22 @@ package me.rerere.ai.provider.providers.claude
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.UsageUpdate
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.ServerToolMetadata
+import me.rerere.ai.ui.ServerToolProtocol
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -93,6 +101,90 @@ class ClaudePauseTurnUsageTest {
                 assertEquals(result.usage, result.message.usage)
             }
         }
+    }
+
+    @Test fun `stream pause_turn snapshots ingested deltas for next pass and rebases server tools`() = runBlocking {
+        val capturedRequests = mutableListOf<List<UIMessage>>()
+        val passes = listOf(
+            flowOf(
+                StreamChunk.TextStart("t0"),
+                StreamChunk.TextDelta("t0", "part1-"),
+                StreamChunk.TextDelta("t0", "part2-"),
+                StreamChunk.TextDelta("t0", "part3"),
+                StreamChunk.TextEnd("t0"),
+                StreamChunk.ServerToolStart(
+                    id = "srv_1",
+                    toolName = "web_search",
+                    input = buildJsonObject { put("query", "kotlin") },
+                    metadata = ServerToolMetadata(
+                        protocol = ServerToolProtocol.ANTHROPIC_MESSAGES,
+                        callIndex = 0,
+                    ).toMetadata(),
+                ),
+                StreamChunk.Usage(UsageUpdate(promptTokens = 10, completionTokens = 4)),
+                StreamChunk.Finish("pause_turn", "msg_1", model.modelId),
+            ),
+            flowOf(
+                StreamChunk.ServerToolEnd(
+                    id = "srv_1",
+                    status = ServerToolStatus.COMPLETED,
+                    metadata = ServerToolMetadata(
+                        protocol = ServerToolProtocol.ANTHROPIC_MESSAGES,
+                        resultIndex = 0,
+                    ).toMetadata(),
+                ),
+                StreamChunk.TextStart("t1"),
+                StreamChunk.TextDelta("t1", "tail1-"),
+                StreamChunk.TextDelta("t1", "tail2"),
+                StreamChunk.TextEnd("t1"),
+                StreamChunk.Usage(UsageUpdate(promptTokens = 6, completionTokens = 3)),
+                StreamChunk.Finish("end_turn", "msg_2", model.modelId),
+            ),
+        )
+        val chunks = streamClaudeWithPauseTurn(input, model) { req ->
+            capturedRequests += req
+            passes[capturedRequests.lastIndex]
+        }.toList()
+
+        assertEquals(2, capturedRequests.size)
+        val pass1Assistant = capturedRequests[1].last()
+        assertEquals(MessageRole.ASSISTANT, pass1Assistant.role)
+        assertEquals("part1-part2-part3", pass1Assistant.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+        assertEquals(ServerToolStatus.IN_PROGRESS, pass1Assistant.parts.filterIsInstance<UIMessagePart.ServerTool>().single().status)
+
+        val consumer = StreamChunkHandler(model)
+        chunks.forEach { consumer.ingest(input, it) }
+        val finalAssistant = consumer.snapshot().last()
+        assertEquals(listOf("part1-part2-part3", "tail1-tail2"), finalAssistant.parts.filterIsInstance<UIMessagePart.Text>().map { it.text })
+        val toolMeta = finalAssistant.parts.filterIsInstance<UIMessagePart.ServerTool>().single().metadataAs<ServerToolMetadata>()
+        assertEquals(0, toolMeta?.callIndex)
+        assertEquals(1, toolMeta?.resultIndex)
+        assertEquals(TokenUsage(16, 7, 0, 23), consumer.usage)
+        assertTrue(consumer.hasCompleteUsage)
+    }
+
+    @Test fun `single pass stream emits all deltas and tracks live usage via ingest without continuation`() = runBlocking {
+        var calls = 0
+        val chunks = streamClaudeWithPauseTurn(input, model) {
+            calls++
+            flowOf(
+                StreamChunk.TextStart("t0"),
+                StreamChunk.TextDelta("t0", "a"),
+                StreamChunk.Usage(UsageUpdate(promptTokens = 8, completionTokens = 1)),
+                StreamChunk.TextDelta("t0", "b"),
+                StreamChunk.TextDelta("t0", "c"),
+                StreamChunk.Usage(UsageUpdate(completionTokens = 4)),
+                StreamChunk.TextEnd("t0"),
+                StreamChunk.Finish("end_turn", "msg_single", model.modelId),
+            )
+        }.toList()
+
+        assertEquals(1, calls)
+        assertEquals("abc", chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+        val handler = StreamChunkHandler(model)
+        chunks.forEach { handler.ingest(input, it) }
+        assertEquals(TokenUsage(8, 4, 0, 12), handler.usage)
+        assertTrue(handler.hasCompleteUsage)
     }
 
     private fun result(usage: TokenUsage?, complete: Boolean?, finish: String) = TextGenerationResult(

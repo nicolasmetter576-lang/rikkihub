@@ -234,7 +234,6 @@ import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
 import me.rerere.rikkihub.data.ai.ImageGenerationFailedException
-import me.rerere.rikkihub.data.ai.StepMessages
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.utils.JsonInstant
 import okio.ByteString.Companion.decodeBase64
@@ -252,7 +251,10 @@ import me.rerere.rikkihub.data.ai.tools.accessLabel
 import me.rerere.rikkihub.data.ai.mcp.offeredMcpTools
 import me.rerere.rikkihub.data.ai.mcp.byWireName
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
+import me.rerere.rikkihub.data.ai.tools.ToolReuseTarget
+import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
+import me.rerere.rikkihub.data.workspace.WorkspaceEpochs
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
@@ -388,6 +390,8 @@ import me.rerere.rikkihub.data.mutation.ConversationMutationCommand
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.BoardRepository
+import me.rerere.rikkihub.data.repository.BoardToolStamp
+import me.rerere.rikkihub.data.repository.SubagentPresetLibraryStamp
 import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.repository.toSnapshot
 import me.rerere.rikkihub.data.repository.ChatSendStore
@@ -8437,7 +8441,7 @@ class ChatService(
      * 重新发送即以新归属开新 run。settings/model：model 恒为 run 开始
      * 固定实例；settings 取最新（toolOverrides 热生效是有意的设计）。
      */
-    private fun toolSnapshotProviderFor(
+    internal fun toolSnapshotProviderFor(
         conversationId: Uuid,
         assistantId: Uuid,
         workspaceIds: List<Uuid>,
@@ -8475,6 +8479,23 @@ class ChatService(
             )
         }
         val policy = ContextJournal.policy(conversationId)
+        val capturedWorkspaceBindingId = freshConversation.effectiveWorkspaceBindingId(freshSettings)
+        val capturedActivationSession = runtimeGate.activationSession
+        val capturedGateStates = workspaceIds.map { wsId ->
+            val id = wsId.toString()
+            val gateSnap = runtimeGate.snapshot(id)
+            GateWorkspaceStamp(
+                workspaceId = id,
+                epochs = gateSnap.epochs,
+                blocked = gateSnap.closed || gateSnap.sealed || gateSnap.quarantined,
+            )
+        }
+        val capturedHasProjectMember = projects?.state?.value?.member(conversationId.toString()) != null
+        val capturedVaultStamp = chatToolFactory.vaultProjectionStamp(conversationId.toString())
+        val capturedLibraryStamp = chatToolFactory.subagentPresetLibraryStamp()
+        val capturedBoardStamp = if (boardSteward != null) {
+            boardRepository.toolStamp(conversationId.toString(), assistantId.toString())
+        } else null
         val dispatchCurrent = dispatchCurrentCheck(freshConversation, snapshotAssistant)
         val snapshot = chatToolFactory.createSnapshot(
             readOnly = preview != null,
@@ -8517,8 +8538,62 @@ class ChatService(
             if (pinnedWorkspaceBindingId != null && workspaceBindingId != pinnedWorkspaceBindingId) {
                 copy(workspaceBindingId = pinnedWorkspaceBindingId)
             } else this
+        fun attachReuseValidation(
+            candidate: ChatToolSnapshot,
+            capturedBranchNodes: List<MessageNode>?,
+        ): ChatToolSnapshot {
+            if (preview != null) return candidate
+            val validator = buildExecutionReuseValidator(
+                candidate = candidate,
+                capturedSettings = freshSettings,
+                capturedConversation = freshConversation,
+                workspaceIds = workspaceIds,
+                capturedWorkspaceBindingId = capturedWorkspaceBindingId,
+                capturedPolicy = policy,
+                capturedActivationSession = capturedActivationSession,
+                capturedGateStates = capturedGateStates,
+                capturedHasProjectMember = capturedHasProjectMember,
+                capturedVaultStamp = capturedVaultStamp,
+                capturedLibraryStamp = capturedLibraryStamp,
+                capturedBoardStamp = capturedBoardStamp,
+                capturedBranchNodes = capturedBranchNodes,
+                readSettings = { settingsStore.settingsFlow.value },
+                readConversation = { sessions[conversationId]?.state?.value ?: getConversationFlow(conversationId).value },
+                readPolicy = { ContextJournal.policy(conversationId) },
+                readActivationSession = { runtimeGate.activationSession },
+                readGateState = { wsId ->
+                    val liveGate = runtimeGate.snapshot(wsId)
+                    liveGate.epochs to (liveGate.closed || liveGate.sealed || liveGate.quarantined)
+                },
+                readHasProjectMember = { projects?.state?.value?.member(conversationId.toString()) != null },
+                readVaultStamp = { chatToolFactory.vaultProjectionStamp(conversationId.toString()) },
+                readLibraryStamp = { chatToolFactory.subagentPresetLibraryStamp() },
+                readBoardStamp = if (boardSteward != null) {
+                    { boardRepository.toolStamp(conversationId.toString(), assistantId.toString()) }
+                } else null,
+                readBranchNodes = if (boardSteward != null && capturedBranchNodes != null) {
+                    {
+                        val liveSession = sessions[conversationId]
+                        val liveConversation = liveSession?.state?.value ?: getConversationFlow(conversationId).value
+                        effectiveBranchNodes(liveConversation, requestEnd, liveSession)
+                    }
+                } else null,
+            ) ?: return candidate
+            return candidate.copy(validateReuse = validator)
+        }
         val freehand = snapshot.wirePolicy?.freehandCommandName != null || freehandWorkspace(freshConversation, freshSettings) != null
-        val engine = boardSteward ?: return@lambda policy.filter(snapshot).withPinnedBinding()
+        val engine = boardSteward ?: return@lambda attachReuseValidation(
+            candidate = policy.filter(
+                snapshot.copy(
+                    isCurrent = {
+                        snapshot.isCurrent() &&
+                            dispatchCurrent() &&
+                            ContextJournal.policy(conversationId) == policy
+                    },
+                ),
+            ).withPinnedBinding(),
+            capturedBranchNodes = null,
+        )
         val revision = specialistRevision.get()
         val awareness = boardRepository.snapshotAwareness(conversationId.toString(), assistantId.toString())
         val conflict = collaborationModelProblem(requestAssistant, model, freehand)
@@ -8526,6 +8601,7 @@ class ChatService(
         val requestChat = if (requestEnd == null) freshConversation else {
             freshConversation.copy(messageNodes = freshConversation.messageNodes.take(requestEnd + 1))
         }
+        val capturedBranchNodes = effectiveBranchNodes(freshConversation, requestEnd, sessions[conversationId])
         val candidates = if (conflict == null) mainToolsFor(requestChat, model, preview = preview != null, freehand = freehand,
             generic = snapshot.tools.any {
                 it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT ||
@@ -8543,7 +8619,7 @@ class ChatService(
         if (preview == null && collisions.isNotEmpty()) {
             engine.reportMainToolProblem(conversationId, "${collaborationStatus.toolNames} ${collisions.joinToString()}")
         }
-        policy.filter(snapshot.copy(
+        val assembled = policy.filter(snapshot.copy(
             tools = snapshot.tools + additions.map { it.tool },
             bindings = snapshot.bindings + additions.associate { it.tool.name to it.tool },
             toolCategories = snapshot.toolCategories + additions.associate { it.tool.name to ToolCategory.LOCAL },
@@ -8551,9 +8627,11 @@ class ChatService(
             isCurrent = {
                 snapshot.isCurrent() && specialistRevision.get() == revision &&
                     dispatchCurrent() &&
+                    ContextJournal.policy(conversationId) == policy &&
                     boardRepository.cachedAwareness(conversationId.toString(), assistantId.toString()) == awareness
             },
         )).withPinnedBinding()
+        attachReuseValidation(assembled, capturedBranchNodes)
     }
 
     // The CLI bridge keeps this check while idle. Do not capture the conversation's message tree.
@@ -9862,7 +9940,14 @@ class ChatService(
                 historicalRegenerate && session.replyPlan == null && nextNode != null -> nextNode.id
                 else -> null
             }
-            var replies = StreamedReplies(originals, originalIds, insertBefore)
+            val canShareReplyTail = {
+                insertBefore == null &&
+                    !historicalRegenerate &&
+                    excludedTailNodeId == null &&
+                    historicalRecoveryTarget == null &&
+                    session.replyPlan == null
+            }
+            var replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
             // Track existing input-tail assistant node/selectedId so same-ID updates and a1->a2->a3
             // replacements update that single slot without truncating hidden trailing nodes.
             synchronized(session) {
@@ -9975,16 +10060,14 @@ class ChatService(
                     currentConv.messageNodes.lastOrNull { isForwardReplacementLocked(it.currentMessage.id, visible.id) }?.id
                 } else null
                 val slotSelectedId = trackedExpectedSelectedId ?: if (slotNodeId != null) {
-                    currentConv.messageNodes.firstOrNull { it.id == slotNodeId }?.currentMessage?.id
+                    val nodes = currentConv.messageNodes
+                    nodes.lastOrNull()?.takeIf { it.id == slotNodeId }?.currentMessage?.id
+                        ?: nodes.firstOrNull { it.id == slotNodeId }?.currentMessage?.id
                 } else null
                 if (slotNodeId != null && slotSelectedId != null) {
                     val matchesSame = visible.id == slotSelectedId
                     val matchesReplacement = !matchesSame && isForwardReplacementLocked(slotSelectedId, visible.id)
                     if (matchesSame || matchesReplacement) {
-                        val targetNode = currentConv.messageNodes.firstOrNull { it.id == slotNodeId }
-                        if (targetNode == null || targetNode.currentMessage.id != slotSelectedId) {
-                            return currentConv to null
-                        }
                         val (updated, picked) = replies.update(
                             current = currentConv,
                             incoming = listOf(visible),
@@ -10044,22 +10127,31 @@ class ChatService(
                     }
                     val newNode = MessageNode(id = Uuid.random(), messages = listOf(visible), selectIndex = 0)
                     val updatedNodes = nodes.toMutableList().apply { add(insertAt, newNode) }
-                    val updated = currentConv.copy(messageNodes = updatedNodes)
+                    val rawUpdated = currentConv.copy(messageNodes = updatedNodes)
+                    val updated = if (insertAt == nodes.size && canShareReplyTail()) {
+                        rawUpdated.shareSingleReplyTail(newNode.id, visible.id)
+                    } else rawUpdated
                     trackedReplyNodeId = newNode.id
                     trackedExpectedSelectedId = visible.id
                     publishedNodeIdsByAttempt[visible.id] = newNode.id
                     return updated to visible
                 }
-                val (updated, tail) = replies.update(currentConv, originals + visible)
-                val picked = updated.currentMessages.lastOrNull { it.id == visible.id }
-                    ?: tail?.takeIf { it.id == visible.id }
-                if (picked != null) {
-                    updated.messageNodes.lastOrNull { it.currentMessage.id == picked.id }?.let { located ->
-                        trackedReplyNodeId = located.id
-                        trackedExpectedSelectedId = picked.id
-                        publishedNodeIdsByAttempt[picked.id] = located.id
-                    }
+                val (rawUpdated, tail) = replies.update(currentConv, originals + visible)
+                val lastNode = rawUpdated.messageNodes.lastOrNull()
+                val located = if (lastNode?.currentMessage?.id == visible.id) {
+                    lastNode
+                } else {
+                    rawUpdated.messageNodes.lastOrNull { it.currentMessage.id == visible.id }
                 }
+                val picked = located?.currentMessage ?: tail?.takeIf { it.id == visible.id }
+                val updated = if (located != null && picked != null) {
+                    trackedReplyNodeId = located.id
+                    trackedExpectedSelectedId = picked.id
+                    publishedNodeIdsByAttempt[picked.id] = located.id
+                    if (canShareReplyTail() && rawUpdated !== currentConv) {
+                        rawUpdated.shareSingleReplyTail(located.id, picked.id)
+                    } else rawUpdated
+                } else rawUpdated
                 return updated to picked
             }
 
@@ -11315,7 +11407,7 @@ class ChatService(
                                     originals = if (!hasWorkPrivacyBoundary && projectedAdopted.messageNodes === adoptedConv.messageNodes) nextProjected
                                         else nextUnprojected
                                     originalIds = originals.mapTo(HashSet()) { it.id }
-                                    replies = StreamedReplies(originals, originalIds, insertBefore)
+                                    replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
                                     knownMessageIds = originalIds
                                     stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
                                     val latestConfig = settingsStore.settingsFlow.value.compression.resolvedFor(adoptedConv.compression)
@@ -11598,7 +11690,7 @@ class ChatService(
                                             originals = if (!hasWorkPrivacyBoundary && projectedAdopted.messageNodes === adoptedConv.messageNodes) nextProjected
                                                 else nextUnprojected
                                             originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore)
+                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
                                             knownMessageIds = originalIds
                                             stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
                                             Triple(adoptedConv, nextUnprojected, nextProjected)
@@ -11809,7 +11901,7 @@ class ChatService(
                                             publicProjectedMessages = proj
                                             originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
                                             originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore)
+                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
                                             unproj to proj
                                         }
                                         if (workRun != null && workRun.task.role == "main") {
@@ -11883,7 +11975,7 @@ class ChatService(
                                                 nextUnprojected
                                             }
                                             originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore)
+                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
                                             knownMessageIds = if (scopeNodes === currentRaw.messageNodes) originalIds
                                                 else currentRaw.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
                                             stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
@@ -11940,7 +12032,7 @@ class ChatService(
                                             publicProjectedMessages = proj
                                             originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
                                             originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore)
+                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
                                             unproj to proj
                                         }
                                     }
@@ -14897,29 +14989,54 @@ class ChatService(
         var observedNotices: List<UIMessage.CliNotice> = emptyList()
         val executedTools = MutableStateFlow(0)
         val links = cliTools.specialistWireName?.let { AgySpecialistCalls(AcpLocalBridge.SERVER_NAME, it, reply.id.toString()) }
+        var frameBufferRef: CliFrameBuffer? = null
+        fun publishLocked(
+            update: JsonObject? = null,
+            finished: Boolean = false,
+            textOnly: Boolean = false,
+            transform: (UIMessage) -> UIMessage,
+        ) {
+            val base = if (textOnly || finished || session.stopped(streamJob)) {
+                reply
+            } else {
+                frameBufferRef?.drainIntoLocked(reply) ?: reply
+            }
+            val next = transform(base).let { links?.apply(it) ?: it }
+            reply = when {
+                finished -> next
+                session.stopped(streamJob) -> {
+                    val frozen = session.frozenReply(streamJob) ?: return
+                    val merged = if (update == null) AcpParts.mergeStoppedTools(frozen, next)
+                    else AcpParts.foldStopped(frozen, update)
+                    session.updateStoppedReply(streamJob, merged)
+                    merged
+                }
+                revision != null -> revision.revision.attach(next)
+                else -> next
+            }
+            reply = results?.attach(reply) ?: reply
+            if (revision == null) session.updateState { it.updateStreamReply(replyHistory, reply) }
+            else session.updateState { revision.publish(it, reply) }
+            session.noteReply(streamJob, reply)
+            workRun?.progress(reply)
+            if (!textOnly) {
+                executedTools.value = AcpParts.checkpointProgress(reply)
+            }
+            appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, reply, agent.name))
+        }
+        val frameBuffer = CliFrameBuffer(
+            session = session,
+            owner = streamJob,
+            lock = lock,
+            publishDrainedLocked = { applyText ->
+                publishLocked(update = null, finished = false, textOnly = true, transform = applyText)
+            },
+        )
+        frameBufferRef = frameBuffer
         fun publish(update: JsonObject? = null, finished: Boolean = false, transform: (UIMessage) -> UIMessage) {
-            synchronized(lock) {
-                val next = transform(reply).let { links?.apply(it) ?: it }
-                synchronized(session) {
-                    reply = when {
-                        finished -> next
-                        session.stopped(streamJob) -> {
-                            val frozen = session.frozenReply(streamJob) ?: return
-                            val merged = if (update == null) AcpParts.mergeStoppedTools(frozen, next)
-                                else AcpParts.foldStopped(frozen, update)
-                            session.updateStoppedReply(streamJob, merged)
-                            merged
-                        }
-                        revision != null -> revision.revision.attach(next)
-                        else -> next
-                    }
-                    reply = results?.attach(reply) ?: reply
-                    if (revision == null) session.updateState { it.updateStreamReply(replyHistory, reply) }
-                    else session.updateState { revision.publish(it, reply) }
-                    session.noteReply(streamJob, reply)
-                    workRun?.progress(reply)
-                    executedTools.value = AcpParts.checkpointProgress(reply)
-                    appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, reply, agent.name))
+            synchronized(session) {
+                synchronized(lock) {
+                    publishLocked(update = update, finished = finished, textOnly = false, transform = transform)
                 }
             }
         }
@@ -15003,13 +15120,26 @@ class ChatService(
             contextRun?.recordTurn(preparedTurn, snapshot.currentMessages, memoryFiles, assistant.memoryId, assistant.id.toString())
             contextRun?.recordDispatch(listOf(userMessage), prompt + dynamic.blockText.orEmpty())
             val (result, snapshot) = withContext(contextRun ?: kotlin.coroutines.EmptyCoroutineContext) {
-                checkNotNull(boardSteward).reviseWithAgy(conversation, input) { update ->
-                    started = true
-                    val event = (update["sessionUpdate"] as? JsonPrimitive)?.content
-                    if (input.tools.isNotEmpty() && (event == "tool_call" || event == "tool_call_update")) {
-                        // Validate retrieval calls before accepting the turn, without saving another copy of the draft.
-                        synchronized(lock) { reads = AcpParts.fold(reads, update) }
-                    } else publish { AcpParts.fold(it, update) }
+                runWithCliFrameBuffer(frameBuffer) {
+                    checkNotNull(boardSteward).reviseWithAgy(conversation, input) { update ->
+                        started = true
+                        val event = (update["sessionUpdate"] as? JsonPrimitive)?.content
+                        if (input.tools.isNotEmpty() && (event == "tool_call" || event == "tool_call_update")) {
+                            // Validate retrieval calls before accepting the turn, without saving another copy of the draft.
+                            frameBuffer.flushFromOutside()
+                            synchronized(session) {
+                                synchronized(lock) {
+                                    reads = AcpParts.fold(reads, update)
+                                }
+                            }
+                        } else {
+                            when (frameBuffer.offerText(update)) {
+                                CliFrameBuffer.OfferOutcome.ACCEPTED,
+                                CliFrameBuffer.OfferOutcome.REJECTED -> Unit
+                                CliFrameBuffer.OfferOutcome.NON_TEXT -> publish { AcpParts.fold(it, update) }
+                            }
+                        }
+                    }
                 }
             }
             val usage = result.tokenUsage()
@@ -15018,9 +15148,11 @@ class ChatService(
                 conversationId = conversationId, usage = usage,
             )
             check(input.receivedRequiredPages()) { context.getString(R.string.revision_agy_unread) }
-            check(synchronized(lock) {
-                (reads.getTools().isEmpty() || completedAgyTurn(result, reads)) &&
-                    completedAgyTurn(result, reply) && reply.agyDelivery(result) == AgyDelivery.ANSWER
+            check(synchronized(session) {
+                synchronized(lock) {
+                    (reads.getTools().isEmpty() || completedAgyTurn(result, reads)) &&
+                        completedAgyTurn(result, reply) && reply.agyDelivery(result) == AgyDelivery.ANSWER
+                }
             }) {
                 collaborationStatus.revisionStopped
             }
@@ -15566,7 +15698,11 @@ class ChatService(
                             }
                             else -> null
                         }
-                        reply = reply.copy(cliHistoryStatus = status, cliToolScope = toolScope)
+                        synchronized(session) {
+                            synchronized(lock) {
+                                reply = reply.copy(cliHistoryStatus = status, cliToolScope = toolScope)
+                            }
+                        }
                     }
                     val traceDir = contextRun?.let { run ->
                         run.recordTurn(preparedTurn, snapshot.currentMessages, memoryFiles, assistant.memoryId, assistant.id.toString())
@@ -15687,8 +15823,9 @@ class ChatService(
                     )
                     val attempt = currentCoroutineContext()[AgyRevisionSend]
                     val sourceLinux = if (attempt == null) null else revisionRoot ?: workspaceRepository.localLinuxDir(workspaceId)
+                    val pendingReplySnapshot = synchronized(session) { synchronized(lock) { reply } }
                     val pending = if (attempt != null) pendingAgyTurn(
-                        session, snapshot, openedCli, original, reply, blocks, sourceLinux,
+                        session, snapshot, openedCli, original, pendingReplySnapshot, blocks, sourceLinux,
                         awaiting = deliveredAwaiting.toList(),
                     ).let { turn ->
                         val retained = if (fresh) emptyMap() else openedCli.agyFragmentCopies.filterKeys {
@@ -15813,7 +15950,7 @@ class ChatService(
                                 val state = session.state.value
                                 if (freehand) requireFreehandAgy(state)
                                 currentCoroutineContext().ensureActive()
-                                val partial = synchronized(lock) { reply }
+                                val partial = synchronized(session) { synchronized(lock) { reply } }
                                 if (session.replyMessageId.value != partial.id) return@recover null
                                 val verified = attempt.recoveredReply(
                                     attempt.adoptedCli?.let { snapshot.copy(cliSession = it) } ?: snapshot,
@@ -15846,44 +15983,66 @@ class ChatService(
                             record.withTranscript(traceDir, channel, profile = {
                                 AgyReconstruction.Profile.main(preparedAgy, exposedTools.keys.toList())
                             }) {
-                                channel.prompt(
-                                    blocks = blocks,
-                                    onCancel = { synchronized(lock) { cancelledCalls = AcpParts.openToolIds(reply) } },
-                                    onCancelSettled = { reason -> cancelStopReason = reason },
-                                    onUpdate = { update ->
-                                        val updateKind = update.str("sessionUpdate")
-                                        links?.onCard(update)
-                                        if (freehandPrompt != null) when (updateKind) {
-                                            "tool_call", "tool_call_update", "task_notification", "task_update" ->
-                                                freehandPrompt.noteToolActivity()
-                                        }
-                                        if (freehand && update.str("sessionUpdate") in setOf("tool_call_update", "task_notification", "task_update") &&
-                                            synchronized(lock) { reply.getTools().none { it.toolCallId == update.str("toolCallId") } }
-                                        ) channel.onBackgroundUpdate?.invoke(update)
-                                        evidence?.update(update)
-                                        publish(update) { AcpParts.fold(it, update) }
-                                        approvals.onNativeUpdate(channel, update)
-                                    },
-                                    onPermission = { request ->
-                                        freehandPrompt?.noteToolActivity()
-                                        val waitStart = System.currentTimeMillis()
-                                        try {
-                                            (if (commandGate == null) {
-                                                if (isManagedAgy && activeBridge?.claimNative(request, owner) != true)
-                                                    AcpPermissionOutcome.Cancelled else approvals.ask(request)
-                                            } else if (isAutoAllowedBridgeToolCall(activeBridge, request.toolCall)) {
-                                                request.options.firstOrNull { it.kind == "allow_once" }
-                                                    ?.let { AcpPermissionOutcome.Selected(it.optionId) } ?: AcpPermissionOutcome.Cancelled
-                                            } else commandGate.permission(request)).also { outcome ->
-                                                if (outcome is AcpPermissionOutcome.Selected && request.options.any {
-                                                        it.optionId == outcome.optionId && it.kind.startsWith("allow")
-                                                    }) links?.onCard(request.toolCall)
+                                runWithCliFrameBuffer(frameBuffer) {
+                                    channel.prompt(
+                                        blocks = blocks,
+                                        onCancel = {
+                                            synchronized(session) {
+                                                synchronized(lock) {
+                                                    if (frameBuffer.currentPhaseLocked() == CliFrameBuffer.Phase.OPEN &&
+                                                        !session.stopped(streamJob)
+                                                    ) {
+                                                        frameBuffer.flushLocked()
+                                                    }
+                                                    cancelledCalls = AcpParts.openToolIds(reply)
+                                                }
                                             }
-                                        } finally {
-                                            permissionWaitMs += (System.currentTimeMillis() - waitStart).coerceAtLeast(0L)
-                                        }
-                                    },
-                                ).let { activeBridge?.finishPrompt(it) ?: it }
+                                        },
+                                        onCancelSettled = { reason -> cancelStopReason = reason },
+                                        onUpdate = { update ->
+                                            val updateKind = update.str("sessionUpdate")
+                                            links?.onCard(update)
+                                            if (freehandPrompt != null) when (updateKind) {
+                                                "tool_call", "tool_call_update", "task_notification", "task_update" ->
+                                                    freehandPrompt.noteToolActivity()
+                                            }
+                                            if (freehand && updateKind in setOf("tool_call_update", "task_notification", "task_update") &&
+                                                synchronized(session) {
+                                                    synchronized(lock) {
+                                                        reply.getTools().none { it.toolCallId == update.str("toolCallId") }
+                                                    }
+                                                }
+                                            ) channel.onBackgroundUpdate?.invoke(update)
+                                            evidence?.update(update)
+                                            when (frameBuffer.offerText(update)) {
+                                                CliFrameBuffer.OfferOutcome.ACCEPTED,
+                                                CliFrameBuffer.OfferOutcome.REJECTED -> Unit
+                                                CliFrameBuffer.OfferOutcome.NON_TEXT -> publish(update) { AcpParts.fold(it, update) }
+                                            }
+                                            approvals.onNativeUpdate(channel, update)
+                                        },
+                                        onPermission = { request ->
+                                            frameBuffer.flushFromOutside()
+                                            freehandPrompt?.noteToolActivity()
+                                            val waitStart = System.currentTimeMillis()
+                                            try {
+                                                (if (commandGate == null) {
+                                                    if (isManagedAgy && activeBridge?.claimNative(request, owner) != true)
+                                                        AcpPermissionOutcome.Cancelled else approvals.ask(request)
+                                                } else if (isAutoAllowedBridgeToolCall(activeBridge, request.toolCall)) {
+                                                    request.options.firstOrNull { it.kind == "allow_once" }
+                                                        ?.let { AcpPermissionOutcome.Selected(it.optionId) } ?: AcpPermissionOutcome.Cancelled
+                                                } else commandGate.permission(request)).also { outcome ->
+                                                    if (outcome is AcpPermissionOutcome.Selected && request.options.any {
+                                                            it.optionId == outcome.optionId && it.kind.startsWith("allow")
+                                                        }) links?.onCard(request.toolCall)
+                                                }
+                                            } finally {
+                                                permissionWaitMs += (System.currentTimeMillis() - waitStart).coerceAtLeast(0L)
+                                            }
+                                        },
+                                    ).let { activeBridge?.finishPrompt(it) ?: it }
+                                }
                             }
                         } finally {
                             if (agy) {
@@ -15895,7 +16054,12 @@ class ChatService(
                             activeBridge = null
                         }
                     }
-                    if (freehand && reply.getTools().any { AcpParts.backgroundCommand(it, opened.sessionId, channel.commandChannel) }) {
+                    if (freehand && synchronized(session) {
+                            synchronized(lock) {
+                                reply.getTools().any { AcpParts.backgroundCommand(it, opened.sessionId, channel.commandChannel) }
+                            }
+                        }
+                    ) {
                         channel.runningCommands = true
                     }
                     interruptedReply = null
@@ -15950,7 +16114,7 @@ class ChatService(
                         }
                     }
                     // An internal failure ends the turn normally: agy reports it as one line of reply text, others may send nothing.
-                    val observed = synchronized(lock) { reply }
+                    val observed = synchronized(session) { synchronized(lock) { reply } }
                     verifiedModelText = agy && confirmedAgyQuote(observed, pending, sourceLinux)
                     replyDelivery = if (agy) {
                         val refusals = if (cancelledCalls == null && !session.stopped(streamJob) &&
@@ -16002,7 +16166,9 @@ class ChatService(
                     }
                     val eligible = !result.parked && !failedInside && !silentReply && (!agy || replyDelivery == AgyDelivery.ANSWER)
                     cliBoardEligible = eligible
-                    completeCliReply = if (agy) eligible else eligible && synchronized(lock) { completedAgyTurn(result, reply) }
+                    completeCliReply = if (agy) eligible else eligible && synchronized(session) {
+                        synchronized(lock) { completedAgyTurn(result, reply) }
+                    }
                     if (tokenUsage != null) {
                         usageRecorder?.recordCliUsage(
                             agentId = agent.id,
@@ -16068,29 +16234,33 @@ class ChatService(
         suspend fun finishCliSegment() {
             contextRun?.finish()
             suspend fun finishCliTurn(): String? {
-                val frozen = session.finishReply(streamJob)
-                val userStopped = session.stopped(streamJob)
+                val (userStopped, finishedBase) = synchronized(session) {
+                    synchronized(lock) {
+                        frameBuffer.sealLocked(drainIfOpen = true)
+                        session.removeCliDrain(frameBuffer.drainToken)
+                        val frozen = session.finishReply(streamJob)
+                        val stopped = session.stopped(streamJob)
+                        val reason = if (cancelledCalls != null) R.string.cli_tool_cancelled else R.string.cli_tool_interrupted
+                        val finalInput = if (stopped) frozen ?: reply.copy(parts = emptyList()) else reply
+                        val closed = AcpParts.finishTools(finalInput, context.getString(reason), cancelledCalls = cancelledCalls,
+                            disconnected = cause != null || reply.stopReason != null)
+                        stopped to closed.copy(
+                            finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                            cliHistoryStatus = if (agy && cause != null && pendingCli != null) "uncertain" else closed.cliHistoryStatus,
+                            // Stopping between the final tool result and the answer must not leave a
+                            // tool-only success that history compaction treats as a complete exchange.
+                            stopReason = closed.stopReason ?: MessageStopReason.INCOMPLETE.takeIf {
+                                agent.id == CliAgent.AGY && (cause != null || cancelledCalls != null) &&
+                                    (closed.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } || closed.hasCompleteAgyReply())
+                            },
+                        )
+                    }
+                }
                 if (userStopped) {
                     accepted = false
                     completeCliReply = false
                     cliBoardEligible = false
                     cliShouldGenerateTitle = false
-                }
-                val finishedBase = synchronized(lock) {
-                    val reason = if (cancelledCalls != null) R.string.cli_tool_cancelled else R.string.cli_tool_interrupted
-                    val finalInput = if (userStopped) frozen ?: reply.copy(parts = emptyList()) else reply
-                    val closed = AcpParts.finishTools(finalInput, context.getString(reason), cancelledCalls = cancelledCalls,
-                        disconnected = cause != null || reply.stopReason != null)
-                    closed.copy(
-                        finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
-                        cliHistoryStatus = if (agy && cause != null && pendingCli != null) "uncertain" else closed.cliHistoryStatus,
-                        // Stopping between the final tool result and the answer must not leave a
-                        // tool-only success that history compaction treats as a complete exchange.
-                        stopReason = closed.stopReason ?: MessageStopReason.INCOMPLETE.takeIf {
-                            agent.id == CliAgent.AGY && (cause != null || cancelledCalls != null) &&
-                                (closed.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } || closed.hasCompleteAgyReply())
-                        },
-                    )
                 }
                 val regexed = if (userStopped) finishedBase else runCatching {
                     tavernRegexOutputTransformer.visualTransform(
@@ -16312,17 +16482,24 @@ class ChatService(
                         launchAutoTitleGeneration(conversationId, finalConversation, reportedTitle)
                     }
                 }
-                if (!agy) return reply.toText().take(50).trim()
+                if (!agy) return synchronized(session) { synchronized(lock) { reply } }.toText().take(50).trim()
                 return if (cause == null && replyDelivery == AgyDelivery.ANSWER && completeCliReply &&
                     (accepted || isolatedRevision) && session.state.value.currentMessages.lastOrNull()?.id == actualReply.id
                 ) actualReply.agyNotificationPreview(verifiedModelText) else null
             }
-            if (started && dispatch?.attempted != false) withContext(NonCancellable) {
-                var preview: String? = null
-                try {
-                    preview = finishCliTurn()
-                } finally {
-                    appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, agent.name, preview))
+            try {
+                if (started && dispatch?.attempted != false) withContext(NonCancellable) {
+                    var preview: String? = null
+                    try {
+                        preview = finishCliTurn()
+                    } finally {
+                        appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, agent.name, preview))
+                    }
+                }
+            } finally {
+                synchronized(session) {
+                    frameBuffer.sealLocked(drainIfOpen = false)
+                    session.removeCliDrain(frameBuffer.drainToken)
                 }
             }
         }
@@ -16339,6 +16516,12 @@ class ChatService(
         }
         executeCliTurn()
     }
+
+    /** Runs a CLI prompt block under [CliFrameBuffer] outside `runCliTurn`'s coroutine state machine. */
+    private suspend fun <T> runWithCliFrameBuffer(
+        buffer: CliFrameBuffer,
+        block: suspend () -> T,
+    ): T = buffer.runWithPump(block)
 
     /**
      * Authoritative approval check for `call_mcp_tool` calls targeting `rikkihub-mcp`:
@@ -26299,15 +26482,243 @@ internal fun awaitingToolBatchMessageId(currentMessages: List<UIMessage>): Uuid?
     return if (awaiting) last.id else null
 }
 
-/** A single collector can reuse a checked prefix while both immutable histories are unchanged. */
-private class StreamedReplies(
+internal data class GateWorkspaceStamp(
+    val workspaceId: String,
+    val epochs: WorkspaceEpochs,
+    val blocked: Boolean,
+)
+
+internal fun buildExecutionReuseValidator(
+    candidate: ChatToolSnapshot,
+    capturedSettings: Settings,
+    capturedConversation: Conversation,
+    workspaceIds: List<Uuid>,
+    capturedWorkspaceBindingId: String?,
+    capturedPolicy: ContextPolicy,
+    capturedActivationSession: String,
+    capturedGateStates: List<GateWorkspaceStamp>,
+    capturedHasProjectMember: Boolean,
+    capturedVaultStamp: String?,
+    capturedLibraryStamp: SubagentPresetLibraryStamp?,
+    capturedBoardStamp: BoardToolStamp?,
+    capturedBranchNodes: List<MessageNode>?,
+    readSettings: () -> Settings,
+    readConversation: () -> Conversation,
+    readPolicy: () -> ContextPolicy,
+    readActivationSession: () -> String,
+    readGateState: (String) -> Pair<WorkspaceEpochs, Boolean>,
+    readHasProjectMember: () -> Boolean,
+    readVaultStamp: () -> String?,
+    readLibraryStamp: suspend () -> SubagentPresetLibraryStamp?,
+    readBoardStamp: (suspend () -> BoardToolStamp?)?,
+    readBranchNodes: (() -> List<MessageNode>)?,
+): (suspend (ToolReuseTarget) -> Boolean)? {
+    val capturedReadEpoch = capturedSettings.readEpoch
+    val capturedReadRevision = capturedSettings.readRevision
+    if (capturedSettings.init || capturedReadEpoch < 0L || capturedReadRevision < 0L) {
+        return null
+    }
+    return validate@{ target ->
+        if (!isSkillIndependentReusableToolTarget(target, candidate, capturedSettings.toolOverrides)) {
+            return@validate false
+        }
+        val liveSettings = readSettings()
+        if (liveSettings !== capturedSettings ||
+            liveSettings.readEpoch != capturedReadEpoch ||
+            liveSettings.readRevision != capturedReadRevision
+        ) {
+            return@validate false
+        }
+        if (!candidate.isCurrent()) return@validate false
+        val liveConversation = readConversation()
+        if (liveConversation.id != capturedConversation.id ||
+            liveConversation.generation != capturedConversation.generation ||
+            liveConversation.deletedAt != capturedConversation.deletedAt ||
+            liveConversation.assistantId != capturedConversation.assistantId ||
+            liveConversation.replyEpoch != capturedConversation.replyEpoch ||
+            liveConversation.workspaceSelection != capturedConversation.workspaceSelection ||
+            liveConversation.isWorkspaceSelectionCorrupted ||
+            liveConversation.effectiveWorkspaceIds(liveSettings) != workspaceIds ||
+            liveConversation.effectiveWorkspaceBindingId(liveSettings) != capturedWorkspaceBindingId ||
+            liveConversation.workspaceCwd != capturedConversation.workspaceCwd ||
+            liveConversation.workspaceCwdScoped != capturedConversation.workspaceCwdScoped ||
+            liveConversation.cliSession != capturedConversation.cliSession ||
+            liveConversation.collaborationOverride != capturedConversation.collaborationOverride ||
+            liveConversation.subagents != capturedConversation.subagents
+        ) {
+            return@validate false
+        }
+        if (readPolicy() != capturedPolicy) return@validate false
+        if (readActivationSession() != capturedActivationSession) return@validate false
+        for (gateStamp in capturedGateStates) {
+            val (liveEpochs, liveBlocked) = readGateState(gateStamp.workspaceId)
+            if (liveEpochs != gateStamp.epochs || liveBlocked != gateStamp.blocked) {
+                return@validate false
+            }
+        }
+        if (readHasProjectMember() != capturedHasProjectMember) return@validate false
+        if (candidate.projectAccess?.current() == false) return@validate false
+        if (readVaultStamp() != capturedVaultStamp) return@validate false
+        if (readLibraryStamp() != capturedLibraryStamp) return@validate false
+        if (readBoardStamp != null) {
+            if (readBoardStamp() != capturedBoardStamp) return@validate false
+            if (capturedBranchNodes != null && readBranchNodes != null) {
+                if (!sameBranchNodes(capturedBranchNodes, readBranchNodes())) return@validate false
+            }
+        }
+        true
+    }
+}
+
+private val EXCLUDED_REUSE_TOOL_IDS: Set<String> = setOf(
+    BuiltinToolIds.USE_SKILL,
+    BuiltinToolIds.CODEMODE,
+    BuiltinToolIds.SUBAGENT,
+    BuiltinToolIds.COORDINATE,
+    BuiltinToolIds.INVOKE_SPECIALIST,
+    BuiltinToolIds.DISPATCH_SPECIALIST,
+    BuiltinToolIds.COMPANION_REQUEST,
+    BuiltinToolIds.BOARD_REQUEST,
+    BuiltinToolIds.BOARD_DISPATCH,
+    BuiltinToolIds.BOARD_MESSAGE_MAIN,
+    BuiltinToolIds.PUBLISH_REPORT,
+    BuiltinToolIds.QUBAGU_RULES_READ,
+    BuiltinToolIds.QUBAGU_RULES_TEST,
+    BuiltinToolIds.QUBAGU_RULES_WRITE,
+)
+
+private val SAFE_REUSABLE_WORKSPACE_TOOL_IDS: Set<String> = setOf(
+    BuiltinToolIds.WORKSPACE_LIST_FILES,
+    BuiltinToolIds.WORKSPACE_SEARCH,
+    BuiltinToolIds.WORKSPACE_READ_FILE,
+    BuiltinToolIds.WORKSPACE_WRITE_FILE,
+    BuiltinToolIds.WORKSPACE_EDIT_FILE,
+    BuiltinToolIds.WORKSPACE_SHELL,
+    BuiltinToolIds.WORKSPACE_SHELL_OUTPUT,
+    BuiltinToolIds.WORKSPACE_SHELL_KILL,
+    BuiltinToolIds.BASH,
+    BuiltinToolIds.STR_REPLACE_EDITOR,
+    BuiltinToolIds.BOOK_CONTENTS,
+    BuiltinToolIds.BOOK_READ,
+    BuiltinToolIds.BOOK_SEARCH,
+    BuiltinToolIds.BOOK_UPDATE,
+)
+
+private val SAFE_REUSABLE_LOCAL_TOOL_IDS: Set<String> = setOf(
+    BuiltinToolIds.SEARCH_WEB,
+    BuiltinToolIds.SCRAPE_WEB,
+    BuiltinToolIds.MEMORY_READ,
+    BuiltinToolIds.MEMORY_WRITE,
+    BuiltinToolIds.MEMORY_STR_REPLACE,
+    BuiltinToolIds.MEMORY_APPEND,
+    BuiltinToolIds.MEMORY_DELETE,
+    BuiltinToolIds.MEMORY_LIST,
+    BuiltinToolIds.RECENT_CHATS,
+    BuiltinToolIds.CONVERSATION_SEARCH,
+    BuiltinToolIds.GET_TIME_INFO,
+    BuiltinToolIds.CLIPBOARD,
+    BuiltinToolIds.TEXT_TO_SPEECH,
+    BuiltinToolIds.ASK_USER,
+    BuiltinToolIds.GET_SCREEN_TIME,
+    BuiltinToolIds.CALENDAR_QUERY,
+    BuiltinToolIds.CALENDAR_CREATE,
+    BuiltinToolIds.CHART_DISPLAY,
+    BuiltinToolIds.EVAL_JAVASCRIPT,
+    BuiltinToolIds.MANAGE_CONTEXT,
+    BuiltinToolIds.PSEUDO_READ,
+    BuiltinToolIds.PSEUDO_WRITE,
+)
+
+/**
+ * Fail-closed allowlist for per-step snapshot reuse: permits only standalone tools provably
+ * independent of `/skills` files, Codemode, subagent/specialist dispatch, collaboration/board,
+ * creator tools, and Qubagu rules. Request/Approval and all sensitive/skill-reachable tools return
+ * false to force full authoritative factory rebuild.
+ */
+internal fun isSkillIndependentReusableToolTarget(
+    target: ToolReuseTarget,
+    snapshot: ChatToolSnapshot,
+    overrides: Map<String, ToolOverride>,
+): Boolean {
+    val wireName: String
+    val hintedStableId: String?
+    val hintedCategory: ToolCategory?
+    when (target) {
+        ToolReuseTarget.Request,
+        ToolReuseTarget.Approval -> return false
+        is ToolReuseTarget.Execute -> {
+            wireName = target.wireName
+            hintedStableId = target.stableId
+            hintedCategory = target.category
+        }
+        is ToolReuseTarget.Readback -> {
+            wireName = target.wireName
+            hintedStableId = target.stableId
+            hintedCategory = target.category
+        }
+    }
+    val tool = snapshot.bindings[wireName] ?: return false
+    val category = snapshot.toolCategories[wireName] ?: return false
+    if (hintedCategory != null && hintedCategory != category) return false
+    if (category == ToolCategory.SKILLS) return false
+    if (wireName in snapshot.workerRoles) return false
+    if (wireName in snapshot.collaborationIdentities && category != ToolCategory.MCP) return false
+    if (CreatorToolNamespace.isCreatorWireName(wireName)) return false
+
+    val effectiveStableId = hintedStableId
+        ?: tool.workspaceIdentity?.stableId
+        ?: resolveBuiltinToolId(wireName, overrides)
+    if (effectiveStableId != null) {
+        if (effectiveStableId in EXCLUDED_REUSE_TOOL_IDS) return false
+        if (CreatorToolNamespace.isCreatorWireName(effectiveStableId)) return false
+    }
+    return when (category) {
+        ToolCategory.WORKSPACE -> effectiveStableId != null && effectiveStableId in SAFE_REUSABLE_WORKSPACE_TOOL_IDS
+        ToolCategory.MCP -> true
+        ToolCategory.LOCAL -> effectiveStableId != null && effectiveStableId in SAFE_REUSABLE_LOCAL_TOOL_IDS
+        ToolCategory.SKILLS -> false
+    }
+}
+
+private fun effectiveBranchNodes(
+    conversation: Conversation,
+    requestEnd: Int?,
+    session: ConversationSession?,
+): List<MessageNode> {
+    val nodes = conversation.messageNodes
+    val truncatedSize = if (requestEnd == null) nodes.size else (requestEnd + 1).coerceAtMost(nodes.size)
+    val dropTail = session != null && session.isGenerating && truncatedSize > 0 && run {
+        val replyId = session.replyMessageId.value ?: return@run false
+        val lastMsg = nodes[truncatedSize - 1].currentMessage
+        lastMsg.id == replyId && lastMsg.role == MessageRole.ASSISTANT
+    }
+    val effectiveSize = if (dropTail) truncatedSize - 1 else truncatedSize
+    val history = conversation.replyHistory
+    if (history != null && effectiveSize == history.size) return history
+    return if (effectiveSize == nodes.size) nodes else List(effectiveSize) { nodes[it] }
+}
+
+private fun sameBranchNodes(captured: List<MessageNode>, live: List<MessageNode>): Boolean {
+    if (captured === live) return true
+    if (captured.size != live.size) return false
+    for (i in captured.indices) {
+        val a = captured[i]
+        val b = live[i]
+        if (a === b) continue
+        if (a.id != b.id || a.selectIndex != b.selectIndex || a.currentMessage != b.currentMessage) {
+            return false
+        }
+    }
+    return true
+}
+
+/** Single-slot live reply merge: shares flat history via [Conversation.shareSingleReplyTail] on the fast path. */
+internal class StreamedReplies(
     private val originals: List<UIMessage>,
     private val originalIds: Set<Uuid>,
     private val insertBefore: Uuid?,
+    private val allowTailSharing: () -> Boolean = { insertBefore == null },
 ) {
-    private var checkedMessages: List<UIMessage>? = null
-    private var checkedNodes: List<MessageNode>? = null
-
     fun update(
         current: Conversation,
         incoming: List<UIMessage>,
@@ -26317,24 +26728,56 @@ private class StreamedReplies(
     ): Pair<Conversation, UIMessage?> {
         val nodes = current.messageNodes
         if (existingReplyNodeId != null) {
+            val visible = incoming.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+            // Fast path: bound single-message assistant tail in an ordinary stream (no cut/replacement/special range).
+            if (visible != null &&
+                expectedSelectedId != null &&
+                insertBefore == null &&
+                !isReplacement &&
+                visible.id == expectedSelectedId &&
+                allowTailSharing()
+            ) {
+                val last = nodes.lastOrNull()
+                if (last != null &&
+                    last.id == existingReplyNodeId &&
+                    last.selectIndex == 0 &&
+                    last.messages.size == 1 &&
+                    last.messages[0].id == expectedSelectedId
+                ) {
+                    val currentSelected = last.messages[0]
+                    val merged = visible.mergeLiveReply(currentSelected)
+                    val existingHistory = current.replyHistory
+                    if (merged === currentSelected) {
+                        if (existingHistory != null || (0 until nodes.lastIndex).none { nodes[it].id == existingReplyNodeId }) {
+                            return current to currentSelected
+                        }
+                    } else if (existingHistory != null) {
+                        return current.updateStreamReply(existingHistory, merged) to merged
+                    } else {
+                        val base = current.shareSingleReplyTail(existingReplyNodeId, expectedSelectedId)
+                        val sharedHistory = base.replyHistory
+                        if (sharedHistory != null) {
+                            return base.updateStreamReply(sharedHistory, merged) to merged
+                        }
+                    }
+                }
+            }
             val targetIdx = nodes.indexOfFirst { it.id == existingReplyNodeId }
             if (targetIdx < 0) return current to null
-            if (insertBefore != null) {
-                val cut = nodes.indexOfFirst { it.id == insertBefore }
-                if (cut <= targetIdx) throw MutationConflictException("Reply path changed")
-            }
             val targetNode = nodes[targetIdx]
             val currentSelected = targetNode.currentMessage
             if (expectedSelectedId != null && currentSelected.id != expectedSelectedId) {
                 return current to null
             }
-            val visible = incoming.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return current to null
+            if (insertBefore != null) {
+                val cut = nodes.indexOfFirst { it.id == insertBefore }
+                if (cut <= targetIdx) throw MutationConflictException("Reply path changed")
+            }
+            if (visible == null) return current to null
             val updatedNode = when {
                 visible.id == currentSelected.id -> {
-                    val checkpointed = visible.withToolCheckpointsFrom(currentSelected)
-                    val reply = if (checkpointed.translation == null && currentSelected.translation != null) {
-                        checkpointed.copy(translation = currentSelected.translation)
-                    } else checkpointed
+                    val reply = visible.mergeLiveReply(currentSelected)
+                    if (reply === currentSelected) return current to currentSelected
                     targetNode.copy(
                         messages = targetNode.messages.toMutableList().apply { set(targetNode.selectIndex, reply) },
                     )
@@ -26383,42 +26826,34 @@ private class StreamedReplies(
             val updated = prefix.updateCurrentMessages(merged)
             return updated.copy(messageNodes = updated.messageNodes + nodes.drop(cut)) to merged.lastOrNull()
         }
-        val last = nodes.lastOrNull()
-        if (incoming is StepMessages && incoming.reply.role == MessageRole.ASSISTANT &&
-            last?.messages?.size == 1 && last.selectIndex == 0
-        ) {
-            val history = current.replyHistory
-            val checked = history != null && history === checkedNodes && incoming.history === checkedMessages
-            if (current.matchesStreamPrefix(incoming, originals, originalIds, checked)) {
-                val prefix = history ?: nodes.dropLast(1)
-                checkedNodes = prefix
-                checkedMessages = incoming.history
-                val checkpointed = incoming.reply.withToolCheckpointsFrom(last.currentMessage)
-                val reply = if (checkpointed.translation == null && last.currentMessage.translation != null) {
-                    checkpointed.copy(translation = last.currentMessage.translation)
-                } else checkpointed
-                return current.updateStreamReply(prefix, reply) to reply
-            }
-        }
         val merged = preserveLiveMetadata(current, current.mergeStreamedCheckpoints(incoming, originals, originalIds))
         return current.updateCurrentMessages(merged) to merged.lastOrNull()
     }
+}
+
+private fun UIMessage.mergeLiveReply(previous: UIMessage): UIMessage {
+    if (this === previous) return previous
+    val checkpointed = withToolCheckpointsFrom(previous)
+    val merged = if (checkpointed.translation == null && previous.translation != null) {
+        checkpointed.copy(translation = previous.translation)
+    } else {
+        checkpointed
+    }
+    return if (merged == previous) previous else merged
 }
 
 private fun Conversation.matchesStreamPrefix(
     incoming: List<UIMessage>,
     originals: List<UIMessage>,
     originalIds: Set<Uuid>,
-    checked: Boolean,
 ): Boolean {
     val tail = incoming.last()
-    val history = (incoming as? StepMessages)?.history ?: incoming
     return messageNodes.size == incoming.size && incoming.lastIndex <= originals.size &&
         originalIds.size == originals.size && messageNodes.last().currentMessage.id == tail.id &&
         (tail.id !in originalIds || originals.getOrNull(incoming.lastIndex)?.id == tail.id) &&
-        (checked || (0 until incoming.lastIndex).all { i ->
-            history[i] === originals[i] && messageNodes[i].currentMessage === originals[i]
-        })
+        (0 until incoming.lastIndex).all { i ->
+            incoming[i] === originals[i] && messageNodes[i].currentMessage === originals[i]
+        }
 }
 
 private fun Conversation.mergeStreamedCheckpoints(
@@ -26427,7 +26862,7 @@ private fun Conversation.mergeStreamedCheckpoints(
     originalIds: Set<Uuid>,
 ): List<UIMessage> {
     val tail = incoming.lastOrNull() ?: return incoming
-    if (!matchesStreamPrefix(incoming, originals, originalIds, checked = false)) {
+    if (!matchesStreamPrefix(incoming, originals, originalIds)) {
         return preserveMonotonicToolCheckpoints(currentMessages, incoming)
     }
     val merged = tail.withToolCheckpointsFrom(messageNodes.last().currentMessage)

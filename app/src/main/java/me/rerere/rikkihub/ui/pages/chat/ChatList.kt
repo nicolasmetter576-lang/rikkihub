@@ -125,7 +125,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -152,6 +154,7 @@ import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.message.LocalIsCliSession
 import me.rerere.rikkihub.ui.components.message.LocalMessageDepthFromEnd
+import me.rerere.rikkihub.ui.components.message.LocalTurnSource
 import me.rerere.rikkihub.ui.components.message.MessageConfiguration
 import me.rerere.rikkihub.ui.components.message.WorkspacePreviewRequest
 import me.rerere.rikkihub.ui.components.message.configurationResults
@@ -782,20 +785,19 @@ internal class ChatReadingPosition(
         if (node.id != first.key || node.currentMessage.id != row.message) return
         val visibleTop = info.viewportStartOffset - first.offset
         for (paragraph in row.paragraphs) {
-            val layout = paragraph.result ?: continue
+            val layout = paragraph.lines ?: continue
             val top = row.topOf(paragraph) ?: continue
             val y = visibleTop - top
-            if (y < 0f || y >= layout.size.height) continue
+            if (y < 0f || y >= layout.height) continue
             val line = layout.getLineForVerticalPosition(y)
             val start = layout.getLineStart(line)
-            val input = layout.layoutInput
-            if (start >= input.text.length) continue
+            if (start >= layout.text.length) continue
             val lineTop = layout.getLineTop(line)
             val fraction = (y - lineTop) / (layout.getLineBottom(line) - lineTop).coerceAtLeast(1f)
             val text = ChatDraft.TextAnchor(
-                paragraph.part, paragraph.start, paragraph.sourceHash, input.text.text.hashCode(), input.text.length,
-                start, fraction.coerceIn(0f, 1f), width, input.constraints.maxWidth, layout.size.height,
-                input.density.fontScale, input.density.density,
+                paragraph.part, paragraph.start, paragraph.sourceHash, layout.text.hashCode(), layout.text.length,
+                start, fraction.coerceIn(0f, 1f), width, layout.constraintsMaxWidth, layout.height,
+                layout.fontScale, layout.density,
             )
             last = Target(
                 index,
@@ -841,18 +843,17 @@ internal class ChatReadingPosition(
         val paragraph = row.paragraphs.firstOrNull {
             it.part == anchor.part && it.start == anchor.paragraph && it.sourceHash == anchor.sourceHash
         }
-        val layout = paragraph?.result
+        val layout = paragraph?.lines
         val top = paragraph?.let { row.topOf(it) }
         if (anchor.part in row.parsing || paragraph != null && (layout == null || top == null)) {
             pending = previous
             return true
         }
 
-        val input = layout?.layoutInput
-        val target = if (layout != null && input != null && top != null &&
-            input.text.length == anchor.length && input.text.text.hashCode() == anchor.textHash &&
+        val target = if (layout != null && top != null &&
+            layout.text.length == anchor.length && layout.text.hashCode() == anchor.textHash &&
             anchor.lineStart in 0 until anchor.length &&
-            (resized || anchor.width != input.constraints.maxWidth || anchor.height != layout.size.height)
+            (resized || anchor.width != layout.constraintsMaxWidth || anchor.height != layout.height)
         ) {
             val line = layout.getLineForOffset(anchor.lineStart)
             val y = layout.getLineTop(line)
@@ -1171,6 +1172,7 @@ internal fun ChatList(
     onRegenerate: (UIMessage) -> Unit = {},
     onEdit: (UIMessage) -> Unit = {},
     onForkMessage: (UIMessage) -> Unit = {},
+    onForkNode: ((nodeId: Uuid, message: UIMessage, seenPrefixIds: List<Pair<Uuid, Uuid>>) -> Unit)? = null,
     onDelete: (UIMessage) -> Unit = {},
     onUpdateMessage: (MessageNode, MessageNode) -> Unit = { _, _ -> },
     onClickSuggestion: (String) -> Unit = {},
@@ -1195,6 +1197,7 @@ internal fun ChatList(
     onReconnectHistory: (() -> Unit)? = null,
     workspaceConnectedReply: Uuid? = null,
     visibleNodes: List<MessageNode>? = null,
+    chatRows: ChatRows? = null,
     scrollActive: Boolean = true,
     localScrollIntent: ChatVM.LocalScrollIntent? = null,
     turnOutcomes: Map<Uuid, TurnOutcome> = emptyMap(),
@@ -1216,11 +1219,19 @@ internal fun ChatList(
     var findIndex by remember(conversation.id) { mutableIntStateOf(0) }
     var findScrollToken by remember(conversation.id) { mutableIntStateOf(0) }
     var findFromSearch by remember(conversation.id) { mutableStateOf(false) }
+    val findSourceNodes = if (findQuery == null) {
+        emptyList()
+    } else {
+        // Subscribe to liveRow content only while find bar is open; unbinds automatically when closed.
+        @Suppress("UNUSED_VARIABLE")
+        val liveTick = chatRows?.liveRow?.state?.value
+        chatRows?.currentAllNodes() ?: conversation.messageNodes
+    }
     val findHits = if (findQuery == null) {
         emptyList()
     } else {
-        remember(conversation.messageNodes, findQuery) {
-            conversationFindHits(conversation.messageNodes, findQuery!!)
+        remember(findSourceNodes, findQuery) {
+            conversationFindHits(findSourceNodes, findQuery!!)
         }
     }
     val latestFindHits by rememberUpdatedState(findHits)
@@ -1246,7 +1257,7 @@ internal fun ChatList(
         val req = pendingLocate ?: return@LaunchedEffect
         if (previewMode) return@LaunchedEffect
         reading.clearSearchLocate(req)
-        val nodes = conversation.messageNodes
+        val nodes = chatRows?.currentAllNodes() ?: conversation.messageNodes
         val nodeIndex = nodes.indexOfFirst { it.id == req.nodeId && it.currentMessage.id == req.messageId }
         if (nodeIndex < 0) return@LaunchedEffect
         val message = nodes[nodeIndex].currentMessage
@@ -1285,25 +1296,28 @@ internal fun ChatList(
             }
         ) { target ->
             if (target) {
+                @Suppress("UNUSED_VARIABLE")
+                val liveTick = chatRows?.liveRow?.state?.value
+                val previewConversation = chatRows?.currentFullConversation() ?: conversation
                 ChatListPreview(
                     innerPadding = innerPadding,
-                    conversation = conversation,
+                    conversation = previewConversation,
                     settings = settings,
                     hazeState = hazeState,
                     onJumpToMessage = { index, query ->
+                        val fullNodes = chatRows?.currentAllNodes() ?: previewConversation.messageNodes
                         if (query.isBlank()) {
                             findQuery = null
                             findFromSearch = false
                         } else {
                             findQuery = query
                             findFromSearch = false
-                            findIndex = conversationFindHits(conversation.messageNodes, query)
+                            findIndex = conversationFindHits(fullNodes, query)
                                 .indexOfFirst { it.nodeIndex == index }.coerceAtLeast(0)
                             findScrollToken++
                         }
-                        val visibleIndex = conversation.messageNodes
-                            .take(index + 1)
-                            .count { !it.currentMessage.isNoticeOnly() } - 1
+                        val visibleIndex = chatRows?.visibleIndexByOriginalIndex?.get(index)
+                            ?: (fullNodes.take(index + 1).count { !it.currentMessage.isNoticeOnly() } - 1)
                         onJumpToMessage(visibleIndex.coerceAtLeast(0))
                     },
                     animatedVisibilityScope = this@AnimatedContent,
@@ -1326,6 +1340,7 @@ internal fun ChatList(
                     onRegenerate = onRegenerate,
                     onEdit = onEdit,
                     onForkMessage = onForkMessage,
+                    onForkNode = onForkNode,
                     onDelete = onDelete,
                     onUpdateMessage = onUpdateMessage,
                     onClickSuggestion = onClickSuggestion,
@@ -1350,6 +1365,7 @@ internal fun ChatList(
                     onReconnectHistory = onReconnectHistory,
                     workspaceConnectedReply = workspaceConnectedReply,
                     providedVisibleNodes = visibleNodes,
+                    chatRows = chatRows,
                     scrollActive = scrollActive && !previewMode,
                     localScrollIntent = localScrollIntent,
                     turnOutcomes = turnOutcomes,
@@ -1556,11 +1572,11 @@ private fun probeMeasuredHitScrollOffset(
         partParagraphs.firstOrNull { it.start == span.startOffset } ?: return LocateProbe.NotMeasured
     }
 
-    val layout = paragraph.result
+    val layout = paragraph.lines
     val top = with(reading) { row.topOf(paragraph) }
     if (layout == null || top == null) return LocateProbe.Pending
 
-    val text = layout.layoutInput.text.text
+    val text = layout.text
     val matches = findMatches(text, query)
     if (matches.isEmpty()) return LocateProbe.NotMeasured
     val chosen = if (plain != null) {
@@ -1653,6 +1669,7 @@ private fun ChatListNormal(
     onRegenerate: (UIMessage) -> Unit,
     onEdit: (UIMessage) -> Unit,
     onForkMessage: (UIMessage) -> Unit,
+    onForkNode: ((nodeId: Uuid, message: UIMessage, seenPrefixIds: List<Pair<Uuid, Uuid>>) -> Unit)? = null,
     onDelete: (UIMessage) -> Unit,
     onUpdateMessage: (MessageNode, MessageNode) -> Unit,
     onClickSuggestion: (String) -> Unit,
@@ -1677,6 +1694,7 @@ private fun ChatListNormal(
     onReconnectHistory: (() -> Unit)? = null,
     workspaceConnectedReply: Uuid? = null,
     providedVisibleNodes: List<MessageNode>? = null,
+    chatRows: ChatRows? = null,
     scrollActive: Boolean = true,
     localScrollIntent: ChatVM.LocalScrollIntent? = null,
     turnOutcomes: Map<Uuid, TurnOutcome> = emptyMap(),
@@ -1700,10 +1718,13 @@ private fun ChatListNormal(
     LaunchedEffect(captureProgress) {
         if (captureProgress) reading?.releaseBottomPin(suppressCurrentLayout = false)
     }
-    val visibleNodes = providedVisibleNodes ?: remember(conversation.messageNodes) {
+    val visibleHistory = chatRows?.visibleHistory ?: providedVisibleNodes ?: remember(conversation.messageNodes) {
         conversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
     }
-    val visibleIndexByOriginalIndex = remember(conversation.messageNodes) {
+    val activeLiveRow = chatRows?.liveRow?.takeUnless { it.isNotice }
+    val totalVisibleCount = visibleHistory.size + if (activeLiveRow != null) 1 else 0
+    val structuralVisibleNodes = chatRows?.structuralVisibleNodes ?: visibleHistory
+    val visibleIndexByOriginalIndex = chatRows?.visibleIndexByOriginalIndex ?: remember(conversation.messageNodes) {
         buildMap<Int, Int> {
             var visibleIdx = 0
             conversation.messageNodes.forEachIndexed { originalIdx, node ->
@@ -1713,11 +1734,19 @@ private fun ChatListNormal(
             }
         }
     }
+    val hasPendingApproval = chatRows?.hasPendingApproval ?: conversation.hasPendingApproval
+    val lastSelectedMessageId = chatRows?.lastSelectedMessageId
+        ?: conversation.messageNodes.lastOrNull()?.currentMessage?.id
+    val structuralPathIds = chatRows?.structuralPathIds
+        ?: remember(conversation.messageNodes) { conversation.messageNodes.map { it.id to it.currentMessage.id } }
+
     val trackReading = !loading && refiningId == null && findQuery == null
-    val nodes by rememberUpdatedState(visibleNodes)
+    val nodesProvider by rememberUpdatedState<() -> List<MessageNode>>({
+        chatRows?.currentVisibleNodes() ?: visibleHistory
+    })
     val density by rememberUpdatedState(LocalDensity.current)
-    LaunchedEffect(reading, trackReading, conversation.replyEpoch, visibleNodes.size) {
-        if (trackReading) reading?.observe(conversation.replyEpoch, { density }) { nodes } else reading?.cancel()
+    LaunchedEffect(reading, trackReading, conversation.replyEpoch, totalVisibleCount) {
+        if (trackReading) reading?.observe(conversation.replyEpoch, { density }) { nodesProvider() } else reading?.cancel()
     }
     DisposableEffect(state, refiningId) {
         onDispose {
@@ -1728,17 +1757,18 @@ private fun ChatListNormal(
     }
     val replyMessageIdState by rememberUpdatedState(replyMessageId)
     val findQueryState by rememberUpdatedState(findQuery)
-    val findNodeIds = remember(findHits, conversation.messageNodes) {
-        findHits.mapNotNullTo(HashSet()) { conversation.messageNodes.getOrNull(it.nodeIndex)?.id }
+    val findNodeIds = remember(findHits, structuralPathIds) {
+        findHits.mapNotNullTo(HashSet()) { structuralPathIds.getOrNull(it.nodeIndex)?.first }
     }
     val activeFindHit = findHits.getOrNull(findIndex)
-    val activeFindNodeId = activeFindHit?.let { conversation.messageNodes.getOrNull(it.nodeIndex)?.id }
+    val activeFindNodeId = activeFindHit?.let { structuralPathIds.getOrNull(it.nodeIndex)?.first }
     // 跳到当前命中：先滚到那条消息，优先用 MessageTextLayout 实测段落坐标定位；一次消费完不再抢后续滚动
     LaunchedEffect(conversation.id, state, findScrollToken) {
         if (findScrollToken == 0) return@LaunchedEffect
         val query = findQuery ?: return@LaunchedEffect
         val hit = activeFindHit ?: return@LaunchedEffect
-        val node = conversation.messageNodes.getOrNull(hit.nodeIndex) ?: return@LaunchedEffect
+        val allNodes = chatRows?.currentAllNodes() ?: conversation.messageNodes
+        val node = allNodes.getOrNull(hit.nodeIndex) ?: return@LaunchedEffect
         val targetIndex = visibleIndexByOriginalIndex[hit.nodeIndex] ?: return@LaunchedEffect
         reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
         reading?.clearPinPadding()
@@ -1782,7 +1812,6 @@ private fun ChatListNormal(
         val offset = (hit.fraction * info.size - viewport / 3f).toInt()
         if (offset > 0) state.scrollToItem(targetIndex, offset)
     }
-    var isRecentScroll by remember { mutableStateOf(false) }
     ChatVolumePaging(state, settings, conversation.id)
 
     // 聊天选择
@@ -1799,7 +1828,7 @@ private fun ChatListNormal(
     BackHandler(enabled = selecting && exportMessages.isEmpty(), onBack = ::exitSelection)
 
     // 对话大小警告对话框
-    val sizeInfo = rememberConversationSizeInfo(conversation)
+    val sizeInfo = chatRows?.sizeInfo ?: rememberConversationSizeInfo(conversation)
     var showSizeWarningDialog by rememberSaveable(conversation.id) { mutableStateOf(true) }
     if (sizeInfo.showWarning && showSizeWarningDialog) {
         ConversationSizeWarningDialog(
@@ -1808,7 +1837,6 @@ private fun ChatListNormal(
         )
     }
 
-    val navController = me.rerere.rikkihub.ui.context.LocalNavController.current
     val companion = org.koin.compose.koinInject<me.rerere.rikkihub.data.board.CompanionEngine>()
     val companionActivity by companion.activity.collectAsStateWithLifecycle()
     val reviews by remember(conversation.id) {
@@ -1816,7 +1844,6 @@ private fun ChatListNormal(
     }.collectAsStateWithLifecycle(emptyList())
     val byReply = remember(reviews) { reviews.groupBy { it.anchor } }
     val configuration = configurationResults(conversation.id)
-    val turnScope = androidx.compose.runtime.rememberCoroutineScope()
     val modelsById = remember(settings.providers) {
         buildMap<Uuid, Model> {
             settings.providers.forEach { provider ->
@@ -1834,14 +1861,20 @@ private fun ChatListNormal(
     val workspaceCwd = conversation.workspaceCwd
     val workspaceCwdScoped = conversation.workspaceCwdScoped
     val conversationIdStr = conversation.id.toString()
-    val lastMessageIndex = visibleNodes.lastIndex
+    val lastMessageIndex = totalVisibleCount - 1
     val latestOnRegenerate by rememberUpdatedState(onRegenerate)
     val latestOnEdit by rememberUpdatedState(onEdit)
+    val latestOnForkMessage by rememberUpdatedState(onForkMessage)
+    val latestOnForkNode by rememberUpdatedState(onForkNode)
     val latestOnDelete by rememberUpdatedState(onDelete)
     val latestOnContinueAttachedSend by rememberUpdatedState(onContinueAttachedSend)
     val latestOnCancelAttachedSend by rememberUpdatedState(onCancelAttachedSend)
     val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
     val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
+    val latestOnPreviewWorkspaceFile by rememberUpdatedState(onPreviewWorkspaceFile)
+    val latestOnPreviewWorkspaceRequest by rememberUpdatedState(onPreviewWorkspaceRequest)
+    val latestOnOpenContextBreakdown by rememberUpdatedState(onOpenContextBreakdown)
+    val latestStructuralPathIds by rememberUpdatedState(structuralPathIds)
 
     val scrollMode = settings.displaySetting.resolvedChatScrollMode()
     val scrollActiveState by rememberUpdatedState(scrollActive)
@@ -1851,7 +1884,9 @@ private fun ChatListNormal(
             reading = reading,
             state = state,
             conversation = conversation,
-            visibleNodes = visibleNodes,
+            visibleNodes = structuralVisibleNodes,
+            replyPathKey = chatRows?.replyPathKey ?: conversation.replyPathKey,
+            selectedBranch = chatRows?.selectedBranch ?: conversation.selectedBranch,
             scrollMode = scrollMode,
             bottomKey = ScrollBottomKey,
             localScrollIntent = localScrollIntent,
@@ -1860,6 +1895,17 @@ private fun ChatListNormal(
             onIntentConsumed = onIntentConsumed,
             onIntentInvalidated = onIntentInvalidated,
         )
+    }
+
+    val startShareSelection = remember(conversation.id, reading) {
+        { targetNodeId: Uuid ->
+            reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
+            selecting = true
+            selectedItems.clear()
+            shareAnchor = targetNodeId
+            selectedItems += targetNodeId
+            Unit
+        }
     }
 
     Box(
@@ -1873,10 +1919,11 @@ private fun ChatListNormal(
             reading = reading,
         ) {
             val reply = replyMessageIdState
+            val currentNodes = nodesProvider()
             val streamingHistoricalReply = loadingState &&
                 reply != null &&
-                nodes.lastOrNull()?.currentMessage?.id != reply &&
-                nodes.any { it.currentMessage.id == reply }
+                currentNodes.lastOrNull()?.currentMessage?.id != reply &&
+                currentNodes.any { it.currentMessage.id == reply }
             scrollActiveState &&
                 !captureProgress &&
                 !selecting &&
@@ -1885,19 +1932,10 @@ private fun ChatListNormal(
                 !streamingHistoricalReply
         }
 
-        // 判断最近是否滚动
-        LaunchedEffect(state.isScrollInProgress) {
-            if (state.isScrollInProgress) {
-                isRecentScroll = true
-                delay(1500)
-                isRecentScroll = false
-            } else {
-                delay(1500)
-                isRecentScroll = false
-            }
-        }
-
         ChatFontProvider(displaySetting = settings.displaySetting) {
+            CompositionLocalProvider(
+                LocalTurnSource provides (chatRows?.turnSource ?: LocalTurnSource.current),
+            ) {
             LazyColumn(
                 state = state,
                 contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.md) + PaddingValues(bottom = 32.dp),
@@ -1915,210 +1953,132 @@ private fun ChatListNormal(
                     .chatViewport(innerPadding),
             ) {
             itemsIndexed(
-                items = visibleNodes,
+                items = visibleHistory,
                 key = { _, item -> item.id },
                 contentType = { _, _ -> "message" },
             ) { index, node ->
-                val nodeId = node.id
-                val layout = if (reading != null && !isMessageNodeLoading(loading, replyMessageId, node)) {
-                    val row = remember(nodeId, node.currentMessage.id) { MessageTextLayout(node.currentMessage.id) }
-                    DisposableEffect(reading, nodeId, row) {
-                        reading.rows[nodeId] = row
-                        onDispose { reading.rows.remove(nodeId) }
-                    }
-                    row
-                } else null
-                val handleSelectChange = remember(conversation.id, nodeId) {
-                    { _: Any ->
-                        if (!selectedItems.contains(nodeId)) {
-                            selectedItems.add(nodeId)
-                        } else {
-                            selectedItems.remove(nodeId)
-                        }
-                        Unit
-                    }
-                }
-                val tablet = LocalTablet.current
-                val parts = node.currentMessage.parts
-                val roomy = remember(parts) {
-                    parts.any { part ->
-                        part !is me.rerere.ai.ui.UIMessagePart.Text || part.text.contains("```") ||
-                            part.text.contains("|") || part.text.contains("![")
-                    }
-                }
-                val currentWorkspaceImages = LocalWorkspaceImages.current
-                val nodeUriHandler = rememberSafeUriHandler(
-                    workspaceContext = currentWorkspaceImages,
-                    onOpenWorkspaceLink = currentWorkspaceImages?.let { wsCtx ->
-                        { ref ->
-                            if (tablet?.enabled == true && assistant != null) {
-                                tablet.open(
-                                    MaterialPage.Preview(
-                                        chat = conversation.id.toString(),
-                                        assistant = assistant.id.toString(),
-                                        workspace = wsCtx.workspaceId,
-                                        path = ref.guestPath,
-                                        cwd = workspaceCwd,
-                                        scoped = workspaceCwdScoped,
-                                        message = node.currentMessage.id.toString(),
-                                        fallbackPath = ref.fallbackPath,
-                                        startLine = ref.lines?.first,
-                                        endLine = ref.lines?.last,
-                                        fromLink = true,
-                                    )
-                                )
-                            } else if (onPreviewWorkspaceRequest != null) {
-                                onPreviewWorkspaceRequest(
-                                    WorkspacePreviewRequest(
-                                        path = ref.guestPath,
-                                        fallbackPath = ref.fallbackPath,
-                                        startLine = ref.lines?.first,
-                                        endLine = ref.lines?.last,
-                                    )
-                                )
-                            } else {
-                                onPreviewWorkspaceFile?.invoke(ref.guestPath)
-                            }
-                        }
-                    },
+                ChatListMessageRow(
+                    index = index,
+                    lastMessageIndex = lastMessageIndex,
+                    node = node,
+                    conversationId = conversation.id,
+                    conversationIdStr = conversationIdStr,
+                    conversationGeneration = conversation.generation,
+                    assistant = assistant,
+                    loading = loading,
+                    replyMessageId = replyMessageId,
+                    progress = progress,
+                    reading = reading,
+                    selecting = selecting,
+                    selectedItems = selectedItems,
+                    modelsById = modelsById,
+                    isCliSession = isCliSession,
+                    workspaceId = workspaceId,
+                    effectiveWorkspaceIds = effectiveWorkspaceIds,
+                    workspaceCwd = workspaceCwd,
+                    workspaceCwdScoped = workspaceCwdScoped,
+                    findQuery = findQuery,
+                    findNodeIds = findNodeIds,
+                    activeFindNodeId = activeFindNodeId,
+                    attachedSend = attachedSend?.takeIf { it.messageId == node.currentMessage.id },
+                    workspaceConnectedReply = workspaceConnectedReply,
+                    fallbackTurnNodes = if (chatRows != null) emptyList() else conversation.messageNodes,
+                    hasPendingApproval = hasPendingApproval,
+                    lastSelectedMessageId = lastSelectedMessageId,
+                    configuration = configuration,
+                    byReply = byReply,
+                    companion = companion,
+                    companionActivity = companionActivity[conversationIdStr],
+                    acceptsCompanionReport = acceptsCompanionReport,
+                    onOpenCompanion = onOpenCompanion,
+                    onQuote = onQuote,
+                    onInsertDraft = onInsertDraft,
+                    onTranslate = onTranslate,
+                    onClearTranslation = onClearTranslation,
+                    onToolApproval = onToolApproval,
+                    onToolAnswer = onToolAnswer,
+                    onOpenWorkTask = onOpenWorkTask,
+                    onReconnectHistory = onReconnectHistory,
+                    onStartShare = startShareSelection,
+                    latestOnRegenerate = { latestOnRegenerate },
+                    latestOnEdit = { latestOnEdit },
+                    latestOnForkMessage = { latestOnForkMessage },
+                    latestOnForkNode = { latestOnForkNode },
+                    latestOnDelete = { latestOnDelete },
+                    latestOnUpdateMessage = { latestOnUpdateMessage },
+                    latestOnToggleFavorite = { latestOnToggleFavorite },
+                    latestOnPreviewWorkspaceFile = { latestOnPreviewWorkspaceFile },
+                    latestOnPreviewWorkspaceRequest = { latestOnPreviewWorkspaceRequest },
+                    latestOnOpenContextBreakdown = { latestOnOpenContextBreakdown },
+                    latestOnContinueAttachedSend = { latestOnContinueAttachedSend },
+                    latestOnCancelAttachedSend = { latestOnCancelAttachedSend },
+                    latestStructuralPathIds = { latestStructuralPathIds },
                 )
-                CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
-                val homeTwoPane = LocalHomeTwoPaneDetail.current
-                val itemModifier = if ((tablet?.permanentList == true || homeTwoPane) && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
-                val isLastNode = index == lastMessageIndex
-                val isPinAnchor = reading != null && reading.pinAnchorNodeId == nodeId
-                val outerModifier = itemModifier
-                    .then(if (layout != null) Modifier.onPlaced { layout.item = it } else Modifier)
-                    .then(if (isLastNode && reading != null) Modifier.chatAnchorMinHeight(reading, nodeId) else Modifier)
-                Column(outerModifier) {
-                    Box(
-                        modifier = if (isPinAnchor) {
-                            Modifier.onPlaced {
-                                reading.updatePinAnchorMessageHeight(nodeId, node.currentMessage.id, it.size.height)
-                            }
-                        } else {
-                            Modifier
-                        },
-                    ) {
-                    ListSelectableItem(
-                        key = nodeId,
-                        onSelectChange = handleSelectChange,
-                        selectedKeys = selectedItems,
-                        enabled = selecting,
-                    ) {
-                        val resolvedModel = remember(node.currentMessage, modelsById) {
-                            node.currentMessage.displayModelOrNull(modelsById)
-                        }
-                        val handleItemRegenerate = remember(node) { { latestOnRegenerate(node.currentMessage) } }
-                        val handleItemUpdate = remember(node) { { updated: MessageNode -> latestOnUpdateMessage(node, updated) } }
-                        val handleItemEdit = remember(node) { { latestOnEdit(node.currentMessage) } }
-                        val handleItemFork = remember(node, onForkMessage) { { onForkMessage(node.currentMessage) } }
-                        val handleItemDelete = remember(node) { { latestOnDelete(node.currentMessage) } }
-                        val handleItemShare = remember(conversation.id, nodeId) {
-                            {
-                                reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = false)
-                                selecting = true
-                                selectedItems.clear()
-                                shareAnchor = nodeId
-                                selectedItems += nodeId
-                            }
-                        }
-                        val handleItemToggleFavorite = remember(node) { { latestOnToggleFavorite?.invoke(node); Unit } }
-                        CompositionLocalProvider(
-                            LocalMessageTextLayout provides layout,
-                            LocalMessageDepthFromEnd provides (lastMessageIndex - index),
-                            LocalIsCliSession provides isCliSession,
-                            LocalFindHighlight provides findQuery?.takeIf { nodeId in findNodeIds }?.let {
-                                FindHighlight(it, current = activeFindNodeId == nodeId)
-                            },
-                        ) {
-                            ChatMessage(
-                                conversationId = conversation.id,
-                                node = node,
-                                model = resolvedModel,
-                                assistant = assistant,
-                                loading = isMessageNodeLoading(loading, replyMessageId, node) &&
-                                    !(progress?.active == true && progress.messageId == node.currentMessage.id && !progress.hasTools),
-                                onRegenerate = handleItemRegenerate,
-                                onEdit = handleItemEdit,
-                                onFork = handleItemFork,
-                                onDelete = handleItemDelete,
-                                onShare = handleItemShare,
-                                onQuote = onQuote,
-                                onInsertDraft = onInsertDraft,
-                                onEditUserMessage = latestOnEdit,
-                                onOpenWorkTask = onOpenWorkTask,
-                                onReconnectHistory = onReconnectHistory,
-                                workspaceConnected = workspaceConnectedReply == node.currentMessage.id,
-                                turnNodes = conversation.messageNodes,
-                                onUpdate = handleItemUpdate,
-                                isFavorite = node.isFavorite,
-                                onToggleFavorite = handleItemToggleFavorite,
-                                onTranslate = onTranslate,
-                                onClearTranslation = onClearTranslation,
-                                onToolApproval = onToolApproval,
-                                onToolAnswer = onToolAnswer,
-                                onPreviewWorkspaceFile = if (tablet?.enabled == true && workspaceId != null && assistant != null) {
-                                    { path -> tablet.open(MaterialPage.Preview(
-                                        conversation.id.toString(), assistant.id.toString(), workspaceId,
-                                        path, workspaceCwd, workspaceCwdScoped, node.currentMessage.id.toString(),
-                                    )) }
-                                } else if (onPreviewWorkspaceRequest != null) {
-                                    { path -> onPreviewWorkspaceRequest(WorkspacePreviewRequest(path = path)) }
-                                } else onPreviewWorkspaceFile,
-                                onPreviewWorkspaceRequest = if (tablet?.enabled == true && assistant != null) {
-                                    { req ->
-                                        val targetWs = req.workspaceId?.takeIf { it in effectiveWorkspaceIds } ?: workspaceId
-                                        if (targetWs != null) {
-                                            val isPrimaryTarget = targetWs == workspaceId
-                                            tablet.open(MaterialPage.Preview(
-                                                conversation.id.toString(),
-                                                assistant.id.toString(),
-                                                targetWs,
-                                                req.path,
-                                                if (isPrimaryTarget) workspaceCwd else null,
-                                                isPrimaryTarget && workspaceCwdScoped,
-                                                node.currentMessage.id.toString(),
-                                                fallbackPath = req.fallbackPath,
-                                                startLine = req.startLine,
-                                                endLine = req.endLine,
-                                            ))
-                                        }
-                                    }
-                                } else onPreviewWorkspaceRequest,
-                                workspaceId = workspaceId,
-                                boundWorkspaceIds = effectiveWorkspaceIds,
-                                onOpenContextBreakdown = onOpenContextBreakdown?.let { open -> { open(node.currentMessage.id) } },
-                                workspaceCwd = workspaceCwd,
-                                workspaceCwdScoped = workspaceCwdScoped,
-                                isCliSession = isCliSession,
-                                lastMessage = index == lastMessageIndex,
-                                attachedSend = attachedSend,
-                                onContinueAttachedSend = attachedSend?.takeIf { it.messageId == node.currentMessage.id }?.let { state ->
-                                    { latestOnContinueAttachedSend?.invoke(state) }
-                                },
-                                onCancelAttachedSend = attachedSend?.takeIf { it.messageId == node.currentMessage.id }?.let { state ->
-                                    { latestOnCancelAttachedSend?.invoke(state) }
-                                },
-                            )
-                        }
-                    }
-                    }
-                    if (!selecting && node.currentMessage.role == me.rerere.ai.core.MessageRole.ASSISTANT) {
-                        if (configuration.isNotEmpty()) {
-                            MessageConfiguration(node, configuration) { updated -> latestOnUpdateMessage(node, updated) }
-                        }
-                        CompanionReviews(
-                            conversation, node, replyMessageId, byReply[node.currentMessage.id.toString()].orEmpty(),
-                            loading, acceptsCompanionReport, onOpenCompanion, companion,
-                            companionActivity[conversation.id.toString()]?.takeIf { it.taskId == null }?.takeIf {
-                                it.anchor == node.currentMessage.id.toString() ||
-                                    it.synchronous && it.ownerReplyId == node.currentMessage.id.toString() &&
-                                    isMessageNodeLoading(loading, replyMessageId, node)
-                            },
-                        )
-                    }
-                }
+            }
+
+            if (activeLiveRow != null) {
+                item(
+                    key = activeLiveRow.nodeId,
+                    contentType = "message",
+                ) {
+                    val liveNode = activeLiveRow.state.value
+                    ChatListMessageRow(
+                        index = visibleHistory.size,
+                        lastMessageIndex = lastMessageIndex,
+                        node = liveNode,
+                        conversationId = conversation.id,
+                        conversationIdStr = conversationIdStr,
+                        conversationGeneration = conversation.generation,
+                        assistant = assistant,
+                        loading = loading,
+                        replyMessageId = replyMessageId,
+                        progress = progress,
+                        reading = reading,
+                        selecting = selecting,
+                        selectedItems = selectedItems,
+                        modelsById = modelsById,
+                        isCliSession = isCliSession,
+                        workspaceId = workspaceId,
+                        effectiveWorkspaceIds = effectiveWorkspaceIds,
+                        workspaceCwd = workspaceCwd,
+                        workspaceCwdScoped = workspaceCwdScoped,
+                        findQuery = findQuery,
+                        findNodeIds = findNodeIds,
+                        activeFindNodeId = activeFindNodeId,
+                        attachedSend = attachedSend?.takeIf { it.messageId == liveNode.currentMessage.id },
+                        workspaceConnectedReply = workspaceConnectedReply,
+                        fallbackTurnNodes = emptyList(),
+                        hasPendingApproval = hasPendingApproval,
+                        lastSelectedMessageId = lastSelectedMessageId,
+                        configuration = configuration,
+                        byReply = byReply,
+                        companion = companion,
+                        companionActivity = companionActivity[conversationIdStr],
+                        acceptsCompanionReport = acceptsCompanionReport,
+                        onOpenCompanion = onOpenCompanion,
+                        onQuote = onQuote,
+                        onInsertDraft = onInsertDraft,
+                        onTranslate = onTranslate,
+                        onClearTranslation = onClearTranslation,
+                        onToolApproval = onToolApproval,
+                        onToolAnswer = onToolAnswer,
+                        onOpenWorkTask = onOpenWorkTask,
+                        onReconnectHistory = onReconnectHistory,
+                        onStartShare = startShareSelection,
+                        latestOnRegenerate = { latestOnRegenerate },
+                        latestOnEdit = { latestOnEdit },
+                        latestOnForkMessage = { latestOnForkMessage },
+                        latestOnForkNode = { latestOnForkNode },
+                        latestOnDelete = { latestOnDelete },
+                        latestOnUpdateMessage = { latestOnUpdateMessage },
+                        latestOnToggleFavorite = { latestOnToggleFavorite },
+                        latestOnPreviewWorkspaceFile = { latestOnPreviewWorkspaceFile },
+                        latestOnPreviewWorkspaceRequest = { latestOnPreviewWorkspaceRequest },
+                        latestOnOpenContextBreakdown = { latestOnOpenContextBreakdown },
+                        latestOnContinueAttachedSend = { latestOnContinueAttachedSend },
+                        latestOnCancelAttachedSend = { latestOnCancelAttachedSend },
+                        latestStructuralPathIds = { latestStructuralPathIds },
+                    )
                 }
             }
 
@@ -2176,6 +2136,7 @@ private fun ChatListNormal(
                 )
             }
             }
+            }
         }
 
         Box(
@@ -2214,7 +2175,7 @@ private fun ChatListNormal(
                     shadowElevation = 4.dp,
                     modifier = Modifier.semantics { paneTitle = selectionPaneTitle },
                 ) {
-                    val nodes = visibleNodes
+                    val nodes = chatRows?.currentVisibleNodes() ?: visibleHistory
                     val anchor = nodes.indexOfFirst { it.id == shareAnchor }
                     val selected = selectedItems.toHashSet()
                     val messages = nodes.filter { it.id in selected }.map { it.currentMessage }
@@ -2260,7 +2221,9 @@ private fun ChatListNormal(
                 visible = exportMessages.isNotEmpty(),
                 onDismissRequest = { exportMessages = emptyList() },
                 onExported = ::exitSelection,
-                conversation = conversation,
+                conversation = if (exportMessages.isNotEmpty()) {
+                    chatRows?.currentFullConversation() ?: conversation
+                } else conversation,
                 selectedMessages = exportMessages
             )
 
@@ -2277,12 +2240,12 @@ private fun ChatListNormal(
                 )
             }
 
-            // 消息快速跳转
-            MessageJumper(
-                show = isRecentScroll && !state.isScrollInProgress && settings.displaySetting.showMessageJumper && !captureProgress,
+            // 消息快速跳转（独立作用域观察滚动，消除滚动期间 ChatList 重组）
+            RecentMessageJumper(
+                state = state,
+                enabled = settings.displaySetting.showMessageJumper && !captureProgress,
                 onLeft = settings.displaySetting.messageJumperOnLeft,
                 scope = scope,
-                state = state
             )
 
             // Suggestion
@@ -2291,6 +2254,367 @@ private fun ChatListNormal(
                     conversation = conversation,
                     onClickSuggestion = onClickSuggestion,
                     modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatListMessageRow(
+    index: Int,
+    lastMessageIndex: Int,
+    node: MessageNode,
+    conversationId: Uuid,
+    conversationIdStr: String,
+    conversationGeneration: Long,
+    assistant: Assistant?,
+    loading: Boolean,
+    replyMessageId: Uuid?,
+    progress: me.rerere.rikkihub.data.ai.qubagu.QubaguProgress?,
+    reading: ChatReadingPosition?,
+    selecting: Boolean,
+    selectedItems: MutableList<Uuid>,
+    modelsById: Map<Uuid, Model>,
+    isCliSession: Boolean,
+    workspaceId: String?,
+    effectiveWorkspaceIds: List<String>,
+    workspaceCwd: String?,
+    workspaceCwdScoped: Boolean,
+    findQuery: String?,
+    findNodeIds: Set<Uuid>,
+    activeFindNodeId: Uuid?,
+    attachedSend: me.rerere.rikkihub.service.AttachedSendState?,
+    workspaceConnectedReply: Uuid?,
+    fallbackTurnNodes: List<MessageNode>,
+    hasPendingApproval: Boolean,
+    lastSelectedMessageId: Uuid?,
+    configuration: Map<String, me.rerere.rikkihub.data.creator.CreatorResult>,
+    byReply: Map<String, List<me.rerere.rikkihub.data.board.CompanionReport>>,
+    companion: me.rerere.rikkihub.data.board.CompanionEngine,
+    companionActivity: me.rerere.rikkihub.data.board.CompanionActivity?,
+    acceptsCompanionReport: ((String) -> Boolean)?,
+    onOpenCompanion: (() -> Unit)?,
+    onQuote: ((String, UIMessage?) -> Boolean)?,
+    onInsertDraft: ((String) -> Boolean)?,
+    onTranslate: ((UIMessage, java.util.Locale) -> Unit)?,
+    onClearTranslation: (UIMessage) -> Unit,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)?,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)?,
+    onOpenWorkTask: ((me.rerere.rikkihub.data.board.WorkTask) -> Unit)?,
+    onReconnectHistory: (() -> Unit)?,
+    onStartShare: (Uuid) -> Unit,
+    latestOnRegenerate: () -> (UIMessage) -> Unit,
+    latestOnEdit: () -> (UIMessage) -> Unit,
+    latestOnForkMessage: () -> (UIMessage) -> Unit,
+    latestOnForkNode: () -> ((Uuid, UIMessage, List<Pair<Uuid, Uuid>>) -> Unit)?,
+    latestOnDelete: () -> (UIMessage) -> Unit,
+    latestOnUpdateMessage: () -> (MessageNode, MessageNode) -> Unit,
+    latestOnToggleFavorite: () -> ((MessageNode) -> Unit)?,
+    latestOnPreviewWorkspaceFile: () -> ((String) -> Unit)?,
+    latestOnPreviewWorkspaceRequest: () -> ((WorkspacePreviewRequest) -> Unit)?,
+    latestOnOpenContextBreakdown: () -> ((Uuid) -> Unit)?,
+    latestOnContinueAttachedSend: () -> ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)?,
+    latestOnCancelAttachedSend: () -> ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)?,
+    latestStructuralPathIds: () -> List<Pair<Uuid, Uuid>>,
+) {
+    val nodeId = node.id
+    val currentMessage = node.currentMessage
+    val selectedId = currentMessage.id
+    val latestNode by rememberUpdatedState(node)
+    val latestAttachedSend by rememberUpdatedState(attachedSend)
+    val nodeLoading = isMessageNodeLoading(loading, replyMessageId, node)
+    val layout = if (reading != null && !nodeLoading) {
+        val row = remember(nodeId, selectedId) { MessageTextLayout(selectedId) }
+        DisposableEffect(reading, nodeId, row) {
+            reading.rows[nodeId] = row
+            onDispose { reading.rows.remove(nodeId) }
+        }
+        row
+    } else null
+    val handleSelectChange = remember(conversationId, nodeId) {
+        { _: Any ->
+            if (!selectedItems.contains(nodeId)) {
+                selectedItems.add(nodeId)
+            } else {
+                selectedItems.remove(nodeId)
+            }
+            Unit
+        }
+    }
+    val tablet = LocalTablet.current
+    val parts = currentMessage.parts
+    val roomy = remember(parts) {
+        parts.any { part ->
+            part !is UIMessagePart.Text || part.text.contains("```") ||
+                part.text.contains("|") || part.text.contains("![")
+        }
+    }
+    val currentWorkspaceImages = LocalWorkspaceImages.current
+    val latestTablet by rememberUpdatedState(tablet)
+    val latestAssistant by rememberUpdatedState(assistant)
+    val onOpenWorkspaceLink = remember(
+        currentWorkspaceImages,
+        conversationIdStr,
+        selectedId,
+        workspaceCwd,
+        workspaceCwdScoped,
+    ) {
+        currentWorkspaceImages?.let { wsCtx ->
+            { ref: me.rerere.rikkihub.data.workspace.WorkspaceLinkRef ->
+                val activeTablet = latestTablet
+                val activeAssistant = latestAssistant
+                if (activeTablet?.enabled == true && activeAssistant != null) {
+                    activeTablet.open(
+                        MaterialPage.Preview(
+                            chat = conversationIdStr,
+                            assistant = activeAssistant.id.toString(),
+                            workspace = wsCtx.workspaceId,
+                            path = ref.guestPath,
+                            cwd = workspaceCwd,
+                            scoped = workspaceCwdScoped,
+                            message = selectedId.toString(),
+                            fallbackPath = ref.fallbackPath,
+                            startLine = ref.lines?.first,
+                            endLine = ref.lines?.last,
+                            fromLink = true,
+                        )
+                    )
+                } else {
+                    val reqHandler = latestOnPreviewWorkspaceRequest()
+                    if (reqHandler != null) {
+                        reqHandler(
+                            WorkspacePreviewRequest(
+                                path = ref.guestPath,
+                                fallbackPath = ref.fallbackPath,
+                                startLine = ref.lines?.first,
+                                endLine = ref.lines?.last,
+                            )
+                        )
+                    } else {
+                        latestOnPreviewWorkspaceFile()?.invoke(ref.guestPath)
+                        Unit
+                    }
+                }
+            }
+        }
+    }
+    val nodeUriHandler = rememberSafeUriHandler(
+        workspaceContext = currentWorkspaceImages,
+        onOpenWorkspaceLink = onOpenWorkspaceLink,
+    )
+    CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
+        val homeTwoPane = LocalHomeTwoPaneDetail.current
+        val itemModifier = if ((tablet?.permanentList == true || homeTwoPane) && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
+        val isLastNode = index == lastMessageIndex
+        val isPinAnchor = reading != null && reading.pinAnchorNodeId == nodeId
+        val outerModifier = itemModifier
+            .then(if (layout != null) Modifier.onPlaced { layout.item = it } else Modifier)
+            .then(if (isLastNode && reading != null) Modifier.chatAnchorMinHeight(reading, nodeId) else Modifier)
+        Column(outerModifier) {
+            Box(
+                modifier = if (isPinAnchor) {
+                    Modifier.onPlaced {
+                        reading.updatePinAnchorMessageHeight(nodeId, selectedId, it.size.height)
+                    }
+                } else {
+                    Modifier
+                },
+            ) {
+                ListSelectableItem(
+                    key = nodeId,
+                    onSelectChange = handleSelectChange,
+                    selectedKeys = selectedItems,
+                    enabled = selecting,
+                ) {
+                    val resolvedModel = remember(currentMessage.modelId, currentMessage.modelSnapshot, modelsById) {
+                        currentMessage.displayModelOrNull(modelsById)
+                    }
+                    val handleItemRegenerate = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        { latestOnRegenerate()(latestNode.currentMessage) }
+                    }
+                    val handleItemUpdate = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        { updated: MessageNode -> latestOnUpdateMessage()(latestNode, updated) }
+                    }
+                    val handleItemEdit = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        { latestOnEdit()(latestNode.currentMessage) }
+                    }
+                    val handleItemFork = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        {
+                            val forkNodeHandler = latestOnForkNode()
+                            if (forkNodeHandler != null) {
+                                val path = latestStructuralPathIds()
+                                val cut = path.indexOfFirst { it.first == nodeId && it.second == selectedId }
+                                val prefix = if (cut >= 0) path.subList(0, cut + 1).toList() else emptyList()
+                                forkNodeHandler(nodeId, latestNode.currentMessage, prefix)
+                            } else {
+                                latestOnForkMessage()(latestNode.currentMessage)
+                            }
+                        }
+                    }
+                    val handleItemDelete = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        { latestOnDelete()(latestNode.currentMessage) }
+                    }
+                    val handleItemShare = remember(conversationId, nodeId, onStartShare) {
+                        { onStartShare(nodeId) }
+                    }
+                    val handleItemToggleFavorite = remember(conversationId, conversationGeneration, nodeId, selectedId) {
+                        { latestOnToggleFavorite()?.invoke(latestNode); Unit }
+                    }
+                    val handleItemPreviewFile = remember(
+                        conversationIdStr,
+                        conversationGeneration,
+                        nodeId,
+                        selectedId,
+                        workspaceId,
+                        workspaceCwd,
+                        workspaceCwdScoped,
+                        tablet?.enabled,
+                        assistant?.id,
+                    ) {
+                        if (tablet?.enabled == true && workspaceId != null && assistant != null) {
+                            { path: String ->
+                                tablet.open(
+                                    MaterialPage.Preview(
+                                        conversationIdStr,
+                                        assistant.id.toString(),
+                                        workspaceId,
+                                        path,
+                                        workspaceCwd,
+                                        workspaceCwdScoped,
+                                        selectedId.toString(),
+                                    )
+                                )
+                            }
+                        } else {
+                            { path: String ->
+                                val reqHandler = latestOnPreviewWorkspaceRequest()
+                                if (reqHandler != null) {
+                                    reqHandler(WorkspacePreviewRequest(path = path))
+                                } else {
+                                    latestOnPreviewWorkspaceFile()?.invoke(path)
+                                    Unit
+                                }
+                            }
+                        }
+                    }
+                    val handleItemPreviewRequest = remember(
+                        conversationIdStr,
+                        conversationGeneration,
+                        nodeId,
+                        selectedId,
+                        workspaceId,
+                        effectiveWorkspaceIds,
+                        workspaceCwd,
+                        workspaceCwdScoped,
+                        tablet?.enabled,
+                        assistant?.id,
+                    ) {
+                        if (tablet?.enabled == true && assistant != null) {
+                            { req: WorkspacePreviewRequest ->
+                                val targetWs = req.workspaceId?.takeIf { it in effectiveWorkspaceIds } ?: workspaceId
+                                if (targetWs != null) {
+                                    val isPrimaryTarget = targetWs == workspaceId
+                                    tablet.open(
+                                        MaterialPage.Preview(
+                                            conversationIdStr,
+                                            assistant.id.toString(),
+                                            targetWs,
+                                            req.path,
+                                            if (isPrimaryTarget) workspaceCwd else null,
+                                            isPrimaryTarget && workspaceCwdScoped,
+                                            selectedId.toString(),
+                                            fallbackPath = req.fallbackPath,
+                                            startLine = req.startLine,
+                                            endLine = req.endLine,
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            { req: WorkspacePreviewRequest -> latestOnPreviewWorkspaceRequest()?.invoke(req); Unit }
+                        }
+                    }
+                    val hasContextBreakdown = latestOnOpenContextBreakdown() != null
+                    val handleItemContextBreakdown = remember(conversationId, nodeId, selectedId, hasContextBreakdown) {
+                        if (hasContextBreakdown) ({ latestOnOpenContextBreakdown()?.invoke(selectedId); Unit }) else null
+                    }
+                    val handleItemContinueAttached = remember(conversationId, nodeId, selectedId, attachedSend != null) {
+                        if (attachedSend != null) ({ latestAttachedSend?.let { latestOnContinueAttachedSend()?.invoke(it) }; Unit }) else null
+                    }
+                    val handleItemCancelAttached = remember(conversationId, nodeId, selectedId, attachedSend != null) {
+                        if (attachedSend != null) ({ latestAttachedSend?.let { latestOnCancelAttachedSend()?.invoke(it) }; Unit }) else null
+                    }
+
+                    CompositionLocalProvider(
+                        LocalMessageTextLayout provides layout,
+                        LocalMessageDepthFromEnd provides (lastMessageIndex - index),
+                        LocalIsCliSession provides isCliSession,
+                        LocalFindHighlight provides findQuery?.takeIf { nodeId in findNodeIds }?.let {
+                            FindHighlight(it, current = activeFindNodeId == nodeId)
+                        },
+                    ) {
+                        ChatMessage(
+                            conversationId = conversationId,
+                            node = node,
+                            model = resolvedModel,
+                            assistant = assistant,
+                            loading = nodeLoading &&
+                                !(progress?.active == true && progress.messageId == selectedId && !progress.hasTools),
+                            onRegenerate = handleItemRegenerate,
+                            onEdit = handleItemEdit,
+                            onFork = handleItemFork,
+                            onDelete = handleItemDelete,
+                            onShare = handleItemShare,
+                            onQuote = onQuote,
+                            onInsertDraft = onInsertDraft,
+                            onEditUserMessage = latestOnEdit(),
+                            onOpenWorkTask = onOpenWorkTask,
+                            onReconnectHistory = onReconnectHistory,
+                            workspaceConnected = workspaceConnectedReply == selectedId,
+                            turnNodes = fallbackTurnNodes,
+                            onUpdate = handleItemUpdate,
+                            isFavorite = node.isFavorite,
+                            onToggleFavorite = handleItemToggleFavorite,
+                            onTranslate = onTranslate,
+                            onClearTranslation = onClearTranslation,
+                            onToolApproval = onToolApproval,
+                            onToolAnswer = onToolAnswer,
+                            onPreviewWorkspaceFile = handleItemPreviewFile,
+                            onPreviewWorkspaceRequest = handleItemPreviewRequest,
+                            workspaceId = workspaceId,
+                            boundWorkspaceIds = effectiveWorkspaceIds,
+                            onOpenContextBreakdown = handleItemContextBreakdown,
+                            workspaceCwd = workspaceCwd,
+                            workspaceCwdScoped = workspaceCwdScoped,
+                            isCliSession = isCliSession,
+                            lastMessage = isLastNode,
+                            attachedSend = attachedSend,
+                            onContinueAttachedSend = handleItemContinueAttached,
+                            onCancelAttachedSend = handleItemCancelAttached,
+                        )
+                    }
+                }
+            }
+            if (!selecting && currentMessage.role == MessageRole.ASSISTANT) {
+                if (configuration.isNotEmpty()) {
+                    MessageConfiguration(node, configuration) { updated -> latestOnUpdateMessage()(latestNode, updated) }
+                }
+                CompanionReviews(
+                    conversationId = conversationId,
+                    hasPendingApproval = hasPendingApproval,
+                    lastSelectedMessageId = lastSelectedMessageId,
+                    node = node,
+                    replyMessageId = replyMessageId,
+                    reports = byReply[selectedId.toString()].orEmpty(),
+                    loading = loading,
+                    acceptsReport = acceptsCompanionReport,
+                    onOpen = onOpenCompanion,
+                    engine = companion,
+                    activity = companionActivity?.takeIf { it.taskId == null }?.takeIf {
+                        it.anchor == selectedId.toString() ||
+                            it.synchronous && it.ownerReplyId == selectedId.toString() && nodeLoading
+                    },
                 )
             }
         }
@@ -2708,6 +3032,44 @@ private fun ChatSuggestionsRow(
 }
 
 @Composable
+private fun BoxScope.RecentMessageJumper(
+    state: LazyListState,
+    enabled: Boolean,
+    onLeft: Boolean,
+    scope: CoroutineScope,
+) {
+    var show by remember { mutableStateOf(false) }
+    LaunchedEffect(state, enabled) {
+        if (!enabled) {
+            show = false
+            return@LaunchedEffect
+        }
+        var isRecentScroll = false
+        snapshotFlow { state.isScrollInProgress }
+            .distinctUntilChanged()
+            .collectLatest { scrolling ->
+                if (scrolling) {
+                    isRecentScroll = true
+                    show = false
+                    delay(1500)
+                    isRecentScroll = false
+                } else {
+                    show = isRecentScroll
+                    delay(1500)
+                    isRecentScroll = false
+                    show = false
+                }
+            }
+    }
+    MessageJumper(
+        show = enabled && show,
+        onLeft = onLeft,
+        scope = scope,
+        state = state,
+    )
+}
+
+@Composable
 private fun BoxScope.MessageJumper(
     show: Boolean,
     onLeft: Boolean,
@@ -2925,6 +3287,8 @@ private fun ChatMessagePinEffect(
     state: LazyListState,
     conversation: Conversation,
     visibleNodes: List<MessageNode>,
+    replyPathKey: String,
+    selectedBranch: String,
     scrollMode: ChatScrollMode,
     bottomKey: Any,
     localScrollIntent: ChatVM.LocalScrollIntent?,
@@ -2935,6 +3299,8 @@ private fun ChatMessagePinEffect(
 ) {
     val currentNodes by rememberUpdatedState(visibleNodes)
     val currentConversation by rememberUpdatedState(conversation)
+    val currentReplyPathKey by rememberUpdatedState(replyPathKey)
+    val currentSelectedBranch by rememberUpdatedState(selectedBranch)
     val currentScrollMode by rememberUpdatedState(scrollMode)
     val currentIntent by rememberUpdatedState(localScrollIntent)
     val currentOutcomes by rememberUpdatedState(turnOutcomes)
@@ -2978,7 +3344,7 @@ private fun ChatMessagePinEffect(
             val mode = currentScrollMode
             val visit = currentVisitToken
             val outcome = intent?.let { outcomes[it.operationId] }
-            arrayOf<Any?>(intent, outcome, conv.id, conv.assistantId, conv.generation, conv.replyPathKey, conv.selectedBranch, nodes, mode, visit)
+            arrayOf<Any?>(intent, outcome, conv.id, conv.assistantId, conv.generation, currentReplyPathKey, currentSelectedBranch, nodes, mode, visit)
         }.collect {
             val intent = currentIntent ?: return@collect
             val visit = currentVisitToken
@@ -3017,7 +3383,7 @@ private fun ChatMessagePinEffect(
                         latestOnIntentInvalidated(intent)
                         return@collect
                     }
-                    if (conv.replyPathKey != intent.replyPathKey && conv.selectedBranch != intent.selectedBranch) {
+                    if (currentReplyPathKey != intent.replyPathKey && currentSelectedBranch != intent.selectedBranch) {
                         latestOnIntentInvalidated(intent)
                         return@collect
                     }

@@ -12,7 +12,7 @@ import androidx.room.PrimaryKey
         entity = DistillStyleEntity::class, parentColumns = ["id"], childColumns = ["style_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("style_id")],
+    indices = [Index("style_id"), Index("body_blob_id")],
 )
 data class DistillTrialTaskEntity(
     @PrimaryKey val id: String,
@@ -28,7 +28,7 @@ data class DistillTrialTaskEntity(
         entity = DistillStyleEntity::class, parentColumns = ["id"], childColumns = ["style_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("style_id", "order_index")],
+    indices = [Index("style_id", "order_index"), Index("body_blob_id")],
 )
 data class DistillReadingSampleEntity(
     @PrimaryKey val id: String,
@@ -46,7 +46,7 @@ data class DistillReadingSampleEntity(
         entity = DistillStyleEntity::class, parentColumns = ["id"], childColumns = ["style_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("style_id", "updated_at")],
+    indices = [Index("style_id", "updated_at"), Index("condition_blob_id"), Index("adjustment_blob_id")],
 )
 data class DistillTrialGroupEntity(
     @PrimaryKey val id: String,
@@ -71,7 +71,7 @@ data class DistillTrialGroupEntity(
         entity = DistillTrialGroupEntity::class, parentColumns = ["id"], childColumns = ["group_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("group_id", "ordinal", unique = true)],
+    indices = [Index("group_id", "ordinal", unique = true), Index("input_blob_id")],
 )
 data class DistillTrialQuestionEntity(
     @ColumnInfo("group_id") val groupId: String,
@@ -86,7 +86,7 @@ data class DistillTrialQuestionEntity(
         entity = DistillTrialGroupEntity::class, parentColumns = ["id"], childColumns = ["group_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("group_id", "ordinal", unique = true)],
+    indices = [Index("group_id", "ordinal", unique = true), Index("plan_blob_id")],
 )
 data class DistillTrialRoundEntity(
     @PrimaryKey val id: String,
@@ -103,7 +103,7 @@ data class DistillTrialRoundEntity(
         entity = DistillTrialRoundEntity::class, parentColumns = ["id"], childColumns = ["round_id"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("round_id", "question_id", unique = true)],
+    indices = [Index("round_id", "question_id", unique = true), Index("output_blob_id")],
 )
 data class DistillTrialPieceEntity(
     @PrimaryKey val id: String,
@@ -124,6 +124,7 @@ data class DistillTrialPieceEntity(
         onDelete = ForeignKey.CASCADE,
     )],
     primaryKeys = ["piece_id", "note_id"],
+    indices = [Index("payload_blob_id")],
 )
 data class DistillTrialNoteEntity(
     @ColumnInfo("piece_id") val pieceId: String,

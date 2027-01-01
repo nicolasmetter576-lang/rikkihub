@@ -29,7 +29,13 @@ import {
   rootfsProgressPercent,
   rootfsProgressText,
 } from "@overlay/components/workspace/workspace-rootfs-install";
-import { WorkspaceTerminal } from "@overlay/components/workspace/workspace-terminal";
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
+
+const WorkspaceTerminal = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-terminal").then((m) => ({
+    default: m.WorkspaceTerminal,
+  })),
+);
 import {
   formatWorkspaceBytes,
   invalidateSharedRuntimeQueriesEvent,
@@ -582,7 +588,11 @@ export function SharedRuntimeBanner({
           <DialogHeader>
             <DialogTitle>{t("shared_runtime.open_terminal")}</DialogTitle>
           </DialogHeader>
-          {terminalOpen ? <WorkspaceTerminal mode="shared" ready={shared.ready} /> : null}
+          {terminalOpen ? (
+            <LazyBoundary fallback={<LazyLoadingFallback />}>
+              <WorkspaceTerminal mode="shared" ready={shared.ready} />
+            </LazyBoundary>
+          ) : null}
         </DialogContent>
       </Dialog>
 

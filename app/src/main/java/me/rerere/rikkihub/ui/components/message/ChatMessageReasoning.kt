@@ -218,6 +218,7 @@ private fun ReasoningContent(
     fadeHeight: Float,
     loading: Boolean,
     isCliSession: Boolean = LocalIsCliSession.current,
+    owner: Any? = null,
 ) {
     val isPreview = expandState == ReasoningCardState.Preview
     val fontSizeRatio = LocalSettings.current.displaySetting.fontSizeRatio
@@ -261,13 +262,16 @@ private fun ReasoningContent(
                 }
             }
     ) {
-        val displayText = rememberRegexedText(
-            reasoning.reasoning,
-            MessageRole.ASSISTANT,
-            LocalSettings.current,
-            assistant,
+        val displayResult = rememberRegexedDisplay(
+            text = reasoning.reasoning,
+            role = MessageRole.ASSISTANT,
+            settings = LocalSettings.current,
+            assistant = assistant,
             isReasoning = true,
+            streaming = loading,
+            owner = owner,
         )
+        val displayText = displayResult.text
         val useCompactBullets = isCompactSummaryList && displayText == reasoning.reasoning
         val reasoningContent = @Composable {
             if (useCompactBullets) {
@@ -282,12 +286,13 @@ private fun ReasoningContent(
                     style = reasoningTextStyle,
                     modifier = Modifier.fillMaxSize(),
                     isStreaming = loading,
+                    owner = owner,
                 )
             }
         }
         // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
         // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
-        if (loading) {
+        if (loading || !displayResult.settled) {
             reasoningContent()
         } else {
             SelectionContainer {
@@ -309,6 +314,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     segments: List<String> = extractReasoningSegments(listOf(reasoning)),
     isCompactSummaryList: Boolean = segments.size >= 2 && segments.all(::isCompactSummarySegment),
     keepPreviewWhileTrailing: Boolean = false,
+    owner: Any? = null,
 ) {
     // 文本样式默认收起，生成中也不自动展开预览
     val previewWhileLoading = style == ChainOfThoughtStyle.CARD
@@ -390,6 +396,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                     fadeHeight = fadeHeight,
                     loading = loading,
                     isCliSession = isCliSession,
+                    owner = owner,
                 )
             }
         } else {

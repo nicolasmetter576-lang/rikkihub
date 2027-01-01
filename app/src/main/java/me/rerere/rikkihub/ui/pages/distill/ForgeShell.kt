@@ -262,8 +262,8 @@ internal fun ForgeShellBody(
     val steps = buffer.shownSteps
     val actions = resolveForgeActions(state.method, buffer, work)
     val currentRecordKey = buffer.record?.recordKey() ?: "${state.method}:${buffer.sessionId.orEmpty()}"
-    val activeResult = remember(steps, buffer.localDraft.resultId) {
-        steps.resolveActiveResult(buffer.localDraft)
+    val activeResult = remember(steps, buffer.localDraft.resultId, buffer.hydrationStates) {
+        steps.resolveActiveResult(buffer.localDraft, buffer.hydrationStates)
     }
     var manualExpandedForKey by remember { mutableStateOf<String?>(null) }
     var seenResultId by remember(currentRecordKey) { mutableStateOf(activeResult?.id) }
@@ -301,6 +301,8 @@ internal fun ForgeShellBody(
         else -> null
     }
 
+    val hydrationStates = buffer.hydrationStates
+    val hydrationGate = buffer.hydrationGate
     val workUi = remember(
         work,
         buffer.record,
@@ -309,6 +311,8 @@ internal fun ForgeShellBody(
         state.missingTarget,
         buffer.freshness,
         activeResult?.id,
+        hydrationStates,
+        hydrationGate,
     ) {
         // A projection of another version or of older picks would show text that is not what gets saved.
         val shownProjection = buffer.projection?.takeIf {
@@ -332,6 +336,9 @@ internal fun ForgeShellBody(
                 controller.selectStep(it)
                 controller.setStepsSheetOpen(true)
             },
+            hydrationStates = hydrationStates,
+            hydrationGate = hydrationGate,
+            onRetryHydration = controller::retryFailedHydration,
         )
     }
 
@@ -703,7 +710,8 @@ private fun ForgeShellScrollablePane(
     modifier: Modifier = Modifier,
 ) {
     val steps = buffer.shownSteps
-    val busy = state.commandBusy || buffer.hasActiveRun
+    val hydrationBlocked = workUi.hydrationGate.isBlocked
+    val busy = state.commandBusy || buffer.hasActiveRun || hydrationBlocked
 
     key(recordKey) {
         val latestBuffer by rememberUpdatedState(buffer)
@@ -842,12 +850,55 @@ private fun ForgeStatusNotices(
                 ) {
                     Text(stringResource(R.string.forge_shell_bar_view_new_draft))
                 }
-                if (buffer.shownSteps.resolveActiveResult(buffer.localDraft) != null) {
+                if (buffer.shownSteps.resolveActiveResult(buffer.localDraft, buffer.hydrationStates) != null) {
                     TextButton(
                         onClick = controller::dismissArrivedResultBanner,
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(stringResource(R.string.forge_shell_bar_keep_editing))
+                    }
+                }
+            }
+        }
+    }
+
+    // R-Beta S-2: Visible loading / retry gate when required steps are not yet hydrated.
+    val hydrationGate = buffer.hydrationGate
+    if (hydrationGate.isBlocked) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = if (hydrationGate.hasFailure) {
+                colors.errorContainer.copy(alpha = 0.65f)
+            } else {
+                colors.surfaceContainerHigh
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("forge_shell_hydration_gate_banner"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (!hydrationGate.hasFailure) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                }
+                Text(
+                    text = stringResource(
+                        if (hydrationGate.hasFailure) R.string.forge_shell_history_status_failed
+                        else R.string.forge_shell_preview_loading,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (hydrationGate.hasFailure) colors.onErrorContainer else colors.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hydrationGate.hasFailure) {
+                    TextButton(
+                        onClick = controller::retryFailedHydration,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(stringResource(R.string.forge_shell_bar_save_retry))
                     }
                 }
             }
@@ -1334,6 +1385,7 @@ private fun ForgeBottomActionBar(
             )
 
             // Action buttons row: 40dp height buttons, single horizontal row.
+            val hydrationBlocked = buffer.hydrationGate.isBlocked
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1343,10 +1395,10 @@ private fun ForgeBottomActionBar(
             ) {
                 val secondaryAction = actions.secondary.firstOrNull()
                 if (secondaryAction != null && !isRunning) {
-                    val secDimmed = secondaryAction.missingTarget != null
+                    val secDimmed = secondaryAction.missingTarget != null || hydrationBlocked
                     Surface(
                         onClick = { controller.dispatch(secondaryAction) },
-                        enabled = !state.commandBusy,
+                        enabled = !state.commandBusy && !hydrationBlocked,
                         shape = RoundedCornerShape(8.dp),
                         color = colors.surfaceContainerHigh,
                         contentColor = colors.onSurface,
@@ -1378,7 +1430,7 @@ private fun ForgeBottomActionBar(
                     Box {
                         IconButton(
                             onClick = { moreOpen = true },
-                            enabled = !state.commandBusy,
+                            enabled = !state.commandBusy && !hydrationBlocked,
                             modifier = Modifier.size(40.dp).testTag("forge_bottom_more_btn"),
                         ) {
                             Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options), modifier = Modifier.size(19.dp))
@@ -1398,7 +1450,7 @@ private fun ForgeBottomActionBar(
                 }
 
                 val primary = actions.primary
-                val primaryDimmed = primary.missingTarget != null && !isRunning
+                val primaryDimmed = (primary.missingTarget != null || hydrationBlocked) && !isRunning
                 val primaryBg = if (isRunning) colors.surfaceContainerHigh else finishes.action
                 val primaryFg = if (isRunning) colors.onSurface else finishes.actionInk
                 val primaryA11y = if (primaryDimmed && !primary.hint.isNullOrBlank()) {
@@ -1408,7 +1460,7 @@ private fun ForgeBottomActionBar(
                 }
                 Surface(
                     onClick = { controller.dispatch(primary) },
-                    enabled = if (isRunning) true else !state.commandBusy,
+                    enabled = if (isRunning) true else (!state.commandBusy && !hydrationBlocked),
                     shape = RoundedCornerShape(8.dp),
                     color = primaryBg,
                     contentColor = primaryFg,

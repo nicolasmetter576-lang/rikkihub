@@ -36,6 +36,7 @@ import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.canUseSiwc
+import me.rerere.rikkihub.web.runWhileAuthValid
 import me.rerere.rikkihub.web.dto.RegenerateRequest
 import me.rerere.rikkihub.web.dto.SendMessageRequest
 import kotlin.time.Duration.Companion.seconds
@@ -220,7 +221,9 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
                     period = 15.seconds
                     event = ServerSentEvent(comments = "hb")
                 }
-                chat.cliFeedbackEvents(id).collect { (event, data) -> send(data = data, event = event) }
+                runWhileAuthValid {
+                    chat.cliFeedbackEvents(id).collect { (event, data) -> send(data = data, event = event) }
+                }
             } finally {
                 chat.removeConversationReference(id)
             }

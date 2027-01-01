@@ -449,7 +449,9 @@ fun Route.workspaceDeviceRoutes(
                     call.response.header("X-Content-Type-Options", "nosniff")
                     call.respond(LocalFileContent(tmp, io.ktor.http.ContentType.Application.Zip))
                 } finally {
-                    tmp.delete()
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                        tmp.delete()
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error

@@ -112,6 +112,7 @@ import me.rerere.rikkihub.web.WebFileSymlinkDeniedException
 import me.rerere.rikkihub.web.canUseSiwc
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.resolveManagedWebFile
+import me.rerere.rikkihub.web.runWhileAuthValid
 import me.rerere.rikkihub.web.toAssistantUuid
 import java.io.File
 import me.rerere.rikkihub.web.dto.ConversationErrorDto
@@ -1959,141 +1960,143 @@ fun Route.conversationRoutes(
                 }
 
                 try {
-                    val knownErrorIds = chatService.errors.value.map { it.id }.toMutableSet()
+                    runWhileAuthValid {
+                        val knownErrorIds = chatService.errors.value.map { it.id }.toMutableSet()
 
-                    val history = combine(
-                        chatService.getAttachedSendFlow(uuid).map { it?.holdReason }.distinctUntilChanged(),
-                        ContextJournal.changes.map { ContextJournal.policy(uuid) }.distinctUntilChanged(),
-                    ) { hold, policy -> hold to policy }
-                    val conversationEvents = combine(
-                        chatService.getConversationFlow(uuid),
-                        chatService
-                            .getGenerationJobStateFlow(uuid)
-                            .map { it != null }
-                            .distinctUntilChanged(),
-                        chatService.getReplyMessageIdFlow(uuid),
-                        settingsStore.settingsFlow,
-                        history,
-                    ) { conversation, isGenerating, replyId, settings, (holdReason, policy) ->
-                        val view = chatService.workspaceView(conversation, settings)
-                        val (status, canRetry) = historyState(view, holdReason)
-                        ConversationStreamPayload.Conversation(
-                            view, isGenerating, replyId?.takeIf { isGenerating }?.toString(),
-                            view.workspaceTarget(settings), status, policy, canRetry,
-                        )
-                    }
-
-                    val errorEvents = chatService.errors.map { errors ->
-                        errors
-                            .asSequence()
-                            .filter { it.conversationId == uuid && knownErrorIds.add(it.id) }
-                            .map { chatError ->
-                                ErrorEvent(
-                                    errorCode = chatError.replySaveCode,
-                                    message = chatError.error.message?.takeIf { it.isNotBlank() }
-                                        ?: chatError.error.toString(),
-                                    solution = chatError.solution?.takeIf { it == ChatErrorSolution.CompressAndRetry }
-                                        ?.let { "compress_and_retry" },
-                                )
-                            }
-                            .toList()
-                    }.map { events ->
-                        ConversationStreamPayload.BatchErrors(events)
-                    }
-
-                    // 有状态错误快照：建连和重连立即补发当前未关闭的会话错误，关闭/新回合开始时推空列表清掉
-                    val errorsStateEvents = chatService.errors
-                        .conversationErrorsFlow(uuid)
-                        .map { ConversationStreamPayload.ErrorsState(it) }
-
-                    val queueEvents = combine(
-                        chatService.getMessageQueueFlow(uuid), chatService.waitFor(uuid),
-                    ) { queueState, wait ->
-                        ConversationStreamPayload.Queue(queueState, wait?.toDto())
-                    }
-
-                    val attachedSendEvents = chatService.getAttachedSendFlow(uuid).map { attachedSend ->
-                        ConversationStreamPayload.AttachedSend(attachedSend)
-                    }
-
-                    // claudelife：会话缓存保活状态 → `cache_warm` 事件（Web 输入框提示区）
-                    val cacheWarmEvents = chatService.observeCacheWarmStatus(uuid).map { status ->
-                        ConversationStreamPayload.CacheWarm(status)
-                    }
-
-                    // 后台压缩状态 → `compress_state`（连上时若有状态先推一次）
-                    val compressEvents = chatService.compressStateFlow(uuid).filterNotNull().map { state ->
-                        ConversationStreamPayload.Compress(state)
-                    }
-
-                    // 「仅提醒」档位的压缩提示 → `compress_suggestion`（null 清掉）
-                    val suggestionEvents = chatService.compressSuggestionFlow(uuid).map { suggestion ->
-                        ConversationStreamPayload.Suggestion(suggestion)
-                    }
-
-                    // 操作确证结果（发送落库 / 重答有效候选 / 终态），独立于 snapshot/node_update seq
-                    val sentTurnOutcomes = mutableMapOf<Uuid, TurnOutcome>()
-                    val turnResultEvents = chatService.getTurnOutcomesFlow(uuid).transform { outcomes ->
-                        for ((opId, outcome) in outcomes) {
-                            if (sentTurnOutcomes[opId] == outcome) continue
-                            sentTurnOutcomes[opId] = outcome
-                            val dto = when (outcome) {
-                                is TurnOutcome.Published -> ConversationTurnResultEvent(
-                                    conversationId = uuid.toString(),
-                                    kind = outcome.kind.name.lowercase(),
-                                    status = "published",
-                                    operationId = outcome.operationId.toString(),
-                                    assistantId = outcome.assistantId.toString(),
-                                    generation = outcome.generation,
-                                    userNodeId = outcome.userNodeId.toString(),
-                                    userMessageId = outcome.userMessageId.toString(),
-                                    queueRunId = outcome.queueRunId?.toString(),
-                                    answerMessageId = outcome.answerMessageId?.toString(),
-                                    answerAnchorNodeId = outcome.answerAnchorNodeId?.toString(),
-                                )
-                                is TurnOutcome.Ended -> ConversationTurnResultEvent(
-                                    conversationId = uuid.toString(),
-                                    kind = outcome.kind.name.lowercase(),
-                                    status = "ended",
-                                    operationId = outcome.operationId.toString(),
-                                    assistantId = outcome.assistantId.toString(),
-                                    generation = outcome.generation,
-                                )
-                            }
-                            emit(
-                                ConversationStreamPayload.Feedback(
-                                    "turn_result",
-                                    JsonInstant.encodeToString(ConversationTurnResultEvent.serializer(), dto),
-                                ),
+                        val history = combine(
+                            chatService.getAttachedSendFlow(uuid).map { it?.holdReason }.distinctUntilChanged(),
+                            ContextJournal.changes.map { ContextJournal.policy(uuid) }.distinctUntilChanged(),
+                        ) { hold, policy -> hold to policy }
+                        val conversationEvents = combine(
+                            chatService.getConversationFlow(uuid),
+                            chatService
+                                .getGenerationJobStateFlow(uuid)
+                                .map { it != null }
+                                .distinctUntilChanged(),
+                            chatService.getReplyMessageIdFlow(uuid),
+                            settingsStore.settingsFlow,
+                            history,
+                        ) { conversation, isGenerating, replyId, settings, (holdReason, policy) ->
+                            val view = chatService.workspaceView(conversation, settings)
+                            val (status, canRetry) = historyState(view, holdReason)
+                            ConversationStreamPayload.Conversation(
+                                view, isGenerating, replyId?.takeIf { isGenerating }?.toString(),
+                                view.workspaceTarget(settings), status, policy, canRetry,
                             )
                         }
-                    }
 
-                    // Share the chat stream so two open tabs leave room for normal requests.
-                    val feedback = if (call.request.queryParameters["feedback"] == "true") {
-                        chatService.cliFeedbackEvents(uuid).map { (event, data) -> ConversationStreamPayload.Feedback(event, data) }
-                    } else emptyFlow()
-                    emitConversationStream(
-                        uuid = uuid,
-                        displayProjector = displayProjector,
-                        queueStateProvider = { chatService.getMessageQueueStateIfLoaded(uuid) },
-                        attachedSendProvider = { chatService.getAttachedSendIfLoaded(uuid) },
-                        cacheWarmNowMs = { chatService.cacheWarmNowMs() },
-                        upstreamEvents = merge(
-                            conversationEvents,
-                            errorEvents,
-                            errorsStateEvents,
-                            queueEvents,
-                            attachedSendEvents,
-                            cacheWarmEvents,
-                            compressEvents,
-                            suggestionEvents,
-                            turnResultEvents,
-                            runtimeEvents(uuid),
-                            feedback,
-                        ),
-                        emitEvent = { event, data -> send(data = data, event = event) },
-                    )
+                        val errorEvents = chatService.errors.map { errors ->
+                            errors
+                                .asSequence()
+                                .filter { it.conversationId == uuid && knownErrorIds.add(it.id) }
+                                .map { chatError ->
+                                    ErrorEvent(
+                                        errorCode = chatError.replySaveCode,
+                                        message = chatError.error.message?.takeIf { it.isNotBlank() }
+                                            ?: chatError.error.toString(),
+                                        solution = chatError.solution?.takeIf { it == ChatErrorSolution.CompressAndRetry }
+                                            ?.let { "compress_and_retry" },
+                                    )
+                                }
+                                .toList()
+                        }.map { events ->
+                            ConversationStreamPayload.BatchErrors(events)
+                        }
+
+                        // 有状态错误快照：建连和重连立即补发当前未关闭的会话错误，关闭/新回合开始时推空列表清掉
+                        val errorsStateEvents = chatService.errors
+                            .conversationErrorsFlow(uuid)
+                            .map { ConversationStreamPayload.ErrorsState(it) }
+
+                        val queueEvents = combine(
+                            chatService.getMessageQueueFlow(uuid), chatService.waitFor(uuid),
+                        ) { queueState, wait ->
+                            ConversationStreamPayload.Queue(queueState, wait?.toDto())
+                        }
+
+                        val attachedSendEvents = chatService.getAttachedSendFlow(uuid).map { attachedSend ->
+                            ConversationStreamPayload.AttachedSend(attachedSend)
+                        }
+
+                        // claudelife：会话缓存保活状态 → `cache_warm` 事件（Web 输入框提示区）
+                        val cacheWarmEvents = chatService.observeCacheWarmStatus(uuid).map { status ->
+                            ConversationStreamPayload.CacheWarm(status)
+                        }
+
+                        // 后台压缩状态 → `compress_state`（连上时若有状态先推一次）
+                        val compressEvents = chatService.compressStateFlow(uuid).filterNotNull().map { state ->
+                            ConversationStreamPayload.Compress(state)
+                        }
+
+                        // 「仅提醒」档位的压缩提示 → `compress_suggestion`（null 清掉）
+                        val suggestionEvents = chatService.compressSuggestionFlow(uuid).map { suggestion ->
+                            ConversationStreamPayload.Suggestion(suggestion)
+                        }
+
+                        // 操作确证结果（发送落库 / 重答有效候选 / 终态），独立于 snapshot/node_update seq
+                        val sentTurnOutcomes = mutableMapOf<Uuid, TurnOutcome>()
+                        val turnResultEvents = chatService.getTurnOutcomesFlow(uuid).transform { outcomes ->
+                            for ((opId, outcome) in outcomes) {
+                                if (sentTurnOutcomes[opId] == outcome) continue
+                                sentTurnOutcomes[opId] = outcome
+                                val dto = when (outcome) {
+                                    is TurnOutcome.Published -> ConversationTurnResultEvent(
+                                        conversationId = uuid.toString(),
+                                        kind = outcome.kind.name.lowercase(),
+                                        status = "published",
+                                        operationId = outcome.operationId.toString(),
+                                        assistantId = outcome.assistantId.toString(),
+                                        generation = outcome.generation,
+                                        userNodeId = outcome.userNodeId.toString(),
+                                        userMessageId = outcome.userMessageId.toString(),
+                                        queueRunId = outcome.queueRunId?.toString(),
+                                        answerMessageId = outcome.answerMessageId?.toString(),
+                                        answerAnchorNodeId = outcome.answerAnchorNodeId?.toString(),
+                                    )
+                                    is TurnOutcome.Ended -> ConversationTurnResultEvent(
+                                        conversationId = uuid.toString(),
+                                        kind = outcome.kind.name.lowercase(),
+                                        status = "ended",
+                                        operationId = outcome.operationId.toString(),
+                                        assistantId = outcome.assistantId.toString(),
+                                        generation = outcome.generation,
+                                    )
+                                }
+                                emit(
+                                    ConversationStreamPayload.Feedback(
+                                        "turn_result",
+                                        JsonInstant.encodeToString(ConversationTurnResultEvent.serializer(), dto),
+                                    ),
+                                )
+                            }
+                        }
+
+                        // Share the chat stream so two open tabs leave room for normal requests.
+                        val feedback = if (call.request.queryParameters["feedback"] == "true") {
+                            chatService.cliFeedbackEvents(uuid).map { (event, data) -> ConversationStreamPayload.Feedback(event, data) }
+                        } else emptyFlow()
+                        emitConversationStream(
+                            uuid = uuid,
+                            displayProjector = displayProjector,
+                            queueStateProvider = { chatService.getMessageQueueStateIfLoaded(uuid) },
+                            attachedSendProvider = { chatService.getAttachedSendIfLoaded(uuid) },
+                            cacheWarmNowMs = { chatService.cacheWarmNowMs() },
+                            upstreamEvents = merge(
+                                conversationEvents,
+                                errorEvents,
+                                errorsStateEvents,
+                                queueEvents,
+                                attachedSendEvents,
+                                cacheWarmEvents,
+                                compressEvents,
+                                suggestionEvents,
+                                turnResultEvents,
+                                runtimeEvents(uuid),
+                                feedback,
+                            ),
+                            emitEvent = { event, data -> send(data = data, event = event) },
+                        )
+                    }
                 } finally {
                     chatService.removeConversationReference(uuid)
                 }

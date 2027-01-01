@@ -3,12 +3,15 @@ package me.rerere.ai.provider.providers.antigravity
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.util.HttpException
+import me.rerere.ai.util.StreamingJsonRequestBody
 import me.rerere.ai.util.json
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -20,6 +23,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -32,10 +36,11 @@ class AntigravityWireTest {
             """{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]},"traceId":"t"}""",
             null,
         )!!
-        assertTrue(unwrapped.startsWith("{\"candidates\""))
+        assertTrue("candidates" in unwrapped)
         assertNull(unwrapAntigravityEvent("""{"response":{}}""", null))
         assertNull(unwrapAntigravityEvent("{}", null))
         assertNull(unwrapAntigravityEvent("  ", null))
+        assertNull(unwrapAntigravityEvent("[DONE]", null))
     }
 
     @Test
@@ -56,7 +61,7 @@ class AntigravityWireTest {
             """{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","args":{"q":"x","_":true}}}]}}]}}""",
             schemas,
         )!!
-        val args = json.parseToJsonElement(out).jsonObject["candidates"]!!.let { it as kotlinx.serialization.json.JsonArray }[0]
+        val args = out["candidates"]!!.let { it as kotlinx.serialization.json.JsonArray }[0]
             .jsonObject["content"]!!.jsonObject["parts"]!!.let { it as kotlinx.serialization.json.JsonArray }[0]
             .jsonObject["functionCall"]!!.jsonObject["args"]!!.jsonObject
         assertEquals(setOf("q"), args.keys)
@@ -199,6 +204,69 @@ data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"lo
         assertEquals("gemini-3-flash", json.parseToJsonElement(request.bodyText()).jsonObject["model"]!!.jsonPrimitive.content)
         assertEquals("Hello", chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
         assertEquals(1, chunks.count { it is StreamChunk.Finish })
+    }
+
+    @Test
+    fun `streamGenerate uses StreamingJsonRequestBody and releases large payload only after first chunk`() = runBlocking {
+        val largeBody = buildJsonObject {
+            put("model", "gemini-3-flash")
+            put("blob", "B".repeat(72 * 1024))
+        }
+        val expected = json.encodeToString(largeBody)
+        var capturedBody: StreamingJsonRequestBody<*>? = null
+        var releasedDuringTransport = true
+        val sse = """data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}}
+
+data: [DONE]
+
+"""
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = request.body as StreamingJsonRequestBody<*>
+            capturedBody = body
+            val sent = Buffer().also { body.writeTo(it) }.readUtf8()
+            assertEquals(expected, sent)
+            releasedDuringTransport = body.isReleasedForTest()
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(sse.toResponseBody("text/event-stream".toMediaType())).build()
+        }.build()
+
+        val api = AntigravityChatApi(http, baseUrl = "https://daily.invalid")
+        val chunks = api.streamGenerate(
+            AntigravityStreamRequest("tok", largeBody, "gemini-3-flash")
+        ).toList()
+
+        assertFalse("payload must stay intact during transport write", releasedDuringTransport)
+        assertTrue("large payload must release after first chunk emits", capturedBody!!.isReleasedForTest())
+        assertEquals("hi", chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+        assertEquals(1, chunks.count { it is StreamChunk.Finish })
+    }
+
+    @Test
+    fun `streamGenerate keeps large StreamingJsonRequestBody intact when request fails before first chunk`() = runBlocking {
+        val largeBody = buildJsonObject {
+            put("model", "gemini-3-flash")
+            put("blob", "C".repeat(72 * 1024))
+        }
+        var capturedBody: StreamingJsonRequestBody<*>? = null
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = request.body as StreamingJsonRequestBody<*>
+            capturedBody = body
+            body.writeTo(Buffer())
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(429).message("Too Many Requests")
+                .body("""{"error":{"code":429,"message":"rate limited"}}""".toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val api = AntigravityChatApi(http, baseUrl = "https://daily.invalid")
+        val error = runCatching {
+            api.streamGenerate(AntigravityStreamRequest("tok", largeBody, "gemini-3-flash")).toList()
+        }.exceptionOrNull()
+
+        assertTrue(error is HttpException && error.statusCode == 429)
+        assertFalse("failed attempt must not release payload early", capturedBody!!.isReleasedForTest())
+        assertTrue(Buffer().also { capturedBody!!.writeTo(it) }.size > 64 * 1024)
     }
 
     @Test

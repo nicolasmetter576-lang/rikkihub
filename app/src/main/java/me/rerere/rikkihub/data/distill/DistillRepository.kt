@@ -1,10 +1,18 @@
 package me.rerere.rikkihub.data.distill
 
 import androidx.room.withTransaction
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
@@ -424,25 +432,125 @@ class DistillRepository(
 
     // ---- Consistent transactional snapshot reads for style / blocks / source / version / template / candidate / job ----
 
+    private data class StyleDetailProjection(
+        val restoreGeneration: String,
+        val style: DistillStyleEntity,
+        val blocks: List<DistillBlockEntity>,
+        val latestSource: DistillSourceEntity?,
+        val pendingCandidates: Int,
+        val versionCount: Int,
+        val activeJob: DistillJobBrief?,
+    )
+
     fun observeStyleDetail(
         styleId: String,
         includeSourceText: Boolean = true,
-    ): Flow<DistillStyleDetail?> = combine(
-        combine(
-            dao.observeStyle(styleId),
-            dao.observeBlocks(styleId),
-            dao.observeLatestSourceForStyle(styleId),
-        ) { style, _, _ -> style },
-        combine(
-            dao.observeVersions(styleId),
-            dao.observeJobsForStyle(styleId),
-            dao.observeCandidates(styleId),
-        ) { _, _, _ -> Unit },
-    ) { style, _ ->
-        if (style == null || style.deletedAt != null) {
-            null
-        } else {
-            getStyleDetail(styleId = styleId, includeSourceText = includeSourceText)
+    ): Flow<DistillStyleDetail?> = flow {
+        var hasEmitted = false
+        var lastEmitted: DistillStyleDetail? = null
+        var lastProjection: StyleDetailProjection? = null
+        var cachedGeneration: String? = null
+        val blobCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+            var totalChars: Int = 0
+
+            fun getCached(blobId: String): String? = super.get(blobId)
+
+            fun putCached(blobId: String, value: String) {
+                if (value.length > MAX_STYLE_DETAIL_CACHED_SINGLE_BLOB_CHARS) return
+                val previous = super.put(blobId, value)
+                if (previous != null) {
+                    totalChars -= previous.length
+                }
+                totalChars += value.length
+                val iterator = entries.iterator()
+                while (iterator.hasNext() &&
+                    (size > MAX_STYLE_DETAIL_CACHED_BLOBS || totalChars > MAX_STYLE_DETAIL_CACHED_TOTAL_CHARS)
+                ) {
+                    val eldest = iterator.next()
+                    if (eldest.key == blobId) continue
+                    totalChars -= eldest.value.length
+                    iterator.remove()
+                }
+            }
+
+            fun clearAll() {
+                clear()
+                totalChars = 0
+            }
+        }
+
+        // Listen strictly to the 7 authoritative style-detail tables; NEVER distill_job_preview or distill_text_chunk.
+        database.invalidationTracker.createFlow(
+            "distill_style",
+            "distill_block",
+            "distill_source",
+            "distill_version",
+            "distill_job",
+            "distill_candidate",
+            "distill_operation",
+        ).conflate().collect {
+            val outcome = withReadSnapshot {
+                val row = dao.getStyle(styleId)
+                if (row == null || row.deletedAt != null) {
+                    return@withReadSnapshot Pair<StyleDetailProjection?, DistillStyleDetail?>(null, null)
+                }
+                val gen = resolveOperationGeneration()
+                val blocks = dao.listBlocks(styleId)
+                val latestSource = dao.getLatestSourceForStyle(styleId)
+                val pendingCandidates = dao.countPendingCandidates(styleId)
+                val versionCount = dao.countVersions(styleId)
+                val activeJob = resolveActiveJobBriefLocked(row)
+                val projection = StyleDetailProjection(
+                    restoreGeneration = gen,
+                    style = row,
+                    blocks = blocks,
+                    latestSource = latestSource,
+                    pendingCandidates = pendingCandidates,
+                    versionCount = versionCount,
+                    activeJob = activeJob,
+                )
+                if (hasEmitted && projection == lastProjection) {
+                    return@withReadSnapshot null
+                }
+                if (cachedGeneration != gen) {
+                    blobCache.clearAll()
+                    cachedGeneration = gen
+                }
+                val detail = buildStyleDetailLocked(
+                    entity = row,
+                    includeSourceText = includeSourceText,
+                    overrideActiveJob = activeJob,
+                    readBlob = { blobId ->
+                        if (blobId.isNullOrBlank()) {
+                            ""
+                        } else {
+                            blobCache.getCached(blobId) ?: DistillChunkCodec.readBlob(dao, blobId).also { text ->
+                                blobCache.putCached(blobId, text)
+                            }
+                        }
+                    },
+                    preloadedBlocks = blocks,
+                    preloadedSource = latestSource,
+                    hasPreloadedSource = true,
+                    preloadedPendingCandidates = pendingCandidates,
+                    preloadedVersionCount = versionCount,
+                )
+                Pair<StyleDetailProjection?, DistillStyleDetail?>(projection, detail)
+            }
+            if (outcome != null) {
+                val (projection, detail) = outcome
+                if (projection == null) {
+                    lastProjection = null
+                    blobCache.clearAll()
+                } else {
+                    lastProjection = projection
+                }
+                if (!hasEmitted || detail != lastEmitted) {
+                    hasEmitted = true
+                    lastEmitted = detail
+                    emit(detail)
+                }
+            }
         }
     }
 
@@ -896,7 +1004,8 @@ class DistillRepository(
                 ) {
                     val savedRaw = DistillChunkCodec.readBlob(dao, existingOp.payloadBlobId)
                     val saved = runCatching {
-                        JsonInstant.decodeFromString<DistillStyleUpdateResult>(savedRaw)
+                        val expandedJson = DistillReceiptPayloadCodec.decode(savedRaw)
+                        JsonInstant.decodeFromString<DistillStyleUpdateResult>(expandedJson)
                     }.getOrNull()
                     if (saved != null) {
                         return markUpdateReplayed(saved)
@@ -1462,7 +1571,23 @@ class DistillRepository(
                 }
 
                 val updatedRow = dao.getStyle(request.styleId) ?: styleRow
-                val detail = buildStyleDetailLocked(updatedRow, includeSourceText = true)
+                val knownBlobs = HashMap<String, String>(oldBlobIdsByBlock.size + 4)
+                for ((blockId, blobId) in oldBlobIdsByBlock) {
+                    if (blobId.isNotBlank()) {
+                        currentBlocksById[blockId]?.let { knownBlobs[blobId] = it.content }
+                    }
+                }
+                if (latestSourceEntity != null && latestSourceEntity.contentBlobId.isNotBlank() && currentSource != null) {
+                    knownBlobs[latestSourceEntity.contentBlobId] = currentSource.content
+                }
+                val detail = buildStyleDetailLocked(
+                    entity = updatedRow,
+                    includeSourceText = true,
+                    readBlob = { blobId ->
+                        if (blobId.isNullOrBlank()) ""
+                        else knownBlobs[blobId] ?: DistillChunkCodec.readBlob(dao, blobId)
+                    },
+                )
                 val hasConflicts = fieldConflicts.isNotEmpty() ||
                     blockConflicts.isNotEmpty() ||
                     sourceConflicts.isNotEmpty()
@@ -1484,9 +1609,10 @@ class DistillRepository(
                     )
                 }
 
+                val rawResultJson = JsonInstant.encodeToString(DistillStyleUpdateResult.serializer(), result)
                 val resultBlobId = DistillChunkCodec.writeBlob(
                     dao,
-                    JsonInstant.encodeToString(DistillStyleUpdateResult.serializer(), result),
+                    DistillReceiptPayloadCodec.encode(rawResultJson),
                 )
                 persistOperationInTx(
                     existingOp = existingOp,
@@ -1696,6 +1822,9 @@ class DistillRepository(
                     b.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                 }
             }
+            dao.listJobPreviewBlobIdsForStyle(style.id).forEach { blobId ->
+                blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
             dao.listJobSourceSectionBlobsForStyle(style.id).forEach { blobId ->
                 blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
             }
@@ -1708,6 +1837,14 @@ class DistillRepository(
             }
             dao.listDraftRecoveriesForStyle(style.id).forEach { d ->
                 d.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            while (true) {
+                val styleUpdateOps = dao.listOperations(DISTILL_OP_STYLE_UPDATE, style.id, 500)
+                if (styleUpdateOps.isEmpty()) break
+                for (op in styleUpdateOps) {
+                    op.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                    dao.deleteOperation(op.operationId)
+                }
             }
             blobsToCheck.addAll(dao.blobsForStyle(style.id))
             dao.deleteDraftRecoveriesForStyle(style.id)
@@ -3984,9 +4121,14 @@ class DistillRepository(
         jobId: String,
         includeStreamingPreview: Boolean = true,
         includeOutputText: Boolean = true,
-    ): Flow<DistillJob?> = dao.observeJob(jobId).map { row ->
+    ): Flow<DistillJob?> = combine(
+        dao.observeJob(jobId),
+        dao.observeJobPreview(jobId),
+    ) { row, preview ->
+        Pair(row, preview)
+    }.distinctUntilChanged().map { (row, _) ->
         if (row == null) null else getJob(jobId, includeStreamingPreview, includeOutputText)
-    }
+    }.distinctUntilChanged()
 
     suspend fun getJob(
         jobId: String,
@@ -4081,15 +4223,23 @@ class DistillRepository(
         entity: DistillStyleEntity,
         includeSourceText: Boolean,
         overrideActiveJob: DistillJobBrief? = null,
+        readBlob: suspend (String?) -> String = { DistillChunkCodec.readBlob(dao, it) },
+        preloadedBlocks: List<DistillBlockEntity>? = null,
+        preloadedSource: DistillSourceEntity? = null,
+        hasPreloadedSource: Boolean = false,
+        preloadedPendingCandidates: Int? = null,
+        preloadedVersionCount: Int? = null,
     ): DistillStyleDetail {
-        val blocks = dao.listBlocks(entity.id).map { loadBlockLocked(it) }
-        val source = dao.getLatestSourceForStyle(entity.id)?.let {
-            loadSourceLocked(it, includeContent = includeSourceText)
+        val blockRows = preloadedBlocks ?: dao.listBlocks(entity.id)
+        val blocks = blockRows.map { loadBlockLocked(it, readBlob) }
+        val sourceRow = if (hasPreloadedSource) preloadedSource else dao.getLatestSourceForStyle(entity.id)
+        val source = sourceRow?.let {
+            loadSourceLocked(it, includeContent = includeSourceText, readBlob = readBlob)
         }
-        val templateSnapshot = loadTemplateBlobLocked(entity.templateSnapshotBlobId)
-        val supplement = DistillChunkCodec.readBlob(dao, entity.supplementBlobId)
-        val pendingCandidates = dao.countPendingCandidates(entity.id)
-        val versionCount = dao.countVersions(entity.id)
+        val templateSnapshot = loadTemplateBlobLocked(entity.templateSnapshotBlobId, readBlob)
+        val supplement = readBlob(entity.supplementBlobId)
+        val pendingCandidates = preloadedPendingCandidates ?: dao.countPendingCandidates(entity.id)
+        val versionCount = preloadedVersionCount ?: dao.countVersions(entity.id)
         val activeJob = overrideActiveJob ?: resolveActiveJobBriefLocked(entity)
         val summaries = blocks.map(DistillEntityCodec::toBlockSummary)
         val effective = entity.effectiveSummary.takeIf { it.isNotBlank() }
@@ -4138,11 +4288,14 @@ class DistillRepository(
         return DistillEntityCodec.entityToJobBrief(job)
     }
 
-    private suspend fun loadBlockLocked(entity: DistillBlockEntity): DistillBlock = DistillBlock(
+    private suspend fun loadBlockLocked(
+        entity: DistillBlockEntity,
+        readBlob: suspend (String?) -> String = { DistillChunkCodec.readBlob(dao, it) },
+    ): DistillBlock = DistillBlock(
         id = entity.id,
         key = entity.blockKey,
         title = entity.title,
-        content = DistillChunkCodec.readBlob(dao, entity.contentBlobId),
+        content = readBlob(entity.contentBlobId),
         enabled = entity.enabled,
         orderIndex = entity.orderIndex,
         formatOverride = DistillEntityCodec.decodeBlockFormatOverride(entity.formatOverrideJson),
@@ -4154,12 +4307,13 @@ class DistillRepository(
     private suspend fun loadSourceLocked(
         entity: DistillSourceEntity,
         includeContent: Boolean,
+        readBlob: suspend (String?) -> String = { DistillChunkCodec.readBlob(dao, it) },
     ): DistillSource = DistillSource(
         id = entity.id,
         styleId = entity.styleId,
         version = entity.version,
         title = entity.title,
-        content = if (includeContent) DistillChunkCodec.readBlob(dao, entity.contentBlobId) else "",
+        content = if (includeContent) readBlob(entity.contentBlobId) else "",
         charLength = entity.charLength,
         sha256 = entity.sha256,
         createdAt = entity.createdAt,
@@ -4206,9 +4360,12 @@ class DistillRepository(
         )
     }
 
-    private suspend fun loadTemplateBlobLocked(blobId: String?): DistillTemplate? {
+    private suspend fun loadTemplateBlobLocked(
+        blobId: String?,
+        readBlob: suspend (String?) -> String = { DistillChunkCodec.readBlob(dao, it) },
+    ): DistillTemplate? {
         if (blobId.isNullOrBlank()) return null
-        return DistillEntityCodec.decodeTemplateJson(DistillChunkCodec.readBlob(dao, blobId))
+        return DistillEntityCodec.decodeTemplateJson(readBlob(blobId))
     }
 
     private suspend fun loadJobLocked(
@@ -4216,8 +4373,10 @@ class DistillRepository(
         includeStreamingPreview: Boolean,
         includeOutputText: Boolean,
     ): DistillJob {
-        val preview = if (includeStreamingPreview && !entity.streamingPreviewBlobId.isNullOrBlank()) {
-            DistillChunkCodec.readBlob(dao, entity.streamingPreviewBlobId)
+        val previewRow = dao.getJobPreview(entity.id)
+        val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+        val preview = if (includeStreamingPreview && resolvedPreview.previewBlobId != null) {
+            DistillChunkCodec.readBlob(dao, resolvedPreview.previewBlobId)
         } else null
         val output = if (includeOutputText && !entity.outputBlobId.isNullOrBlank()) {
             DistillChunkCodec.readBlob(dao, entity.outputBlobId)
@@ -4227,7 +4386,7 @@ class DistillRepository(
             styleId = entity.styleId,
             operationId = entity.operationId,
             attempt = entity.attempt,
-            seq = entity.seq,
+            seq = resolvedPreview.seq,
             processToken = entity.processToken,
             restoreGeneration = entity.restoreGeneration,
             status = DistillEntityCodec.parseJobStatus(entity.status),
@@ -4244,7 +4403,7 @@ class DistillRepository(
             expectedBlocks = DistillEntityCodec.decodeExpectedBlocks(entity.expectedBlocksJson),
             modelConfig = DistillEntityCodec.decodeModelSelection(entity.modelConfigJson)
                 ?: DistillModelSelection(),
-            hasStreamingPreview = !entity.streamingPreviewBlobId.isNullOrBlank(),
+            hasStreamingPreview = resolvedPreview.hasStreamingPreview,
             hasOutputText = !entity.outputBlobId.isNullOrBlank(),
             streamingPreviewText = preview,
             outputText = output,
@@ -4255,19 +4414,25 @@ class DistillRepository(
             finishReasonRaw = entity.finishReasonRaw,
             stopReason = entity.stopReason,
             outputConfirmed = entity.outputConfirmed,
-            usage = DistillEntityCodec.decodeJobUsage(entity.usageJson),
+            usage = DistillEntityCodec.decodeJobUsage(resolvedPreview.usageJson),
             errorCode = entity.errorCode,
             errorHttpStatus = entity.errorHttpStatus,
             appliedToStyle = entity.appliedToStyle,
             createdAt = entity.createdAt,
-            updatedAt = entity.updatedAt,
+            updatedAt = resolvedPreview.updatedAt,
             finishedAt = entity.finishedAt,
             batches = DistillEntityCodec.loadBatches(dao, entity),
         )
     }
 
-    private suspend fun loadOperationRecordLocked(row: DistillOperationEntity): DistillOperationRecord =
-        DistillOperationRecord(
+    private suspend fun loadOperationRecordLocked(row: DistillOperationEntity): DistillOperationRecord {
+        val rawPayload = DistillChunkCodec.readBlob(dao, row.payloadBlobId)
+        val payloadJson = if (row.domain == DISTILL_OP_STYLE_UPDATE && rawPayload.startsWith(DistillReceiptPayloadCodec.GZIP_PREFIX)) {
+            runCatching { DistillReceiptPayloadCodec.decode(rawPayload) }.getOrDefault(rawPayload)
+        } else {
+            rawPayload
+        }
+        return DistillOperationRecord(
             operationId = row.operationId,
             domain = row.domain,
             targetId = row.targetId,
@@ -4275,10 +4440,11 @@ class DistillRepository(
             settingsRestoreGeneration = row.settingsRestoreGeneration,
             fingerprint = row.fingerprint,
             status = DistillEntityCodec.parseOperationStatus(row.status),
-            payloadJson = DistillChunkCodec.readBlob(dao, row.payloadBlobId),
+            payloadJson = payloadJson,
             createdAt = row.createdAt,
             updatedAt = row.updatedAt,
         )
+    }
 
     private suspend fun insertVersionLocked(
         detail: DistillStyleDetail,
@@ -4561,5 +4727,111 @@ class DistillRepository(
 
     companion object {
         const val DEFAULT_CONFIG_KEY = DISTILL_DEFAULT_CONFIG_KEY
+        private const val MAX_STYLE_DETAIL_CACHED_BLOBS = 128
+        private const val MAX_STYLE_DETAIL_CACHED_SINGLE_BLOB_CHARS = 2_097_152
+        private const val MAX_STYLE_DETAIL_CACHED_TOTAL_CHARS = 4_194_304
+    }
+}
+
+/**
+ * Shared identity-verified merge helper for [DistillJobEntity] + [DistillJobPreviewEntity].
+ *
+ * When a `distill_job_preview` row matches `(job_id, attempt, restore_generation, process_token)`,
+ * it is authoritative over the legacy `distill_job.streaming_preview_blob_id` column — including
+ * when `preview_blob_id == ""` (explicit clear on reset, never falling back to legacy text).
+ */
+internal object DistillJobPreviewMerge {
+    data class ResolvedPreviewState(
+        val previewBlobId: String?,
+        val hasStreamingPreview: Boolean,
+        val seq: Long,
+        val usageJson: String,
+        val updatedAt: Long,
+        val fromPreviewTable: Boolean,
+    )
+
+    fun matchesIdentity(entity: DistillJobEntity, preview: DistillJobPreviewEntity): Boolean =
+        preview.jobId == entity.id &&
+            preview.attempt == entity.attempt &&
+            preview.restoreGeneration == entity.restoreGeneration &&
+            preview.processToken == entity.processToken
+
+    fun resolve(entity: DistillJobEntity, preview: DistillJobPreviewEntity?): ResolvedPreviewState {
+        if (preview != null && matchesIdentity(entity, preview)) {
+            val previewBlobId = preview.previewBlobId.ifBlank { null }
+            val mergedSeq = maxOf(entity.seq, preview.seq)
+            val mergedUsageJson = if (
+                preview.seq >= entity.seq &&
+                preview.usageJson.isNotBlank() &&
+                (preview.usageJson != "{}" || entity.usageJson.isBlank() || entity.usageJson == "{}")
+            ) {
+                preview.usageJson
+            } else {
+                entity.usageJson
+            }
+            return ResolvedPreviewState(
+                previewBlobId = previewBlobId,
+                hasStreamingPreview = previewBlobId != null,
+                seq = mergedSeq,
+                usageJson = mergedUsageJson,
+                updatedAt = maxOf(entity.updatedAt, preview.updatedAt),
+                fromPreviewTable = true,
+            )
+        }
+        val legacyBlobId = entity.streamingPreviewBlobId?.takeIf { it.isNotBlank() }
+        return ResolvedPreviewState(
+            previewBlobId = legacyBlobId,
+            hasStreamingPreview = legacyBlobId != null,
+            seq = entity.seq,
+            usageJson = entity.usageJson,
+            updatedAt = entity.updatedAt,
+            fromPreviewTable = false,
+        )
+    }
+
+    fun mergeEntityWithPreviewToBrief(
+        entity: DistillJobEntity,
+        preview: DistillJobPreviewEntity?,
+        live: DistillJob? = null,
+    ): DistillJobBrief {
+        val resolved = resolve(entity, preview)
+        val dbBrief = DistillEntityCodec.entityToJobBrief(entity).copy(
+            seq = resolved.seq,
+            updatedAt = resolved.updatedAt,
+        )
+        return if (live != null && live.attempt == dbBrief.attempt && live.seq >= dbBrief.seq) {
+            live.toBrief()
+        } else {
+            dbBrief
+        }
+    }
+}
+
+/**
+ * Lossless GZIP+Base64 codec for `style_update` operation receipt payloads with full backward
+ * compatibility for legacy plaintext JSON (v1) receipts.
+ */
+internal object DistillReceiptPayloadCodec {
+    internal const val GZIP_PREFIX = "gz1:"
+
+    fun encode(json: String): String {
+        if (json.isEmpty()) return ""
+        val rawBytes = json.toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream(minOf(rawBytes.size, 8_192))
+        GZIPOutputStream(out).use { gzip ->
+            gzip.write(rawBytes)
+        }
+        return GZIP_PREFIX + Base64.getEncoder().encodeToString(out.toByteArray())
+    }
+
+    fun decode(stored: String): String {
+        if (stored.isEmpty()) return ""
+        if (!stored.startsWith(GZIP_PREFIX)) {
+            return stored
+        }
+        val compressed = Base64.getDecoder().decode(stored.substring(GZIP_PREFIX.length))
+        return GZIPInputStream(ByteArrayInputStream(compressed)).use { gzip ->
+            gzip.readBytes().toString(Charsets.UTF_8)
+        }
     }
 }

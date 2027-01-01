@@ -177,7 +177,10 @@ class AntigravityCliRuntime(
     }
 
     suspend fun pendingLongText(owner: String = "") = withContext(Dispatchers.IO) { longTextCache.pending(owner) }
-    private val files = CliTaskFiles(File(context.noBackupFilesDir.canonicalFile, "antigravity-provider"))
+    private val appNoBackupFilesDir = context.noBackupFilesDir
+    private val files by lazy {
+        CliTaskFiles(File(appNoBackupFilesDir.canonicalFile, "antigravity-provider"))
+    }
     private val refreshLock = Mutex()
     private val probing = MutableStateFlow(false)
     val refreshing = probing.asStateFlow()

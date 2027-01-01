@@ -118,7 +118,23 @@ internal fun AnnotatedString.sourceText(): String {
     }
 }
 
-internal class TextBlock(val text: AnnotatedString, val modifier: Modifier, val onTextLayout: (TextLayoutResult) -> Unit)
+internal val NoOpTextLayout: (TextLayoutResult) -> Unit = {}
+
+internal class TextBlock(
+    val text: AnnotatedString,
+    val modifier: Modifier,
+    val onTextLayoutCallback: ((TextLayoutResult) -> Unit)? = null,
+) {
+    /**
+     * Material3 `Text(AnnotatedString, ...)` requires a non-nullable `(TextLayoutResult) -> Unit`.
+     * When no marks target this block, [onTextLayoutCallback] is `null` and [onTextLayout] returns
+     * the shared stateless [NoOpTextLayout] singleton without allocating state or retaining any
+     * [TextLayoutResult]. When a mark appears, switching from [NoOpTextLayout] to a real lambda
+     * triggers `TextAnnotatedStringNode.updateCallbacks` -> `invalidateMeasurement()` automatically.
+     */
+    val onTextLayout: (TextLayoutResult) -> Unit
+        get() = onTextLayoutCallback ?: NoOpTextLayout
+}
 
 private class PlacedMark(val start: Int, val end: Int, val note: Uuid?)
 
@@ -126,39 +142,42 @@ private class PlacedMark(val start: Int, val end: Int, val note: Uuid?)
 @Composable
 internal fun rememberTextBlock(text: AnnotatedString, vararg position: Int): TextBlock {
     val parent = LocalTextPath.current
-    val block = remember(parent, position.contentHashCode()) { parent?.plus(position.toList()) }
+    val positionList = position.toList()
+    val block = remember(parent, positionList) { parent?.plus(positionList) }
     val anchored = remember(text, block) { if (block == null) text else text.withAnchors(block) }
     val marks = LocalBodyMarks.current
-    val placed = remember(marks, block, text) {
-        if (marks == null || block == null) emptyList()
-        else {
-            fun place(spans: List<TextSpan>, note: Uuid?) = spans
-                .filter { it.block == block && text.text.startsWith(it.text, it.start) }
-                .map { PlacedMark(it.start, it.end, note) }
-            marks.notes.flatMap { (id, spans) -> place(spans, id) } + place(marks.active, null)
-        }
+    if (marks == null || block == null) {
+        return remember(anchored) { TextBlock(anchored, Modifier, null) }
     }
-    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val highlight = if (marks == null || placed.isEmpty()) Modifier else {
-        val color = LocalReadingColors.current?.link ?: MaterialTheme.colorScheme.primary
-        Modifier
-            .drawBehind { layout?.let { result -> placed.forEach { drawMark(result, it, color) } } }
-            .pointerInput(marks, placed) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() }
-                        ?: return@awaitEachGesture
-                    val result = layout ?: return@awaitEachGesture
-                    val hit = placed.filter { it.note != null && result.covers(it, up.position) }.minByOrNull { it.end - it.start }
-                    hit?.note?.let {
-                        up.consume()
-                        marks.onOpen(it)
-                    }
+    val placed = remember(marks, block, text) {
+        fun place(spans: List<TextSpan>, note: Uuid?) = spans
+            .filter { it.block == block && text.text.startsWith(it.text, it.start) }
+            .map { PlacedMark(it.start, it.end, note) }
+        marks.notes.flatMap { (id, spans) -> place(spans, id) } + place(marks.active, null)
+    }
+    if (placed.isEmpty()) {
+        return remember(anchored) { TextBlock(anchored, Modifier, null) }
+    }
+    var layout by remember(block, anchored) { mutableStateOf<TextLayoutResult?>(null) }
+    val color = LocalReadingColors.current?.link ?: MaterialTheme.colorScheme.primary
+    val highlight = Modifier
+        .drawBehind { layout?.let { result -> placed.forEach { drawMark(result, it, color) } } }
+        .pointerInput(marks, placed) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() }
+                    ?: return@awaitEachGesture
+                val result = layout ?: return@awaitEachGesture
+                val hit = placed.filter { it.note != null && result.covers(it, up.position) }.minByOrNull { it.end - it.start }
+                hit?.note?.let {
+                    up.consume()
+                    marks.onOpen(it)
                 }
             }
-            .then(revealActive(marks, placed.firstOrNull { it.note == null }, layout))
-    }
-    return TextBlock(anchored, highlight) { layout = it }
+        }
+        .then(revealActive(marks, placed.firstOrNull { it.note == null }, layout))
+    val onLayout = remember(block, anchored) { { result: TextLayoutResult -> layout = result } }
+    return TextBlock(anchored, highlight, onLayout)
 }
 
 @Composable

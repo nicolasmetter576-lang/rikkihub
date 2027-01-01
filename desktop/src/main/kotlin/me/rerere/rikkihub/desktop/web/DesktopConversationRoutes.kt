@@ -46,6 +46,7 @@ import me.rerere.rikkihub.desktop.storage.DesktopSettingsStore
 import me.rerere.rikkihub.desktop.storage.SearchSort
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.runWhileAuthValid
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -514,7 +515,7 @@ fun Route.desktopConversationRoutes(
         // GET /api/conversations/{id}/queue -> empty queue
         get("/{id}/queue") {
             val id = call.parameters["id"].toDesktopUuid("conversation id")
-            if (coordinator.getLiveState(id) == null) {
+            if (!conversationStore.existsConversation(id)) {
                 throw NotFoundException("Conversation not found")
             }
             call.respond(HttpStatusCode.OK, DesktopMessageQueueDto())
@@ -522,10 +523,11 @@ fun Route.desktopConversationRoutes(
 
         // GET /api/conversations/{id}/stream?feedback=true
         route("/{id}/stream") {
-            // Run validation before SSE commits response headers so missing conversations return JSON 404.
+            // Lightweight existence check before SSE commits response headers so missing
+            // conversations return JSON 404 without doing a redundant full conversation load.
             handle {
                 val id = call.parameters["id"].toDesktopUuid("conversation id")
-                if (coordinator.getLiveState(id) == null) {
+                if (!conversationStore.existsConversation(id)) {
                     throw NotFoundException("Conversation not found")
                 }
             }
@@ -539,38 +541,38 @@ fun Route.desktopConversationRoutes(
                 }
 
                 try {
-                    val liveFlow = runtime.liveState.filterNotNull().map { state ->
-                        DesktopStreamPayload.Conversation(state)
-                    }
-                    val errorsStateFlow = runtime.errors
-                        .map { list ->
-                            DesktopConversationErrorsEvent(
-                                conversationId = id.toString(),
-                                errors = list.map { it.toDto() },
+                    runWhileAuthValid {
+                        val liveFlow = runtime.liveState.filterNotNull().map { state ->
+                            DesktopStreamPayload.Conversation(state)
+                        }
+                        val errorsStateFlow = runtime.errors
+                            .map { list ->
+                                DesktopConversationErrorsEvent(
+                                    conversationId = id.toString(),
+                                    errors = list.map { it.toDto() },
+                                )
+                            }
+                            .distinctUntilChanged()
+                            .map { DesktopStreamPayload.ErrorsState(it) }
+                        val transientErrorFlow = runtime.transientErrors.map { err ->
+                            DesktopStreamPayload.TransientError(
+                                DesktopErrorEvent(
+                                    message = err.message,
+                                    solution = err.solution,
+                                    errorCode = err.errorCode,
+                                ),
                             )
                         }
-                        .distinctUntilChanged()
-                        .map { DesktopStreamPayload.ErrorsState(it) }
-                    val transientErrorFlow = runtime.transientErrors.map { err ->
-                        DesktopStreamPayload.TransientError(
-                            DesktopErrorEvent(
-                                message = err.message,
-                                solution = err.solution,
-                                errorCode = err.errorCode,
+
+                        // Send initial queue_update once on connect
+                        send(
+                            data = DesktopWebJson.encodeToString(
+                                DesktopConversationQueueEvent.serializer(),
+                                DesktopConversationQueueEvent(conversationId = id.toString()),
                             ),
+                            event = "queue_update",
                         )
-                    }
 
-                    // Send initial queue_update once on connect
-                    send(
-                        data = DesktopWebJson.encodeToString(
-                            DesktopConversationQueueEvent.serializer(),
-                            DesktopConversationQueueEvent(conversationId = id.toString()),
-                        ),
-                        event = "queue_update",
-                    )
-
-                    coroutineScope {
                         val streamJob = launch {
                             emitDesktopConversationStream(
                                 fileUrlMapper = fileUrlMapper,
@@ -579,14 +581,17 @@ fun Route.desktopConversationRoutes(
                             )
                         }
                         val shutdownJob = launch {
-                            shutdownSignal.first { it }
+                            merge(shutdownSignal, runtime.streamClosed).first { it }
                             streamJob.cancel()
                         }
-                        streamJob.join()
-                        shutdownJob.cancel()
+                        try {
+                            streamJob.join()
+                        } finally {
+                            shutdownJob.cancel()
+                        }
                     }
                 } finally {
-                    coordinator.detachStream(id)
+                    coordinator.detachStream(runtime)
                 }
             }
         }

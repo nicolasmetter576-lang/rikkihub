@@ -57,7 +57,7 @@ import org.slf4j.LoggerFactory
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -146,7 +146,13 @@ class DesktopChatCoordinator(
         val liveState = MutableStateFlow<DesktopLiveConversationState?>(null)
         val errors = MutableStateFlow<List<DesktopChatError>>(emptyList())
         val transientErrors = MutableSharedFlow<DesktopChatError>(extraBufferCapacity = 32)
-        val streamSubscribers = AtomicInteger(0)
+        val streamClosed = MutableStateFlow(false)
+
+        // Protected exclusively by `runtimes.compute(conversationId)` critical sections.
+        var holders: Int = 0
+        var subscribers: Int = 0
+        @Volatile
+        var retired: Boolean = false
 
         @Volatile
         var activeJob: Job? = null
@@ -165,12 +171,85 @@ class DesktopChatCoordinator(
     private val runtimes = ConcurrentHashMap<Uuid, ConversationRuntime>()
     private val activeGenerationJobs = ConcurrentHashMap.newKeySet<Job>()
     private val sendReceipts = ConcurrentHashMap<Pair<Uuid, Uuid>, SendReceiptEntry>()
+    private val shuttingDown = AtomicBoolean(false)
 
     private val _generatingConversationIds = MutableStateFlow<Set<Uuid>>(emptySet())
     val generatingConversationIds: StateFlow<Set<Uuid>> = _generatingConversationIds.asStateFlow()
 
     private val _generationListEvents = MutableSharedFlow<Uuid>(extraBufferCapacity = 64)
     val generationListEvents: SharedFlow<Uuid> = _generationListEvents.asSharedFlow()
+
+    internal fun activeRuntimeCount(): Int = runtimes.size
+
+    internal fun hasRuntime(conversationId: Uuid): Boolean = runtimes.containsKey(conversationId)
+
+    private fun shouldEvictLocked(rt: ConversationRuntime): Boolean =
+        rt.retired || (
+            rt.holders == 0 &&
+                rt.subscribers == 0 &&
+                rt.activeJob?.isCompleted != false &&
+                rt.activeTitleJob?.isCompleted != false &&
+                rt.errors.value.isEmpty()
+            )
+
+    private fun acquireRuntime(conversationId: Uuid, create: Boolean = true): ConversationRuntime? {
+        var acquired: ConversationRuntime? = null
+        runtimes.compute(conversationId) { _, existing ->
+            val rt = when {
+                existing != null && !existing.retired -> existing
+                create -> ConversationRuntime(conversationId)
+                else -> null
+            }
+            if (rt != null) {
+                rt.holders++
+                acquired = rt
+            }
+            rt
+        }
+        return acquired
+    }
+
+    private fun retainRuntime(runtime: ConversationRuntime): Boolean {
+        var retained = false
+        runtimes.compute(runtime.conversationId) { _, existing ->
+            if (existing === runtime && !runtime.retired) {
+                runtime.holders++
+                retained = true
+            }
+            existing
+        }
+        return retained
+    }
+
+    private fun releaseRuntime(runtime: ConversationRuntime) {
+        runtimes.compute(runtime.conversationId) { _, existing ->
+            runtime.holders = (runtime.holders - 1).coerceAtLeast(0)
+            if (existing === runtime && shouldEvictLocked(runtime)) {
+                runtime.liveState.value = null
+                null
+            } else {
+                existing
+            }
+        }
+    }
+
+    private inline fun <T> withRuntime(conversationId: Uuid, block: (ConversationRuntime) -> T): T {
+        val runtime = checkNotNull(acquireRuntime(conversationId, create = true))
+        return try {
+            block(runtime)
+        } finally {
+            releaseRuntime(runtime)
+        }
+    }
+
+    private inline fun <T> withExistingRuntime(conversationId: Uuid, block: (ConversationRuntime) -> T): T? {
+        val runtime = acquireRuntime(conversationId, create = false) ?: return null
+        return try {
+            block(runtime)
+        } finally {
+            releaseRuntime(runtime)
+        }
+    }
 
     fun isGenerating(conversationId: Uuid, replyId: Uuid? = null): Boolean {
         val runtime = runtimes[conversationId] ?: return false
@@ -215,68 +294,102 @@ class DesktopChatCoordinator(
 
     /** Loads or returns the latest in-memory live view (including streaming preview if generating). */
     suspend fun getLiveState(conversationId: Uuid): DesktopLiveConversationState? {
-        val runtime = runtimes[conversationId]
-        val cached = runtime?.liveState?.value
-        if (cached != null) {
-            if (cached.isGenerating) return cached
-            val dbLatest = conversationStore.getConversation(conversationId) ?: return null
-            if (dbLatest != cached.conversation) {
-                val refreshed = DesktopLiveConversationState(dbLatest, isGenerating = false, replyMessageId = null)
-                runtime.liveState.value = refreshed
-                return refreshed
+        val runtime = acquireRuntime(conversationId, create = false)
+        if (runtime != null) {
+            return try {
+                val cached = runtime.liveState.value
+                if (cached != null) {
+                    if (cached.isGenerating) return cached
+                    val dbLatest = conversationStore.getConversation(conversationId) ?: return null
+                    if (dbLatest != cached.conversation) {
+                        val refreshed = DesktopLiveConversationState(dbLatest, isGenerating = false, replyMessageId = null)
+                        runtime.liveState.value = refreshed
+                        refreshed
+                    } else {
+                        cached
+                    }
+                } else {
+                    val dbConv = conversationStore.getConversation(conversationId) ?: return null
+                    val state = DesktopLiveConversationState(dbConv, isGenerating = false, replyMessageId = null)
+                    runtime.liveState.compareAndSet(null, state)
+                    state
+                }
+            } finally {
+                releaseRuntime(runtime)
             }
-            return cached
         }
         val dbConv = conversationStore.getConversation(conversationId) ?: return null
-        val state = DesktopLiveConversationState(dbConv, isGenerating = false, replyMessageId = null)
-        runtime?.let { it.liveState.value = state }
-        return state
+        return DesktopLiveConversationState(dbConv, isGenerating = false, replyMessageId = null)
     }
 
     internal suspend fun attachStream(conversationId: Uuid): ConversationRuntime? {
-        val dbConv = conversationStore.getConversation(conversationId)
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        runtime.streamSubscribers.incrementAndGet()
-        val live = runtime.liveState.value
-        if (live == null) {
-            if (dbConv == null) {
-                runtime.streamSubscribers.decrementAndGet()
-                return null
-            }
-            runtime.liveState.compareAndSet(
-                null,
-                DesktopLiveConversationState(dbConv, isGenerating = false, replyMessageId = null),
-            )
+        var acquired: ConversationRuntime? = null
+        runtimes.compute(conversationId) { _, existing ->
+            val rt = if (existing != null && !existing.retired) existing else ConversationRuntime(conversationId)
+            rt.holders++
+            rt.subscribers++
+            acquired = rt
+            rt
         }
-        return runtime
+        val runtime = checkNotNull(acquired)
+        var attached = false
+        return try {
+            runtime.mutex.withLock {
+                if (runtime.retired) return null
+                if (runtime.liveState.value == null) {
+                    val dbConv = conversationStore.getConversation(conversationId) ?: return null
+                    runtime.liveState.compareAndSet(
+                        null,
+                        DesktopLiveConversationState(dbConv, isGenerating = false, replyMessageId = null),
+                    )
+                }
+            }
+            attached = true
+            runtime
+        } finally {
+            runtimes.compute(conversationId) { _, existing ->
+                runtime.holders = (runtime.holders - 1).coerceAtLeast(0)
+                if (!attached) {
+                    runtime.subscribers = (runtime.subscribers - 1).coerceAtLeast(0)
+                }
+                if (existing === runtime && shouldEvictLocked(runtime)) {
+                    runtime.liveState.value = null
+                    null
+                } else {
+                    existing
+                }
+            }
+        }
+    }
+
+    internal fun detachStream(runtime: ConversationRuntime) {
+        runtimes.compute(runtime.conversationId) { _, existing ->
+            runtime.subscribers = (runtime.subscribers - 1).coerceAtLeast(0)
+            if (existing === runtime && shouldEvictLocked(runtime)) {
+                runtime.liveState.value = null
+                null
+            } else {
+                existing
+            }
+        }
     }
 
     internal fun detachStream(conversationId: Uuid) {
         val runtime = runtimes[conversationId] ?: return
-        val remaining = runtime.streamSubscribers.decrementAndGet().coerceAtLeast(0)
-        if (remaining == 0 && runtime.mutex.tryLock()) {
-            try {
-                if (runtime.streamSubscribers.get() == 0 &&
-                    runtime.activeJob?.isCompleted != false &&
-                    runtime.errors.value.isEmpty()
-                ) {
-                    runtime.liveState.value = null
-                }
-            } finally {
-                runtime.mutex.unlock()
-            }
-        }
+        detachStream(runtime)
     }
 
     fun dismissError(conversationId: Uuid, errorId: Uuid) {
-        val runtime = runtimes[conversationId] ?: return
-        runtime.errors.update { list -> list.filterNot { it.id == errorId } }
+        withExistingRuntime(conversationId) { runtime ->
+            runtime.errors.update { list -> list.filterNot { it.id == errorId } }
+        }
     }
 
     fun clearErrors(conversationId: Uuid) {
-        val runtime = runtimes[conversationId] ?: return
-        if (runtime.errors.value.isNotEmpty()) {
-            runtime.errors.value = emptyList()
+        withExistingRuntime(conversationId) { runtime ->
+            if (runtime.errors.value.isNotEmpty()) {
+                runtime.errors.value = emptyList()
+            }
         }
     }
 
@@ -311,91 +424,93 @@ class DesktopChatCoordinator(
         }
 
         val normalizedParts = fileUrlMapper.inboundParts(rawParts)
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-
-        val committed = runtime.mutex.withLock {
-            if (operation != null) {
-                val prior = sendReceipts[conversationId to operation]
-                if (prior != null) {
-                    return@withLock null to DesktopSendResult(
-                        status = if (prior.phase == "CANCELLED") "cancelled" else "accepted",
-                        messageId = prior.messageId,
-                    )
+        return withRuntime(conversationId) { runtime ->
+            val committed = runtime.mutex.withLock {
+                if (operation != null) {
+                    val prior = sendReceipts[conversationId to operation]
+                    if (prior != null) {
+                        return@withLock null to DesktopSendResult(
+                            status = if (prior.phase == "CANCELLED") "cancelled" else "accepted",
+                            messageId = prior.messageId,
+                        )
+                    }
                 }
+
+                if (messageId != null) {
+                    val liveCollides = runtime.liveState.value?.conversation?.messageNodes?.any { node ->
+                        node.messages.any { it.id == messageId }
+                    } == true
+                    val storedCollides = !liveCollides && conversationStore.getConversation(conversationId)?.messageNodes?.any { node ->
+                        node.messages.any { it.id == messageId }
+                    } == true
+                    if (liveCollides || storedCollides) {
+                        throw CodedApiException(
+                            HttpStatusCode.Conflict,
+                            "MESSAGE_ID_CONFLICT",
+                            "Message ID already exists",
+                        )
+                    }
+                }
+
+                // If a previous turn is still winding down, cancel and await it cleanly before appending.
+                stopActiveJobLocked(runtime)
+
+                val existing = conversationStore.getConversation(conversationId)
+                val resolvedAssistantId: Uuid
+                if (existing != null) {
+                    if (expectedAssistantId != null && existing.assistantId != expectedAssistantId) {
+                        throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+                    }
+                    if (expectedBranch != null && existing.selectedBranch != expectedBranch) {
+                        throw CodedApiException(HttpStatusCode.Conflict, "BRANCH_CHANGED", "The selected answer changed")
+                    }
+                    resolvedAssistantId = existing.assistantId
+                } else {
+                    val settings = settingsStore.current
+                    resolvedAssistantId = expectedAssistantId ?: settings.assistantId
+                    if (settings.getAssistant(resolvedAssistantId) == null) {
+                        throw NotFoundException("Assistant not found")
+                    }
+                }
+
+                if (runtime.errors.value.isNotEmpty()) {
+                    runtime.errors.value = emptyList()
+                }
+
+                val userMessage = UIMessage(
+                    id = messageId ?: Uuid.random(),
+                    role = MessageRole.USER,
+                    parts = normalizedParts,
+                    createdAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                )
+                val updated = conversationStore.appendUserMessage(
+                    conversationId = conversationId,
+                    assistantId = resolvedAssistantId,
+                    message = userMessage,
+                    folderId = if (existing == null) folderId else null,
+                    initialTitle = if (existing == null) initialTitle else null,
+                )
+                if (operation != null) {
+                    recordReceipt(conversationId, operation, "APPLIED", userMessage.id)
+                }
+                runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
+                updated to DesktopSendResult("accepted", userMessage.id)
             }
 
-            if (messageId != null) {
-                val liveCollides = runtime.liveState.value?.conversation?.messageNodes?.any { node ->
-                    node.messages.any { it.id == messageId }
-                } == true
-                val storedCollides = !liveCollides && conversationStore.getConversation(conversationId)?.messageNodes?.any { node ->
-                    node.messages.any { it.id == messageId }
-                } == true
-                if (liveCollides || storedCollides) {
-                    throw CodedApiException(
-                        HttpStatusCode.Conflict,
-                        "MESSAGE_ID_CONFLICT",
-                        "Message ID already exists",
-                    )
-                }
+            val (conversation, result) = committed
+            if (conversation == null) return@withRuntime result
+
+            if (answer) {
+                startGeneration(
+                    runtime = runtime,
+                    baseConversation = conversation,
+                    historyNodes = conversation.messageNodes,
+                    targetNodeId = null,
+                    appendAsCandidate = false,
+                )
             }
-
-            // If a previous turn is still winding down, cancel and await it cleanly before appending.
-            stopActiveJobLocked(runtime)
-
-            val existing = conversationStore.getConversation(conversationId)
-            val resolvedAssistantId: Uuid
-            if (existing != null) {
-                if (expectedAssistantId != null && existing.assistantId != expectedAssistantId) {
-                    throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
-                }
-                if (expectedBranch != null && existing.selectedBranch != expectedBranch) {
-                    throw CodedApiException(HttpStatusCode.Conflict, "BRANCH_CHANGED", "The selected answer changed")
-                }
-                resolvedAssistantId = existing.assistantId
-            } else {
-                val settings = settingsStore.current
-                resolvedAssistantId = expectedAssistantId ?: settings.assistantId
-                if (settings.getAssistant(resolvedAssistantId) == null) {
-                    throw NotFoundException("Assistant not found")
-                }
-            }
-
-            clearErrors(conversationId)
-
-            val userMessage = UIMessage(
-                id = messageId ?: Uuid.random(),
-                role = MessageRole.USER,
-                parts = normalizedParts,
-                createdAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
-            )
-            val updated = conversationStore.appendUserMessage(
-                conversationId = conversationId,
-                assistantId = resolvedAssistantId,
-                message = userMessage,
-                folderId = if (existing == null) folderId else null,
-                initialTitle = if (existing == null) initialTitle else null,
-            )
-            if (operation != null) {
-                recordReceipt(conversationId, operation, "APPLIED", userMessage.id)
-            }
-            runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
-            updated to DesktopSendResult("accepted", userMessage.id)
+            result
         }
-
-        val (conversation, result) = committed
-        if (conversation == null) return result
-
-        if (answer) {
-            startGeneration(
-                runtime = runtime,
-                baseConversation = conversation,
-                historyNodes = conversation.messageNodes,
-                targetNodeId = null,
-                appendAsCandidate = false,
-            )
-        }
-        return result
     }
 
     /**
@@ -414,41 +529,42 @@ class DesktopChatCoordinator(
         if (rawParts.isEmptyInputMessage()) {
             throw BadRequestException("Empty message")
         }
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        return runtime.mutex.withLock {
-            if (runtime.activeJob?.isActive == true) {
-                throw ConflictException("Conversation is currently generating")
-            }
-            val current = conversationStore.getConversation(conversationId)
-                ?: throw NotFoundException("Conversation not found")
-            verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
-            if (expectedBranch != null && current.selectedBranch != expectedBranch) {
-                historyChanged()
-            }
-            val targetNode = current.getMessageNodeByMessageId(messageId)
-                ?: throw NotFoundException("Message not found")
-            val original = targetNode.messages.first { it.id == messageId }
-            val expectedCur = expectedCurrentId ?: messageId
-            if (targetNode.currentMessage.id != expectedCur) {
-                historyChanged()
-            }
-            if (expectedNodeId != null && targetNode.id != expectedNodeId) {
-                historyChanged()
-            }
+        return withRuntime(conversationId) { runtime ->
+            runtime.mutex.withLock {
+                if (runtime.activeJob?.isActive == true) {
+                    throw ConflictException("Conversation is currently generating")
+                }
+                val current = conversationStore.getConversation(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
+                if (expectedBranch != null && current.selectedBranch != expectedBranch) {
+                    historyChanged()
+                }
+                val targetNode = current.getMessageNodeByMessageId(messageId)
+                    ?: throw NotFoundException("Message not found")
+                val original = targetNode.messages.first { it.id == messageId }
+                val expectedCur = expectedCurrentId ?: messageId
+                if (targetNode.currentMessage.id != expectedCur) {
+                    historyChanged()
+                }
+                if (expectedNodeId != null && targetNode.id != expectedNodeId) {
+                    historyChanged()
+                }
 
-            val preservedUrls = DesktopFileUrlMapper.collectPartUrls(original.parts)
-            val normalizedParts = fileUrlMapper.inboundParts(rawParts, preservedUrls = preservedUrls)
-            val result = conversationStore.editMessage(
-                conversationId = conversationId,
-                messageId = messageId,
-                newParts = normalizedParts,
-            )
-            runtime.liveState.value = DesktopLiveConversationState(
-                conversation = result.conversation,
-                isGenerating = false,
-                replyMessageId = null,
-            )
-            result
+                val preservedUrls = DesktopFileUrlMapper.collectPartUrls(original.parts)
+                val normalizedParts = fileUrlMapper.inboundParts(rawParts, preservedUrls = preservedUrls)
+                val result = conversationStore.editMessage(
+                    conversationId = conversationId,
+                    messageId = messageId,
+                    newParts = normalizedParts,
+                )
+                runtime.liveState.value = DesktopLiveConversationState(
+                    conversation = result.conversation,
+                    isGenerating = false,
+                    replyMessageId = null,
+                )
+                result
+            }
         }
     }
 
@@ -463,50 +579,53 @@ class DesktopChatCoordinator(
         expectedPathStamp: String? = null,
         operationId: Uuid? = null,
     ): Uuid? {
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        val plan = runtime.mutex.withLock {
-            stopActiveJobLocked(runtime)
-            val current = conversationStore.getConversation(conversationId)
-                ?: throw NotFoundException("Conversation not found")
-            verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
-            val nodeIndex = current.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
-            if (nodeIndex < 0) throw NotFoundException("Message not found")
-            val node = current.messageNodes[nodeIndex]
-            val targetMessage = node.messages.first { it.id == messageId }
-            if (node.currentMessage.id != messageId) {
-                historyChanged()
-            }
-
-            clearErrors(conversationId)
-
-            when (targetMessage.role) {
-                MessageRole.ASSISTANT -> {
-                    val historyNodes = current.messageNodes.subList(0, nodeIndex)
-                    Triple(current, historyNodes, Pair(node.id, true))
+        return withRuntime(conversationId) { runtime ->
+            val plan = runtime.mutex.withLock {
+                stopActiveJobLocked(runtime)
+                val current = conversationStore.getConversation(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
+                val nodeIndex = current.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+                if (nodeIndex < 0) throw NotFoundException("Message not found")
+                val node = current.messageNodes[nodeIndex]
+                val targetMessage = node.messages.first { it.id == messageId }
+                if (node.currentMessage.id != messageId) {
+                    historyChanged()
                 }
 
-                MessageRole.USER -> {
-                    val historyNodes = current.messageNodes.subList(0, nodeIndex + 1)
-                    val nextNode = current.messageNodes.getOrNull(nodeIndex + 1)
-                    if (nextNode != null && nextNode.role == MessageRole.ASSISTANT) {
-                        Triple(current, historyNodes, Pair(nextNode.id, true))
-                    } else {
-                        Triple(current, historyNodes, Pair(null, false))
+                if (runtime.errors.value.isNotEmpty()) {
+                    runtime.errors.value = emptyList()
+                }
+
+                when (targetMessage.role) {
+                    MessageRole.ASSISTANT -> {
+                        val historyNodes = current.messageNodes.subList(0, nodeIndex)
+                        Triple(current, historyNodes, Pair(node.id, true))
                     }
+
+                    MessageRole.USER -> {
+                        val historyNodes = current.messageNodes.subList(0, nodeIndex + 1)
+                        val nextNode = current.messageNodes.getOrNull(nodeIndex + 1)
+                        if (nextNode != null && nextNode.role == MessageRole.ASSISTANT) {
+                            Triple(current, historyNodes, Pair(nextNode.id, true))
+                        } else {
+                            Triple(current, historyNodes, Pair(null, false))
+                        }
+                    }
+
+                    else -> throw BadRequestException("Cannot regenerate message of role ${targetMessage.role}")
                 }
-
-                else -> throw BadRequestException("Cannot regenerate message of role ${targetMessage.role}")
             }
-        }
 
-        val (conversation, historyNodes, targetSpec) = plan
-        return startGeneration(
-            runtime = runtime,
-            baseConversation = conversation,
-            historyNodes = historyNodes,
-            targetNodeId = targetSpec.first,
-            appendAsCandidate = targetSpec.second,
-        )
+            val (conversation, historyNodes, targetSpec) = plan
+            startGeneration(
+                runtime = runtime,
+                baseConversation = conversation,
+                historyNodes = historyNodes,
+                targetNodeId = targetSpec.first,
+                appendAsCandidate = targetSpec.second,
+            )
+        }
     }
 
     suspend fun selectCandidate(
@@ -520,41 +639,42 @@ class DesktopChatCoordinator(
         locateNodeId: Uuid? = null,
         locateMessageId: Uuid? = null,
     ): DesktopConversation {
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        return runtime.mutex.withLock {
-            if (runtime.activeJob?.isActive == true) {
-                throw ConflictException("Conversation is currently generating")
-            }
-            val current = conversationStore.getConversation(conversationId)
-                ?: throw NotFoundException("Conversation not found")
-            verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
+        return withRuntime(conversationId) { runtime ->
+            runtime.mutex.withLock {
+                if (runtime.activeJob?.isActive == true) {
+                    throw ConflictException("Conversation is currently generating")
+                }
+                val current = conversationStore.getConversation(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
 
-            val targetNodeId: Uuid
-            val targetSelectIndex: Int
-            if (locateNodeId != null && locateMessageId != null) {
-                val loc = conversationStore.locateNode(conversationId, locateNodeId, locateMessageId)
-                    ?: throw NotFoundException("Message not found")
-                targetNodeId = loc.nodeId
-                targetSelectIndex = loc.selectIndex
-            } else {
-                val node = current.messageNodes.firstOrNull { it.id == nodeId }
-                    ?: throw NotFoundException("Message node not found")
-                if (expectedCurrentId != null && node.currentMessage.id != expectedCurrentId) {
-                    historyChanged()
+                val targetNodeId: Uuid
+                val targetSelectIndex: Int
+                if (locateNodeId != null && locateMessageId != null) {
+                    val loc = conversationStore.locateNode(conversationId, locateNodeId, locateMessageId)
+                        ?: throw NotFoundException("Message not found")
+                    targetNodeId = loc.nodeId
+                    targetSelectIndex = loc.selectIndex
+                } else {
+                    val node = current.messageNodes.firstOrNull { it.id == nodeId }
+                        ?: throw NotFoundException("Message node not found")
+                    if (expectedCurrentId != null && node.currentMessage.id != expectedCurrentId) {
+                        historyChanged()
+                    }
+                    if (selectIndex !in node.messages.indices) {
+                        throw BadRequestException("selectIndex out of bounds")
+                    }
+                    if (expectedTargetId != null && node.messages[selectIndex].id != expectedTargetId) {
+                        historyChanged()
+                    }
+                    targetNodeId = nodeId
+                    targetSelectIndex = selectIndex
                 }
-                if (selectIndex !in node.messages.indices) {
-                    throw BadRequestException("selectIndex out of bounds")
-                }
-                if (expectedTargetId != null && node.messages[selectIndex].id != expectedTargetId) {
-                    historyChanged()
-                }
-                targetNodeId = nodeId
-                targetSelectIndex = selectIndex
-            }
 
-            val updated = conversationStore.selectCandidate(conversationId, targetNodeId, targetSelectIndex)
-            runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
-            updated
+                val updated = conversationStore.selectCandidate(conversationId, targetNodeId, targetSelectIndex)
+                runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
+                updated
+            }
         }
     }
 
@@ -565,106 +685,178 @@ class DesktopChatCoordinator(
         expectedReplyEpoch: Long? = null,
         expectedPathStamp: String? = null,
     ): DesktopDeleteMessageResult {
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        return runtime.mutex.withLock {
-            if (runtime.activeJob?.isActive == true) {
-                throw ConflictException("Cannot delete message while generating")
+        return withRuntime(conversationId) { runtime ->
+            runtime.mutex.withLock {
+                if (runtime.activeJob?.isActive == true) {
+                    throw ConflictException("Cannot delete message while generating")
+                }
+                val current = conversationStore.getConversation(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
+                val node = current.getMessageNodeByMessageId(messageId)
+                    ?: throw NotFoundException("Message not found")
+                if (expectedSelection != null && node.currentMessage.id != expectedSelection) {
+                    historyChanged()
+                }
+                val result = conversationStore.deleteMessage(conversationId, messageId)
+                runtime.liveState.value = DesktopLiveConversationState(
+                    conversation = result.conversation,
+                    isGenerating = false,
+                    replyMessageId = null,
+                )
+                result
             }
-            val current = conversationStore.getConversation(conversationId)
-                ?: throw NotFoundException("Conversation not found")
-            verifyReplyPath(current, expectedReplyEpoch, expectedPathStamp)
-            val node = current.getMessageNodeByMessageId(messageId)
-                ?: throw NotFoundException("Message not found")
-            if (expectedSelection != null && node.currentMessage.id != expectedSelection) {
-                historyChanged()
-            }
-            val result = conversationStore.deleteMessage(conversationId, messageId)
-            runtime.liveState.value = DesktopLiveConversationState(
-                conversation = result.conversation,
-                isGenerating = false,
-                replyMessageId = null,
-            )
-            result
         }
     }
 
     suspend fun restoreMessage(conversationId: Uuid, undoToken: String): DesktopConversation {
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        return runtime.mutex.withLock {
-            if (runtime.activeJob?.isActive == true) {
-                throw ConflictException("Cannot restore message while generating")
+        return withRuntime(conversationId) { runtime ->
+            runtime.mutex.withLock {
+                if (runtime.activeJob?.isActive == true) {
+                    throw ConflictException("Cannot restore message while generating")
+                }
+                val restored = conversationStore.restoreMessage(conversationId, undoToken)
+                runtime.liveState.value = DesktopLiveConversationState(restored, isGenerating = false, replyMessageId = null)
+                restored
             }
-            val restored = conversationStore.restoreMessage(conversationId, undoToken)
-            runtime.liveState.value = DesktopLiveConversationState(restored, isGenerating = false, replyMessageId = null)
-            restored
         }
     }
 
     suspend fun refreshFromStore(conversationId: Uuid, updated: DesktopConversation) {
-        val runtime = runtimes[conversationId] ?: return
-        runtime.mutex.withLock {
-            if (runtime.activeJob?.isActive != true) {
-                runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
-            } else {
-                // Keep streaming node intact while reflecting metadata updates like title/pin/folder
-                runtime.liveState.update { cur ->
-                    cur?.copy(
-                        conversation = cur.conversation.copy(
-                            title = updated.title,
-                            isPinned = updated.isPinned,
-                            customSystemPrompt = updated.customSystemPrompt,
-                            folderId = updated.folderId,
-                            assistantId = updated.assistantId,
-                            revision = maxOf(cur.conversation.revision, updated.revision),
-                            updateAt = maxOf(cur.conversation.updateAt, updated.updateAt),
-                        ),
-                    )
+        withExistingRuntime(conversationId) { runtime ->
+            runtime.mutex.withLock {
+                if (runtime.activeJob?.isActive != true) {
+                    runtime.liveState.value = DesktopLiveConversationState(updated, isGenerating = false, replyMessageId = null)
+                } else {
+                    // Keep streaming node intact while reflecting metadata updates like title/pin/folder
+                    runtime.liveState.update { cur ->
+                        cur?.copy(
+                            conversation = cur.conversation.copy(
+                                title = updated.title,
+                                isPinned = updated.isPinned,
+                                customSystemPrompt = updated.customSystemPrompt,
+                                folderId = updated.folderId,
+                                assistantId = updated.assistantId,
+                                revision = maxOf(cur.conversation.revision, updated.revision),
+                                updateAt = maxOf(cur.conversation.updateAt, updated.updateAt),
+                            ),
+                        )
+                    }
+                    runtime.activeFolderId = updated.folderId
                 }
-                runtime.activeFolderId = updated.folderId
             }
         }
     }
 
     suspend fun stopGeneration(conversationId: Uuid, replyId: Uuid? = null) {
-        val runtime = runtimes[conversationId] ?: return
-        if (replyId != null && !isGenerating(conversationId, replyId)) {
-            throw ConflictException("Reply changed")
+        withExistingRuntime(conversationId) { runtime ->
+            if (replyId != null && !isGenerating(conversationId, replyId)) {
+                throw ConflictException("Reply changed")
+            }
+            val job = runtime.activeJob ?: return@withExistingRuntime
+            job.cancel()
+            withTimeoutOrNull(5_000L) { job.join() }
         }
-        val job = runtime.activeJob ?: return
-        job.cancel()
-        withTimeoutOrNull(5_000L) { job.join() }
     }
 
     suspend fun softDeleteConversation(conversationId: Uuid): Long {
-        stopGeneration(conversationId)
-        val result = conversationStore.softDeleteConversation(conversationId)
-        runtimes.remove(conversationId)?.let { rt ->
+        var retiredRuntime: ConversationRuntime? = null
+        runtimes.compute(conversationId) { _, existing ->
+            if (existing != null) {
+                existing.retired = true
+                existing.streamClosed.value = true
+                retiredRuntime = existing
+            }
+            null
+        }
+        retiredRuntime?.let { rt ->
             rt.activeTitleJob?.cancel()
+            val job = rt.activeJob
+            if (job != null && job.isActive) {
+                job.cancel()
+                withTimeoutOrNull(5_000L) { job.join() }
+            }
             rt.errors.value = emptyList()
+            rt.liveState.value = null
+        }
+        val result = conversationStore.softDeleteConversation(conversationId)
+        // Second retirement pass closes any runtime attached concurrently while awaiting job.join()
+        // before softDeleteConversation committed to SQLite.
+        var lateRuntime: ConversationRuntime? = null
+        runtimes.compute(conversationId) { _, existing ->
+            if (existing != null) {
+                existing.retired = true
+                existing.streamClosed.value = true
+                lateRuntime = existing
+            }
+            null
+        }
+        lateRuntime?.let { rt ->
+            rt.activeTitleJob?.cancel()
+            rt.activeJob?.cancel()
+            rt.errors.value = emptyList()
+            rt.liveState.value = null
         }
         return result.generation
     }
 
+    suspend fun deleteConversationsOfAssistant(assistantId: Uuid) {
+        val ids = conversationStore.listConversations(assistantId).map { it.id }
+        for (id in ids) {
+            try {
+                softDeleteConversation(id)
+            } catch (_: NotFoundException) {
+                // Already soft-deleted concurrently
+            }
+        }
+    }
+
     suspend fun restoreConversation(conversationId: Uuid, generation: Long): DesktopConversation {
         val restored = conversationStore.restoreConversation(conversationId, generation)
-        runtimes[conversationId]?.let { rt ->
+        withExistingRuntime(conversationId) { rt ->
             rt.liveState.value = DesktopLiveConversationState(restored, isGenerating = false, replyMessageId = null)
         }
         return restored
     }
 
     fun triggerTitleGeneration(conversationId: Uuid, force: Boolean = false) {
-        val runtime = runtimes.computeIfAbsent(conversationId) { ConversationRuntime(conversationId) }
-        val prev = runtime.activeTitleJob
-        if (prev?.isActive == true && !force) return
-        prev?.cancel()
-        runtime.activeTitleJob = scope.launch {
-            runCatching { generateTitleInternal(conversationId, force) }
-                .onFailure { err ->
-                    if (err !is CancellationException) {
-                        logger.warn("Title generation failed for conversation {}", conversationId, err)
+        if (shuttingDown.get()) return
+        withRuntime(conversationId) { runtime ->
+            val prev = runtime.activeTitleJob
+            if (prev?.isActive == true && !force) return@withRuntime
+            prev?.cancel()
+            if (!retainRuntime(runtime)) return@withRuntime
+            var completionRegistered = false
+            try {
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        runCatching { generateTitleInternal(conversationId, force) }
+                            .onFailure { err ->
+                                if (err !is CancellationException) {
+                                    logger.warn("Title generation failed for conversation {}", conversationId, err)
+                                }
+                            }
+                    } finally {
+                        if (runtime.activeTitleJob === coroutineContext[Job]) {
+                            runtime.activeTitleJob = null
+                        }
                     }
                 }
+                job.invokeOnCompletion {
+                    if (runtime.activeTitleJob === job) {
+                        runtime.activeTitleJob = null
+                    }
+                    releaseRuntime(runtime)
+                }
+                completionRegistered = true
+                runtime.activeTitleJob = job
+                job.start()
+            } catch (t: Throwable) {
+                if (!completionRegistered) {
+                    releaseRuntime(runtime)
+                }
+                throw t
+            }
         }
     }
 
@@ -672,6 +864,7 @@ class DesktopChatCoordinator(
      * Cancels all in-flight generations and awaits their NonCancellable persistence up to [gracePeriodMs].
      */
     suspend fun shutdown(gracePeriodMs: Long = 5_000L) {
+        shuttingDown.set(true)
         val titleJobs = runtimes.values.mapNotNull { it.activeTitleJob?.takeIf { job -> !job.isCompleted } }
         val generationJobs = activeGenerationJobs.filter { !it.isCompleted }
         titleJobs.forEach { it.cancel() }
@@ -682,6 +875,7 @@ class DesktopChatCoordinator(
             }
         }
         scope.cancel()
+        runtimes.values.forEach { it.streamClosed.value = true }
     }
 
     // ---------- Internal generation orchestration ----------
@@ -776,96 +970,115 @@ class DesktopChatCoordinator(
         )
 
         runtime.mutex.withLock {
-            runtime.activeReplyId = replyId
-            runtime.activeFolderId = baseConversation.folderId
-            runtime.liveState.value = DesktopLiveConversationState(
-                conversation = streamingBase,
-                isGenerating = true,
-                replyMessageId = replyId,
-            )
-            markGenerating(conversationId, baseConversation.assistantId, generating = true)
+            if (shuttingDown.get() || runtime.retired) return null
+            if (!retainRuntime(runtime)) return null
+            var completionRegistered = false
+            try {
+                runtime.activeReplyId = replyId
+                runtime.activeFolderId = baseConversation.folderId
+                runtime.liveState.value = DesktopLiveConversationState(
+                    conversation = streamingBase,
+                    isGenerating = true,
+                    replyMessageId = replyId,
+                )
+                markGenerating(conversationId, baseConversation.assistantId, generating = true)
 
-            val job = scope.launch(start = CoroutineStart.LAZY) {
-                var retainedOnCancel = false
-                try {
-                    val result = streamExecutor.execute(
-                        provider = provider,
-                        providerSetting = effectiveProviderSetting,
-                        model = model,
-                        history = requestMessages,
-                        initialAssistant = initialAssistant,
-                        params = params,
-                        config = stepConfig,
-                        onPreview = { previewMessages, _ ->
-                            val previewAssistant = previewMessages.last().copy(contextLength = model.contextLength)
-                            runtime.liveState.update { current ->
-                                if (current == null || !current.isGenerating || current.replyMessageId != replyId) {
-                                    current
-                                } else {
-                                    current.copy(
-                                        conversation = replaceStreamingAssistantMessage(
-                                            conversation = current.conversation,
-                                            replyNodeId = replyNodeId,
-                                            assistantMessage = previewAssistant,
-                                            updateAt = nowMillis(),
-                                        ),
-                                    )
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    var retainedOnCancel = false
+                    try {
+                        val result = streamExecutor.execute(
+                            provider = provider,
+                            providerSetting = effectiveProviderSetting,
+                            model = model,
+                            history = requestMessages,
+                            initialAssistant = initialAssistant,
+                            params = params,
+                            config = stepConfig,
+                            onPreview = { previewMessages, _ ->
+                                val previewAssistant = previewMessages.last().copy(contextLength = model.contextLength)
+                                runtime.liveState.update { current ->
+                                    if (current == null || !current.isGenerating || current.replyMessageId != replyId) {
+                                        current
+                                    } else {
+                                        current.copy(
+                                            conversation = replaceStreamingAssistantMessage(
+                                                conversation = current.conversation,
+                                                replyNodeId = replyNodeId,
+                                                assistantMessage = previewAssistant,
+                                                updateAt = nowMillis(),
+                                            ),
+                                        )
+                                    }
                                 }
+                            },
+                            onRetryStatus = { status ->
+                                updateRetryStatusNotice(runtime, status)
+                            },
+                            onCancelledRetained = { retainedMessages ->
+                                retainedOnCancel = true
+                                val retainedAssistant = retainedMessages.last()
+                                    .finishReasoning()
+                                    .copy(contextLength = model.contextLength)
+                                val committed = conversationStore.commitAssistantReply(
+                                    conversationId = conversationId,
+                                    assistantMessage = retainedAssistant,
+                                    targetNodeId = replyNodeId,
+                                    appendAsCandidate = appendAsCandidate,
+                                    changeKind = if (appendAsCandidate) {
+                                        DesktopConversationStore.CHANGE_REGENERATE
+                                    } else {
+                                        DesktopConversationStore.CHANGE_REPLY_COMPLETE
+                                    },
+                                )
+                                updateRetryStatusNotice(runtime, null)
+                                runtime.liveState.value = DesktopLiveConversationState(
+                                    conversation = committed,
+                                    isGenerating = false,
+                                    replyMessageId = null,
+                                )
+                            },
+                        )
+
+                        val finalAssistant = result.assistantMessage
+                            .finishReasoning()
+                            .copy(contextLength = model.contextLength)
+                        val committed = conversationStore.commitAssistantReply(
+                            conversationId = conversationId,
+                            assistantMessage = finalAssistant,
+                            targetNodeId = replyNodeId,
+                            appendAsCandidate = appendAsCandidate,
+                            changeKind = if (appendAsCandidate) {
+                                DesktopConversationStore.CHANGE_REGENERATE
+                            } else {
+                                DesktopConversationStore.CHANGE_REPLY_COMPLETE
+                            },
+                        )
+                        updateRetryStatusNotice(runtime, null)
+                        runtime.liveState.value = DesktopLiveConversationState(
+                            conversation = committed,
+                            isGenerating = false,
+                            replyMessageId = null,
+                        )
+
+                        maybeAutoTitleAfterReply(committed, result.conversationTitle)
+                    } catch (_: CancellationException) {
+                        updateRetryStatusNotice(runtime, null)
+                        if (!retainedOnCancel) {
+                            val dbLatest = runCatching { conversationStore.getConversation(conversationId) }.getOrNull()
+                            if (dbLatest != null) {
+                                runtime.liveState.value = DesktopLiveConversationState(
+                                    conversation = dbLatest,
+                                    isGenerating = false,
+                                    replyMessageId = null,
+                                )
                             }
-                        },
-                        onRetryStatus = { status ->
-                            updateRetryStatusNotice(runtime, status)
-                        },
-                        onCancelledRetained = { retainedMessages ->
-                            retainedOnCancel = true
-                            val retainedAssistant = retainedMessages.last()
-                                .finishReasoning()
-                                .copy(contextLength = model.contextLength)
-                            val committed = conversationStore.commitAssistantReply(
-                                conversationId = conversationId,
-                                assistantMessage = retainedAssistant,
-                                targetNodeId = replyNodeId,
-                                appendAsCandidate = appendAsCandidate,
-                                changeKind = if (appendAsCandidate) {
-                                    DesktopConversationStore.CHANGE_REGENERATE
-                                } else {
-                                    DesktopConversationStore.CHANGE_REPLY_COMPLETE
-                                },
-                            )
-                            updateRetryStatusNotice(runtime, null)
-                            runtime.liveState.value = DesktopLiveConversationState(
-                                conversation = committed,
-                                isGenerating = false,
-                                replyMessageId = null,
-                            )
-                        },
-                    )
-
-                    val finalAssistant = result.assistantMessage
-                        .finishReasoning()
-                        .copy(contextLength = model.contextLength)
-                    val committed = conversationStore.commitAssistantReply(
-                        conversationId = conversationId,
-                        assistantMessage = finalAssistant,
-                        targetNodeId = replyNodeId,
-                        appendAsCandidate = appendAsCandidate,
-                        changeKind = if (appendAsCandidate) {
-                            DesktopConversationStore.CHANGE_REGENERATE
-                        } else {
-                            DesktopConversationStore.CHANGE_REPLY_COMPLETE
-                        },
-                    )
-                    updateRetryStatusNotice(runtime, null)
-                    runtime.liveState.value = DesktopLiveConversationState(
-                        conversation = committed,
-                        isGenerating = false,
-                        replyMessageId = null,
-                    )
-
-                    maybeAutoTitleAfterReply(committed, result.conversationTitle)
-                } catch (_: CancellationException) {
-                    updateRetryStatusNotice(runtime, null)
-                    if (!retainedOnCancel) {
+                        }
+                    } catch (error: Throwable) {
+                        updateRetryStatusNotice(runtime, null)
+                        val secrets = DesktopSecretMasker.secretsOf(effectiveProviderSetting)
+                        val rawMessage = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                        val safeMessage = DesktopSecretMasker.mask(rawMessage, secrets)
+                        logger.warn("Generation failed for conversation {}: {}", conversationId, safeMessage)
                         val dbLatest = runCatching { conversationStore.getConversation(conversationId) }.getOrNull()
                         if (dbLatest != null) {
                             runtime.liveState.value = DesktopLiveConversationState(
@@ -874,35 +1087,39 @@ class DesktopChatCoordinator(
                                 replyMessageId = null,
                             )
                         }
+                        recordFailureError(runtime, message = safeMessage)
+                    } finally {
+                        if (runtime.activeReplyId == replyId) {
+                            runtime.activeReplyId = null
+                            runtime.activeJob = null
+                            runtime.activeFolderId = null
+                        }
+                        markGenerating(conversationId, baseConversation.assistantId, generating = false)
                     }
-                } catch (error: Throwable) {
-                    updateRetryStatusNotice(runtime, null)
-                    val secrets = DesktopSecretMasker.secretsOf(effectiveProviderSetting)
-                    val rawMessage = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
-                    val safeMessage = DesktopSecretMasker.mask(rawMessage, secrets)
-                    logger.warn("Generation failed for conversation {}: {}", conversationId, safeMessage)
-                    val dbLatest = runCatching { conversationStore.getConversation(conversationId) }.getOrNull()
-                    if (dbLatest != null) {
-                        runtime.liveState.value = DesktopLiveConversationState(
-                            conversation = dbLatest,
-                            isGenerating = false,
-                            replyMessageId = null,
-                        )
+                }
+                activeGenerationJobs.add(job)
+                job.invokeOnCompletion {
+                    activeGenerationJobs.remove(job)
+                    if (runtime.activeJob === job) {
+                        runtime.activeJob = null
                     }
-                    recordFailureError(runtime, message = safeMessage)
-                } finally {
+                    releaseRuntime(runtime)
+                }
+                completionRegistered = true
+                runtime.activeJob = job
+                job.start()
+            } catch (t: Throwable) {
+                if (!completionRegistered) {
                     if (runtime.activeReplyId == replyId) {
                         runtime.activeReplyId = null
                         runtime.activeJob = null
                         runtime.activeFolderId = null
                     }
                     markGenerating(conversationId, baseConversation.assistantId, generating = false)
+                    releaseRuntime(runtime)
                 }
+                throw t
             }
-            activeGenerationJobs.add(job)
-            job.invokeOnCompletion { activeGenerationJobs.remove(job) }
-            runtime.activeJob = job
-            job.start()
         }
         return replyId
     }

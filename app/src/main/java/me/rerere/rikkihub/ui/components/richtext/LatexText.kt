@@ -49,6 +49,15 @@ private val splitDrawableCache = object : LinkedHashMap<SplitLatexCacheKey, List
         size > MAX_SPLIT_CACHE_ENTRIES
 }
 
+internal fun clearLatexCaches() {
+    synchronized(drawableCacheLock) {
+        drawableCache.clear()
+    }
+    synchronized(splitCacheLock) {
+        splitDrawableCache.clear()
+    }
+}
+
 fun assumeLatexSize(latex: String, fontSize: Float): Rect {
     val normalized = processLatex(latex)
     if (normalized.isEmpty()) return Rect(0, 0, 0, 0)
@@ -91,8 +100,6 @@ fun LatexText(
                     background = mergedStyle.background.toArgb(),
                 )
             }
-        }.onFailure {
-            it.printStackTrace()
         }.getOrNull()
     }
 
@@ -152,8 +159,6 @@ fun getLatexDrawable(
                     }
                 }
         }
-    }.onFailure {
-        it.printStackTrace()
     }.getOrNull()
 }
 
@@ -190,8 +195,6 @@ fun splitLatex(
                 }
             }
         }
-    }.onFailure {
-        it.printStackTrace()
     }.getOrElse { emptyList() }
 }
 

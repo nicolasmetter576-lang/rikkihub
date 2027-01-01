@@ -53,7 +53,9 @@ import {
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import {
   DISTILL_QUERY_KEYS,
+  flushDistillLocalDraft,
   readDistillLocalDraft,
+  scheduleDistillLocalDraft,
   useBeforeUnloadGuard,
   writeDistillLocalDraft,
 } from "@overlay/lib/distill-state";
@@ -1333,22 +1335,72 @@ export function DistillSourcePanel({
   const effectiveDraftId = style?.id ?? draftId ?? null;
   const draftKey = effectiveDraftId ? `distill:source:${effectiveDraftId}` : "distill:source:new";
 
-  const [rawSessionDraft, setRawSessionDraft] = usePanelDraft<PersistedSourceDraft>(draftKey, {
-    persist: true,
-  });
+  const [rawSessionDraft, setRawSessionDraft] = usePanelDraft<PersistedSourceDraft>(draftKey);
   const rawSavedDraft = React.useMemo(
     () => rawSessionDraft ?? readDistillLocalDraft<PersistedSourceDraft>(draftKey),
     [draftKey, rawSessionDraft],
   );
   const draftKeyRef = React.useRef(draftKey);
   draftKeyRef.current = draftKey;
+  const clearLegacyPanelDraftStorage = React.useCallback((key: string) => {
+    if (typeof window === "undefined" || !key) return;
+    try {
+      window.sessionStorage.removeItem("rikkihub:panel-draft:" + key);
+    } catch {
+      /* Storage unavailable. */
+    }
+  }, []);
   const setRawSavedDraft = React.useCallback(
-    (next: PersistedSourceDraft | undefined, destination?: string) => {
+    (
+      next: PersistedSourceDraft | undefined,
+      destination?: string,
+      options?: { immediate?: boolean },
+    ) => {
+      const sourceKey = draftKeyRef.current;
+      const targetKey = destination ?? sourceKey;
       setRawSessionDraft(next, destination);
-      writeDistillLocalDraft(destination ?? draftKeyRef.current, next);
+      if (destination && destination !== sourceKey) {
+        writeDistillLocalDraft(sourceKey, undefined);
+        clearLegacyPanelDraftStorage(sourceKey);
+      }
+      if (next === undefined || options?.immediate) {
+        writeDistillLocalDraft(targetKey, next);
+        clearLegacyPanelDraftStorage(targetKey);
+      } else {
+        scheduleDistillLocalDraft(targetKey, next);
+      }
     },
-    [setRawSessionDraft],
+    [clearLegacyPanelDraftStorage, setRawSessionDraft],
   );
+  React.useEffect(() => {
+    const flushCurrent = () => {
+      if (flushDistillLocalDraft(draftKey)) {
+        clearLegacyPanelDraftStorage(draftKey);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        flushCurrent();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", flushCurrent);
+      window.addEventListener("beforeunload", flushCurrent);
+    }
+    return () => {
+      flushCurrent();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", flushCurrent);
+        window.removeEventListener("beforeunload", flushCurrent);
+      }
+    };
+  }, [clearLegacyPanelDraftStorage, draftKey]);
   const savedDraft = isPersistedSourceDraft(rawSavedDraft) ? rawSavedDraft : undefined;
 
   const baselineValues = React.useMemo(
@@ -1444,6 +1496,7 @@ export function DistillSourcePanel({
         | undefined
         | ((prev: PersistedSourceDraft | undefined) => PersistedSourceDraft | undefined),
       destination?: string,
+      options?: { immediate?: boolean },
     ) => {
       const resolved = typeof next === "function" ? next(latestDraftRef.current) : next;
       latestDraftRef.current = resolved;
@@ -1452,7 +1505,7 @@ export function DistillSourcePanel({
       } else {
         latestStateRef.current = latestBaselineRef.current;
       }
-      setRawSavedDraft(resolved, destination);
+      setRawSavedDraft(resolved, destination, options);
     },
     [setRawSavedDraft],
   );
@@ -1651,6 +1704,7 @@ export function DistillSourcePanel({
       silent?: boolean;
       forceOverwriteFields?: string[];
     }): Promise<DistillStyleDetail | null> => {
+      flushDistillLocalDraft(latestDraftKeyRef.current);
       return runSerialized(async (): Promise<DistillStyleDetail | null> => {
         const templatesNow = latestTemplatesRef.current;
         const defaultTemplateIdNow = latestConfigRef.current?.defaultTemplateId;
@@ -1708,7 +1762,7 @@ export function DistillSourcePanel({
               pendingCreatePlan: plan,
               pendingCreateOperationId: createOpId,
             };
-            commitDraft(withPlan);
+            commitDraft(withPlan, undefined, { immediate: true });
             activeDraft = withPlan;
 
             const trimmedName = activeDraft.current.name.trim();
@@ -1866,7 +1920,7 @@ export function DistillSourcePanel({
                 if (!options?.silent) toast.success(t("source.draftSaved"));
                 return created;
               }
-              commitDraft(postCreateDraft, destinationKey);
+              commitDraft(postCreateDraft, destinationKey, { immediate: true });
               activeDraft = postCreateDraft;
               // Fall through to Phase 2 to flush edits typed while creation was in flight.
             } else {
@@ -1892,7 +1946,7 @@ export function DistillSourcePanel({
                 dirty: true,
               };
               onStyleCreated(created);
-              commitDraft(adoptedDraft, destinationKey);
+              commitDraft(adoptedDraft, destinationKey, { immediate: true });
               activeDraft = adoptedDraft;
             }
           }
@@ -2155,6 +2209,7 @@ export function DistillSourcePanel({
    */
   const flushForAction = React.useCallback(
     async (options?: { usingMaterial?: boolean }): Promise<DistillStyleDetail | null> => {
+      flushDistillLocalDraft(latestDraftKeyRef.current);
       const confirmed = await persistDraftNow({ silent: true });
       if (!confirmed) return null;
 

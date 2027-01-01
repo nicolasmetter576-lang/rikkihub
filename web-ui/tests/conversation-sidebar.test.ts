@@ -194,6 +194,10 @@ test("collapsed rail lists conversations by their first character, pinned first"
   assert.match(rail, /aria-current="true"[^>]*>B</, "active conversation is marked");
   // The rail group is only visible in icon mode; the full list is hidden there.
   assert.match(html, /hidden min-h-0 flex-1 flex-col px-0 group-data-\[collapsible=icon\]:flex/);
+
+  // Expanded sidebar does not mount a hidden duplicate ConversationRail DOM copy.
+  const expandedHtml = renderSidebar(true, { conversations, activeId: "1" });
+  assert.equal(expandedHtml.includes('data-testid="conversation-rail"'), false);
 });
 
 test("the chat header lives in the chat pane, one 45px row", async () => {

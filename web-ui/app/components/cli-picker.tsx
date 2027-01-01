@@ -135,7 +135,7 @@ export function CliPicker({
           <p className="font-medium wrap-anywhere">
             {location && `${location.name} · `}
             {inFreehand && "Freehand · "}
-            {remote ? (location && remoteHostBadgeText(location)) || "SSH" : t("workspace:freehand.phone")}
+            {remote ? (location && remoteHostBadgeText(location)) || "SSH" : t("common:chat_core.workspace_freehand_phone")}
           </p>
         )}
         {agentId === "builtin:agy" && identity && (

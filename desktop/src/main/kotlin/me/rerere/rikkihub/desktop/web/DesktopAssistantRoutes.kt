@@ -18,6 +18,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.desktop.chat.DesktopChatCoordinator
 import me.rerere.rikkihub.desktop.storage.DesktopConversationStore
 import me.rerere.rikkihub.desktop.storage.DesktopNotePreset
 import me.rerere.rikkihub.desktop.storage.DesktopSettingsJson
@@ -29,6 +30,7 @@ import java.util.Locale
 fun Route.desktopAssistantRoutes(
     settingsStore: DesktopSettingsStore,
     conversationStore: DesktopConversationStore,
+    coordinator: DesktopChatCoordinator,
 ) {
     route("/settings") {
         post("/assistant") {
@@ -159,7 +161,7 @@ fun Route.desktopAssistantRoutes(
             val id = call.parameters["id"].toDesktopUuid("assistantId")
             val deleted = settingsStore.deleteAssistant(id)
             if (!deleted) throw NotFoundException("Assistant not found")
-            conversationStore.deleteConversationsOfAssistant(id)
+            coordinator.deleteConversationsOfAssistant(id)
             call.respond(HttpStatusCode.NoContent)
         }
 

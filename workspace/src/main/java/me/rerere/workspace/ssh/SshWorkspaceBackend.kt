@@ -1,6 +1,9 @@
 package me.rerere.workspace.ssh
 
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import kotlinx.coroutines.CancellationException
@@ -63,6 +66,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileSystems
 import java.nio.file.Files
@@ -72,6 +76,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 
 /**
  * Pure on-demand SSH/SFTP [WorkspaceBackend] for remote PC directories (Normal / Harness modes).
@@ -85,6 +90,9 @@ class SshWorkspaceBackend(
 ) : WorkspaceBackend {
     private val rootMutexes = ConcurrentHashMap<String, Mutex>()
     private val random = SecureRandom()
+    private val remoteHashCapabilities = ConcurrentHashMap<String, CachedRemoteHashCapability>()
+    private val remoteHashProbeLocks = ConcurrentHashMap<String, Any>()
+    private val activeTempPaths = ConcurrentHashMap.newKeySet<String>()
 
     private fun <T> withRootLock(root: String, block: () -> T): T {
         val mutex = rootMutexes.computeIfAbsent(root) { Mutex() }
@@ -106,10 +114,12 @@ class SshWorkspaceBackend(
     override fun workspaceExists(root: String): Boolean = true
 
     internal fun evictConnection(root: String) {
+        remoteHashCapabilities.remove(root)
         pool.evict(root)
     }
 
     override fun deleteWorkspace(root: String): Boolean {
+        remoteHashCapabilities.remove(root)
         pool.evict(root)
         return localBackend.deleteWorkspace(root)
     }
@@ -388,9 +398,15 @@ class SshWorkspaceBackend(
         sftp.get(SshRemotePaths.sftpLiteral(file), out)
     }
 
-    private fun linkedRevision(sftp: ChannelSftp, remote: String): String? {
+    private fun linkedRevision(root: String, sftp: ChannelSftp, target: SshTarget, remote: String): String? {
         val attrs = lstatOrNull(sftp, remote) ?: return null
         require(attrs.isReg && !attrs.isLink)
+        // Always compute fresh per checkpoint (never cached across checkpoints); fall back seamlessly to SFTP.
+        remoteSha256RegularFileOrNull(root, sftp, target, remote, attrs)?.let { return it }
+        return streamSftpSha256(sftp, remote)
+    }
+
+    private fun streamSftpSha256(sftp: ChannelSftp, remote: String): String {
         val hash = java.security.MessageDigest.getInstance("SHA-256")
         sftp.get(SshRemotePaths.sftpLiteral(remote)).use { input ->
             val bytes = ByteArray(64 * 1024)
@@ -409,48 +425,50 @@ class SshWorkspaceBackend(
     ) = withRootLock(root) {
         pool.withSftp(root) { sftp, target ->
             val dest = transferPath(sftp, target, path, createParents = expectedHash == null)
-            if (linkedRevision(sftp, dest) != expectedHash) throw WorkspaceFileRevisionConflictException()
+            if (linkedRevision(root, sftp, target, dest) != expectedHash) throw WorkspaceFileRevisionConflictException()
             val resumable = size >= 1024 * 1024 && resumeId != null
             val temp = if (resumable) {
                 val token = workspaceRevision("$resumeId/$hash/$path".toByteArray())
                 dest.substringBeforeLast('/', "") + "/" + TMP_PREFIX + token
             } else siblingTemp(dest)
-            val partial = lstatOrNull(sftp, temp)
-            if (partial != null) {
-                // Neither the remote length nor a previous job's progress proves a resumable prefix.
-                require(resumable && partial.isReg && !partial.isLink && partial.size in 0..size)
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                val buffer = ByteArray(64 * 1024)
-                var left = partial.size
-                while (left > 0) {
-                    val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
-                    require(n > 0)
-                    digest.update(buffer, 0, n)
-                    left -= n
+            withActiveTempPath(temp) {
+                val partial = lstatOrNull(sftp, temp)
+                if (partial != null) {
+                    // Neither the remote length nor a previous job's progress proves a resumable prefix.
+                    require(resumable && partial.isReg && !partial.isLink && partial.size in 0..size)
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(64 * 1024)
+                    var left = partial.size
+                    while (left > 0) {
+                        val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                        require(n > 0)
+                        digest.update(buffer, 0, n)
+                        left -= n
+                    }
+                    check(linkedRevision(root, sftp, target, temp) == digest.digest().toHexString())
                 }
-                check(linkedRevision(sftp, temp) == digest.digest().toHexString())
-            }
-            var retain = false
-            try {
-                val mode = if (partial != null) ChannelSftp.APPEND else ChannelSftp.OVERWRITE
-                sftp.put(SshRemotePaths.sftpLiteral(temp), mode).use { input.copyTo(it) }
-                check(linkedRevision(sftp, temp) == hash)
-                val original = lstatOrNull(sftp, dest)
-                if (original != null && expectedHash != null) {
-                    sftp.chmod(original.permissions and 0x1ff, SshRemotePaths.sftpLiteral(temp))
+                var retain = false
+                try {
+                    val mode = if (partial != null) ChannelSftp.APPEND else ChannelSftp.OVERWRITE
+                    sftp.put(SshRemotePaths.sftpLiteral(temp), mode).use { input.copyTo(it) }
+                    check(linkedRevision(root, sftp, target, temp) == hash)
+                    val original = lstatOrNull(sftp, dest)
+                    if (original != null && expectedHash != null) {
+                        sftp.chmod(original.permissions and 0x1ff, SshRemotePaths.sftpLiteral(temp))
+                    }
+                    if (linkedRevision(root, sftp, target, transferPath(sftp, target, path)) != expectedHash) {
+                        throw WorkspaceFileRevisionConflictException()
+                    }
+                    if (expectedHash == null) {
+                        sftp.rename(SshRemotePaths.sftpLiteral(temp), SshRemotePaths.sftpLiteral(dest))
+                    } else replaceFromTemp(sftp, temp, dest)
+                    check(linkedRevision(root, sftp, target, dest) == hash)
+                } catch (failure: Throwable) {
+                    retain = resumable && (failure is IOException || failure is SftpException)
+                    throw failure
+                } finally {
+                    if (!retain) runCatching { sftp.rm(SshRemotePaths.sftpLiteral(temp)) }
                 }
-                if (linkedRevision(sftp, transferPath(sftp, target, path)) != expectedHash) {
-                    throw WorkspaceFileRevisionConflictException()
-                }
-                if (expectedHash == null) {
-                    sftp.rename(SshRemotePaths.sftpLiteral(temp), SshRemotePaths.sftpLiteral(dest))
-                } else replaceFromTemp(sftp, temp, dest)
-                check(linkedRevision(sftp, dest) == hash)
-            } catch (failure: Throwable) {
-                retain = resumable && (failure is IOException || failure is SftpException)
-                throw failure
-            } finally {
-                if (!retain) runCatching { sftp.rm(SshRemotePaths.sftpLiteral(temp)) }
             }
         }
     }
@@ -458,7 +476,7 @@ class SshWorkspaceBackend(
     fun deleteMatchingFile(root: String, path: String, expectedHash: String) = withRootLock(root) {
         pool.withSftp(root) { sftp, target ->
             val file = transferPath(sftp, target, path)
-            if (linkedRevision(sftp, file) != expectedHash) throw WorkspaceFileRevisionConflictException()
+            if (linkedRevision(root, sftp, target, file) != expectedHash) throw WorkspaceFileRevisionConflictException()
             sftp.rm(SshRemotePaths.sftpLiteral(file))
         }
     }
@@ -750,6 +768,26 @@ class SshWorkspaceBackend(
                     BoundedRootfsInputStream(sftp.get(SshRemotePaths.sftpLiteral(sftpFile)), maxBytes).use(read)
                 }
             }
+        }
+    }
+
+    override fun rootfsFileSha256OrNull(root: String, path: String, mounts: WorkspaceMountSelection): String? {
+        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
+            is SshRemotePaths.LocalMountClassification.Rejected,
+            is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly,
+            -> null
+            is SshRemotePaths.LocalMountClassification.ProceedRemote -> runCatching {
+                pool.withSftp(root) { sftp, t ->
+                    val rel = requireRemoteRel(t, route.cleanGuest, path, mounts.filesScope)
+                    mounts.filesScope?.let { scope ->
+                        verifyScopedSftpPath(sftp, t, scope, rel, ScopedSftpCheckMode.READ_OR_LIST)
+                    }
+                    val sftpFile = sftpPath(t, rel)
+                    val attrs = lstatOrNull(sftp, sftpFile) ?: return@withSftp null
+                    if (!attrs.isReg || attrs.isLink) return@withSftp null
+                    remoteSha256RegularFileOrNull(root, sftp, t, sftpFile, attrs)
+                }
+            }.getOrNull()
         }
     }
 
@@ -1813,29 +1851,31 @@ class SshWorkspaceBackend(
         val parentDir = sftpTarget.substringBeforeLast('/', "/")
         val tmpName = newTempName()
         val tmpPath = "${parentDir.trimEnd('/')}/$tmpName"
-        try {
-            ByteArrayInputStream(bytes).use { input ->
-                sftp.put(input, SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE)
+        return withActiveTempPath(tmpPath) {
+            try {
+                ByteArrayInputStream(bytes).use { input ->
+                    sftp.put(input, SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE)
+                }
+                val writtenAttrs = statOrNull(sftp, tmpPath)
+                    ?: throw IOException("Remote temp file missing after upload: $rel")
+                if (writtenAttrs.size != bytes.size.toLong()) {
+                    throw IOException("Incomplete remote write (${writtenAttrs.size}/${bytes.size} bytes): $rel")
+                }
+                beforeReplace()
+                replaceFromTemp(sftp, tmpPath, sftpTarget)
+                cleanupOldTemps(sftp, parentDir, TempFileKind.ATOMIC_16)
+                val finalAttrs = statOrNull(sftp, sftpTarget) ?: writtenAttrs
+                WorkspaceFileEntry(
+                    path = rel,
+                    name = rel.substringAfterLast('/'),
+                    isDirectory = false,
+                    sizeBytes = finalAttrs.size,
+                    updatedAt = finalAttrs.mTime * 1000L,
+                )
+            } catch (t: Throwable) {
+                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
+                throw t
             }
-            val writtenAttrs = statOrNull(sftp, tmpPath)
-                ?: throw IOException("Remote temp file missing after upload: $rel")
-            if (writtenAttrs.size != bytes.size.toLong()) {
-                throw IOException("Incomplete remote write (${writtenAttrs.size}/${bytes.size} bytes): $rel")
-            }
-            beforeReplace()
-            replaceFromTemp(sftp, tmpPath, sftpTarget)
-            cleanupOldTemps(sftp, parentDir)
-            val finalAttrs = statOrNull(sftp, sftpTarget) ?: writtenAttrs
-            return WorkspaceFileEntry(
-                path = rel,
-                name = rel.substringAfterLast('/'),
-                isDirectory = false,
-                sizeBytes = finalAttrs.size,
-                updatedAt = finalAttrs.mTime * 1000L,
-            )
-        } catch (t: Throwable) {
-            runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
-            throw t
         }
     }
 
@@ -1870,15 +1910,17 @@ class SshWorkspaceBackend(
     /** Moves [srcPath] over the existing [targetPath]: the target is set aside first and dropped only once the move succeeded. */
     private fun replaceByRename(sftp: ChannelSftp, srcPath: String, targetPath: String, targetAttrs: SftpATTRS) {
         val backupPath = siblingTemp(targetPath)
-        sftp.rename(SshRemotePaths.sftpLiteral(targetPath), SshRemotePaths.sftpLiteral(backupPath))
-        try {
-            sftp.rename(SshRemotePaths.sftpLiteral(srcPath), SshRemotePaths.sftpLiteral(targetPath))
-        } catch (t: Throwable) {
-            runCatching { sftp.rename(SshRemotePaths.sftpLiteral(backupPath), SshRemotePaths.sftpLiteral(targetPath)) }
-            throw t
-        }
-        runCatching {
-            if (targetAttrs.isDir && !targetAttrs.isLink) deleteTreeSftp(sftp, backupPath) else sftp.rm(SshRemotePaths.sftpLiteral(backupPath))
+        withActiveTempPath(backupPath) {
+            sftp.rename(SshRemotePaths.sftpLiteral(targetPath), SshRemotePaths.sftpLiteral(backupPath))
+            try {
+                sftp.rename(SshRemotePaths.sftpLiteral(srcPath), SshRemotePaths.sftpLiteral(targetPath))
+            } catch (t: Throwable) {
+                runCatching { sftp.rename(SshRemotePaths.sftpLiteral(backupPath), SshRemotePaths.sftpLiteral(targetPath)) }
+                throw t
+            }
+            runCatching {
+                if (targetAttrs.isDir && !targetAttrs.isLink) deleteTreeSftp(sftp, backupPath) else sftp.rm(SshRemotePaths.sftpLiteral(backupPath))
+            }
         }
     }
 
@@ -1889,24 +1931,66 @@ class SshWorkspaceBackend(
             val existing = lstatOrNull(sftp, targetPath)
             if (existing == null || existing.isDir) throw firstError
             val backupPath = siblingTemp(targetPath)
-            sftp.rename(SshRemotePaths.sftpLiteral(targetPath), SshRemotePaths.sftpLiteral(backupPath))
-            try {
-                sftp.rename(SshRemotePaths.sftpLiteral(tmpPath), SshRemotePaths.sftpLiteral(targetPath))
-                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(backupPath)) }
-            } catch (secondError: Throwable) {
-                runCatching { sftp.rename(SshRemotePaths.sftpLiteral(backupPath), SshRemotePaths.sftpLiteral(targetPath)) }
-                throw secondError
+            withActiveTempPath(backupPath) {
+                sftp.rename(SshRemotePaths.sftpLiteral(targetPath), SshRemotePaths.sftpLiteral(backupPath))
+                try {
+                    sftp.rename(SshRemotePaths.sftpLiteral(tmpPath), SshRemotePaths.sftpLiteral(targetPath))
+                    runCatching { sftp.rm(SshRemotePaths.sftpLiteral(backupPath)) }
+                } catch (secondError: Throwable) {
+                    runCatching { sftp.rename(SshRemotePaths.sftpLiteral(backupPath), SshRemotePaths.sftpLiteral(targetPath)) }
+                    throw secondError
+                }
             }
         }
     }
 
-    private fun cleanupOldTemps(sftp: ChannelSftp, sftpDir: String) {
-        val cutoffSec = (System.currentTimeMillis() / 1000L) - TEMP_MAX_AGE_SECONDS
+    internal enum class TempFileKind {
+        /** 16-hex atomic write/upload temp files created by [newTempName]. */
+        ATOMIC_16,
+        /** 12-hex sibling/backup temp files created by [siblingTemp]. */
+        SIBLING_12,
+        /** 64-hex resumable publishFile temp tokens. */
+        RESUMABLE_64,
+    }
+
+    internal fun <T> withActiveTempPath(path: String, block: () -> T): T {
+        activeTempPaths.add(path)
+        return try {
+            block()
+        } finally {
+            activeTempPaths.remove(path)
+        }
+    }
+
+    internal fun cleanupOldTemps(
+        sftp: ChannelSftp,
+        sftpDir: String,
+        kind: TempFileKind = TempFileKind.ATOMIC_16,
+        nowSeconds: Long = System.currentTimeMillis() / 1000L,
+    ) {
+        val cutoffSec = nowSeconds - TEMP_MAX_AGE_SECONDS
+        val effectiveDir = sftpDir.ifEmpty { "/" }
+        val dirPrefix = effectiveDir.trimEnd('/')
         runCatching {
-            listRemoteRaw(sftp, sftpDir)
-                .filter { it.filename.startsWith(TMP_PREFIX) && it.attrs.isReg && it.attrs.mTime <= cutoffSec }
+            listRemoteRaw(sftp, effectiveDir)
+                .asSequence()
+                .filter { entry ->
+                    if (!isCleanupCandidateTempName(entry.filename, kind)) return@filter false
+                    val attrs = entry.attrs ?: return@filter false
+                    if ((attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_PERMISSIONS) == 0 ||
+                        (attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_ACMODTIME) == 0
+                    ) {
+                        return@filter false
+                    }
+                    if (attrs.isLink || !attrs.isReg) return@filter false
+                    val mtimeSec = attrs.mTime.toLong() and 0xffffffffL
+                    mtimeSec <= cutoffSec
+                }
                 .forEach { entry ->
-                    runCatching { sftp.rm(SshRemotePaths.sftpLiteral("${sftpDir.trimEnd('/')}/${entry.filename}")) }
+                    val fullPath = "$dirPrefix/${entry.filename}"
+                    if (fullPath !in activeTempPaths) {
+                        runCatching { sftp.rm(SshRemotePaths.sftpLiteral(fullPath)) }
+                    }
                 }
         }
     }
@@ -1928,50 +2012,52 @@ class SshWorkspaceBackend(
         expectedSha256: String? = null,
     ): StagedRemoteUpload {
         val tmpPath = "${parentDir.trimEnd('/')}/${newTempName()}"
-        try {
-            var byteCount = 0L
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            sftp.put(SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE).use { out ->
-                java.io.BufferedInputStream(localFile.inputStream(), 64 * 1024).use { input ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n > 0) {
-                            byteCount += n
-                            if (maxBytes != null && byteCount > maxBytes) {
-                                throw WorkspaceFileOperationException(
-                                    WorkspaceFileOperationException.CONTENT_TOO_LARGE,
-                                    "File exceeds remote sync limit: $rel",
-                                )
+        return withActiveTempPath(tmpPath) {
+            try {
+                var byteCount = 0L
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                sftp.put(SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE).use { out ->
+                    java.io.BufferedInputStream(localFile.inputStream(), 64 * 1024).use { input ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) {
+                                byteCount += n
+                                if (maxBytes != null && byteCount > maxBytes) {
+                                    throw WorkspaceFileOperationException(
+                                        WorkspaceFileOperationException.CONTENT_TOO_LARGE,
+                                        "File exceeds remote sync limit: $rel",
+                                    )
+                                }
+                                digest.update(buf, 0, n)
+                                out.write(buf, 0, n)
                             }
-                            digest.update(buf, 0, n)
-                            out.write(buf, 0, n)
                         }
                     }
                 }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+                if (expectedSize != null && byteCount != expectedSize) {
+                    throw IOException("Local file changed size during upload ($byteCount/$expectedSize bytes): $rel")
+                }
+                if (expectedSha256 != null && actualSha != expectedSha256) {
+                    throw IOException("Local file changed content during upload: $rel")
+                }
+                val writtenAttrs = statOrNull(sftp, tmpPath)
+                    ?: throw IOException("Remote temp file missing after stream upload: $rel")
+                if (writtenAttrs.size != byteCount) {
+                    throw IOException("Incomplete remote stream upload (${writtenAttrs.size}/$byteCount bytes): $rel")
+                }
+                StagedRemoteUpload(
+                    tmpPath = tmpPath,
+                    byteCount = byteCount,
+                    sha256 = actualSha,
+                    writtenAttrs = writtenAttrs,
+                )
+            } catch (t: Throwable) {
+                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
+                throw t
             }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-            if (expectedSize != null && byteCount != expectedSize) {
-                throw IOException("Local file changed size during upload ($byteCount/$expectedSize bytes): $rel")
-            }
-            if (expectedSha256 != null && actualSha != expectedSha256) {
-                throw IOException("Local file changed content during upload: $rel")
-            }
-            val writtenAttrs = statOrNull(sftp, tmpPath)
-                ?: throw IOException("Remote temp file missing after stream upload: $rel")
-            if (writtenAttrs.size != byteCount) {
-                throw IOException("Incomplete remote stream upload (${writtenAttrs.size}/$byteCount bytes): $rel")
-            }
-            return StagedRemoteUpload(
-                tmpPath = tmpPath,
-                byteCount = byteCount,
-                sha256 = actualSha,
-                writtenAttrs = writtenAttrs,
-            )
-        } catch (t: Throwable) {
-            runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
-            throw t
         }
     }
 
@@ -1994,20 +2080,22 @@ class SshWorkspaceBackend(
             expectedSize = expectedSize,
             expectedSha256 = expectedSha256,
         )
-        try {
-            replaceFromTemp(sftp, staged.tmpPath, sftpTarget)
-            cleanupOldTemps(sftp, parentDir)
-            val finalAttrs = statOrNull(sftp, sftpTarget) ?: staged.writtenAttrs
-            return WorkspaceFileEntry(
-                path = rel,
-                name = rel.substringAfterLast('/'),
-                isDirectory = false,
-                sizeBytes = finalAttrs.size,
-                updatedAt = finalAttrs.mTime * 1000L,
-            )
-        } catch (t: Throwable) {
-            runCatching { sftp.rm(SshRemotePaths.sftpLiteral(staged.tmpPath)) }
-            throw t
+        return withActiveTempPath(staged.tmpPath) {
+            try {
+                replaceFromTemp(sftp, staged.tmpPath, sftpTarget)
+                cleanupOldTemps(sftp, parentDir, TempFileKind.ATOMIC_16)
+                val finalAttrs = statOrNull(sftp, sftpTarget) ?: staged.writtenAttrs
+                WorkspaceFileEntry(
+                    path = rel,
+                    name = rel.substringAfterLast('/'),
+                    isDirectory = false,
+                    sizeBytes = finalAttrs.size,
+                    updatedAt = finalAttrs.mTime * 1000L,
+                )
+            } catch (t: Throwable) {
+                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(staged.tmpPath)) }
+                throw t
+            }
         }
     }
 
@@ -2019,38 +2107,40 @@ class SshWorkspaceBackend(
     ): WorkspaceFileEntry {
         val parentDir = sftpTarget.substringBeforeLast('/', "/")
         val tmpPath = "${parentDir.trimEnd('/')}/${newTempName()}"
-        try {
-            var byteCount = 0L
-            sftp.put(SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE).use { out ->
-                inputStream.use { input ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n > 0) {
-                            out.write(buf, 0, n)
-                            byteCount += n
+        return withActiveTempPath(tmpPath) {
+            try {
+                var byteCount = 0L
+                sftp.put(SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE).use { out ->
+                    inputStream.use { input ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) {
+                                out.write(buf, 0, n)
+                                byteCount += n
+                            }
                         }
                     }
                 }
+                val writtenAttrs = statOrNull(sftp, tmpPath)
+                    ?: throw IOException("Remote temp file missing after stream upload: $rel")
+                if (writtenAttrs.size != byteCount) {
+                    throw IOException("Incomplete remote stream upload (${writtenAttrs.size}/$byteCount bytes): $rel")
+                }
+                replaceFromTemp(sftp, tmpPath, sftpTarget)
+                val finalAttrs = statOrNull(sftp, sftpTarget) ?: writtenAttrs
+                WorkspaceFileEntry(
+                    path = rel,
+                    name = rel.substringAfterLast('/'),
+                    isDirectory = false,
+                    sizeBytes = finalAttrs.size,
+                    updatedAt = finalAttrs.mTime * 1000L,
+                )
+            } catch (t: Throwable) {
+                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
+                throw t
             }
-            val writtenAttrs = statOrNull(sftp, tmpPath)
-                ?: throw IOException("Remote temp file missing after stream upload: $rel")
-            if (writtenAttrs.size != byteCount) {
-                throw IOException("Incomplete remote stream upload (${writtenAttrs.size}/$byteCount bytes): $rel")
-            }
-            replaceFromTemp(sftp, tmpPath, sftpTarget)
-            val finalAttrs = statOrNull(sftp, sftpTarget) ?: writtenAttrs
-            return WorkspaceFileEntry(
-                path = rel,
-                name = rel.substringAfterLast('/'),
-                isDirectory = false,
-                sizeBytes = finalAttrs.size,
-                updatedAt = finalAttrs.mTime * 1000L,
-            )
-        } catch (t: Throwable) {
-            runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
-            throw t
         }
     }
 
@@ -2086,15 +2176,17 @@ class SshWorkspaceBackend(
         } else if (srcAttrs.isReg) {
             val tmpPath = "${dstSftp.substringBeforeLast('/', "/")}/${newTempName()}"
             val stageFile = Files.createTempFile(localTempRoot.apply { mkdirs() }.toPath(), "ssh-cp-", ".tmp").toFile()
-            try {
-                stageFile.outputStream().use { localOut -> sftp.get(SshRemotePaths.sftpLiteral(srcSftp), localOut) }
-                stageFile.inputStream().use { localIn -> sftp.put(localIn, SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE) }
-                replaceFromTemp(sftp, tmpPath, dstSftp)
-            } catch (t: Throwable) {
-                runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
-                throw t
-            } finally {
-                runCatching { stageFile.delete() }
+            withActiveTempPath(tmpPath) {
+                try {
+                    stageFile.outputStream().use { localOut -> sftp.get(SshRemotePaths.sftpLiteral(srcSftp), localOut) }
+                    stageFile.inputStream().use { localIn -> sftp.put(localIn, SshRemotePaths.sftpLiteral(tmpPath), ChannelSftp.OVERWRITE) }
+                    replaceFromTemp(sftp, tmpPath, dstSftp)
+                } catch (t: Throwable) {
+                    runCatching { sftp.rm(SshRemotePaths.sftpLiteral(tmpPath)) }
+                    throw t
+                } finally {
+                    runCatching { stageFile.delete() }
+                }
             }
         }
     }
@@ -2122,16 +2214,58 @@ class SshWorkspaceBackend(
         relDir: String,
         onEntry: (WorkspaceFileEntry, SftpATTRS) -> Boolean,
     ): Boolean {
-        val entries = listRemoteDir(sftp, sftpPath(target, relDir), relDir)
-        for (entry in entries) {
-            if (entry.name == ".git" || entry.name == "node_modules") continue
-            val sftpItem = sftpPath(target, entry.path)
-            val attrs = lstatOrNull(sftp, sftpItem) ?: continue
+        val rawEntries = listRemoteRaw(sftp, sftpPath(target, relDir))
+        val candidates = ArrayList<Pair<WorkspaceFileEntry, SftpATTRS>>(rawEntries.size)
+        for (raw in rawEntries) {
+            val name = raw.filename
+            if (name == "." || name == "..") continue
+            if (name == ".git" || name == "node_modules") continue
+            if (name.startsWith(".l2s.") || name.startsWith(TMP_PREFIX)) continue
+            val childRel = if (relDir.isEmpty()) name else "$relDir/$name"
+            val attrs = if (hasUsableWalkAttrs(raw.attrs)) {
+                raw.attrs
+            } else {
+                lstatOrNull(sftp, sftpPath(target, childRel)) ?: continue
+            }
             if (attrs.isLink) continue
+            if (!attrs.isDir && !attrs.isReg) continue
+            val entry = WorkspaceFileEntry(
+                path = childRel,
+                name = name,
+                isDirectory = attrs.isDir,
+                sizeBytes = if (attrs.isDir) 0L else attrs.size,
+                updatedAt = (attrs.mTime.toLong() and 0xffffffffL) * 1000L,
+                symbolicLink = false,
+            )
+            candidates += entry to attrs
+        }
+        candidates.sortWith(
+            compareBy<Pair<WorkspaceFileEntry, SftpATTRS>> { !it.first.isDirectory }
+                .thenBy { it.first.name.lowercase() }
+                .thenBy { it.first.name },
+        )
+        for ((entry, attrs) in candidates) {
             if (!onEntry(entry, attrs)) return false
-            if (entry.isDirectory && !walkRemote(sftp, target, entry.path, onEntry)) return false
+            if (entry.isDirectory) {
+                val dirAttrs = lstatOrNull(sftp, sftpPath(target, entry.path)) ?: continue
+                if (dirAttrs.isLink || !dirAttrs.isDir) continue
+                if (!walkRemote(sftp, target, entry.path, onEntry)) return false
+            }
         }
         return true
+    }
+
+    private fun hasUsableWalkAttrs(attrs: SftpATTRS?): Boolean {
+        if (attrs == null) return false
+        if ((attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_PERMISSIONS) == 0) return false
+        if (attrs.isLink) return true
+        if (attrs.isDir) return (attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_ACMODTIME) != 0
+        if (attrs.isReg) {
+            return (attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_SIZE) != 0 &&
+                (attrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_ACMODTIME) != 0 &&
+                attrs.size >= 0L
+        }
+        return false
     }
 
     private fun readBoundedSftpBytes(sftp: ChannelSftp, sftpFile: String, maxBytes: Long): ByteArray {
@@ -2370,6 +2504,311 @@ class SshWorkspaceBackend(
         return partsA.take(common).joinToString("/")
     }
 
+    private enum class RemoteHashTool {
+        SHA256SUM,
+        SHASUM,
+        UNAVAILABLE,
+    }
+
+    private class CachedRemoteHashCapability(
+        val sessionRef: WeakReference<Session>,
+        val endpointConfig: SshEndpointConfig,
+        val canonicalBase: String,
+        val tool: RemoteHashTool,
+    )
+
+    private fun remoteSha256RegularFileOrNull(
+        root: String,
+        sftp: ChannelSftp,
+        target: SshTarget,
+        remote: String,
+        attrs: SftpATTRS,
+    ): String? {
+        if (attrs.isLink || !attrs.isReg) return null
+        if (SshRemotePaths.isWindowsDrivePath(target.config.remotePath)) return null
+        val session = runCatching { sftp.session }.getOrNull() ?: return null
+        if (!session.isConnected) return null
+        val canonicalBase = try {
+            normalizeCanonicalSftpPath(sftp.realpath(sftpPath(target, "")))
+        } catch (_: Exception) {
+            return null
+        }
+        val canonicalRemote = try {
+            normalizeCanonicalSftpPath(sftp.realpath(remote))
+        } catch (_: Exception) {
+            return null
+        }
+        if (!canonicalBase.startsWith("/") || !canonicalRemote.startsWith("/") ||
+            '\u0000' in canonicalBase || '\u0000' in canonicalRemote ||
+            SshRemotePaths.isWindowsDrivePath(canonicalBase) || SshRemotePaths.isWindowsDrivePath(canonicalRemote) ||
+            !isWithinCanonicalDir(canonicalRemote, canonicalBase)
+        ) {
+            return null
+        }
+        val tool = getOrProbeRemoteHashCapability(root, sftp, session, target, canonicalBase)
+        if (tool == RemoteHashTool.UNAVAILABLE) return null
+
+        val hashBin = when (tool) {
+            RemoteHashTool.SHA256SUM -> "sha256sum"
+            RemoteHashTool.SHASUM -> "shasum -a 256"
+            RemoteHashTool.UNAVAILABLE -> return null
+        }
+        val qFile = SshRemotePaths.shellQuote(canonicalRemote)
+        val cmd = "LC_ALL=C; export LC_ALL; f=$qFile; [ ! -L \"\$f\" ] && [ -f \"\$f\" ] || exit 66; exec $hashBin < \"\$f\""
+        val timeoutMillis = ((attrs.size.coerceAtLeast(0L) / (1024L * 1024L) + 1L) * 500L)
+            .coerceIn(REMOTE_HASH_MIN_TIMEOUT_MS, REMOTE_HASH_MAX_TIMEOUT_MS)
+
+        val opened = try {
+            pool.openExecChannel(root)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (e: Exception) {
+            if (e is JSchException && session.isConnected) {
+                remoteHashCapabilities[root] = CachedRemoteHashCapability(
+                    WeakReference(session), target.config, canonicalBase, RemoteHashTool.UNAVAILABLE,
+                )
+            }
+            return null
+        }
+        if (opened.shellKind != RemoteShellKind.POSIX || opened.target != target ||
+            runCatching { opened.channel.session === session }.getOrDefault(false).not()
+        ) {
+            runCatching { opened.channel.disconnect() }
+            opened.release()
+            return null
+        }
+        val result = try {
+            execInternalReadOnly(
+                opened = opened,
+                command = cmd,
+                timeoutMillis = timeoutMillis,
+                maxStdoutBytes = REMOTE_HASH_STDOUT_MAX_BYTES,
+                maxStderrBytes = REMOTE_HASH_STDERR_MAX_BYTES,
+            )
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        if (result.timedOut || result.truncated || result.exitCode != 0 || result.stderr.isNotEmpty()) {
+            return null
+        }
+        return parseRemoteSha256Output(result.stdout)
+    }
+
+    private fun getOrProbeRemoteHashCapability(
+        root: String,
+        sftp: ChannelSftp,
+        session: Session,
+        target: SshTarget,
+        canonicalBase: String,
+    ): RemoteHashTool {
+        remoteHashCapabilities[root]?.let { cached ->
+            if (cached.sessionRef.get() === session &&
+                cached.endpointConfig == target.config &&
+                cached.canonicalBase == canonicalBase
+            ) {
+                return cached.tool
+            }
+        }
+        val lock = remoteHashProbeLocks.computeIfAbsent(root) { Any() }
+        return synchronized(lock) {
+            remoteHashCapabilities[root]?.let { cached ->
+                if (cached.sessionRef.get() === session &&
+                    cached.endpointConfig == target.config &&
+                    cached.canonicalBase == canonicalBase
+                ) {
+                    return@synchronized cached.tool
+                }
+            }
+            val detected = probeRemoteHashCapability(root, sftp, session, target, canonicalBase)
+            if (session.isConnected) {
+                remoteHashCapabilities[root] = CachedRemoteHashCapability(
+                    sessionRef = WeakReference(session),
+                    endpointConfig = target.config,
+                    canonicalBase = canonicalBase,
+                    tool = detected,
+                )
+            }
+            detected
+        }
+    }
+
+    private fun probeRemoteHashCapability(
+        root: String,
+        sftp: ChannelSftp,
+        session: Session,
+        target: SshTarget,
+        canonicalBase: String,
+    ): RemoteHashTool {
+        if (SshRemotePaths.isWindowsDrivePath(target.config.remotePath)) return RemoteHashTool.UNAVAILABLE
+        val baseAttrs = runCatching { statOrNull(sftp, canonicalBase) }.getOrNull() ?: return RemoteHashTool.UNAVAILABLE
+        if (!baseAttrs.isDir) return RemoteHashTool.UNAVAILABLE
+
+        val qBase = SshRemotePaths.shellQuote(canonicalBase)
+        val probeCmd = buildString {
+            append("LC_ALL=C; export LC_ALL; unset GREP_OPTIONS TAR_OPTIONS\n")
+            append("cd -P -- ").append(qBase).append(" 2>/dev/null || exit 11\n")
+            append("[ \"\$(pwd -P)\" = ").append(qBase).append(" ] || exit 12\n")
+            append("if BSTAT=\$(stat -c '%u:%g:%Y' -- ").append(qBase).append(" 2>/dev/null); then SM='gnu'\n")
+            append("elif BSTAT=\$(stat -f '%u:%g:%m' -- ").append(qBase).append(" 2>/dev/null); then SM='bsd'\n")
+            append("else BSTAT=''; SM='none'; fi\n")
+            append("if command -v sha256sum >/dev/null 2>&1; then\n")
+            append("  H1=\$(printf '' | sha256sum 2>/dev/null) || exit 14\n")
+            append("  H2=\$(printf 'rikkihub-probe' | sha256sum 2>/dev/null) || exit 15\n")
+            append("  printf 'TOOL=sha256sum\\nSTAT=%s\\nBSTAT=%s\\nH1=%s\\nH2=%s\\n' \"\$SM\" \"\$BSTAT\" \"\$H1\" \"\$H2\"\n")
+            append("elif command -v shasum >/dev/null 2>&1; then\n")
+            append("  H1=\$(printf '' | shasum -a 256 2>/dev/null) || exit 14\n")
+            append("  H2=\$(printf 'rikkihub-probe' | shasum -a 256 2>/dev/null) || exit 15\n")
+            append("  printf 'TOOL=shasum\\nSTAT=%s\\nBSTAT=%s\\nH1=%s\\nH2=%s\\n' \"\$SM\" \"\$BSTAT\" \"\$H1\" \"\$H2\"\n")
+            append("else exit 13; fi")
+        }
+
+        val opened = try {
+            pool.openExecChannel(root)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (_: Exception) {
+            return RemoteHashTool.UNAVAILABLE
+        }
+        if (opened.shellKind != RemoteShellKind.POSIX || opened.target != target ||
+            runCatching { opened.channel.session === session }.getOrDefault(false).not()
+        ) {
+            runCatching { opened.channel.disconnect() }
+            opened.release()
+            return RemoteHashTool.UNAVAILABLE
+        }
+        val res = try {
+            execInternalReadOnly(
+                opened = opened,
+                command = probeCmd,
+                timeoutMillis = REMOTE_HASH_PROBE_TIMEOUT_MS,
+                maxStdoutBytes = REMOTE_HASH_PROBE_STDOUT_MAX_BYTES,
+                maxStderrBytes = REMOTE_HASH_PROBE_STDERR_MAX_BYTES,
+            )
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (_: Exception) {
+            return RemoteHashTool.UNAVAILABLE
+        }
+        if (res.timedOut || res.truncated || res.exitCode != 0 || res.stderr.isNotEmpty()) {
+            return RemoteHashTool.UNAVAILABLE
+        }
+        return parseRemoteHashProbeOutput(res.stdout, baseAttrs, canonicalBase)
+    }
+
+    private fun parseRemoteHashProbeOutput(
+        stdout: String,
+        baseAttrs: SftpATTRS,
+        canonicalBase: String,
+    ): RemoteHashTool {
+        val body = when {
+            stdout.endsWith("\r\n") -> stdout.dropLast(2)
+            stdout.endsWith("\n") -> stdout.dropLast(1)
+            else -> return RemoteHashTool.UNAVAILABLE
+        }
+        val lines = body.split('\n').map { it.removeSuffix("\r") }
+        if (lines.size != 5) return RemoteHashTool.UNAVAILABLE
+        val tool = when (lines[0]) {
+            "TOOL=sha256sum" -> RemoteHashTool.SHA256SUM
+            "TOOL=shasum" -> RemoteHashTool.SHASUM
+            else -> return RemoteHashTool.UNAVAILABLE
+        }
+        val statMode = when (lines[1]) {
+            "STAT=gnu" -> "gnu"
+            "STAT=bsd" -> "bsd"
+            "STAT=none" -> "none"
+            else -> return RemoteHashTool.UNAVAILABLE
+        }
+        if (!lines[2].startsWith("BSTAT=") || !lines[3].startsWith("H1=") || !lines[4].startsWith("H2=")) {
+            return RemoteHashTool.UNAVAILABLE
+        }
+        val bstat = lines[2].removePrefix("BSTAT=")
+        val h1 = parseRemoteSha256Line(lines[3].removePrefix("H1=")) ?: return RemoteHashTool.UNAVAILABLE
+        val h2 = parseRemoteSha256Line(lines[4].removePrefix("H2=")) ?: return RemoteHashTool.UNAVAILABLE
+        if (h1 != EMPTY_SHA256 || h2 != PROBE_VECTOR_SHA256) return RemoteHashTool.UNAVAILABLE
+
+        if (statMode == "none") {
+            if (canonicalBase == "/") return RemoteHashTool.UNAVAILABLE
+        } else {
+            val parts = bstat.split(':')
+            if (parts.size != 3) return RemoteHashTool.UNAVAILABLE
+            val uid = parts[0].toLongOrNull() ?: return RemoteHashTool.UNAVAILABLE
+            val gid = parts[1].toLongOrNull() ?: return RemoteHashTool.UNAVAILABLE
+            val mtime = parts[2].toLongOrNull() ?: return RemoteHashTool.UNAVAILABLE
+            if ((baseAttrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_UIDGID) != 0) {
+                if (uid != (baseAttrs.uId.toLong() and 0xffffffffL) ||
+                    gid != (baseAttrs.gId.toLong() and 0xffffffffL)
+                ) {
+                    return RemoteHashTool.UNAVAILABLE
+                }
+            }
+            if ((baseAttrs.flags and SftpATTRS.SSH_FILEXFER_ATTR_ACMODTIME) != 0) {
+                if (abs(mtime - (baseAttrs.mTime.toLong() and 0xffffffffL)) > 1L) {
+                    return RemoteHashTool.UNAVAILABLE
+                }
+            }
+        }
+        return tool
+    }
+
+    private fun execInternalReadOnly(
+        opened: SshConnectionPool.OpenedChannel<ChannelExec>,
+        command: String,
+        timeoutMillis: Long,
+        maxStdoutBytes: Int,
+        maxStderrBytes: Int,
+    ): WorkspaceCommandResult {
+        val channel = opened.channel
+        try {
+            channel.setPty(false)
+            channel.setCommand(command)
+            val stdoutStream = channel.inputStream
+            val stderrStream = channel.errStream
+            opened.connect()
+            runCatching { channel.outputStream.close() }
+
+            val stdoutCapture = BoundedStreamCollector(maxStdoutBytes)
+            val stderrCapture = BoundedStreamCollector(maxStderrBytes)
+            val outThread = thread(name = "ssh-ro-stdout", isDaemon = true) { stdoutCapture.drain(stdoutStream) }
+            val errThread = thread(name = "ssh-ro-stderr", isDaemon = true) { stderrCapture.drain(stderrStream) }
+
+            val deadline = System.currentTimeMillis() + timeoutMillis.coerceAtLeast(1L)
+            var timedOut = false
+            while (channel.isConnected && !channel.isClosed) {
+                if (System.currentTimeMillis() >= deadline) {
+                    timedOut = true
+                    runCatching { channel.sendSignal("KILL") }
+                    runCatching { channel.disconnect() }
+                    break
+                }
+                Thread.sleep(10)
+            }
+            outThread.join(1_000)
+            errThread.join(1_000)
+
+            val stdoutRes = stdoutCapture.snapshot()
+            val stderrRes = stderrCapture.snapshot()
+            val exitCode = if (timedOut) -1 else channel.exitStatus
+            return WorkspaceCommandResult(
+                exitCode = exitCode,
+                stdout = stdoutRes.text,
+                stderr = stderrRes.text,
+                timedOut = timedOut,
+                truncated = stdoutRes.truncated || stderrRes.truncated,
+                stdoutTruncated = stdoutRes.truncated,
+                stderrTruncated = stderrRes.truncated,
+            )
+        } finally {
+            runCatching { channel.disconnect() }
+            opened.release()
+        }
+    }
+
     private fun newTempName(): String = "$TMP_PREFIX${randomHex(8)}"
 
     private fun randomHex(bytes: Int): String =
@@ -2379,6 +2818,38 @@ class SshWorkspaceBackend(
         private const val TMP_PREFIX = ".rikkihub-tmp-"
         private const val TEMP_MAX_AGE_SECONDS = 24 * 60 * 60L
         private const val MAX_COMMAND_OUTPUT_BYTES = 128 * 1024
+        private const val REMOTE_HASH_PROBE_TIMEOUT_MS = 3_000L
+        private const val REMOTE_HASH_MIN_TIMEOUT_MS = 15_000L
+        private const val REMOTE_HASH_MAX_TIMEOUT_MS = 120_000L
+        private const val REMOTE_HASH_PROBE_STDOUT_MAX_BYTES = 4 * 1024
+        private const val REMOTE_HASH_PROBE_STDERR_MAX_BYTES = 2 * 1024
+        private const val REMOTE_HASH_STDOUT_MAX_BYTES = 256
+        private const val REMOTE_HASH_STDERR_MAX_BYTES = 1024
+        private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        private const val PROBE_VECTOR_SHA256 = "5c0f4a03071b35f10955e1b98dd67e12423a3dd5021b50cee09f65dd4e0094f0"
+        private val REMOTE_SHA256_STDIN_LINE_REGEX = Regex("^([0-9a-fA-F]{64})[ \\t]+-$")
+        private val ATOMIC_TEMP_NAME_REGEX = Regex("^\\.rikkihub-tmp-[0-9a-f]{16}$")
+        private val SIBLING_TEMP_NAME_REGEX = Regex("^\\.rikkihub-tmp-[0-9a-f]{12}$")
+        private val RESUMABLE_TEMP_NAME_REGEX = Regex("^\\.rikkihub-tmp-[0-9a-f]{64}$")
+
+        internal fun isCleanupCandidateTempName(name: String, kind: TempFileKind): Boolean = when (kind) {
+            TempFileKind.ATOMIC_16 -> ATOMIC_TEMP_NAME_REGEX.matches(name)
+            TempFileKind.SIBLING_12 -> SIBLING_TEMP_NAME_REGEX.matches(name)
+            TempFileKind.RESUMABLE_64 -> RESUMABLE_TEMP_NAME_REGEX.matches(name)
+        }
+
+        internal fun parseRemoteSha256Output(stdout: String): String? {
+            val line = when {
+                stdout.endsWith("\r\n") -> stdout.dropLast(2)
+                stdout.endsWith("\n") -> stdout.dropLast(1)
+                else -> return null
+            }
+            if ('\n' in line || '\r' in line) return null
+            return parseRemoteSha256Line(line)
+        }
+
+        private fun parseRemoteSha256Line(line: String): String? =
+            REMOTE_SHA256_STDIN_LINE_REGEX.matchEntire(line)?.groupValues?.get(1)?.lowercase()
     }
 }
 

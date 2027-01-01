@@ -37,20 +37,70 @@ interface ConversationDAO {
     )
     fun observeConversationInvalidationRows(assistantId: String): Flow<List<ConversationInvalidationRow>>
 
-    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
-    fun getConversationsOfAssistantPaging(assistantId: String, sortByCreateTime: Boolean = false): PagingSource<Int, LightConversationEntity>
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE assistant_id = :assistantId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, update_at DESC, id DESC"
+    )
+    fun getConversationsOfAssistantPagingByUpdate(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE assistant_id = :assistantId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, create_at DESC, id DESC"
+    )
+    fun getConversationsOfAssistantPagingByCreate(assistantId: String): PagingSource<Int, LightConversationEntity>
+
+    fun getConversationsOfAssistantPaging(
+        assistantId: String,
+        sortByCreateTime: Boolean = false,
+    ): PagingSource<Int, LightConversationEntity> =
+        if (sortByCreateTime) getConversationsOfAssistantPagingByCreate(assistantId)
+        else getConversationsOfAssistantPagingByUpdate(assistantId)
+
+    // Unary `+folder_id = ''` disqualifies `idx_chat_folder_update` so SQLite consistently selects
+    // `idx_chat_assistant_update` and filters unfiled rows residually (R-Beta B-1).
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE assistant_id = :assistantId AND +folder_id = '' AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, update_at DESC, id DESC"
+    )
+    fun getUnfiledConversationsOfAssistantPagingByUpdate(assistantId: String): PagingSource<Int, LightConversationEntity>
+
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE assistant_id = :assistantId AND +folder_id = '' AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, create_at DESC, id DESC"
+    )
+    fun getUnfiledConversationsOfAssistantPagingByCreate(assistantId: String): PagingSource<Int, LightConversationEntity>
+
     fun getUnfiledConversationsOfAssistantPaging(
         assistantId: String,
         sortByCreateTime: Boolean,
-    ): PagingSource<Int, LightConversationEntity>
+    ): PagingSource<Int, LightConversationEntity> =
+        if (sortByCreateTime) getUnfiledConversationsOfAssistantPagingByCreate(assistantId)
+        else getUnfiledConversationsOfAssistantPagingByUpdate(assistantId)
 
-    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE folder_id = :folderId AND deleted_at IS NULL ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE folder_id = :folderId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, update_at DESC, id DESC"
+    )
+    fun getConversationsOfFolderPagingByUpdate(folderId: String): PagingSource<Int, LightConversationEntity>
+
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE folder_id = :folderId AND deleted_at IS NULL " +
+            "ORDER BY is_pinned DESC, create_at DESC, id DESC"
+    )
+    fun getConversationsOfFolderPagingByCreate(folderId: String): PagingSource<Int, LightConversationEntity>
+
     fun getConversationsOfFolderPaging(
         folderId: String,
         sortByCreateTime: Boolean,
-    ): PagingSource<Int, LightConversationEntity>
+    ): PagingSource<Int, LightConversationEntity> =
+        if (sortByCreateTime) getConversationsOfFolderPagingByCreate(folderId)
+        else getConversationsOfFolderPagingByUpdate(folderId)
 
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<LightConversationEntity>
@@ -65,9 +115,19 @@ interface ConversationDAO {
     @Query(
         "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
             "WHERE deleted_at IS NULL AND (:text = '' OR instr(lower(title), lower(:text)) > 0) " +
-            "ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC, id DESC"
+            "ORDER BY is_pinned DESC, update_at DESC, id DESC"
     )
-    fun homePaging(text: String, sortByCreateTime: Boolean = false): PagingSource<Int, LightConversationEntity>
+    fun homePagingByUpdate(text: String): PagingSource<Int, LightConversationEntity>
+
+    @Query(
+        "SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity " +
+            "WHERE deleted_at IS NULL AND (:text = '' OR instr(lower(title), lower(:text)) > 0) " +
+            "ORDER BY is_pinned DESC, create_at DESC, id DESC"
+    )
+    fun homePagingByCreate(text: String): PagingSource<Int, LightConversationEntity>
+
+    fun homePaging(text: String, sortByCreateTime: Boolean = false): PagingSource<Int, LightConversationEntity> =
+        if (sortByCreateTime) homePagingByCreate(text) else homePagingByUpdate(text)
 
     // 含软删除的会话：撤销删除后标题也不会和新 fork 重名
     @Query("SELECT title FROM conversationentity WHERE assistant_id = :assistantId")
@@ -109,7 +169,7 @@ interface ConversationDAO {
             folder_id, tavern_metadata, character_id, compression, collaboration_override, revision, generation,
             deleted_at, reply_epoch, workspace_selection, length(CAST(cli_session AS BLOB)) AS cliBytes,
             CASE WHEN length(CAST(cli_session AS BLOB)) <= :inlineBytes THEN cli_session ELSE '' END AS cli_session,
-            EXISTS(SELECT 1 FROM reply_tail WHERE conversation_id = c.id) AS hasReplyTails,
+            (EXISTS(SELECT 1 FROM reply_tail WHERE conversation_id = c.id) OR EXISTS(SELECT 1 FROM reply_tail_node WHERE conversation_id = c.id)) AS hasReplyTails,
             EXISTS(SELECT 1 FROM chat_send_input WHERE conversation_id = c.id) AS hasInputs
         FROM conversationentity c WHERE id = :id AND (:includeDeleted OR deleted_at IS NULL)
     """)

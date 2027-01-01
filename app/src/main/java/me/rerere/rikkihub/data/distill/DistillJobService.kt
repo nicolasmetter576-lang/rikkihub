@@ -211,13 +211,20 @@ class DistillJobService(
         val attempt: Int,
         val restoreGeneration: String,
         val seq: AtomicLong,
+        scope: CoroutineScope,
+        writePreview: suspend (ActiveRun, PreviewPersistSnapshot, PreviewCommittedState?) -> PreviewWriteResult,
+        val resetEpoch: AtomicLong = AtomicLong(0L),
         val stopRequested: AtomicBoolean = AtomicBoolean(false),
         val pauseRequested: AtomicBoolean = AtomicBoolean(false),
         val started: AtomicBoolean = AtomicBoolean(false),
         val foregroundAcquired: AtomicBoolean = AtomicBoolean(false),
         val capture: DistillAttemptCapture = DistillAttemptCapture(),
         @Volatile var coroutineJob: Job? = null,
-    )
+    ) {
+        val previewWriter: DistillPreviewWriter = DistillPreviewWriter(scope) { snap, committed ->
+            writePreview(this, snap, committed)
+        }
+    }
 
     private fun detachActiveRunLocked(run: ActiveRun) {
         if (activeRuns[run.jobId] === run) {
@@ -595,11 +602,19 @@ class DistillJobService(
                         candidates = attentionRows,
                         backfillRetryMarkers = true,
                     )
+                    val allPreviews = dao.listAllJobPreviews()
+                    val previewByJobId = allPreviews.associateBy { it.jobId }
                     val candidates = buildList {
                         addAll(dao.listOrphanedInFlightJobs(processToken, currentGen))
                         for (attention in attentionRows) {
                             if (attention.id !in legacySuperseded && none { it.id == attention.id }) {
                                 add(attention)
+                            }
+                        }
+                        for (preview in allPreviews) {
+                            if (preview.jobId !in heldJobIds && none { it.id == preview.jobId }) {
+                                val job = dao.getJob(preview.jobId)
+                                if (job != null) add(job)
                             }
                         }
                     }
@@ -617,20 +632,36 @@ class DistillJobService(
                             fresh.restoreGeneration == currentGen
                         if (ownedHere) continue
 
+                        val previewRow = previewByJobId[fresh.id] ?: dao.getJobPreview(fresh.id)
+                        val resolvedPreview = DistillJobPreviewMerge.resolve(fresh, previewRow)
+
                         val isOrphanedActive = status.isActive
                         val isFrozenNeedsCandidate = status == DistillJobStatus.NEEDS_VERIFICATION && (
-                            !fresh.streamingPreviewBlobId.isNullOrBlank() ||
+                            resolvedPreview.hasStreamingPreview ||
+                                previewRow != null ||
                                 (fresh.candidateId == null && !fresh.outputBlobId.isNullOrBlank()) ||
                                 (fresh.finishedAt == null && fresh.processToken.isEmpty())
                             )
-                        if (!isOrphanedActive && !isFrozenNeedsCandidate) continue
+                        if (!isOrphanedActive && !isFrozenNeedsCandidate) {
+                            // Clean up orphaned preview rows belonging to already-terminal or non-attention jobs.
+                            if (previewRow != null) {
+                                dao.deleteJobPreview(fresh.id)
+                                if (previewRow.previewBlobId.isNotBlank() &&
+                                    previewRow.previewBlobId != fresh.outputBlobId
+                                ) {
+                                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, previewRow.previewBlobId)
+                                }
+                            }
+                            continue
+                        }
 
                         val styleRow = dao.getStyle(fresh.styleId)
                         val styleAlive = styleRow != null && styleRow.deletedAt == null
 
                         val existingOutputText = DistillChunkCodec.readBlob(dao, fresh.outputBlobId)
                             .takeIf { it.isNotBlank() }
-                        val previewText = DistillChunkCodec.readBlob(dao, fresh.streamingPreviewBlobId)
+                        val previewBlobId = resolvedPreview.previewBlobId
+                        val previewText = DistillChunkCodec.readBlob(dao, previewBlobId)
                             .takeIf { it.isNotBlank() }
                         val retainedText = existingOutputText ?: previewText
 
@@ -638,8 +669,8 @@ class DistillJobService(
                         var outputBlobId = fresh.outputBlobId
                         if (retainedText != null) {
                             if (outputBlobId.isNullOrBlank()) {
-                                outputBlobId = if (existingOutputText == null && !fresh.streamingPreviewBlobId.isNullOrBlank()) {
-                                    fresh.streamingPreviewBlobId
+                                outputBlobId = if (existingOutputText == null && !previewBlobId.isNullOrBlank()) {
+                                    previewBlobId
                                 } else {
                                     DistillChunkCodec.writeBlob(dao, retainedText)
                                 }
@@ -670,15 +701,18 @@ class DistillJobService(
                             }
                         }
 
-                        val oldPreviewBlob = fresh.streamingPreviewBlobId
+                        val oldLegacyPreviewBlob = fresh.streamingPreviewBlobId
+                        val oldPreviewTableBlob = previewRow?.previewBlobId?.takeIf { it.isNotBlank() }
                         val changed = isOrphanedActive ||
-                            !oldPreviewBlob.isNullOrBlank() ||
+                            !oldLegacyPreviewBlob.isNullOrBlank() ||
+                            previewRow != null ||
                             candidateId != fresh.candidateId ||
                             outputBlobId != fresh.outputBlobId ||
                             fresh.finishedAt == null ||
                             fresh.processToken.isNotEmpty()
                         if (!changed) continue
 
+                        val nextSeq = maxOf(fresh.seq, resolvedPreview.seq) + 1L
                         val reconciled = fresh.copy(
                             status = DistillJobStatus.NEEDS_VERIFICATION.name,
                             processToken = "",
@@ -686,13 +720,20 @@ class DistillJobService(
                             streamingPreviewBlobId = null,
                             outputBlobId = outputBlobId,
                             candidateId = candidateId,
+                            usageJson = resolvedPreview.usageJson,
                             finishedAt = fresh.finishedAt ?: now,
                             updatedAt = now,
-                            seq = fresh.seq + 1L,
+                            seq = nextSeq,
                         )
                         dao.updateJob(reconciled)
-                        if (!oldPreviewBlob.isNullOrBlank() && oldPreviewBlob != outputBlobId) {
-                            DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreviewBlob)
+                        if (previewRow != null) {
+                            dao.deleteJobPreview(fresh.id)
+                        }
+                        val blobsToGc = LinkedHashSet<String>()
+                        oldLegacyPreviewBlob?.takeIf { it.isNotBlank() && it != outputBlobId }?.let(blobsToGc::add)
+                        oldPreviewTableBlob?.takeIf { it != outputBlobId }?.let(blobsToGc::add)
+                        for (blobId in blobsToGc) {
+                            DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
                         }
                         results.add(hydrateJobInTx(reconciled))
                     }
@@ -700,6 +741,15 @@ class DistillJobService(
                 }
                 reconciledGeneration = currentGen
                 reconciledList
+            }
+
+            // Evict any cached live snapshots belonging to an older restore generation.
+            liveSnapshots.update { current ->
+                if (current.values.all { it.job.restoreGeneration == currentGen }) {
+                    current
+                } else {
+                    current.filterValues { it.job.restoreGeneration == currentGen }
+                }
             }
 
             for (job in updatedJobs) {
@@ -889,6 +939,10 @@ class DistillJobService(
                 attempt = hydrated.attempt,
                 restoreGeneration = currentGen,
                 seq = AtomicLong(hydrated.seq),
+                scope = appScope,
+                writePreview = { activeRun, snap, committed ->
+                    persistStreamingPreview(activeRun, snap, committed)
+                },
             )
             activeRuns[hydrated.id] = run
             activeRunIds.add(hydrated.id)
@@ -928,16 +982,21 @@ class DistillJobService(
                     detachActiveRunLocked(run)
                 } else {
                     run.stopRequested.set(true)
-                    val nextSeq = run.seq.incrementAndGet()
+                    val requestedSeq = run.seq.incrementAndGet()
                     val updatedJob = database.withTransaction {
                         val entity = dao.getJob(jobId) ?: return@withTransaction null
                         val status = DistillEntityCodec.parseJobStatus(entity.status)
                         if (!status.isActive) return@withTransaction hydrateJobInTx(entity)
+                        val previewRow = dao.getJobPreview(jobId)
+                        val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+                        val nextSeq = maxOf(maxOf(entity.seq, resolvedPreview.seq) + 1L, requestedSeq)
+                        advanceSeqAtLeast(run.seq, nextSeq)
                         val nextEntity = entity.copy(
                             status = DistillJobStatus.STOPPING.name,
                             stopRequested = true,
+                            usageJson = resolvedPreview.usageJson,
                             updatedAt = now,
-                            seq = maxOf(entity.seq + 1L, nextSeq),
+                            seq = nextSeq,
                         )
                         dao.updateJob(nextEntity)
                         hydrateJobInTx(nextEntity)
@@ -975,17 +1034,20 @@ class DistillJobService(
             val styleRow = dao.getStyle(entity.styleId)
             val styleAlive = styleRow != null && styleRow.deletedAt == null
 
+            val previewRow = dao.getJobPreview(entity.id)
+            val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
             val existingOutputText = DistillChunkCodec.readBlob(dao, entity.outputBlobId)
                 .takeIf { it.isNotBlank() }
-            val previewText = DistillChunkCodec.readBlob(dao, entity.streamingPreviewBlobId)
+            val previewBlobId = resolvedPreview.previewBlobId
+            val previewText = DistillChunkCodec.readBlob(dao, previewBlobId)
                 .takeIf { it.isNotBlank() }
             val retainedText = existingOutputText ?: previewText
             var candidateId = entity.candidateId
             var outputBlobId = entity.outputBlobId
             if (retainedText != null) {
                 if (outputBlobId.isNullOrBlank()) {
-                    outputBlobId = if (existingOutputText == null && !entity.streamingPreviewBlobId.isNullOrBlank()) {
-                        entity.streamingPreviewBlobId
+                    outputBlobId = if (existingOutputText == null && !previewBlobId.isNullOrBlank()) {
+                        previewBlobId
                     } else {
                         DistillChunkCodec.writeBlob(dao, retainedText)
                     }
@@ -1015,7 +1077,9 @@ class DistillJobService(
                     )
                 }
             }
-            val oldPreview = entity.streamingPreviewBlobId
+            val oldLegacyPreview = entity.streamingPreviewBlobId
+            val oldPreviewTableBlob = previewRow?.previewBlobId?.takeIf { it.isNotBlank() }
+            val nextSeq = maxOf(entity.seq, resolvedPreview.seq) + 1L
             val nextEntity = entity.copy(
                 status = DistillJobStatus.STOPPED.name,
                 processToken = "",
@@ -1024,15 +1088,22 @@ class DistillJobService(
                 streamingPreviewBlobId = null,
                 outputBlobId = outputBlobId,
                 candidateId = candidateId,
+                usageJson = resolvedPreview.usageJson,
                 errorCode = null,
                 finishedAt = entity.finishedAt ?: now,
                 updatedAt = now,
-                seq = entity.seq + 1L,
+                seq = nextSeq,
             )
             dao.updateJob(nextEntity)
+            if (previewRow != null) {
+                dao.deleteJobPreview(entity.id)
+            }
             clearStyleActiveJobIfMatchingInTx(entity.styleId, entity.id, entity.attempt)
-            if (!oldPreview.isNullOrBlank() && oldPreview != outputBlobId) {
-                DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreview)
+            val blobsToGc = LinkedHashSet<String>()
+            oldLegacyPreview?.takeIf { it.isNotBlank() && it != outputBlobId }?.let(blobsToGc::add)
+            oldPreviewTableBlob?.takeIf { it != outputBlobId }?.let(blobsToGc::add)
+            for (blobId in blobsToGc) {
+                DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
             }
             hydrateJobInTx(nextEntity)
         } ?: return@withContext DistillJobControlResult.NotFound(jobId)
@@ -1063,18 +1134,23 @@ class DistillJobService(
                     return@withLock null
                 }
                 run.pauseRequested.set(true)
-                val nextSeq = run.seq.incrementAndGet()
+                val requestedSeq = run.seq.incrementAndGet()
                 val updatedJob = database.withTransaction {
                     val entity = dao.getJob(jobId) ?: return@withTransaction null
                     val status = DistillEntityCodec.parseJobStatus(entity.status)
                     if (!status.isActive || status == DistillJobStatus.STOPPING) {
                         return@withTransaction hydrateJobInTx(entity)
                     }
+                    val previewRow = dao.getJobPreview(jobId)
+                    val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+                    val nextSeq = maxOf(maxOf(entity.seq, resolvedPreview.seq) + 1L, requestedSeq)
+                    advanceSeqAtLeast(run.seq, nextSeq)
                     val nextEntity = entity.copy(
                         status = DistillJobStatus.PAUSING.name,
                         pauseRequested = true,
+                        usageJson = resolvedPreview.usageJson,
                         updatedAt = now,
-                        seq = maxOf(entity.seq + 1L, nextSeq),
+                        seq = nextSeq,
                     )
                     dao.updateJob(nextEntity)
                     hydrateJobInTx(nextEntity)
@@ -1100,34 +1176,51 @@ class DistillJobService(
         DistillJobControlResult.Updated(hydrated, snap)
     }
 
+    /** Observe the newest job ID for a style without hydrating all historical jobs. */
+    fun observeLatestJobIdForStyle(styleId: String): Flow<String?> =
+        dao.observeLatestJobIdForStyle(styleId)
+            .onStart { ensureReconciledForObservation() }
+            .distinctUntilChanged()
+
     /** Observe a single job with live streaming preview and monotonic `seq` protection. */
     fun observeJob(jobId: String): Flow<DistillJob?> =
         observeJobSnapshot(jobId).map { it?.job }.distinctUntilChanged()
 
     /** Observe a job together with its separate AGY compaction/budget notices and transport info. */
     fun observeJobSnapshot(jobId: String): Flow<DistillJobSnapshot?> {
-        val dbFlow = dao.observeJob(jobId)
-            .onStart { ensureReconciledForObservation() }
-            .map { entity ->
-                if (entity == null) {
-                    null
-                } else {
-                    withContext(Dispatchers.IO) {
-                        database.withTransaction {
-                            dao.getJob(entity.id)?.let { hydrateJobInTx(it) }
-                        }
-                    }
+        val dbRowFlow = combine(
+            dao.observeJob(jobId),
+            dao.observeJobPreview(jobId),
+        ) { entity, preview ->
+            Pair(entity, preview)
+        }.onStart { ensureReconciledForObservation() }.distinctUntilChanged()
+        val liveFlow = liveSnapshots.map { it[jobId] }.distinctUntilChanged()
+        return combine(dbRowFlow, liveFlow) { (entity, preview), liveSnap ->
+            if (entity == null) {
+                return@combine liveSnap
+            }
+            val resolved = DistillJobPreviewMerge.resolve(entity, preview)
+            val dbTerminal = DistillEntityCodec.parseJobStatus(entity.status).isTerminal
+            val liveSupersedesDb = liveSnap != null && (
+                liveSnap.job.attempt > entity.attempt ||
+                    (liveSnap.job.attempt == entity.attempt &&
+                        liveSnap.job.seq >= resolved.seq &&
+                        (!dbTerminal || liveSnap.job.status.isTerminal))
+                )
+            if (liveSupersedesDb) {
+                return@combine liveSnap
+            }
+            val dbJob = withContext(Dispatchers.IO) {
+                database.withTransaction {
+                    dao.getJob(entity.id)?.let { hydrateJobInTx(it) }
                 }
             }
-        val liveFlow = liveSnapshots.map { it[jobId] }
-        return combine(dbFlow, liveFlow) { dbJob, liveSnap ->
             when {
-                dbJob == null && liveSnap == null -> null
                 dbJob == null -> liveSnap
                 liveSnap == null -> buildSnapshot(dbJob)
                 liveSnap.job.attempt > dbJob.attempt -> liveSnap
                 dbJob.attempt > liveSnap.job.attempt -> buildSnapshot(dbJob)
-                liveSnap.job.seq >= dbJob.seq -> liveSnap
+                liveSnap.job.seq >= dbJob.seq && (!dbJob.status.isTerminal || liveSnap.job.status.isTerminal) -> liveSnap
                 else -> buildSnapshot(dbJob)
             }
         }.distinctUntilChanged()
@@ -1192,22 +1285,34 @@ class DistillJobService(
 
     suspend fun listAttentionJobs(): List<DistillJobBrief> = withContext(Dispatchers.IO) {
         ensureReconciled()
-        val rows = database.withTransaction {
-            dao.listEffectiveAttentionJobsInTx()
+        val briefs = database.withTransaction {
+            dao.listEffectiveAttentionJobsInTx().map { entity ->
+                DistillJobPreviewMerge.mergeEntityWithPreviewToBrief(entity, dao.getJobPreview(entity.id))
+            }
         }
-        rows.map { entity ->
-            val live = liveSnapshots.value[entity.id]?.job
-            if (live != null && live.attempt == entity.attempt && live.seq >= entity.seq) {
+        briefs.map { dbBrief ->
+            val live = liveSnapshots.value[dbBrief.jobId]?.job
+            if (live != null && live.attempt == dbBrief.attempt && live.seq >= dbBrief.seq) {
                 live.toBrief()
             } else {
-                DistillEntityCodec.entityToJobBrief(entity)
+                dbBrief
             }
         }
     }
 
     suspend fun latestJobBrief(styleId: String): DistillJobBrief? = withContext(Dispatchers.IO) {
         ensureReconciled()
-        dao.latestJobForStyle(styleId)?.let { DistillEntityCodec.entityToJobBrief(it) }
+        val dbBrief = database.withTransaction {
+            val entity = dao.latestJobForStyle(styleId) ?: return@withTransaction null
+            val preview = dao.getJobPreview(entity.id)
+            DistillJobPreviewMerge.mergeEntityWithPreviewToBrief(entity, preview)
+        } ?: return@withContext null
+        val live = liveSnapshots.value[dbBrief.jobId]?.job
+        if (live != null && live.attempt == dbBrief.attempt && live.seq >= dbBrief.seq) {
+            live.toBrief()
+        } else {
+            dbBrief
+        }
     }
 
     suspend fun listJobsForStyle(styleId: String): List<DistillJob> = withContext(Dispatchers.IO) {
@@ -4247,6 +4352,7 @@ class DistillJobService(
                 override suspend fun onTextDelta(fullText: String, usage: DistillJobUsage) {
                     val now = clock()
                     val seq = run.seq.incrementAndGet()
+                    val resetEpoch = run.resetEpoch.get()
                     val activeStatus = when {
                         run.stopRequested.get() -> DistillJobStatus.STOPPING
                         run.pauseRequested.get() -> DistillJobStatus.PAUSING
@@ -4271,9 +4377,21 @@ class DistillJobService(
                             inCurrentProcess = true,
                         ),
                     )
-                    val prev = lastPreviewPersistMs.get()
-                    if (now - prev >= PREVIEW_PERSIST_INTERVAL_MS && lastPreviewPersistMs.compareAndSet(prev, now)) {
-                        persistStreamingPreview(run, fullText, usage, seq, now)
+                    if (fullText.isNotEmpty()) {
+                        val prev = lastPreviewPersistMs.get()
+                        if ((prev == 0L || now - prev >= PREVIEW_PERSIST_INTERVAL_MS) &&
+                            lastPreviewPersistMs.compareAndSet(prev, now)
+                        ) {
+                            run.previewWriter.enqueue(
+                                PreviewPersistSnapshot(
+                                    resetEpoch = resetEpoch,
+                                    fullText = fullText,
+                                    usage = usage,
+                                    seq = seq,
+                                    now = now,
+                                ),
+                            )
+                        }
                     }
                 }
 
@@ -4297,14 +4415,18 @@ class DistillJobService(
                 }
 
                 override suspend fun onReset(usage: DistillJobUsage) {
-                    // Immediately clear temporary text, finish status, and persisted preview;
-                    // preserve accumulated usage across the reset and notify observers at once.
+                    // Increment resetEpoch, drain/cancel any pending or in-flight preview write slot,
+                    // clear both preview pointers atomically, preserve accumulated usage, and notify.
+                    val newEpoch = run.resetEpoch.incrementAndGet()
                     val now = clock()
-                    val seq = run.seq.incrementAndGet()
-                    lastPreviewPersistMs.set(now)
-                    clearPersistedStreamingPreview(run, usage, seq, now)
+                    val requestedSeq = run.seq.incrementAndGet()
+                    lastPreviewPersistMs.set(0L)
+                    run.previewWriter.resetAndDrain(newEpoch) {
+                        clearPersistedStreamingPreview(run, usage, requestedSeq, now)
+                    }
+                    val effectiveSeq = maxOf(requestedSeq, run.seq.get())
                     latestJob = latestJob.copy(
-                        seq = seq,
+                        seq = effectiveSeq,
                         hasStreamingPreview = false,
                         streamingPreviewText = null,
                         finishReasonRaw = null,
@@ -4626,6 +4748,7 @@ class DistillJobService(
             persistedTerminal = true
         } finally {
             withContext(NonCancellable) {
+                runCatching { run.previewWriter.closeAndDrain() }
                 if (!persistedTerminal && readRestoreGenerationOrNull() == run.restoreGeneration) {
                     val stoppedByUser = run.stopRequested.get()
                     val terminalStatus = if (stoppedByUser) {
@@ -5099,12 +5222,17 @@ class DistillJobService(
         val updated = database.withTransaction {
             val entity = dao.getJob(run.jobId) ?: return@withTransaction null
             if (!isMatchingInFlight(entity, run)) return@withTransaction null
+            val previewRow = dao.getJobPreview(run.jobId)
+            val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+            val nextSeq = maxOf(maxOf(entity.seq, resolvedPreview.seq) + 1L, seq)
+            advanceSeqAtLeast(run.seq, nextSeq)
             val status = if (run.pauseRequested.get()) DistillJobStatus.PAUSING else DistillJobStatus.RUNNING
             val next = entity.copy(
                 status = status.name,
                 pauseRequested = entity.pauseRequested || run.pauseRequested.get(),
+                usageJson = resolvedPreview.usageJson,
                 updatedAt = now,
-                seq = maxOf(entity.seq + 1L, seq),
+                seq = nextSeq,
             )
             dao.updateJob(next)
             hydrateJobInTx(next)
@@ -5117,29 +5245,22 @@ class DistillJobService(
 
     private suspend fun persistStreamingPreview(
         run: ActiveRun,
-        fullText: String,
-        usage: DistillJobUsage,
-        seq: Long,
-        now: Long,
-    ) {
-        if (readRestoreGenerationOrNull() != run.restoreGeneration) return
-        runCatching {
-            database.withTransaction {
-                val entity = dao.getJob(run.jobId) ?: return@withTransaction
-                if (!isMatchingInFlight(entity, run)) return@withTransaction
-                val oldPreview = entity.streamingPreviewBlobId
-                val newPreview = if (fullText.isNotEmpty()) DistillChunkCodec.writeBlob(dao, fullText) else null
-                val next = entity.copy(
-                    streamingPreviewBlobId = newPreview,
-                    usageJson = JsonInstant.encodeToString(usage),
-                    updatedAt = now,
-                    seq = maxOf(entity.seq + 1L, seq),
-                )
-                dao.updateJob(next)
-                if (!oldPreview.isNullOrBlank() && oldPreview != newPreview) {
-                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreview)
-                }
-            }
+        snapshot: PreviewPersistSnapshot,
+        committed: PreviewCommittedState?,
+    ): PreviewWriteResult {
+        if (readRestoreGenerationOrNull() != run.restoreGeneration) return PreviewWriteResult.Discarded
+        if (run.resetEpoch.get() != snapshot.resetEpoch) return PreviewWriteResult.Discarded
+        return database.withTransaction {
+            persistJobPreviewInTx(
+                dao = dao,
+                jobId = run.jobId,
+                attempt = run.attempt,
+                restoreGeneration = run.restoreGeneration,
+                processToken = processToken,
+                currentResetEpoch = { run.resetEpoch.get() },
+                snapshot = snapshot,
+                committed = committed,
+            )
         }
     }
 
@@ -5154,7 +5275,12 @@ class DistillJobService(
             database.withTransaction {
                 val entity = dao.getJob(run.jobId) ?: return@withTransaction
                 if (!isMatchingInFlight(entity, run)) return@withTransaction
-                val oldPreview = entity.streamingPreviewBlobId
+                val existingPreview = dao.getJobPreview(run.jobId)
+                val resolvedPreview = DistillJobPreviewMerge.resolve(entity, existingPreview)
+                val nextSeq = maxOf(maxOf(entity.seq, resolvedPreview.seq) + 1L, seq)
+                advanceSeqAtLeast(run.seq, nextSeq)
+                val oldLegacyPreview = entity.streamingPreviewBlobId
+                val oldPreviewTableBlob = existingPreview?.previewBlobId?.takeIf { it.isNotBlank() }
                 val next = entity.copy(
                     streamingPreviewBlobId = null,
                     finishReasonRaw = null,
@@ -5162,11 +5288,17 @@ class DistillJobService(
                     outputConfirmed = false,
                     usageJson = JsonInstant.encodeToString(usage),
                     updatedAt = now,
-                    seq = maxOf(entity.seq + 1L, seq),
+                    seq = nextSeq,
                 )
                 dao.updateJob(next)
-                if (!oldPreview.isNullOrBlank()) {
-                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreview)
+                if (existingPreview != null) {
+                    dao.deleteJobPreview(run.jobId)
+                }
+                val blobsToGc = LinkedHashSet<String>()
+                oldLegacyPreview?.takeIf { it.isNotBlank() }?.let(blobsToGc::add)
+                oldPreviewTableBlob?.let(blobsToGc::add)
+                for (blobId in blobsToGc) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
                 }
             }
         }
@@ -5191,6 +5323,11 @@ class DistillJobService(
         stopRequested: Boolean,
         precomputedParseResult: DistillParseResult? = null,
     ): DistillJobSnapshot? {
+        // Stop any pending/in-flight preview writer BEFORE taking runsMutex so no late preview
+        // transaction can interleave with terminal state persistence.
+        withContext(NonCancellable) {
+            runCatching { run.previewWriter.closeAndDrain() }
+        }
         if (readRestoreGenerationOrNull() != run.restoreGeneration) return null
         val now = clock()
         val seq = run.seq.incrementAndGet()
@@ -5221,6 +5358,23 @@ class DistillJobService(
                     return@withTransaction hydrateJobInTx(entity)
                 }
 
+                val previewRow = dao.getJobPreview(run.jobId)
+                val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+                val fallbackPreviewText = if (visibleText.isBlank() &&
+                    entity.outputBlobId.isNullOrBlank() &&
+                    resolvedPreview.previewBlobId != null
+                ) {
+                    DistillChunkCodec.readBlob(dao, resolvedPreview.previewBlobId).takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val effectiveVisibleText = visibleText.ifBlank { fallbackPreviewText.orEmpty() }
+                val effectiveParseResult = parseResult ?: if (effectiveVisibleText.isNotBlank()) {
+                    DistillPrompt.parseResult(effectiveVisibleText, prepared.assembled.slots)
+                } else {
+                    null
+                }
+
                 val totalUsage = dao.listBatches(run.jobId).filter { it.usageJson != "{}" }
                     .fold(usage) { sum, batch -> sum + DistillEntityCodec.decodeJobUsage(batch.usageJson) }
                 val styleRow = dao.getStyle(entity.styleId)
@@ -5228,19 +5382,23 @@ class DistillJobService(
 
                 var appliedToStyle = false
                 var candidateId: String? = entity.candidateId
-                val outputBlobId = if (visibleText.isNotBlank()) {
-                    DistillChunkCodec.writeBlob(dao, visibleText)
+                val outputBlobId = if (effectiveVisibleText.isNotBlank()) {
+                    if (visibleText.isBlank() && !resolvedPreview.previewBlobId.isNullOrBlank()) {
+                        resolvedPreview.previewBlobId
+                    } else {
+                        DistillChunkCodec.writeBlob(dao, effectiveVisibleText)
+                    }
                 } else {
                     entity.outputBlobId
                 }
 
-                if (styleAlive && parseResult != null) {
+                if (styleAlive && effectiveParseResult != null) {
                     val liveBlocks = loadStyleBlocksInTx(entity.styleId)
                     val styleStillEmpty = liveBlocks.none { it.content.isNotBlank() }
                     val matchesRevision = styleRow.revision == prepared.targetStyleRevision
                     val matchesActiveJob = styleRow.activeJobId == entity.id &&
                         styleRow.activeJobAttempt == entity.attempt
-                    val matchedById = parseResult.matchedByBlockId()
+                    val matchedById = effectiveParseResult.matchedByBlockId()
                     val hasApplicableLiveMatch = prepared.boundTemplate.blocks.any { block ->
                         matchedById[block.id]?.content?.isNotBlank() == true
                     }
@@ -5256,7 +5414,7 @@ class DistillJobService(
                             styleRow = styleRow,
                             liveBlocks = liveBlocks,
                             partial = prepared.assembled.isPartialExtraction || prepared.uncoveredBlockIds.isNotEmpty(),
-                            parseResult = parseResult,
+                            parseResult = effectiveParseResult,
                             boundTemplate = prepared.boundTemplate,
                             effectiveOutputFormat = prepared.effectiveOutputFormat,
                             jobId = entity.id,
@@ -5268,8 +5426,8 @@ class DistillJobService(
 
                         // Preserve any missing/duplicate/unknown/extra segments in a candidate so
                         // no part of the model output is lost and extra notes never enter blocks.
-                        if (parseResult.hasIssues) {
-                            val rawPayload = parseResult.toCandidatePayload(
+                        if (effectiveParseResult.hasIssues) {
+                            val rawPayload = effectiveParseResult.toCandidatePayload(
                                 baseContentsByBlockId = prepared.targetBlockBaseContents,
                                 templateSnapshot = prepared.boundTemplate,
                             )
@@ -5291,7 +5449,7 @@ class DistillJobService(
                                 baseStyleRevision = prepared.targetStyleRevision,
                                 isCompleteOutput = true,
                                 status = DistillCandidateStatus.PARTIALLY_ADOPTED,
-                                rawText = visibleText,
+                                rawText = effectiveVisibleText,
                                 payload = markedPayload,
                                 now = now,
                             )
@@ -5311,8 +5469,8 @@ class DistillJobService(
                             baseStyleRevision = prepared.targetStyleRevision,
                             isCompleteOutput = completeCandidate,
                             status = candidateStatus,
-                            rawText = visibleText,
-                            payload = parseResult.toCandidatePayload(
+                            rawText = effectiveVisibleText,
+                            payload = effectiveParseResult.toCandidatePayload(
                                 baseContentsByBlockId = prepared.targetBlockBaseContents,
                                 templateSnapshot = prepared.boundTemplate,
                             ),
@@ -5321,7 +5479,10 @@ class DistillJobService(
                     }
                 }
 
-                val oldPreviewBlob = entity.streamingPreviewBlobId
+                val oldLegacyPreviewBlob = entity.streamingPreviewBlobId
+                val oldPreviewTableBlob = previewRow?.previewBlobId?.takeIf { it.isNotBlank() }
+                val nextSeq = maxOf(maxOf(entity.seq, resolvedPreview.seq) + 1L, seq)
+                advanceSeqAtLeast(run.seq, nextSeq)
                 val nextEntity = entity.copy(
                     status = status.name,
                     processToken = "",
@@ -5342,14 +5503,20 @@ class DistillJobService(
                     appliedToStyle = appliedToStyle,
                     updatedAt = now,
                     finishedAt = now,
-                    seq = maxOf(entity.seq + 1L, seq),
+                    seq = nextSeq,
                 )
                 dao.updateJob(nextEntity)
+                if (previewRow != null) {
+                    dao.deleteJobPreview(run.jobId)
+                }
                 if (!status.needsAttention) {
                     clearStyleActiveJobIfMatchingInTx(entity.styleId, entity.id, entity.attempt)
                 }
-                if (!oldPreviewBlob.isNullOrBlank() && oldPreviewBlob != outputBlobId) {
-                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreviewBlob)
+                val blobsToGc = LinkedHashSet<String>()
+                oldLegacyPreviewBlob?.takeIf { it.isNotBlank() && it != outputBlobId }?.let(blobsToGc::add)
+                oldPreviewTableBlob?.takeIf { it != outputBlobId }?.let(blobsToGc::add)
+                for (blobId in blobsToGc) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
                 }
                 hydrateJobInTx(nextEntity)
             }
@@ -6019,7 +6186,9 @@ class DistillJobService(
     }
 
     private suspend fun hydrateJobInTx(entity: DistillJobEntity): DistillJob {
-        val streamingPreview = entity.streamingPreviewBlobId?.takeIf { it.isNotBlank() }?.let {
+        val previewRow = dao.getJobPreview(entity.id)
+        val resolvedPreview = DistillJobPreviewMerge.resolve(entity, previewRow)
+        val streamingPreview = resolvedPreview.previewBlobId?.let {
             DistillChunkCodec.readBlob(dao, it)
         }
         val outputText = entity.outputBlobId?.takeIf { it.isNotBlank() }?.let {
@@ -6164,7 +6333,7 @@ class DistillJobService(
             styleId = entity.styleId,
             operationId = entity.operationId,
             attempt = entity.attempt,
-            seq = entity.seq,
+            seq = resolvedPreview.seq,
             processToken = entity.processToken,
             restoreGeneration = entity.restoreGeneration,
             status = jobStatus,
@@ -6181,7 +6350,7 @@ class DistillJobService(
             expectedBlocks = DistillEntityCodec.decodeExpectedBlocks(entity.expectedBlocksJson),
             modelConfig = DistillEntityCodec.decodeModelSelection(entity.modelConfigJson)
                 ?: DistillModelSelection(),
-            hasStreamingPreview = !entity.streamingPreviewBlobId.isNullOrBlank(),
+            hasStreamingPreview = resolvedPreview.hasStreamingPreview,
             hasOutputText = !entity.outputBlobId.isNullOrBlank(),
             streamingPreviewText = streamingPreview,
             outputText = outputText,
@@ -6192,12 +6361,12 @@ class DistillJobService(
             finishReasonRaw = entity.finishReasonRaw,
             stopReason = entity.stopReason,
             outputConfirmed = entity.outputConfirmed,
-            usage = DistillEntityCodec.decodeJobUsage(entity.usageJson),
+            usage = DistillEntityCodec.decodeJobUsage(resolvedPreview.usageJson),
             errorCode = entity.errorCode,
             errorHttpStatus = entity.errorHttpStatus,
             appliedToStyle = entity.appliedToStyle,
             createdAt = entity.createdAt,
-            updatedAt = entity.updatedAt,
+            updatedAt = resolvedPreview.updatedAt,
             finishedAt = entity.finishedAt,
             batches = hydratedBatches,
             materialMode = frozenBasis?.materialMode ?: MATERIAL_MODE_COMBINED,
@@ -6278,6 +6447,14 @@ class DistillJobService(
 
     private fun jobBasisOperationId(jobId: String): String = distillJobBasisOperationId(jobId)
 
+    private fun advanceSeqAtLeast(counter: AtomicLong, target: Long) {
+        while (true) {
+            val current = counter.get()
+            if (current >= target) return
+            if (counter.compareAndSet(current, target)) return
+        }
+    }
+
     private companion object {
         private const val MIN_BATCH_TOKENS = 2_000
         private const val SMALL_BLANK_CHECK_CHARS = 65_536
@@ -6292,4 +6469,313 @@ class DistillJobService(
         const val OPERATION_ID_PREFIX_SEPARATE = "distill_sep:"
         const val OPERATION_ID_PREFIX_SEPARATE_JOB = "distill_sep_job:"
     }
+}
+
+internal data class PreviewPersistSnapshot(
+    val resetEpoch: Long,
+    val fullText: String,
+    val usage: DistillJobUsage,
+    val seq: Long,
+    val now: Long,
+)
+
+internal data class PreviewCommittedState(
+    val resetEpoch: Long,
+    val blobId: String,
+    val text: String,
+    val tailChunkIndex: Int,
+    val tailStartOffset: Int,
+)
+
+internal sealed interface PreviewWriteResult {
+    data class Committed(val state: PreviewCommittedState?) : PreviewWriteResult
+    data object Discarded : PreviewWriteResult
+}
+
+/**
+ * Single-writer coalescing loop for streaming preview persistence.
+ *
+ * - Coalesces at most one latest pending snapshot in memory while a DB write is in progress.
+ * - Never holds [stateLock] across suspend or DB calls.
+ * - Serializes [resetAndDrain] and [closeAndDrain] with [writeMutex] so `onReset` or terminal
+ *   transitions cannot interleave with an in-flight preview chunk write.
+ */
+internal class DistillPreviewWriter(
+    private val scope: CoroutineScope,
+    private val writeAction: suspend (
+        snapshot: PreviewPersistSnapshot,
+        committed: PreviewCommittedState?,
+    ) -> PreviewWriteResult,
+) {
+    private val stateLock = Any()
+    private val writeMutex = Mutex()
+    private var minAcceptedEpoch: Long = 0L
+    private var pending: PreviewPersistSnapshot? = null
+    private var writerJob: Job? = null
+    private var closed: Boolean = false
+    private var committedState: PreviewCommittedState? = null
+
+    fun enqueue(snapshot: PreviewPersistSnapshot) {
+        synchronized(stateLock) {
+            if (closed || snapshot.resetEpoch < minAcceptedEpoch) return
+            val existing = pending
+            if (existing != null && (
+                    existing.resetEpoch > snapshot.resetEpoch ||
+                        (existing.resetEpoch == snapshot.resetEpoch && existing.seq > snapshot.seq)
+                    )
+            ) {
+                return
+            }
+            pending = snapshot
+            if (writerJob?.isActive != true) {
+                writerJob = scope.launch(Dispatchers.IO) {
+                    drainLoop()
+                }
+            }
+        }
+    }
+
+    suspend fun resetAndDrain(newResetEpoch: Long, onResetInBarrier: suspend () -> Unit) {
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            if (newResetEpoch > minAcceptedEpoch) {
+                minAcceptedEpoch = newResetEpoch
+            }
+            pending = null
+            jobToCancel = writerJob
+        }
+        jobToCancel?.cancel()
+        writeMutex.withLock {
+            committedState = null
+            onResetInBarrier()
+        }
+    }
+
+    suspend fun closeAndDrain() {
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            closed = true
+            pending = null
+            jobToCancel = writerJob
+        }
+        jobToCancel?.cancel()
+        writeMutex.withLock {
+            committedState = null
+        }
+    }
+
+    private suspend fun drainLoop() {
+        val selfJob = currentCoroutineContext()[Job]
+        try {
+            while (true) {
+                val next = synchronized(stateLock) {
+                    val item = pending
+                    if (closed || item == null || item.resetEpoch < minAcceptedEpoch) {
+                        pending = null
+                        if (writerJob === selfJob) writerJob = null
+                        null
+                    } else {
+                        pending = null
+                        item
+                    }
+                } ?: return
+                writeMutex.withLock {
+                    val stillValid = synchronized(stateLock) {
+                        !closed && next.resetEpoch >= minAcceptedEpoch
+                    }
+                    if (!stillValid) return@withLock
+                    val base = committedState?.takeIf { it.resetEpoch == next.resetEpoch }
+                    val result = try {
+                        writeAction(next, base)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (err: Throwable) {
+                        runCatching { Log.w(TAG, "Preview persist failed (${err.javaClass.simpleName})") }
+                        PreviewWriteResult.Discarded
+                    }
+                    if (result is PreviewWriteResult.Committed) {
+                        val stillSameEpoch = synchronized(stateLock) {
+                            !closed && next.resetEpoch >= minAcceptedEpoch
+                        }
+                        committedState = if (stillSameEpoch) result.state else null
+                    }
+                }
+            }
+        } finally {
+            synchronized(stateLock) {
+                if (writerJob === selfJob) {
+                    writerJob = null
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Transaction-scoped streaming preview persistence writing exclusively to `distill_text_chunk`
+ * and `distill_job_preview` (zero writes to `distill_job`).
+ *
+ * Enforces B-3: in-place tail-chunk overwrite + append is permitted ONLY when inside the same
+ * transaction `existingPreview != null`, `existingPreview.previewBlobId == committed.blobId`,
+ * `existingPreview.attempt == attempt`, `existingPreview.restoreGeneration == restoreGeneration`,
+ * `existingPreview.processToken == processToken`, `resetEpoch` matches, and `fullText` strictly
+ * extends `committed.text`. Otherwise a brand-new UUID blob is written in full and old chunks GC'd.
+ */
+internal suspend fun persistJobPreviewInTx(
+    dao: DistillDao,
+    jobId: String,
+    attempt: Int,
+    restoreGeneration: String,
+    processToken: String,
+    currentResetEpoch: () -> Long,
+    snapshot: PreviewPersistSnapshot,
+    committed: PreviewCommittedState?,
+): PreviewWriteResult {
+    if (currentResetEpoch() != snapshot.resetEpoch) return PreviewWriteResult.Discarded
+    val entity = dao.getJob(jobId) ?: return PreviewWriteResult.Discarded
+    if (entity.attempt != attempt ||
+        entity.processToken != processToken ||
+        entity.restoreGeneration != restoreGeneration ||
+        !DistillEntityCodec.parseJobStatus(entity.status).isActive
+    ) {
+        return PreviewWriteResult.Discarded
+    }
+    val existingPreview = dao.getJobPreview(jobId)
+    val matchingExisting = existingPreview?.takeIf { DistillJobPreviewMerge.matchesIdentity(entity, it) }
+    val existingMaxSeq = maxOf(entity.seq, matchingExisting?.seq ?: 0L)
+    if (snapshot.seq <= existingMaxSeq) {
+        return PreviewWriteResult.Discarded
+    }
+
+    val usageJson = JsonInstant.encodeToString(snapshot.usage)
+    val canAppendInPlace = snapshot.fullText.isNotEmpty() &&
+        committed != null &&
+        committed.resetEpoch == snapshot.resetEpoch &&
+        committed.blobId.isNotBlank() &&
+        existingPreview != null &&
+        existingPreview.previewBlobId == committed.blobId &&
+        existingPreview.attempt == attempt &&
+        existingPreview.restoreGeneration == restoreGeneration &&
+        existingPreview.processToken == processToken &&
+        snapshot.fullText.length >= committed.text.length &&
+        snapshot.fullText.regionMatches(0, committed.text, 0, committed.text.length)
+
+    if (canAppendInPlace) {
+        val base = checkNotNull(committed)
+        val nextTail = if (snapshot.fullText.length > base.text.length) {
+            writePreviewChunksFromOffset(
+                dao = dao,
+                blobId = base.blobId,
+                fullText = snapshot.fullText,
+                startOffset = base.tailStartOffset,
+                startChunkIndex = base.tailChunkIndex,
+            )
+        } else {
+            Pair(base.tailChunkIndex, base.tailStartOffset)
+        }
+        dao.upsertJobPreview(
+            DistillJobPreviewEntity(
+                jobId = entity.id,
+                attempt = entity.attempt,
+                restoreGeneration = entity.restoreGeneration,
+                processToken = entity.processToken,
+                seq = snapshot.seq,
+                previewBlobId = base.blobId,
+                usageJson = usageJson,
+                updatedAt = snapshot.now,
+            ),
+        )
+        return PreviewWriteResult.Committed(
+            PreviewCommittedState(
+                resetEpoch = snapshot.resetEpoch,
+                blobId = base.blobId,
+                text = snapshot.fullText,
+                tailChunkIndex = nextTail.first,
+                tailStartOffset = nextTail.second,
+            ),
+        )
+    }
+
+    val oldPreviewBlobId = existingPreview?.previewBlobId?.takeIf { it.isNotBlank() }
+    val newBlobId: String
+    val nextState: PreviewCommittedState?
+    if (snapshot.fullText.isNotEmpty()) {
+        newBlobId = Uuid.random().toString()
+        val tail = writePreviewChunksFromOffset(
+            dao = dao,
+            blobId = newBlobId,
+            fullText = snapshot.fullText,
+            startOffset = 0,
+            startChunkIndex = 0,
+        )
+        nextState = PreviewCommittedState(
+            resetEpoch = snapshot.resetEpoch,
+            blobId = newBlobId,
+            text = snapshot.fullText,
+            tailChunkIndex = tail.first,
+            tailStartOffset = tail.second,
+        )
+    } else {
+        newBlobId = ""
+        nextState = null
+    }
+    dao.upsertJobPreview(
+        DistillJobPreviewEntity(
+            jobId = entity.id,
+            attempt = entity.attempt,
+            restoreGeneration = entity.restoreGeneration,
+            processToken = entity.processToken,
+            seq = snapshot.seq,
+            previewBlobId = newBlobId,
+            usageJson = usageJson,
+            updatedAt = snapshot.now,
+        ),
+    )
+    if (oldPreviewBlobId != null && oldPreviewBlobId != newBlobId) {
+        DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldPreviewBlobId)
+    }
+    return PreviewWriteResult.Committed(nextState)
+}
+
+private suspend fun writePreviewChunksFromOffset(
+    dao: DistillDao,
+    blobId: String,
+    fullText: String,
+    startOffset: Int,
+    startChunkIndex: Int,
+): Pair<Int, Int> {
+    val chunks = ArrayList<DistillTextChunkEntity>(
+        ((fullText.length - startOffset) / DISTILL_CHUNK_MAX_CHARS) + 1,
+    )
+    var offset = startOffset
+    var index = startChunkIndex
+    var lastChunkIndex = startChunkIndex
+    var lastChunkStartOffset = startOffset
+    while (offset < fullText.length) {
+        var end = minOf(offset + DISTILL_CHUNK_MAX_CHARS, fullText.length)
+        if (end < fullText.length && fullText[end - 1].isHighSurrogate() && fullText[end].isLowSurrogate()) {
+            end -= 1
+        }
+        if (end <= offset) {
+            end = minOf(offset + DISTILL_CHUNK_MAX_CHARS, fullText.length)
+        }
+        val piece = fullText.substring(offset, end)
+        chunks.add(
+            DistillTextChunkEntity(
+                blobId = blobId,
+                chunkIndex = index,
+                startOffset = offset,
+                charLength = piece.length,
+                content = piece,
+            ),
+        )
+        lastChunkIndex = index
+        lastChunkStartOffset = offset
+        offset = end
+        index++
+    }
+    if (chunks.isNotEmpty()) {
+        dao.insertChunks(chunks)
+    }
+    return Pair(lastChunkIndex, lastChunkStartOffset)
 }

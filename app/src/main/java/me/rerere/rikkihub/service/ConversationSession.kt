@@ -257,7 +257,7 @@ class ConversationSession(
             revision = current.revision,
             generation = current.generation,
             replyEpoch = current.replyEpoch,
-        ) else conversation
+        ).inheritReplyPathFrom(conversation) else conversation
         onReplace(updated, current)
         state.value = updated
         initialized = true
@@ -450,10 +450,37 @@ class ConversationSession(
     // 生成期间那个节点还可能被切到别的分支，只能按 id 找；生成结束后保留到下一轮开始
     val replyMessageId = MutableStateFlow<Uuid?>(null)
 
+    private class CliDrainRegistration(
+        val owner: Job,
+        val token: Any,
+        val beforeStop: () -> Unit,
+    )
+
     private var publishedBy: Job? = null
     private var stoppedJob: Job? = null
     private var completedJob: Job? = null
     private var stoppedReply: UIMessage? = null
+    private var cliDrain: CliDrainRegistration? = null
+
+    /**
+     * Registers a synchronous pre-stop drain hook for the active CLI prompt segment.
+     * Rejected if [owner] is no longer the active unstopped job on this session.
+     */
+    @Synchronized
+    internal fun installCliDrain(owner: Job, token: Any, beforeStop: () -> Unit): Boolean {
+        if (cleanedUp || getJob() !== owner || !owner.isActive || stoppedJob === owner || completedJob === owner) {
+            return false
+        }
+        cliDrain = CliDrainRegistration(owner, token, beforeStop)
+        return true
+    }
+
+    @Synchronized
+    internal fun removeCliDrain(token: Any) {
+        if (cliDrain?.token === token) {
+            cliDrain = null
+        }
+    }
 
     @Synchronized
     internal fun publishTurnOutcome(outcome: TurnOutcome.Published) {
@@ -612,10 +639,16 @@ class ConversationSession(
         val visible = replyMessageId.value.takeIf { publishedBy === owner }
         if (expectedReply != null && visible != expectedReply) return false
         if (stoppedJob === owner) return true
+        val drain = cliDrain?.takeIf { it.owner === owner }
+        if (drain != null) {
+            cliDrain = null
+            drain.beforeStop()
+        }
+        val effectiveVisible = replyMessageId.value.takeIf { publishedBy === owner }
         stoppedJob = owner
         val currentNodes = state.value.messageNodes
         val lastCheckpointIndex = currentNodes.indexOfLast { it.currentMessage.activeCheckpoint }
-        val raw = visible?.let { id ->
+        val raw = effectiveVisible?.let { id ->
             val nodeIndex = currentNodes.indexOfLast { node -> node.currentMessage.id == id }
             if (nodeIndex < 0 || nodeIndex < lastCheckpointIndex) null
             else currentNodes[nodeIndex].currentMessage
@@ -853,6 +886,7 @@ class ConversationSession(
                 }
                 if (publishedBy === job) publishedBy = null
                 if (completedJob === job) completedJob = null
+                if (cliDrain?.owner === job) cliDrain = null
                 if (tavernContinuation === job) tavernContinuation = null
                 clearBoundRegenerateTurn(job, markEndedIfUnpublished = true)
                 // Also propagate cancellation when a queued coroutine never entered its body.
@@ -944,6 +978,7 @@ class ConversationSession(
         pendingSendWrite = null
         activeTranslations.values.forEach { it.job.cancel() }
         activeTranslations.clear()
+        cliDrain = null
         tavernChat?.close()
         tavernChat = null
         if (lastPendingApproval) {

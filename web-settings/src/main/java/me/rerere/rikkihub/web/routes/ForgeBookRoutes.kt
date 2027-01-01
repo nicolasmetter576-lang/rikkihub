@@ -9,6 +9,8 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.utils.io.jvm.javaio.toInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import me.rerere.document.book.BookReadException
 import me.rerere.document.book.BookReadFailure
@@ -39,12 +41,14 @@ internal fun Route.forgeBookRoutes(books: ForgeBookCache) {
                         val safeFileName = ForgeBookCache.sanitizeFileName(part.originalFileName.orEmpty())
                         val parsed = forgeBookReading {
                             try {
-                                part.provider().toInputStream().use { input ->
-                                    books.import(
-                                        fileName = safeFileName,
-                                        input = input,
-                                        charset = charset,
-                                    )
+                                withContext(Dispatchers.IO) {
+                                    part.provider().toInputStream().use { input ->
+                                        books.import(
+                                            fileName = safeFileName,
+                                            input = input,
+                                            charset = charset,
+                                        )
+                                    }
                                 }
                             } catch (_: IllegalArgumentException) {
                                 throw BadRequestException("Invalid book import request")
@@ -87,7 +91,7 @@ internal fun Route.forgeBookRoutes(books: ForgeBookCache) {
         val end = call.request.queryParameters["end"]?.toIntOrNull()
             ?.takeIf { it >= start && it - start <= ForgeBookCache.MAX_SLICE_CHARS }
             ?: throw BadRequestException("Invalid end")
-        val slice = books.readSlice(token, start, end)
+        val slice = withContext(Dispatchers.IO) { books.readSlice(token, start, end) }
             ?: throw CodedApiException(
                 status = HttpStatusCode.NotFound,
                 errorCode = "forge_book_not_found",
@@ -99,7 +103,7 @@ internal fun Route.forgeBookRoutes(books: ForgeBookCache) {
     post("/forge-books/{token}/delete") {
         val token = call.parameters["token"]?.takeIf { ForgeBookCache.isValidToken(it) }
             ?: throw BadRequestException("Invalid book token")
-        books.delete(token)
+        withContext(Dispatchers.IO) { books.delete(token) }
         call.respond(HttpStatusCode.OK, ForgeBookDeleteResponse(deleted = true))
     }
 }

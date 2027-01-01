@@ -14,13 +14,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -48,7 +51,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -81,6 +86,7 @@ class DistillPdfService(
         if (acquire) DistillForegroundService.acquire(context, "pdf:$materialId")
         else DistillForegroundService.release(context, "pdf:$materialId")
     },
+    private val restoreGenerationProvider: () -> String = { distillStorageRestoreGeneration(context) },
 ) {
     private val dao: DistillDao get() = database.distillDao()
 
@@ -96,6 +102,76 @@ class DistillPdfService(
 
     private val totalPageCountCache = ConcurrentHashMap<PageCountCacheKey, Int>()
     private val lineBoxCache = ConcurrentHashMap<LineBoxCacheKey, List<DistillPdfLineBox>>()
+    private val pageSyncCache = PdfPageSyncCache()
+    private val previewDocumentPool = PdfPreviewDocumentPool<FitzPreviewHandle>(
+        maxSlots = MAX_PREVIEW_POOL_SLOTS,
+        open = { file -> openFitzPreviewHandle(file) },
+        close = { handle -> closeFitzPreviewHandle(handle) },
+        onRetiredClosed = { runCatching { FitzContext.emptyStore() } },
+    )
+
+    init {
+        materialStore.addOnSweepListener { evictAll() }
+    }
+
+    private class FitzPreviewHandle(
+        val stream: FileStream,
+        val document: FitzDocument,
+    )
+
+    private fun openFitzPreviewHandle(file: File): FitzPreviewHandle {
+        val stream = try {
+            FileStream(file, "r")
+        } catch (t: Throwable) {
+            throw PdfOpenException(DistillPdfErrorCodes.PDF_DAMAGED, "Cannot open PDF file", t)
+        }
+        var doc: FitzDocument? = null
+        return try {
+            doc = try {
+                FitzDocument.openDocument(stream, "application/pdf")
+            } catch (t: Throwable) {
+                throw PdfOpenException(DistillPdfErrorCodes.PDF_DAMAGED, "PDF file is damaged or unreadable", t)
+            }
+            if (doc.needsPassword()) {
+                throw PdfOpenException(DistillPdfErrorCodes.PDF_ENCRYPTED, "PDF requires a password")
+            }
+            FitzPreviewHandle(stream = stream, document = doc)
+        } catch (t: Throwable) {
+            try { doc?.destroy() } catch (_: Throwable) {}
+            try { stream.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    private fun closeFitzPreviewHandle(handle: FitzPreviewHandle) {
+        try { handle.document.destroy() } catch (_: Throwable) {}
+        try { handle.stream.close() } catch (_: Throwable) {}
+    }
+
+    private fun currentRestoreGenerationSafe(): String =
+        runCatching { restoreGenerationProvider() }.getOrDefault("")
+
+    /** Evicts cached preview document handles and sync metadata for a single material. */
+    fun evict(materialId: String) {
+        previewDocumentPool.evict(materialId)
+        pageSyncCache.invalidate(materialId)
+        totalPageCountCache.keys.removeIf { it.materialId == materialId }
+    }
+
+    /** Evicts all cached preview document handles and sync metadata. */
+    fun evictAll() {
+        previewDocumentPool.evictAll()
+        pageSyncCache.clearAll()
+        totalPageCountCache.clear()
+        runCatching { FitzContext.emptyStore() }
+    }
+
+    /** Memory-pressure hook (invoked by `RikkihubApp` on `ComponentCallbacks2.onTrimMemory`). */
+    internal fun onTrimMemory() {
+        previewDocumentPool.evictAll()
+        lineBoxCache.clear()
+        runCatching { FitzContext.emptyStore() }
+    }
 
     private class ActivePdfRun(
         val materialId: String,
@@ -144,10 +220,11 @@ class DistillPdfService(
 
     fun observeState(materialId: String): Flow<DistillPdfState?> = combine(
         dao.observeMaterialPages(materialId),
+        database.invalidationTracker.createFlow("distill_material").conflate(),
         ocrRuntime.modelState,
         runStates.map { it[materialId] }.distinctUntilChanged(),
         stateVersion,
-    ) { pageRows, modelState, liveRun, _ ->
+    ) { pageRows, _, modelState, liveRun, _ ->
         val row = dao.getMaterial(materialId) ?: return@combine null
         if (!row.format.equals(PDF_FORMAT, ignoreCase = true)) return@combine null
         buildStateLocked(
@@ -496,13 +573,20 @@ class DistillPdfService(
         val clampedH = maxHeight.coerceIn(MIN_IMAGE_DIM, MAX_IMAGE_DIM)
         val clampedQuality = quality.coerceIn(MIN_IMAGE_QUALITY, MAX_IMAGE_QUALITY)
 
+        val origFileName = row.originalFile ?: return@withContext DistillPdfImageResult.OriginalMissing(materialId)
+        val docKey = PdfPreviewDocKey(
+            restoreGeneration = currentRestoreGenerationSafe(),
+            materialId = materialId,
+            originalFile = origFileName,
+        )
         previewRenderSemaphore.withPermit {
             try {
-                withPdfDocument(original) { doc ->
+                previewDocumentPool.withDocument(docKey, original) { handle ->
+                    val doc = handle.document
                     val total = doc.countPages()
-                    row.originalFile?.let { totalPageCountCache[PageCountCacheKey(materialId, it)] = total }
+                    totalPageCountCache[PageCountCacheKey(materialId, origFileName)] = total
                     if (pageNumber !in 1..total) {
-                        return@withPdfDocument DistillPdfImageResult.InvalidPage(materialId, pageNumber, total)
+                        return@withDocument DistillPdfImageResult.InvalidPage(materialId, pageNumber, total)
                     }
                     val rendered = renderSinglePageBitmap(
                         doc = doc,
@@ -510,7 +594,7 @@ class DistillPdfService(
                         maxWidth = clampedW,
                         maxHeight = clampedH,
                         maxPixels = PREVIEW_MAX_PIXELS,
-                    ) ?: return@withPdfDocument DistillPdfImageResult.Failed(
+                    ) ?: return@withDocument DistillPdfImageResult.Failed(
                         errorCode = DistillPdfErrorCodes.PAGE_RENDER_FAILED,
                         message = "Page has empty bounds",
                     )
@@ -528,7 +612,7 @@ class DistillPdfService(
                         }
                         val ok = rendered.bitmap.compress(compressFormat, clampedQuality, out)
                         if (!ok) {
-                            return@withPdfDocument DistillPdfImageResult.Failed(
+                            return@withDocument DistillPdfImageResult.Failed(
                                 errorCode = DistillPdfErrorCodes.PAGE_RENDER_FAILED,
                                 message = "Failed to encode rendered page",
                             )
@@ -576,16 +660,23 @@ class DistillPdfService(
         if (pageNumber <= 0) return@withContext null
         val row = dao.getMaterial(materialId) ?: return@withContext null
         if (!row.format.equals(PDF_FORMAT, ignoreCase = true)) return@withContext null
-        val original = materialStore.resolve(row.originalFile) ?: return@withContext null
+        val origFileName = row.originalFile ?: return@withContext null
+        val original = materialStore.resolve(origFileName) ?: return@withContext null
         val clampedW = maxWidth.coerceIn(MIN_IMAGE_DIM, MAX_IMAGE_DIM)
         val clampedH = maxHeight.coerceIn(MIN_IMAGE_DIM, MAX_IMAGE_DIM)
+        val docKey = PdfPreviewDocKey(
+            restoreGeneration = currentRestoreGenerationSafe(),
+            materialId = materialId,
+            originalFile = origFileName,
+        )
 
         previewRenderSemaphore.withPermit {
             runCatching {
-                withPdfDocument(original) { doc ->
+                previewDocumentPool.withDocument(docKey, original) { handle ->
+                    val doc = handle.document
                     val total = doc.countPages()
-                    row.originalFile?.let { totalPageCountCache[PageCountCacheKey(materialId, it)] = total }
-                    if (pageNumber !in 1..total) return@withPdfDocument null
+                    totalPageCountCache[PageCountCacheKey(materialId, origFileName)] = total
+                    if (pageNumber !in 1..total) return@withDocument null
                     renderSinglePageBitmap(
                         doc = doc,
                         pageNumber = pageNumber,
@@ -882,6 +973,8 @@ class DistillPdfService(
                                 ?: return@exclusive DistillPdfAttachOriginalResult.NotFound(materialId)
                             DistillPdfAttachOriginalResult.Conflict(currentMaterial)
                         } else {
+                            // Retire any preview pool handles pointing to the replaced original PDF.
+                            evict(materialId)
                             totalPageCountCache[PageCountCacheKey(materialId, publishedOriginal)] = totalPages
                             val updatedMaterial = materials.get(materialId)
                                 ?: return@exclusive DistillPdfAttachOriginalResult.NotFound(materialId)
@@ -2404,7 +2497,6 @@ class DistillPdfService(
                 stream.close()
             } catch (_: Throwable) {
             }
-            runCatching { FitzContext.emptyStore() }
         }
     }
 
@@ -2616,51 +2708,20 @@ class DistillPdfService(
     private fun computeUnsyncedPageNumbers(
         row: DistillMaterialEntity,
         pages: List<DistillMaterialPageEntity>,
-    ): Set<Int> {
-        val candidates = pages.filter {
-            it.status == DistillMaterialPageStatus.RECOGNIZED ||
-                it.status == DistillMaterialPageStatus.CORRECTED ||
-                it.status == DistillMaterialPageStatus.SKIPPED
-        }
-        if (candidates.isEmpty()) return emptySet()
-
-        val result = HashSet<Int>()
-        val sliceCheck = ArrayList<DistillMaterialPageEntity>()
-        for (page in candidates) {
-            val expected = if (page.status == DistillMaterialPageStatus.SKIPPED) "" else page.text
-            val anchored = page.startOffset in 0..row.charLength && page.endOffset in page.startOffset..row.charLength
-            if (!anchored) {
-                if (expected.isNotEmpty()) result.add(page.pageNumber)
-            } else {
-                val anchorLen = page.endOffset - page.startOffset
-                if (anchorLen != expected.length) {
-                    result.add(page.pageNumber)
-                } else if (expected.isNotEmpty()) {
-                    sliceCheck.add(page)
-                }
-            }
-        }
-        if (sliceCheck.isNotEmpty() && row.charLength > 0) {
-            val ranges = sliceCheck.map { DistillTextRange(it.startOffset, it.endOffset) }
-            val actualSlices = materialStore.readText(row.textFile, ranges)
-            if (actualSlices != null) {
-                for (i in sliceCheck.indices) {
-                    val page = sliceCheck[i]
-                    val expected = if (page.status == DistillMaterialPageStatus.SKIPPED) "" else page.text
-                    if (actualSlices[i] != expected) {
-                        result.add(page.pageNumber)
-                    }
-                }
-            }
-        }
-        return result
-    }
+        isFullPageList: Boolean = true,
+    ): Set<Int> = pageSyncCache.computeUnsynced(
+        restoreGeneration = currentRestoreGenerationSafe(),
+        row = row,
+        pages = pages,
+        isFullPageList = isFullPageList,
+        readSlices = materialStore::readText,
+    )
 
     private fun isPageUnsynced(row: DistillMaterialEntity, page: DistillMaterialPageEntity): Boolean =
-        page.pageNumber in computeUnsyncedPageNumbers(row, listOf(page))
+        page.pageNumber in computeUnsyncedPageNumbers(row, listOf(page), isFullPageList = false)
 
     private fun hasAnyUnsyncedPage(row: DistillMaterialEntity, pages: List<DistillMaterialPageEntity>): Boolean =
-        computeUnsyncedPageNumbers(row, pages).isNotEmpty()
+        computeUnsyncedPageNumbers(row, pages, isFullPageList = true).isNotEmpty()
 
     private fun isPageUnsyncedWithText(fullText: String, page: DistillMaterialPageEntity): Boolean {
         val expected = when (page.status) {
@@ -2889,6 +2950,7 @@ class DistillPdfService(
         private const val PREVIEW_MAX_PIXELS = 4_200_000
 
         private const val MUPDF_STORE_PURGE_INTERVAL = 16
+        private const val MAX_PREVIEW_POOL_SLOTS = 2
         private const val AUTO_FLUSH_MAX_ATTEMPTS = 3
         private const val PREVIEW_MAX_CHARS = 80
         private const val MAX_LINE_BOX_CACHE_ENTRIES = 512
@@ -2896,5 +2958,366 @@ class DistillPdfService(
 
         private val PREVIEW_WHITESPACE = Regex("""\s+""")
         private val PDF_MAGIC = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D) // "%PDF-"
+    }
+}
+
+internal data class PdfSyncGenerationKey(
+    val restoreGeneration: String,
+    val materialId: String,
+    val textFile: String,
+    val charLength: Int,
+)
+
+internal data class PdfSyncPageKey(
+    val pageNumber: Int,
+    val revision: Long,
+    val status: String,
+    val startOffset: Int,
+    val endOffset: Int,
+    val textLength: Int,
+    val text: String,
+)
+
+/**
+ * Per-material SINGLE-GENERATION PDF page sync cache (R-Beta B-5).
+ *
+ * Keeps at most one active generation `(restoreGeneration, materialId, textFile, charLength)` per
+ * `materialId`. Any change to `textFile` (including `restorePreRefine` switching back to an older
+ * UUID!) or `restoreGeneration` discards the entire prior generation immediately. Within the same
+ * generation, pages whose full `(pageNumber, revision, status, startOffset, endOffset, textLength,
+ * text)` key did not change require zero `.text` file reads.
+ */
+internal class PdfPageSyncCache {
+    private data class CachedPage(
+        val key: PdfSyncPageKey,
+        val unsynced: Boolean,
+    )
+
+    private data class MaterialEntry(
+        val genKey: PdfSyncGenerationKey,
+        val pages: HashMap<Int, CachedPage>,
+    )
+
+    private val lock = Any()
+    private val byMaterial = HashMap<String, MaterialEntry>()
+
+    fun invalidate(materialId: String) {
+        synchronized(lock) {
+            byMaterial.remove(materialId)
+        }
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            byMaterial.clear()
+        }
+    }
+
+    fun computeUnsynced(
+        restoreGeneration: String,
+        row: DistillMaterialEntity,
+        pages: List<DistillMaterialPageEntity>,
+        isFullPageList: Boolean,
+        readSlices: (textFile: String, ranges: List<DistillTextRange>) -> List<String>?,
+    ): Set<Int> {
+        val genKey = PdfSyncGenerationKey(
+            restoreGeneration = restoreGeneration,
+            materialId = row.id,
+            textFile = row.textFile,
+            charLength = row.charLength,
+        )
+
+        val existingPages: Map<Int, CachedPage> = synchronized(lock) {
+            val current = byMaterial[row.id]
+            if (current != null && current.genKey != genKey) {
+                // Entire generation changed (including textFile rollback via restorePreRefine): drop immediately.
+                byMaterial.remove(row.id)
+                emptyMap()
+            } else {
+                current?.pages?.toMap().orEmpty()
+            }
+        }
+
+        if (pages.isEmpty()) {
+            if (isFullPageList) {
+                synchronized(lock) {
+                    byMaterial[row.id] = MaterialEntry(genKey, HashMap())
+                }
+            }
+            return emptySet()
+        }
+
+        val unsynced = HashSet<Int>()
+        val resolvedThisCall = HashMap<Int, CachedPage>(pages.size)
+        val sliceCheck = ArrayList<Pair<DistillMaterialPageEntity, PdfSyncPageKey>>()
+
+        for (page in pages) {
+            val pageKey = PdfSyncPageKey(
+                pageNumber = page.pageNumber,
+                revision = page.revision,
+                status = page.status,
+                startOffset = page.startOffset,
+                endOffset = page.endOffset,
+                textLength = page.text.length,
+                text = page.text,
+            )
+            val cached = existingPages[page.pageNumber]
+            if (cached != null && cached.key == pageKey) {
+                resolvedThisCall[page.pageNumber] = cached
+                if (cached.unsynced) unsynced.add(page.pageNumber)
+                continue
+            }
+
+            val isCandidate = page.status == DistillMaterialPageStatus.RECOGNIZED ||
+                page.status == DistillMaterialPageStatus.CORRECTED ||
+                page.status == DistillMaterialPageStatus.SKIPPED
+            if (!isCandidate) {
+                resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = false)
+                continue
+            }
+
+            val expected = if (page.status == DistillMaterialPageStatus.SKIPPED) "" else page.text
+            val anchored = page.startOffset in 0..row.charLength && page.endOffset in page.startOffset..row.charLength
+            if (!anchored) {
+                val dirty = expected.isNotEmpty()
+                resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = dirty)
+                if (dirty) unsynced.add(page.pageNumber)
+            } else {
+                val anchorLen = page.endOffset - page.startOffset
+                if (anchorLen != expected.length) {
+                    resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = true)
+                    unsynced.add(page.pageNumber)
+                } else if (expected.isEmpty()) {
+                    resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = false)
+                } else if (row.charLength > 0) {
+                    sliceCheck.add(page to pageKey)
+                } else {
+                    resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = false)
+                }
+            }
+        }
+
+        var slicesReadable = true
+        if (sliceCheck.isNotEmpty()) {
+            val ranges = sliceCheck.map { (p, _) -> DistillTextRange(p.startOffset, p.endOffset) }
+            val actualSlices = readSlices(row.textFile, ranges)
+            if (actualSlices == null || actualSlices.size != sliceCheck.size) {
+                // Missing/unreadable file: never cache success for these pages.
+                slicesReadable = false
+            } else {
+                for (i in sliceCheck.indices) {
+                    val (page, pageKey) = sliceCheck[i]
+                    val expected = if (page.status == DistillMaterialPageStatus.SKIPPED) "" else page.text
+                    val dirty = actualSlices[i] != expected
+                    resolvedThisCall[page.pageNumber] = CachedPage(pageKey, unsynced = dirty)
+                    if (dirty) unsynced.add(page.pageNumber)
+                }
+            }
+        }
+
+        if (slicesReadable) {
+            synchronized(lock) {
+                val cur = byMaterial[row.id]
+                val nextMap = if (isFullPageList || cur == null || cur.genKey != genKey) {
+                    HashMap<Int, CachedPage>(resolvedThisCall.size).apply { putAll(resolvedThisCall) }
+                } else {
+                    HashMap(cur.pages).apply { putAll(resolvedThisCall) }
+                }
+                byMaterial[row.id] = MaterialEntry(genKey, nextMap)
+            }
+        }
+        return unsynced
+    }
+}
+
+internal data class PdfPreviewDocKey(
+    val restoreGeneration: String,
+    val materialId: String,
+    val originalFile: String,
+)
+
+/**
+ * Bounded 2-slot preview document pool keyed by `(restoreGeneration, materialId, originalFile)`.
+ *
+ * Each slot owns a dedicated single-threaded dispatcher that exclusively performs `open`,
+ * page operations, and `close` (MuPDF `FitzDocument` + `FileStream` are never shared across
+ * threads). On generation switch, `evict(materialId)`, `evictAll()`, `onTrimMemory()`, or any
+ * error/cancellation/timeout, slots are retired immediately and closed upon return.
+ */
+internal class PdfPreviewDocumentPool<D : Any>(
+    private val maxSlots: Int = 2,
+    private val open: (File) -> D,
+    private val close: (D) -> Unit,
+    private val onRetiredClosed: () -> Unit = {},
+) {
+    private class Slot<D : Any>(
+        val key: PdfPreviewDocKey,
+        val dispatcher: ExecutorCoroutineDispatcher,
+        var handle: D? = null,
+        var inUse: Boolean = false,
+        var retired: Boolean = false,
+        var lastUsedSeq: Long = 0L,
+    )
+
+    private val lock = Any()
+    private val borrowSemaphore = Semaphore(maxSlots)
+    private val activeSlots = ArrayList<Slot<D>>(maxSlots)
+    private val useSeq = AtomicLong(0L)
+    private val threadSeq = AtomicLong(0L)
+    private var activeGeneration: String? = null
+
+    suspend fun <R> withDocument(
+        key: PdfPreviewDocKey,
+        file: File,
+        block: (D) -> R,
+    ): R = borrowSemaphore.withPermit {
+        val toCloseIdle = ArrayList<Slot<D>>()
+        val slot: Slot<D> = synchronized(lock) {
+            if (activeGeneration != null && activeGeneration != key.restoreGeneration) {
+                retireAllLocked(toCloseIdle)
+            }
+            activeGeneration = key.restoreGeneration
+
+            val reusable = activeSlots.firstOrNull { !it.inUse && !it.retired && it.key == key }
+            if (reusable != null) {
+                reusable.inUse = true
+                reusable.lastUsedSeq = useSeq.incrementAndGet()
+                reusable
+            } else {
+                if (activeSlots.size >= maxSlots) {
+                    val lruIdle = activeSlots.filter { !it.inUse }.minByOrNull { it.lastUsedSeq }
+                    if (lruIdle != null) {
+                        lruIdle.retired = true
+                        activeSlots.remove(lruIdle)
+                        toCloseIdle.add(lruIdle)
+                    }
+                }
+                val id = threadSeq.incrementAndGet()
+                val exec = Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "distill-pdf-preview-$id").apply { isDaemon = true }
+                }.asCoroutineDispatcher()
+                val created = Slot<D>(
+                    key = key,
+                    dispatcher = exec,
+                    inUse = true,
+                    lastUsedSeq = useSeq.incrementAndGet(),
+                )
+                activeSlots.add(created)
+                created
+            }
+        }
+
+        for (evicted in toCloseIdle) {
+            closeRetiredSlotAsync(evicted)
+        }
+
+        var failed = false
+        try {
+            withContext(slot.dispatcher) {
+                val handle = slot.handle ?: open(file).also { slot.handle = it }
+                block(handle)
+            }
+        } catch (cancel: CancellationException) {
+            failed = true
+            throw cancel
+        } catch (t: Throwable) {
+            failed = true
+            throw t
+        } finally {
+            val shouldCloseNow: Boolean = synchronized(lock) {
+                slot.inUse = false
+                if (failed) {
+                    slot.retired = true
+                }
+                if (slot.retired) {
+                    activeSlots.remove(slot)
+                    true
+                } else {
+                    slot.lastUsedSeq = useSeq.incrementAndGet()
+                    false
+                }
+            }
+            if (shouldCloseNow) {
+                withContext(NonCancellable) {
+                    closeRetiredSlotNow(slot)
+                }
+            }
+        }
+    }
+
+    fun evict(materialId: String) {
+        val toCloseIdle = ArrayList<Slot<D>>()
+        synchronized(lock) {
+            val iterator = activeSlots.iterator()
+            while (iterator.hasNext()) {
+                val slot = iterator.next()
+                if (slot.key.materialId == materialId) {
+                    slot.retired = true
+                    iterator.remove()
+                    if (!slot.inUse) {
+                        toCloseIdle.add(slot)
+                    }
+                }
+            }
+        }
+        for (slot in toCloseIdle) {
+            closeRetiredSlotAsync(slot)
+        }
+    }
+
+    fun evictAll() {
+        val toCloseIdle = ArrayList<Slot<D>>()
+        synchronized(lock) {
+            retireAllLocked(toCloseIdle)
+        }
+        for (slot in toCloseIdle) {
+            closeRetiredSlotAsync(slot)
+        }
+    }
+
+    internal fun activeSlotCount(): Int = synchronized(lock) { activeSlots.size }
+
+    private fun retireAllLocked(toCloseIdle: MutableList<Slot<D>>) {
+        val iterator = activeSlots.iterator()
+        while (iterator.hasNext()) {
+            val slot = iterator.next()
+            slot.retired = true
+            iterator.remove()
+            if (!slot.inUse) {
+                toCloseIdle.add(slot)
+            }
+        }
+    }
+
+    private suspend fun closeRetiredSlotNow(slot: Slot<D>) {
+        try {
+            withContext(slot.dispatcher) {
+                slot.handle?.let { h ->
+                    slot.handle = null
+                    runCatching { close(h) }
+                }
+            }
+        } finally {
+            runCatching { slot.dispatcher.close() }
+            runCatching { onRetiredClosed() }
+        }
+    }
+
+    private fun closeRetiredSlotAsync(slot: Slot<D>) {
+        try {
+            slot.dispatcher.executor.execute {
+                try {
+                    slot.handle?.let { h ->
+                        slot.handle = null
+                        runCatching { close(h) }
+                    }
+                } finally {
+                    runCatching { slot.dispatcher.close() }
+                    runCatching { onRetiredClosed() }
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { slot.dispatcher.close() }
+        }
     }
 }

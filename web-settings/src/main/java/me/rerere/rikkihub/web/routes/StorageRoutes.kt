@@ -12,7 +12,9 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import me.rerere.ai.provider.AIAvatar
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -106,34 +108,37 @@ fun Route.storageRoutes(
                 emptyList()
             } else {
                 val batch = evaluator.prepareBatch(pageEntities.map { it.relativePath }, now)
-                pageEntities.map { entity ->
-                    val file = filesManager.resolveUploadFile(entity)
-                    val existsOnDisk = file?.exists() == true
-                    // 与消息中持久化的形态保持一致：file:// + absolutePath
-                    // （android.net.Uri.toString 产物），不是 JDK File.toURI 的 file:/ 形态
-                    val canonicalUrl = "file://" +
-                        (file?.absolutePath ?: "${filesManager.filesDir().absolutePath}/${entity.relativePath}")
-                    val reasons = batch.evaluateProtection(
-                        StorageProtectionFacts(
-                            relativePath = entity.relativePath,
-                            canonicalFileUrl = canonicalUrl,
-                            leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
-                            nowMillis = now,
+                withContext(Dispatchers.IO) {
+                    pageEntities.map { entity ->
+                        coroutineContext.ensureActive()
+                        val file = filesManager.resolveUploadFile(entity)
+                        val existsOnDisk = file?.exists() == true
+                        // 与消息中持久化的形态保持一致：file:// + absolutePath
+                        // （android.net.Uri.toString 产物），不是 JDK File.toURI 的 file:/ 形态
+                        val canonicalUrl = "file://" +
+                            (file?.absolutePath ?: "${filesManager.filesDir().absolutePath}/${entity.relativePath}")
+                        val reasons = batch.evaluateProtection(
+                            StorageProtectionFacts(
+                                relativePath = entity.relativePath,
+                                canonicalFileUrl = canonicalUrl,
+                                leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                                nowMillis = now,
+                            )
                         )
-                    )
-                    StorageFileDto(
-                        id = entity.id,
-                        displayName = entity.displayName,
-                        mimeType = entity.mimeType,
-                        sizeBytes = entity.sizeBytes,
-                        createdAt = entity.createdAt,
-                        existsOnDisk = existsOnDisk,
-                        isProtected = reasons.isNotEmpty(),
-                        protectionReasons = reasons
-                            .sortedBy { it.ordinal }
-                            .map { it.wireName },
-                        leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
-                    )
+                        StorageFileDto(
+                            id = entity.id,
+                            displayName = entity.displayName,
+                            mimeType = entity.mimeType,
+                            sizeBytes = entity.sizeBytes,
+                            createdAt = entity.createdAt,
+                            existsOnDisk = existsOnDisk,
+                            isProtected = reasons.isNotEmpty(),
+                            protectionReasons = reasons
+                                .sortedBy { it.ordinal }
+                                .map { it.wireName },
+                            leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                        )
+                    }
                 }
             }
 
@@ -185,20 +190,22 @@ fun Route.storageRoutes(
             val batch = evaluator.prepareBatch(candidates.map { it.relativePath }, now)
             val sizes = mutableMapOf<Long, Long>()
             val failed = mutableSetOf<Long>()
-            for (entity in candidates) {
-                coroutineContext.ensureActive()
-                val file = filesManager.resolveUploadFile(entity)
-                if (file == null) {
-                    failed += entity.id
-                    continue
+            withContext(Dispatchers.IO) {
+                for (entity in candidates) {
+                    coroutineContext.ensureActive()
+                    val file = filesManager.resolveUploadFile(entity)
+                    if (file == null) {
+                        failed += entity.id
+                        continue
+                    }
+                    val facts = StorageProtectionFacts(
+                        relativePath = entity.relativePath,
+                        canonicalFileUrl = "file://${file.absolutePath}",
+                        leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
+                        nowMillis = now,
+                    )
+                    if (batch.evaluateProtection(facts).isEmpty()) sizes[entity.id] = file.length()
                 }
-                val facts = StorageProtectionFacts(
-                    relativePath = entity.relativePath,
-                    canonicalFileUrl = "file://${file.absolutePath}",
-                    leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
-                    nowMillis = now,
-                )
-                if (batch.evaluateProtection(facts).isEmpty()) sizes[entity.id] = file.length()
             }
             call.respond(ranges.map { (days, matching) ->
                 val scanned = matching.take(STORAGE_CLEANUP_MAX_CANDIDATES)
@@ -394,7 +401,8 @@ fun Route.storageRoutes(
             // GET /api/storage/files/{id}/preview
             get("/preview") {
                 val (entity, file) = call.resolveStorageTarget(filesManager)
-                if (!file.exists() || !file.isFile) {
+                val isRegularFile = withContext(Dispatchers.IO) { file.exists() && file.isFile }
+                if (!isRegularFile) {
                     throw NotFoundException("File not found on disk")
                 }
                 call.respondManagedWebFile(file, entity.mimeType)
@@ -403,17 +411,16 @@ fun Route.storageRoutes(
             // GET /api/storage/files/{id}/download —— 强制 attachment 下载
             get("/download") {
                 val (entity, file) = call.resolveStorageTarget(filesManager)
-                if (!file.exists() || !file.isFile) {
-                    throw NotFoundException("File not found on disk")
-                }
+                val content = withContext(Dispatchers.IO) {
+                    if (!file.exists() || !file.isFile) null
+                    else LocalFileContent(file, ContentType.Application.OctetStream)
+                } ?: throw NotFoundException("File not found on disk")
                 call.response.header("X-Content-Type-Options", "nosniff")
                 call.response.header(
                     "Content-Disposition",
                     buildAttachmentDisposition(entity.displayName),
                 )
-                call.respond(
-                    LocalFileContent(file, ContentType.Application.OctetStream)
-                )
+                call.respond(content)
             }
         }
     }

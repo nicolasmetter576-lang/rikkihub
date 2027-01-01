@@ -15,6 +15,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.jvm.javaio.toInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.AIAvatar
@@ -60,7 +61,9 @@ fun Route.filesRoutes(
                             val displayName = sanitizeDisplayName(originalFileName)
                             val type = part.contentType?.withoutParameters()?.toString()
                             val entity = if (part.name == "legacyOffice" && type == "application/x-cfb") {
-                                val bytes = part.provider().toInputStream().use { it.readBytes() }
+                                val bytes = withContext(Dispatchers.IO) {
+                                    part.provider().toInputStream().use { it.readBytes() }
+                                }
                                 val mime = when (val format = LegacyOfficeFormat.identify(bytes)) {
                                     LegacyOfficeFormat.DOC -> "application/msword"
                                     LegacyOfficeFormat.XLS -> "application/vnd.ms-excel"
@@ -148,7 +151,9 @@ fun Route.filesRoutes(
             val relativePath = call.pathParameters.getAll("path")?.joinToString("/")
                 ?: throw BadRequestException("Missing file path")
 
-            val (normalizedPath, file) = resolveManagedWebFile(context.filesDir, relativePath)
+            val (normalizedPath, file) = withContext(Dispatchers.IO) {
+                resolveManagedWebFile(context.filesDir, relativePath)
+            }
 
             // Use managed file MIME type first because on-disk file names are UUID-only.
             val managedFileMime = filesManager.getByRelativePath(normalizedPath)?.mimeType
@@ -180,14 +185,25 @@ fun Route.assetsRoutes(context: Context) {
                 else -> ContentType.Application.OctetStream
             }
 
-            try {
-                val inputStream = context.assets.open(relativePath)
-                call.response.header("Content-Type", contentType.toString())
-                call.respondOutputStream {
-                    inputStream.use { it.copyTo(this) }
-                }
+            val inputStream = try {
+                withContext(Dispatchers.IO) { context.assets.open(relativePath) }
+            } catch (c: CancellationException) {
+                throw c
             } catch (_: Exception) {
                 throw NotFoundException("Asset not found: $relativePath")
+            }
+            call.response.header("Content-Type", contentType.toString())
+            try {
+                call.respondOutputStream(contentType) {
+                    withContext(Dispatchers.IO) {
+                        inputStream.use { it.copyTo(this@respondOutputStream) }
+                    }
+                }
+            } catch (t: Throwable) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { inputStream.close() }
+                }
+                throw t
             }
         }
     }

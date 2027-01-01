@@ -14,10 +14,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -105,6 +109,7 @@ internal data class ForgeMethodBuffer(
     val steps: List<ForgeStep> = emptyList(),
     val loadedSteps: Map<String, ForgeStep> = emptyMap(),
     val loadingStepIds: Set<String> = emptySet(),
+    val failedStepIds: Set<String> = emptySet(),
     val selectedStepId: String? = null,
     val conflict: ForgeDraftConflict? = null,
     val generationStale: Boolean = false,
@@ -140,6 +145,30 @@ internal data class ForgeMethodBuffer(
 
     val hasActiveRun: Boolean
         get() = activeRunId != null || steps.any { it.isActiveStatus() }
+
+    fun hydrationStateOf(step: ForgeStep): HydrationState {
+        if (step.isActiveStatus()) return HydrationState.LOADED
+        val cached = loadedSteps[step.id]
+        if (cached != null && cached.seq >= step.seq && cached.status == step.status) {
+            return HydrationState.LOADED
+        }
+        if (step.id in loadingStepIds) return HydrationState.LOADING
+        if (step.id in failedStepIds) return HydrationState.FAILED
+        return HydrationState.UNLOADED
+    }
+
+    val hydrationStates: Map<String, HydrationState>
+        get() = steps.associate { it.id to hydrationStateOf(it) }
+
+    val hydrationGate: ForgeHydrationGateStatus
+        get() = evaluateForgeHydrationGate(
+            method = method,
+            draft = localDraft,
+            steps = shownSteps,
+            hydrationStates = hydrationStates,
+            record = record,
+            selectedStepId = selectedStepId,
+        )
 
     /** Steps ordered chronologically with loaded full outputs/originals merged in without losing live progress. */
     val mergedSteps: List<ForgeStep>
@@ -293,18 +322,26 @@ internal class ForgeShellController(
     private val createdSessions = HashMap<String, ForgeReceipt>()
     private var observeJob: Job? = null
     private var activePollJob: Job? = null
+    private val foregroundFlow = MutableStateFlow(true)
     private var started = false
-    private var isForeground = true
     private var externalExtractRunning = false
     private var externalExtractAttention = false
     private var baseMethodStatus = ForgeMethodStatus()
+
+    private data class ActivePollTarget(
+        val method: String,
+        val sessionId: String,
+        val activeRunId: String,
+        val restoreGeneration: String?,
+        val liveTailStepId: String?,
+    )
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun start() {
         if (started) return
         started = true
-        isForeground = true
+        foregroundFlow.value = true
         uiScope.launch {
             val gen = refreshLibraryGeneration()
             refreshMethodStatus()
@@ -318,11 +355,11 @@ internal class ForgeShellController(
                 handleObservedSummaries(summaries)
             }
         }
-        startPollingLoop()
+        startPollingCoordinator()
     }
 
     fun dispose() {
-        isForeground = false
+        foregroundFlow.value = false
         observeJob?.cancel()
         activePollJob?.cancel()
         debounceJobs.values.forEach { it.cancel() }
@@ -346,9 +383,7 @@ internal class ForgeShellController(
     }
 
     fun onPause() {
-        isForeground = false
-        activePollJob?.cancel()
-        activePollJob = null
+        foregroundFlow.value = false
         val records = loadedRecords()
         val methods = dirtyFlushableMethods()
         flushScope.launch {
@@ -362,8 +397,7 @@ internal class ForgeShellController(
     }
 
     fun onResume() {
-        isForeground = true
-        startPollingLoop()
+        foregroundFlow.value = true
         uiScope.launch {
             val gen = refreshLibraryGeneration()
             refreshMethodStatus()
@@ -376,27 +410,34 @@ internal class ForgeShellController(
         }
     }
 
-    private fun startPollingLoop() {
+    private fun startPollingCoordinator() {
         if (activePollJob?.isActive == true) return
         activePollJob = uiScope.launch {
-            var delayMs = ACTIVE_POLL_INTERVAL_MS
-            while (isActive && isForeground) {
-                delay(delayMs)
-                if (!isForeground) break
-                val curState = _state.value
+            combine(foregroundFlow, _state) { fg, curState ->
+                if (!fg) return@combine null
                 val buf = curState.activeBuffer
-                val sid = buf.sessionId
-                if (sid != null && buf.hasActiveRun && !buf.loadingSession && !buf.generationStale) {
-                    val ok = refreshActiveSessionIncremental(buf.method, sid, includeRunning = true)
-                    val tailStepId = curState.liveTailStepId
-                    val runId = buf.activeRunId
-                    val gen = buf.restoreGeneration ?: curState.restoreGeneration
-                    if (tailStepId != null && runId != null && gen != null) {
-                        pollLiveTail(buf.method, sid, runId, tailStepId, gen)
+                val sid = buf.sessionId ?: return@combine null
+                val runId = buf.activeRunId ?: return@combine null
+                if (!buf.hasActiveRun || buf.loadingSession || buf.generationStale) return@combine null
+                ActivePollTarget(
+                    method = buf.method,
+                    sessionId = sid,
+                    activeRunId = runId,
+                    restoreGeneration = buf.restoreGeneration ?: curState.restoreGeneration,
+                    liveTailStepId = curState.liveTailStepId,
+                )
+            }.distinctUntilChanged().collectLatest { target ->
+                if (target == null) return@collectLatest
+                var delayMs = ACTIVE_POLL_INTERVAL_MS
+                while (currentCoroutineContext().isActive) {
+                    delay(delayMs)
+                    val ok = refreshActiveSessionIncremental(target.method, target.sessionId, includeRunning = true)
+                    val tailStepId = target.liveTailStepId
+                    val gen = target.restoreGeneration
+                    if (tailStepId != null && gen != null) {
+                        pollLiveTail(target.method, target.sessionId, target.activeRunId, tailStepId, gen)
                     }
                     delayMs = if (ok) ACTIVE_POLL_INTERVAL_MS else (delayMs * 2).coerceAtMost(ACTIVE_POLL_MAX_BACKOFF_MS)
-                } else {
-                    delayMs = ACTIVE_POLL_INTERVAL_MS
                 }
             }
         }
@@ -571,6 +612,17 @@ internal class ForgeShellController(
                     cur.copy(workCopySaveError = res.isFailure)
                 } else cur
             }
+        }
+    }
+
+    fun retryFailedHydration() {
+        val buf = _state.value.activeBuffer
+        val sid = buf.sessionId ?: return
+        val gate = buf.hydrationGate
+        val ids = (gate.failedIds + gate.unloadedIds + buf.failedStepIds).distinct()
+        if (ids.isEmpty()) return
+        uiScope.launch {
+            ensureStepsLoaded(buf.method, sid, ids)
         }
     }
 
@@ -2795,8 +2847,26 @@ internal class ForgeShellController(
             }
 
             if (verb == "copy-draft") {
+                val curBuf = _state.value.buffers[method]
+                if (curBuf != null && curBuf.hydrationGate.isBlocked) {
+                    retryFailedHydration()
+                    return@launch
+                }
                 createPlainStyleFromRaw(rawCmd.stepId, rawCmd.name)
                 return@launch
+            }
+
+            // R-Beta S-2 hard gate: never dispatch outbound/write commands while any required
+            // step in the current method's dependency closure is UNLOADED, LOADING, or FAILED.
+            if (verb != "stop") {
+                val curBuf = _state.value.buffers[method]
+                if (curBuf != null && curBuf.hydrationGate.isBlocked) {
+                    retryFailedHydration()
+                    return@launch
+                }
+                curBuf?.record?.let { rec ->
+                    runCatching { workCopyStore.flushRecord(rec) }
+                }
             }
 
             // Never absorb transfer target draft into the source (compare) buffer.
@@ -3614,7 +3684,14 @@ internal class ForgeShellController(
             return
         }
         applyObservedGeneration(session.restoreGeneration)
-        val toHydrate = selectStepIdsToHydrate(method, session.draft, session.steps, _state.value.buffers[method]?.selectedStepId)
+        val activeBuf = _state.value.buffers[method]
+        val toHydrate = selectStepIdsToHydrate(
+            method = method,
+            draft = session.draft,
+            steps = session.steps,
+            record = activeBuf?.record,
+            selectedStepId = activeBuf?.selectedStepId,
+        )
         if (toHydrate.isNotEmpty()) {
             ensureStepsLoaded(method, session.summary.id, toHydrate)
         }
@@ -3663,7 +3740,16 @@ internal class ForgeShellController(
         }
         // Only hydrate terminal or non-running changed steps so active streaming ticks stay lightweight.
         val terminalDeltaIds = delta.filter { !it.isActiveStatus() }.map { it.id }
-        val toHydrate = (terminalDeltaIds + selectStepIdsToHydrate(method, currentDraft, nextSteps, selectedId)).distinct()
+        val activeRec = _state.value.buffers[method]?.record
+        val toHydrate = (
+            terminalDeltaIds + selectStepIdsToHydrate(
+                method = method,
+                draft = currentDraft,
+                steps = nextSteps,
+                record = activeRec,
+                selectedStepId = selectedId,
+            )
+            ).distinct()
         if (toHydrate.isNotEmpty()) {
             ensureStepsLoaded(method, sessionId, toHydrate)
         }
@@ -3676,64 +3762,156 @@ internal class ForgeShellController(
         method: String,
         draft: ForgeDraft,
         steps: List<ForgeStep>,
+        record: ForgeRecordCopy?,
         selectedStepId: String?,
     ): List<String> {
         if (steps.isEmpty()) return emptyList()
-        val wanted = LinkedHashSet<String>()
-        draft.resultId?.let { wanted.add(it) }
-        draft.analysisId?.let { wanted.add(it) }
-        selectedStepId?.let { wanted.add(it) }
-        for (choice in draft.choices) choice.stepId?.let { wanted.add(it) }
-        for (src in draft.sources) src.stepId?.let { wanted.add(it) }
-
-        val latestRunId = steps.lastOrNull()?.runId
-        if (latestRunId != null) {
-            for (step in steps) {
-                if (step.runId == latestRunId && !step.isActiveStatus()) wanted.add(step.id)
-            }
+        val required = computeRequiredForgeStepIds(
+            method = method,
+            draft = draft,
+            steps = steps,
+            record = record,
+            selectedStepId = selectedStepId,
+        )
+        val ordered = LinkedHashSet<String>(required)
+        // Prefetch at most RECENT_STEPS_TO_HYDRATE (12) non-essential terminal steps;
+        // required dependency closure is never truncated by the prefetch cap.
+        val nonEssential = steps.asSequence()
+            .filter { !it.isActiveStatus() && it.id !in required }
+            .toList()
+            .takeLast(RECENT_STEPS_TO_HYDRATE)
+        for (step in nonEssential) {
+            ordered.add(step.id)
         }
-        for (step in steps) {
-            if ((step.status == "done" || step.status == "partial") && step.kind in WORKBENCH_HYDRATE_KINDS) {
-                wanted.add(step.id)
-            }
-        }
-        steps.filter { !it.isActiveStatus() }.takeLast(RECENT_STEPS_TO_HYDRATE).forEach { wanted.add(it.id) }
         val validIds = steps.mapTo(HashSet(steps.size)) { it.id }
-        return wanted.filter { it in validIds }
+        return ordered.filter { it in validIds }
     }
 
     private suspend fun ensureStepsLoaded(method: String, sessionId: String, stepIds: List<String>) {
-        val buf = _state.value.buffers[method] ?: return
-        if (buf.sessionId != sessionId) return
-        val summaryById = buf.steps.associateBy { it.id }
-        val needed = stepIds.filter { id ->
+        val initialBuf = _state.value.buffers[method] ?: return
+        if (initialBuf.sessionId != sessionId) return
+        val summaryById = initialBuf.steps.associateBy { it.id }
+        val needed = stepIds.distinct().filter { id ->
             val summary = summaryById[id] ?: return@filter false
-            if (summary.status == "queued" || summary.status == "running") return@filter false
-            val cached = buf.loadedSteps[id]
+            if (summary.isActiveStatus()) return@filter false
+            if (id in initialBuf.loadingStepIds) return@filter false
+            val cached = initialBuf.loadedSteps[id]
             cached == null || cached.seq < summary.seq || cached.status != summary.status
         }
         if (needed.isEmpty()) return
 
-        for (stepId in needed) {
-            try {
-                val full = service.step(sessionId, stepId, start = 0, end = STEP_TEXT_PAGE_SIZE)
-                updateBuffer(method) { cur ->
-                    if (cur.sessionId != sessionId) cur
-                    else cur.copy(loadedSteps = cur.loadedSteps + (stepId to full))
+        val expectedGen = initialBuf.restoreGeneration ?: _state.value.restoreGeneration
+        updateBuffer(method) { cur ->
+            if (cur.sessionId != sessionId) cur
+            else cur.copy(
+                loadingStepIds = cur.loadingStepIds + needed,
+                failedStepIds = cur.failedStepIds - needed.toSet(),
+            )
+        }
+
+        try {
+            for (batch in needed.chunked(HYDRATION_BATCH_SIZE)) {
+                val curBefore = _state.value.buffers[method]
+                if (curBefore == null || curBefore.sessionId != sessionId || curBefore.generationStale) {
+                    break
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Throwable) {
-                // Keep summary entry if individual detail fetch fails.
+                val batchSet = batch.toSet()
+                try {
+                    val details = service.details(
+                        sessionId = sessionId,
+                        expectedGeneration = expectedGen,
+                        ids = batch,
+                        end = STEP_TEXT_PAGE_SIZE,
+                    )
+                    val detailById = details.associateBy { it.id }
+                    updateBuffer(method) { cur ->
+                        if (cur.sessionId != sessionId) return@updateBuffer cur
+                        val curSummaryById = cur.steps.associateBy { it.id }
+                        val nextLoaded = LinkedHashMap(cur.loadedSteps)
+                        val missingFromResponse = LinkedHashSet<String>()
+                        for (id in batch) {
+                            val fetched = detailById[id]
+                            val summary = curSummaryById[id]
+                            if (fetched != null && (summary == null || (fetched.seq >= summary.seq && fetched.status == summary.status))) {
+                                nextLoaded[id] = fetched
+                            } else if (summary != null && !summary.isActiveStatus() && id !in nextLoaded) {
+                                missingFromResponse.add(id)
+                            }
+                        }
+                        val trimmedLoaded = evictNonProtectedLoadedSteps(
+                            method = cur.method,
+                            draft = cur.localDraft,
+                            steps = cur.steps,
+                            record = cur.record,
+                            selectedStepId = cur.selectedStepId,
+                            loaded = nextLoaded,
+                        )
+                        cur.copy(
+                            loadedSteps = trimmedLoaded,
+                            loadingStepIds = cur.loadingStepIds - batchSet,
+                            failedStepIds = (cur.failedStepIds - batchSet) + missingFromResponse,
+                        )
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (err: Throwable) {
+                    if ((err as? ForgeFailure)?.code == DistillErrorCodes.RESTORE_GENERATION_CHANGED) {
+                        updateBuffer(method) { cur ->
+                            if (cur.sessionId != sessionId) cur
+                            else cur.copy(
+                                generationStale = true,
+                                loadingStepIds = cur.loadingStepIds - batchSet,
+                                failedStepIds = cur.failedStepIds + batchSet,
+                            )
+                        }
+                        break
+                    }
+                    updateBuffer(method) { cur ->
+                        if (cur.sessionId != sessionId) cur
+                        else cur.copy(
+                            loadingStepIds = cur.loadingStepIds - batchSet,
+                            failedStepIds = cur.failedStepIds + batchSet,
+                        )
+                    }
+                }
+            }
+        } finally {
+            val neededSet = needed.toSet()
+            updateBuffer(method) { cur ->
+                if (cur.sessionId != sessionId || cur.loadingStepIds.none { it in neededSet }) cur
+                else cur.copy(loadingStepIds = cur.loadingStepIds - neededSet)
             }
         }
         refreshShownProjection(method)
+        if (method == "blend" || method == "temper") {
+            scheduleFreshnessCheck(method)
+        }
+    }
+
+    private fun evictNonProtectedLoadedSteps(
+        method: String,
+        draft: ForgeDraft,
+        steps: List<ForgeStep>,
+        record: ForgeRecordCopy?,
+        selectedStepId: String?,
+        loaded: LinkedHashMap<String, ForgeStep>,
+    ): Map<String, ForgeStep> {
+        if (loaded.size <= MAX_LOADED_STEP_CACHE) return loaded
+        val protectedIds = computeRequiredForgeStepIds(method, draft, steps, record, selectedStepId)
+        val iterator = loaded.entries.iterator()
+        while (loaded.size > MAX_LOADED_STEP_CACHE && iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key !in protectedIds) {
+                iterator.remove()
+            }
+        }
+        return loaded
     }
 
     private fun refreshShownProjection(method: String) {
         if (_state.value.method != method) return
         val buf = _state.value.buffers[method] ?: return
-        val shown = buf.shownSteps.resolveActiveResult(buf.localDraft) ?: return
+        val shown = buf.shownSteps.resolveActiveResult(buf.localDraft, buf.hydrationStates) ?: return
         val current = buf.projection?.takeIf { buf.projectionStepId == shown.id }
         if (!buf.projecting && current?.editSeq != (buf.record?.workFor(shown.id)?.editSeq ?: 0L)) {
             requestProjection(shown.id)
@@ -3748,7 +3926,7 @@ internal class ForgeShellController(
             "temper" -> setOf("diagnose")
             else -> return
         }
-        val analysis = buf.mergedSteps.resolveActiveAnalysis(buf.localDraft, kinds) ?: return
+        val analysis = buf.mergedSteps.resolveActiveAnalysis(buf.localDraft, kinds, buf.hydrationStates) ?: return
         refreshFreshness(
             forgeCmd(
                 action = if (method == "blend") "compose" else "revise_and_retest",
@@ -3859,26 +4037,10 @@ internal class ForgeShellController(
         const val ACTIVE_POLL_MAX_BACKOFF_MS = 8_000L
         const val LEAVE_FLUSH_TIMEOUT_MS = 2_000L
         const val STEP_TEXT_PAGE_SIZE = 65_536
+        const val HYDRATION_BATCH_SIZE = 4
         const val RECENT_STEPS_TO_HYDRATE = 12
+        const val MAX_LOADED_STEP_CACHE = 48
         const val MAX_SUGGESTED_NAME_CHARS = 12
-        val WORKBENCH_HYDRATE_KINDS = setOf(
-            "explore",
-            "compose",
-            "find_evidence",
-            "analyze_blend",
-            "extract_prose",
-            "revise",
-            "derive_task",
-            "compare",
-            "generate_tasks",
-            "diagnose",
-            "revise_and_retest",
-            "edit",
-            "apply",
-            "write",
-            "write_original",
-            "rewrite",
-        )
 
         fun methodSessionPrefKey(method: String): String = "forge_last_session_$method"
     }

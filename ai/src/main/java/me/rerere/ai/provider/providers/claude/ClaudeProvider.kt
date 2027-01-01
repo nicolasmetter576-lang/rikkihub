@@ -174,7 +174,6 @@ internal fun streamClaudeWithPauseTurn(
 
     repeat(maxContinuations + 1) { continuationCount ->
         val handler = StreamChunkHandler(model)
-        var responseMessages = requestMessages
         var finish: StreamChunk.Finish? = null
         val responseIndexOffset = nextServerToolBlockIndex
 
@@ -195,7 +194,7 @@ internal fun streamClaudeWithPauseTurn(
             chunk.maxClaudeServerToolIndex()?.let { maxIndex ->
                 nextServerToolBlockIndex = maxOf(nextServerToolBlockIndex, maxIndex + 1)
             }
-            responseMessages = handler.handle(responseMessages, chunk)
+            handler.ingest(requestMessages, chunk)
             when (chunk) {
                 is StreamChunk.Usage -> emitUsageSnapshot()
 
@@ -227,7 +226,7 @@ internal fun streamClaudeWithPauseTurn(
 
         completedUsage = completedUsage.sum(handler.usage)
         completedHasCompleteUsage = completedHasCompleteUsage && handler.hasCompleteUsage
-        requestMessages = responseMessages
+        requestMessages = handler.snapshot()
     }
 }
 

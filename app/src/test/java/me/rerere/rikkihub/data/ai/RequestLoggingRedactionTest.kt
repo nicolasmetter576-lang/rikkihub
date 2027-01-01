@@ -1,12 +1,20 @@
 package me.rerere.rikkihub.data.ai
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.provider.TextRequestCapture
+import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.CredentialLogTag
+import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -256,6 +264,185 @@ class RequestLoggingRedactionTest {
 
             val log = me.rerere.common.android.Logging.getRequestLogs().first()
             assertEquals(payload, log.requestBody)
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `large request body is serialized once during proceed while log taps only 4KB head`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        var writes = 0
+        val payload = "{\"blob\":\"" + "X".repeat(100_000) + "\"}"
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = null
+            override fun writeTo(sink: okio.BufferedSink) {
+                writes++
+                sink.writeUtf8(payload)
+            }
+        }
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor { chain ->
+                assertEquals("body must not be pre-serialized before proceed", 0, writes)
+                val wire = okio.Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()
+                assertEquals(payload, wire)
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody())
+                    .build()
+            }
+            .build()
+        try {
+            val response = client.newCall(
+                okhttp3.Request.Builder()
+                    .url("https://api.example.invalid/v1/messages")
+                    .post(body)
+                    .build()
+            ).execute()
+            response.use {
+                assertSame("response request must restore original body", body, it.request.body)
+            }
+            assertEquals("body must be serialized exactly once", 1, writes)
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals(payload.take(4096) + "…[truncated]", log.requestBody)
+            assertEquals(200, log.responseCode)
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `loggedRequestBody aborts early on large StreamingJsonRequestBody without polluting writtenOnce`() {
+        var chunksWritten = 0
+        val chunkedBody = object : okhttp3.RequestBody() {
+            override fun contentType() = null
+            override fun writeTo(sink: okio.BufferedSink) {
+                repeat(100) {
+                    chunksWritten++
+                    sink.writeUtf8("A".repeat(1024))
+                }
+            }
+        }
+        val truncated = loggedRequestBody(chunkedBody, 4096)
+        assertEquals("A".repeat(4096) + "…[truncated]", truncated)
+        assertTrue("expected early abort well before 100 chunks, got $chunksWritten", chunksWritten < 20)
+
+        val largePayload = buildJsonObject {
+            put("blob", "Z".repeat(100 * 1024))
+        }
+        val expected = Json.encodeToString(largePayload)
+        val streamingBody = Json.streamingJsonObjectBody(largePayload)
+
+        val logged = loggedRequestBody(streamingBody, 4096)
+        assertEquals(expected.take(4096) + "…[truncated]", logged)
+
+        // writtenOnce must remain false after aborted capture, so releasePayload() does not drop the payload.
+        streamingBody.releasePayload()
+        val realWire = okio.Buffer().also { streamingBody.writeTo(it) }.readUtf8()
+        assertEquals(expected, realWire)
+
+        // After the real writeTo completes, releasePayload() releases the large payload as expected.
+        streamingBody.releasePayload()
+        assertThrows(IllegalStateException::class.java) {
+            streamingBody.writeTo(okio.Buffer())
+        }
+    }
+
+    @Test
+    fun `failed request before write still logs truncated head without polluting StreamingJsonRequestBody`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        val largePayload = buildJsonObject {
+            put("blob", "Q".repeat(100 * 1024))
+        }
+        val expected = Json.encodeToString(largePayload)
+        val streamingBody = Json.streamingJsonObjectBody(largePayload)
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor {
+                throw IOException("connect refused")
+            }
+            .build()
+        try {
+            val thrown = runCatching {
+                client.newCall(
+                    okhttp3.Request.Builder()
+                        .url("https://api.example.invalid/v1/messages")
+                        .post(streamingBody)
+                        .build()
+                ).execute()
+            }.exceptionOrNull()
+            assertTrue(thrown is IOException)
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals("connect refused", log.error)
+            assertEquals(expected.take(4096) + "…[truncated]", log.requestBody)
+
+            // Failed before network write: payload must still be repeatable on retry.
+            streamingBody.releasePayload()
+            assertEquals(expected, okio.Buffer().also { streamingBody.writeTo(it) }.readUtf8())
+        } finally {
+            me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `TextRequestCapture before RequestLoggingInterceptor streams StreamingJsonRequestBody once for both`() {
+        val enabled = me.rerere.common.android.Logging.isRequestLoggingEnabled()
+        me.rerere.common.android.Logging.setRequestLoggingEnabled(true)
+        val largePayload = buildJsonObject {
+            put("model", "claude-opus-5-6")
+            put("blob", "M".repeat(90 * 1024))
+        }
+        val expected = Json.encodeToString(largePayload)
+        val streamingBody = Json.streamingJsonObjectBody(largePayload)
+        val capturedEvents = mutableListOf<Pair<String, String>>()
+        val capture = TextRequestCapture(
+            model = "claude-opus-5-6",
+            attempt = 1,
+            customBody = emptyList(),
+            record = { kind, _, text, _, _ -> capturedEvents += kind to text },
+        )
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(TextRequestCapture)
+            .addInterceptor(RequestLoggingInterceptor())
+            .addInterceptor { chain ->
+                val wire = okio.Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()
+                assertEquals(expected, wire)
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody())
+                    .build()
+            }
+            .build()
+        try {
+            val response = client.newCall(
+                okhttp3.Request.Builder()
+                    .url("https://api.example.invalid/v1/messages")
+                    .post(streamingBody)
+                    .captureTextRequest(capture, "Claude Messages")
+                    .build()
+            ).execute()
+            response.use {
+                assertSame(streamingBody, it.request.body)
+            }
+            assertEquals(expected, capturedEvents.first { it.first == "request" }.second)
+            assertTrue(capturedEvents.none { it.first == "error" })
+            val log = me.rerere.common.android.Logging.getRequestLogs().first()
+            assertEquals(expected.take(4096) + "…[truncated]", log.requestBody)
         } finally {
             me.rerere.common.android.Logging.setRequestLoggingEnabled(enabled)
             client.dispatcher.executorService.shutdownNow()

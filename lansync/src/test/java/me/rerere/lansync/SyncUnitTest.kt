@@ -11,8 +11,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -21,7 +23,9 @@ import org.junit.Test
 import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.seconds
 
 /** Engine pieces whose edge cases a two-device sync can't reach. */
@@ -422,5 +426,207 @@ class SyncUnitTest {
             root.deleteRecursively()
             indexDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `ByteArrayKey matches by content equality and lookup toHex covers all byte values`() {
+        val a1 = ByteArrayKey(byteArrayOf(0x00, 0x0a, 0x7f, 0x80.toByte(), 0xff.toByte()))
+        val a2 = ByteArrayKey(byteArrayOf(0x00, 0x0a, 0x7f, 0x80.toByte(), 0xff.toByte()))
+        val b = ByteArrayKey(byteArrayOf(0x00, 0x0a, 0x7f, 0x81.toByte(), 0xff.toByte()))
+        assertEquals(a1, a2)
+        assertEquals(a1.hashCode(), a2.hashCode())
+        assertNotEquals(a1, b)
+        val map = HashMap<ByteArrayKey, String>().apply { put(a1, "hit") }
+        assertEquals("hit", map[a2])
+        assertNull(map[b])
+
+        val allBytes = ByteArray(256) { it.toByte() }
+        val expected = allBytes.joinToString("") { "%02x".format(it) }
+        val actual = with(Puller.Companion) { allBytes.toHex() }
+        assertEquals(expected, actual)
+    }
+
+    @Test
+    fun `puller bounds in-flight worker concurrency by MAX_IN_FLIGHT_BYTES and reuses LocalBlockCache across rounds`(): Unit = runBlocking {
+        val root = Files.createTempDirectory("lansync-pull-cap").toFile()
+        val indexDir = Files.createTempDirectory("lansync-pull-cap-idx").toFile()
+        try {
+            val index = FolderIndex.open(indexDir, "f")
+            val sha = MessageDigest.getInstance("SHA-256")
+            // 20 blocks advertised with 16 MiB blockSize -> permits = (32 MiB / 16 MiB) = 2 workers max.
+            val chunkBytes = List(20) { i -> ByteArray(1024) { j -> ((i * 31 + j) and 0xFF).toByte() } }
+            val blockInfos = chunkBytes.mapIndexed { i, bytes ->
+                BlockInfo(i.toLong() * bytes.size, bytes.size, sha.digest(bytes))
+            }
+            val totalSize = chunkBytes.sumOf { it.size.toLong() }
+            val remoteFile = file("big.bin", 0x22L to 1).copy(
+                size = totalSize,
+                blockSize = BlockSizes.MAX,
+                blocks = blockInfos,
+                blocksHash = Scanner.blocksHash(blockInfos),
+            )
+            index.mergePeer(peerA, listOf(remoteFile))
+
+            val active = AtomicInteger(0)
+            val maxActive = AtomicInteger(0)
+            val requests = AtomicInteger(0)
+            val cache = Puller.LocalBlockCache()
+
+            val round1 = Puller(
+                index = index,
+                mutex = Mutex(),
+                io = FolderIo(root, root),
+                myShort = me,
+                type = FolderType.SEND_RECEIVE,
+                request = { _, _, _, blockNo ->
+                    requests.incrementAndGet()
+                    val now = active.incrementAndGet()
+                    maxActive.accumulateAndGet(now, ::maxOf)
+                    try {
+                        delay(15)
+                        chunkBytes[blockNo]
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                },
+                localBlocks = cache,
+            ).pull(Ignores.NONE)
+
+            assertTrue(round1.failed.toString(), round1.failed.isEmpty())
+            assertEquals(20, requests.get())
+            assertTrue("expected <= 2 concurrent workers for 16 MiB blockSize, got ${maxActive.get()}", maxActive.get() <= 2)
+            assertArrayEquals(chunkBytes.reduce(ByteArray::plus), File(root, "big.bin").readBytes())
+
+            // Round 2: peer announces a copy with the exact same blocks; LocalBlockCache should assemble it with 0 peer requests.
+            val copyFile = remoteFile.copy(name = "copy.bin", sequence = 2)
+            index.mergePeer(peerA, listOf(copyFile))
+            val round2Requests = AtomicInteger(0)
+            val round2 = Puller(
+                index = index,
+                mutex = Mutex(),
+                io = FolderIo(root, root),
+                myShort = me,
+                type = FolderType.SEND_RECEIVE,
+                request = { _, _, _, _ ->
+                    round2Requests.incrementAndGet()
+                    null
+                },
+                localBlocks = cache,
+            ).pull(Ignores.NONE)
+
+            assertTrue(round2.failed.toString(), round2.failed.isEmpty())
+            assertEquals("copy should reuse local blocks without peer fetches", 0, round2Requests.get())
+            assertArrayEquals(File(root, "big.bin").readBytes(), File(root, "copy.bin").readBytes())
+        } finally {
+            root.deleteRecursively()
+            indexDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `FolderIndex global, needs, needed, neededFiles and hasNeeded match candidate sort semantics`() {
+        val peerC = Identity.generate().deviceId
+
+        fun referenceGlobal(index: FolderIndex, name: String): FolderIndex.Candidate? {
+            val sorted = index.candidates(name)
+            return sorted.firstOrNull { !it.file.invalid } ?: sorted.firstOrNull()
+        }
+
+        fun referenceNeeds(index: FolderIndex, name: String): Boolean {
+            val sorted = index.candidates(name)
+            if (sorted.isEmpty()) return false
+            val globalIndex = sorted.indexOfFirst { !it.file.invalid }.coerceAtLeast(0)
+            val global = sorted[globalIndex].file
+            val localIndex = sorted.indexOfFirst { it.device == null }
+            val have = localIndex in 0..globalIndex ||
+                (localIndex >= 0 && sorted[localIndex].file.version.compare(global.version) == Vector.Ordering.EQUAL) ||
+                (localIndex < 0 && global.deleted)
+            return !have && !global.invalid
+        }
+
+        fun assertIndexMatchesReference(index: FolderIndex) {
+            val expectedNeededNames = index.names().filter { referenceNeeds(index, it) }.toSet()
+            for (name in index.names()) {
+                val expectedGlobal = referenceGlobal(index, name)
+                val actualGlobal = index.global(name)
+                assertEquals("global($name) device", expectedGlobal?.device, actualGlobal?.device)
+                assertEquals("global($name) file", expectedGlobal?.file, actualGlobal?.file)
+                assertEquals("needs($name)", referenceNeeds(index, name), index.needs(name))
+            }
+            assertEquals(expectedNeededNames, index.needed().toSet())
+            assertEquals(expectedNeededNames, index.neededFiles().map { it.name }.toSet())
+            assertEquals(expectedNeededNames.isNotEmpty(), index.hasNeeded())
+            for (f in index.neededFiles()) {
+                assertEquals(referenceGlobal(index, f.name)!!.file, f)
+            }
+        }
+
+        // 0 peers (local-only)
+        val zeroPeers = index()
+        zeroPeers.putLocal(file("only-local", me to 1), 0, null)
+        zeroPeers.putLocal(file("only-local-invalid", me to 1), LocalFlags.IGNORED, null)
+        assertIndexMatchesReference(zeroPeers)
+        assertFalse(zeroPeers.hasNeeded())
+
+        // 1 peer fast path
+        val onePeer = index()
+        onePeer.putLocal(file("equal", 0x22L to 2), 0, null)
+        onePeer.putLocal(file("behind", 0x22L to 1), 0, null)
+        onePeer.putLocal(file("ahead", me to 2, 0x22L to 1), 0, null)
+        onePeer.putLocal(file("ro-ahead", me to 5, 0x22L to 1), LocalFlags.RECEIVE_ONLY, null)
+        onePeer.putLocal(file("ign-equal", 0x22L to 3), LocalFlags.IGNORED, null)
+        onePeer.putLocal(file("ign-behind", 0x22L to 1), LocalFlags.IGNORED, null)
+        onePeer.putLocal(file("conc-local-newer", me to 1, mtime = 5_000), 0, null)
+        onePeer.putLocal(file("conc-peer-newer", me to 1, mtime = 1_000), 0, null)
+        onePeer.putLocal(file("conc-local-invalid", me to 1, mtime = 9_000), LocalFlags.RECEIVE_ONLY, null)
+        onePeer.mergePeer(
+            peerA,
+            listOf(
+                file("equal", 0x22L to 2),
+                file("behind", 0x22L to 2),
+                file("ahead", 0x22L to 1),
+                file("ro-ahead", 0x22L to 1),
+                file("ign-equal", 0x22L to 3),
+                file("ign-behind", 0x22L to 2),
+                file("conc-local-newer", 0x22L to 1, mtime = 2_000),
+                file("conc-peer-newer", 0x22L to 1, mtime = 4_000),
+                file("conc-local-invalid", 0x22L to 1, mtime = 1_000),
+                file("remote-new", 0x22L to 1),
+                file("remote-deleted", 0x22L to 1, deleted = true),
+                file("remote-invalid", 0x22L to 1, invalid = true),
+            ),
+        )
+        assertIndexMatchesReference(onePeer)
+
+        // Multi-peer path (3 peers)
+        val multiPeer = index()
+        multiPeer.putLocal(file("shared", 0x22L to 1), 0, null)
+        multiPeer.putLocal(file("all-invalid", me to 1), LocalFlags.IGNORED, null)
+        multiPeer.mergePeer(
+            peerA,
+            listOf(
+                file("shared", 0x22L to 2, mtime = 1_000),
+                file("all-invalid", 0x22L to 3, invalid = true),
+                file("multi-conc", 0x22L to 1, mtime = 2_000),
+                file("peer-only-del", 0x22L to 2, deleted = true),
+            ),
+        )
+        multiPeer.mergePeer(
+            peerB,
+            listOf(
+                file("shared", 0x22L to 3, mtime = 900),
+                file("all-invalid", 0x33L to 2, invalid = true),
+                file("multi-conc", 0x33L to 1, mtime = 3_000),
+                file("peer-only-del", 0x22L to 1, deleted = false),
+            ),
+        )
+        multiPeer.mergePeer(
+            peerC,
+            listOf(
+                file("shared", 0x22L to 4, invalid = true),
+                file("multi-conc", 0x44L to 1, mtime = 4_000, invalid = true),
+            ),
+        )
+        assertIndexMatchesReference(multiPeer)
     }
 }

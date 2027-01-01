@@ -14,6 +14,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
+import me.rerere.rikkihub.web.runWhileAuthValid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
@@ -348,25 +349,27 @@ fun Route.tuiqiaoRoutes(settingsStore: SettingsStore, handler: TuiqiaoHandler) {
                             period = TUIQIAO_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        val signature = longTextKey(body, settings.tuiqiao, prepared.slots.map {
-                            TuiqiaoHandler.resolveModel(settings, it.role, prepared.modelId)?.id
-                        }, settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
-                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            val deliveryLock = Any()
-                            var latestDelivery: LongTextInputDelivery? = null
-                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
-                                synchronized(deliveryLock) {
-                                    latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
-                                }
-                                task.onProgress(progress)
-                            }) else task
-                            runTuiqiaoStream(
-                                prepared = prepared,
-                                events = handler.events(settings, prepared, trackedTask),
-                                streamTimeout = if (cli) Duration.INFINITE else TUIQIAO_STREAM_TIMEOUT,
-                                inputDelivery = { synchronized(deliveryLock) { latestDelivery } },
-                                sendEvent = write,
-                            )
+                        runWhileAuthValid {
+                            val signature = longTextKey(body, settings.tuiqiao, prepared.slots.map {
+                                TuiqiaoHandler.resolveModel(settings, it.role, prepared.modelId)?.id
+                            }, settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                            longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                                val deliveryLock = Any()
+                                var latestDelivery: LongTextInputDelivery? = null
+                                val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                    synchronized(deliveryLock) {
+                                        latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                    }
+                                    task.onProgress(progress)
+                                }) else task
+                                runTuiqiaoStream(
+                                    prepared = prepared,
+                                    events = handler.events(settings, prepared, trackedTask),
+                                    streamTimeout = if (cli) Duration.INFINITE else TUIQIAO_STREAM_TIMEOUT,
+                                    inputDelivery = { synchronized(deliveryLock) { latestDelivery } },
+                                    sendEvent = write,
+                                )
+                            }
                         }
                     },
                 )

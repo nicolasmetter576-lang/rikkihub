@@ -19,8 +19,147 @@ import me.rerere.rikkihub.data.management.recovery.RecyclePayloadMeta
 import me.rerere.rikkihub.data.management.recovery.RecycleStore
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.io.encoding.Base64
+
+/**
+ * Lightweight standalone fence store for `noBackupFilesDir/management/fences/fences.json`.
+ *
+ * Constructed before Koin / Room / Keystore during cold start so Phase C admission and
+ * [ManagementRuntime] share the exact same lock and file handle without any replacement window.
+ */
+class FileBackedFenceStore(
+    val rootDir: File,
+) : FenceStore {
+    private val io = AtomicFileIO()
+    private val fencesDir = File(rootDir, "fences")
+    internal val fencesFile = File(fencesDir, "fences.json")
+    private val fenceMutex = Mutex()
+
+    enum class StartupFenceProbe {
+        ABSENT,
+        PRESENT,
+        INVALID_OR_ERROR,
+    }
+
+    /**
+     * Constant-time O(1) NOFOLLOW probe for `management/fences/fences.json`.
+     * Symlinks, non-directories on parents, non-regular files, or I/O errors return [INVALID_OR_ERROR]
+     * so startup stays fail-closed.
+     */
+    fun probeStartupFences(): StartupFenceProbe {
+        for (dir in listOf(rootDir, fencesDir)) {
+            try {
+                val attrs = Files.readAttributes(
+                    dir.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (attrs.isSymbolicLink || !attrs.isDirectory) {
+                    return StartupFenceProbe.INVALID_OR_ERROR
+                }
+            } catch (_: NoSuchFileException) {
+                return StartupFenceProbe.ABSENT
+            } catch (_: Throwable) {
+                return StartupFenceProbe.INVALID_OR_ERROR
+            }
+        }
+        return try {
+            val attrs = Files.readAttributes(
+                fencesFile.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (attrs.isRegularFile && !attrs.isSymbolicLink) {
+                StartupFenceProbe.PRESENT
+            } else {
+                StartupFenceProbe.INVALID_OR_ERROR
+            }
+        } catch (_: NoSuchFileException) {
+            StartupFenceProbe.ABSENT
+        } catch (_: Throwable) {
+            StartupFenceProbe.INVALID_OR_ERROR
+        }
+    }
+
+    /** Synchronous strict read for cold-start slow path when [fencesFile] exists. */
+    fun readStartupFencesSync(): List<FenceEntry> = readFenceListStrictSync()?.entries.orEmpty()
+
+    private fun readFenceListStrictSync(): FenceList? {
+        return when (probeStartupFences()) {
+            StartupFenceProbe.ABSENT -> null
+            StartupFenceProbe.INVALID_OR_ERROR -> throw IOException("Invalid or unreadable fences file: $fencesFile")
+            StartupFenceProbe.PRESENT -> {
+                val text = String(Files.readAllBytes(fencesFile.toPath()), StandardCharsets.UTF_8)
+                JsonInstant.decodeFromString(FenceList.serializer(), text)
+            }
+        }
+    }
+
+    private suspend fun readFenceListStrict(): FenceList? = withContext(Dispatchers.IO) {
+        readFenceListStrictSync()
+    }
+
+    override suspend fun install(entries: List<FenceEntry>) {
+        fenceMutex.withLock {
+            val existing = readFenceListStrict()?.entries.orEmpty()
+            entries.forEach { entry ->
+                require(existing.none { it.ref == entry.ref && it.proposalId != entry.proposalId }) {
+                    "Fence is owned by another proposal"
+                }
+            }
+            val merged = (existing + entries).distinctBy { it.ref }
+            if (merged.isEmpty()) {
+                withContext(Dispatchers.IO) {
+                    Files.deleteIfExists(fencesFile.toPath())
+                }
+            } else {
+                io.writeAtomic(fencesFile, FenceList.serializer(), FenceList(merged))
+            }
+        }
+    }
+
+    override suspend fun release(proposalId: String) {
+        fenceMutex.withLock {
+            val existing = readFenceListStrict()?.entries.orEmpty()
+            val remaining = existing.filterNot { it.proposalId == proposalId }
+            if (remaining.isEmpty()) {
+                withContext(Dispatchers.IO) {
+                    Files.deleteIfExists(fencesFile.toPath())
+                }
+            } else {
+                io.writeAtomic(fencesFile, FenceList.serializer(), FenceList(remaining))
+            }
+        }
+    }
+
+    override suspend fun allFences(): List<FenceEntry> = fenceMutex.withLock {
+        readFenceListStrict()?.entries.orEmpty()
+    }
+
+    /**
+     * Deletes an empty legacy `fences.json` (`{"entries":[]}`) atomically inside [fenceMutex]
+     * so future cold starts can take the O(1) absent fast-path.
+     */
+    suspend fun deleteFencesFileIfEmpty(): Boolean = fenceMutex.withLock {
+        val existing = readFenceListStrict()?.entries ?: return@withLock false
+        if (existing.isEmpty()) {
+            withContext(Dispatchers.IO) {
+                Files.deleteIfExists(fencesFile.toPath())
+            }
+        } else {
+            false
+        }
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class FenceList(val entries: List<FenceEntry>)
+}
 
 /**
  * `noBackupFilesDir/management/` 聚合后端。
@@ -32,6 +171,7 @@ class FileBackedManagementStore(
     private val rootDir: File,
     private val cipher: PayloadCipher = NoopPayloadCipher(),
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val fenceStore: FileBackedFenceStore = FileBackedFenceStore(rootDir),
 ) : ManagementProposalStore, ManagementJournal, ManagementAuditLog,
     ParticipationStore, FenceStore, RecycleStore {
 
@@ -40,13 +180,11 @@ class FileBackedManagementStore(
     private val journalFile = File(rootDir, "journal/journal.log")
     private val auditFile = File(rootDir, "audit/audit.log")
     private val participationDir = File(rootDir, "participation")
-    private val fencesFile = File(rootDir, "fences/fences.json")
     private val recycleDir = File(rootDir, "recycle")
 
     private val proposalMutex = Mutex()
     private val auditCapacityMutex = Mutex()
     private val participationMutex = Mutex()
-    private val fenceMutex = Mutex()
     private val recycleMutex = Mutex()
 
     private val journalLedger = NdjsonLedger(journalFile, JournalEntry.serializer(), io)
@@ -228,35 +366,13 @@ class FileBackedManagementStore(
 
     // ---------- FenceStore ----------
 
-    override suspend fun install(entries: List<FenceEntry>) {
-        fenceMutex.withLock {
-            val existing = io.readJson(fencesFile, FenceList.serializer())?.entries.orEmpty()
-            entries.forEach { entry ->
-                require(existing.none { it.ref == entry.ref && it.proposalId != entry.proposalId }) {
-                    "Fence is owned by another proposal"
-                }
-            }
-            val merged = (existing + entries).distinctBy { it.ref }
-            io.writeAtomic(fencesFile, FenceList.serializer(), FenceList(merged))
-        }
-    }
+    override suspend fun install(entries: List<FenceEntry>) = fenceStore.install(entries)
 
-    override suspend fun release(proposalId: String) {
-        fenceMutex.withLock {
-            val existing = io.readJson(fencesFile, FenceList.serializer())?.entries.orEmpty()
-            io.writeAtomic(
-                fencesFile, FenceList.serializer(),
-                FenceList(existing.filterNot { it.proposalId == proposalId }),
-            )
-        }
-    }
+    override suspend fun release(proposalId: String) = fenceStore.release(proposalId)
 
-    override suspend fun allFences(): List<FenceEntry> = fenceMutex.withLock {
-        io.readJson(fencesFile, FenceList.serializer())?.entries.orEmpty()
-    }
+    override suspend fun allFences(): List<FenceEntry> = fenceStore.allFences()
 
-    @kotlinx.serialization.Serializable
-    private data class FenceList(val entries: List<FenceEntry>)
+    internal suspend fun deleteFencesFileIfEmpty(): Boolean = fenceStore.deleteFencesFileIfEmpty()
 
     // ---------- RecycleStore ----------
 

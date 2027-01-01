@@ -52,6 +52,34 @@ enum class ToolCategory {
 }
 
 /**
+ * Public read-only projection of why [me.rerere.rikkihub.data.ai.GenerationLoop] wants to reuse
+ * an existing [ChatToolSnapshot] within the current step's tool batch.
+ */
+sealed interface ToolReuseTarget {
+    /** Full provider request assembly (never reused across requests/retries). */
+    data object Request : ToolReuseTarget
+
+    /** Approval gating at batch start (requires authoritative catalog). */
+    data object Approval : ToolReuseTarget
+
+    /** Executing a single tool call inside the current step's batch. */
+    data class Execute(
+        val wireName: String,
+        val stableId: String?,
+        val category: ToolCategory?,
+        val implementationId: String? = null,
+    ) : ToolReuseTarget
+
+    /** Checking truncation / readback capability after a tool call finishes. */
+    data class Readback(
+        val wireName: String,
+        val stableId: String?,
+        val category: ToolCategory?,
+        val implementationId: String? = null,
+    ) : ToolReuseTarget
+}
+
+/**
  * 一次生成请求的工具快照。由 [ChatToolFactory.createSnapshot] 产出；
  * [createTools] 保持兼容（等价于 `createSnapshot(...).tools`）。
  *
@@ -92,6 +120,11 @@ data class ChatToolSnapshot(
      * 默认恒 true（固定 tools 的旧调用方无时效概念）。非 suspend 纯内存读。
      */
     val isCurrent: () -> Boolean = { true },
+    /**
+     * 可选的步内复用校验器：仅由完成全量依赖采集的主聊快照设置。
+     * null 表示不声明复用资格，生成循环退回原动态 provider 逐调用重建。
+     */
+    val validateReuse: (suspend (ToolReuseTarget) -> Boolean)? = null,
     /** 本次生成的提示词模板（整次生成共用一份，随快照传给生成循环）。 */
     val texts: PromptTexts = PromptTexts.ORIGINAL_EN,
     /** 全局模板：搜索工具的文字只跟它。 */

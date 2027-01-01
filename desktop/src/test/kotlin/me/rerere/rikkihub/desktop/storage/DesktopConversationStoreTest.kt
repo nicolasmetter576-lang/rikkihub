@@ -8,12 +8,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -334,6 +337,95 @@ class DesktopConversationStoreTest {
             assertEquals(otherAssistant, moved.assistantId)
 
             collector.cancel()
+        } finally {
+            db.walCheckpointAndClose()
+        }
+    }
+
+    @Test
+    fun crossConversationIsolationUndoRollbackAndFullLoadCounter() = runBlocking {
+        val dataDir = tempFolder.newFolder("conv-s5-isolation").toPath()
+        var clock = 20_000L
+        val db = DesktopDatabase(dataDir)
+        try {
+            val identityStore = DesktopIdentityStore(dataDir)
+            val fts = DesktopFtsIndex(db)
+            val store = DesktopConversationStore(db, identityStore, fts, nowMillis = { clock += 100; clock })
+
+            val convA = Uuid.random()
+            val convB = Uuid.random()
+            val msgA1 = UIMessage.user("会话A独占内容 unique_conv_a_secret")
+            val afterA1 = store.appendUserMessage(convA, DEFAULT_DESKTOP_ASSISTANT_ID, msgA1, initialTitle = "会话A")
+            val nodeAId = afterA1.messageNodes.single().id
+            val editedA = store.editMessage(convA, msgA1.id, listOf(UIMessagePart.Text("会话A编辑候选")))
+            assertEquals(1, editedA.node.selectIndex)
+
+            store.appendUserMessage(convB, DEFAULT_DESKTOP_ASSISTANT_ID, UIMessage.user("会话B内容 unique_conv_b"), initialTitle = "会话B")
+
+            // 1. selectCandidate from convB targeting nodeAId must fail and NEVER mutate convA
+            try {
+                store.selectCandidate(convB, nodeAId, 0)
+                fail("Expected NotFoundException for cross-conversation selectCandidate")
+            } catch (_: NotFoundException) {
+            }
+            assertEquals(1, store.getConversation(convA)!!.messageNodes.single().selectIndex)
+
+            // 2. deleteMessage from convB targeting msgA1 must fail and NEVER mutate convA
+            try {
+                store.deleteMessage(convB, msgA1.id)
+                fail("Expected NotFoundException for cross-conversation deleteMessage")
+            } catch (_: NotFoundException) {
+            }
+            assertEquals(2, store.getConversation(convA)!!.messageNodes.single().messages.size)
+
+            // 3. upsertMessageNodeInTx ownership guard rejects reusing nodeAId in convB with ConflictException
+            try {
+                store.appendUserMessage(
+                    conversationId = convB,
+                    assistantId = DEFAULT_DESKTOP_ASSISTANT_ID,
+                    message = UIMessage.user("试图覆盖会话A节点"),
+                    nodeId = nodeAId,
+                )
+                fail("Expected ConflictException when attempting cross-conversation nodeId overwrite")
+            } catch (_: ConflictException) {
+            }
+            try {
+                store.commitAssistantReply(
+                    conversationId = convB,
+                    assistantMessage = UIMessage.assistant("试图通过回复覆盖会话A节点"),
+                    targetNodeId = nodeAId,
+                )
+                fail("Expected ConflictException when commitAssistantReply targets foreign nodeId")
+            } catch (_: ConflictException) {
+            }
+            assertEquals(1, store.getConversation(convA)!!.messageNodes.size)
+            assertEquals(1, store.getConversation(convB)!!.messageNodes.size)
+            assertEquals(1, fts.search("unique_conv_a_secret").size)
+
+            // 4. Undo token rollback safety: wrong conversation must NOT consume valid undo token
+            val delSingle = store.deleteMessage(convA, msgA1.id)
+            assertEquals(1, delSingle.conversation.messageNodes.single().messages.size)
+            assertEquals(0, fts.search("unique_conv_a_secret").size)
+
+            try {
+                store.restoreMessage(convB, delSingle.undoToken)
+                fail("Expected ConflictException when restoring convA undo token under convB")
+            } catch (_: ConflictException) {
+            }
+
+            // Token must still be valid for convA and restore FTS visibility
+            val restored = store.restoreMessage(convA, delSingle.undoToken)
+            assertEquals(2, restored.messageNodes.single().messages.size)
+            assertEquals(1, fts.search("unique_conv_a_secret").size)
+
+            // 5. Lightweight existsConversation does NOT increment fullLoadCount, while getConversation does
+            store.fullLoadCount.set(0)
+            assertTrue(store.existsConversation(convA))
+            assertFalse(store.existsConversation(Uuid.random()))
+            assertEquals(0, store.fullLoadCount.get())
+
+            assertNotNull(store.getConversation(convA))
+            assertEquals(1, store.fullLoadCount.get())
         } finally {
             db.walCheckpointAndClose()
         }

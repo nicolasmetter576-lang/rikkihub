@@ -24,6 +24,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.runWhileAuthValid
 import me.rerere.workspace.ssh.FolderTransferException
 import me.rerere.workspace.ssh.PushbackMode
 import me.rerere.workspace.ssh.SshAuthenticationException
@@ -78,10 +79,12 @@ internal fun Route.workspaceLocalTransferRoutes(workspaceRepository: WorkspaceRe
         sse {
             val id = call.parameters["id"] ?: return@sse
             heartbeat { period = 15.seconds }
-            conversion.states
-                .map { states -> states[id]?.takeIf { it.kind == kind } }
-                .distinctUntilChanged()
-                .collect { state -> send(data = JsonInstant.encodeToString(state), event = "state") }
+            runWhileAuthValid {
+                conversion.states
+                    .map { states -> states[id]?.takeIf { it.kind == kind } }
+                    .distinctUntilChanged()
+                    .collect { state -> send(data = JsonInstant.encodeToString(state), event = "state") }
+            }
         }
     }
 

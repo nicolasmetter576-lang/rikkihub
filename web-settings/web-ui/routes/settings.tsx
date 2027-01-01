@@ -1,11 +1,17 @@
 import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import * as React from "react";
 import { NavLink, Outlet, Link, useLocation } from "react-router";
-import { ScriptManager } from "@overlay/components/tavern/tavern-scripts";
 import { ArrowLeft, Menu } from "lucide-react";
 import { AppearanceIcon, settingIcons } from "~/components/appearance-icon";
+import { I18nRouteGate, LazyBoundary } from "~/components/lazy-boundary";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { useTranslation } from "react-i18next";
+
+const ScriptManager = React.lazy(() =>
+  import("@overlay/components/tavern/tavern-scripts").then((m) => ({ default: m.ScriptManager })),
+);
+
+const SETTINGS_I18N_NAMESPACES = ["settings", "tavern", "workspace"] as const;
 
 import { hasCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { useChatInputStore, useSettingsStore } from "~/stores";
@@ -133,6 +139,14 @@ export function handleDrawerCloseAutoFocus(
 }
 
 export default function SettingsLayout() {
+  return (
+    <I18nRouteGate namespaces={SETTINGS_I18N_NAMESPACES}>
+      <SettingsLayoutContent />
+    </I18nRouteGate>
+  );
+}
+
+function SettingsLayoutContent() {
   const chatPath = useChatInputStore(state => state.chatPath);
   const settings = useSettingsStore(state => state.settings);
   const visibleGroups = React.useMemo(() => getVisibleSettingsNavGroups(settings), [settings]);
@@ -272,7 +286,11 @@ export default function SettingsLayout() {
           <Outlet />
         </main>
       </div>
-      {scripts && <ScriptManager onClose={() => setScripts(false)} />}
+      {scripts && (
+        <LazyBoundary>
+          <ScriptManager onClose={() => setScripts(false)} />
+        </LazyBoundary>
+      )}
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent
           side="left"

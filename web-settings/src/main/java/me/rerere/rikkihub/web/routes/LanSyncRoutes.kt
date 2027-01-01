@@ -15,9 +15,11 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
-import me.rerere.lansync.DeviceId
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import me.rerere.lansync.DeviceId
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.db.entity.LanSyncFolderEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -27,6 +29,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.guessWebFileMime
+import me.rerere.rikkihub.web.runWhileAuthValid
 import me.rerere.workspace.LanSyncVersions
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -223,8 +226,10 @@ internal fun Route.lanSyncRoutes(manager: LanSyncManager, workspaceRepository: W
         sse("/events") {
             heartbeat { period = 15.seconds }
             manager.hold().use {
-                manager.state.map { it.toDto() }.distinctUntilChanged()
-                    .collect { send(data = JsonInstant.encodeToString(it), event = "state") }
+                runWhileAuthValid {
+                    manager.state.map { it.toDto() }.distinctUntilChanged()
+                        .collect { send(data = JsonInstant.encodeToString(it), event = "state") }
+                }
             }
         }
     }
@@ -284,7 +289,9 @@ internal fun Route.lanSyncRoutes(manager: LanSyncManager, workspaceRepository: W
                     call.response.header("Cache-Control", "no-store")
                     call.response.header("X-File-Revision", revision)
                     call.respondOutputStream(ContentType.parse(guessWebFileMime(fileName)), contentLength = version.size) {
-                        input.copyTo(this)
+                        withContext(Dispatchers.IO) {
+                            input.copyTo(this@respondOutputStream)
+                        }
                     }
                 }
             }

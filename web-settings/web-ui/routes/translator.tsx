@@ -10,6 +10,7 @@ import { Streamdown, defaultUrlTransform, type StreamdownProps } from "streamdow
 import remarkGfm from "remark-gfm";
 
 import { ModelPicker } from "~/components/input/model-list";
+import { I18nRouteGate } from "~/components/lazy-boundary";
 import { SettingsSyncNotice } from "~/components/settings-pending";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
@@ -149,9 +150,16 @@ const EMPTY_DRAFT: TranslationDraft = {
   sourceText: "", languageChoice: "en", customLanguage: "", modelChoice: {},
 };
 
+const TRANSLATOR_I18N_NAMESPACES = ["translator", "settings"] as const;
+
 export default function TranslatorPage() {
   const login = useTranslatorLogin();
-  return login === null ? null : <TranslatorSession key={login} login={login} />;
+  if (login === null) return null;
+  return (
+    <I18nRouteGate namespaces={TRANSLATOR_I18N_NAMESPACES}>
+      <TranslatorSession key={login} login={login} />
+    </I18nRouteGate>
+  );
 }
 
 function TranslatorSession({ login }: { login: string }) {

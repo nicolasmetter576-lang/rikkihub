@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolConcurrency
@@ -53,8 +54,10 @@ import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.files.SkillMetadata
+import me.rerere.rikkihub.data.files.SkillPaths
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.CollaborationMode
@@ -72,6 +75,7 @@ import me.rerere.rikkihub.data.model.workspaceIds
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
+import me.rerere.rikkihub.data.repository.SubagentPresetLibraryStamp
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -88,6 +92,10 @@ import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.service.BackgroundShellManager
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.utils.JsonInstant
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.MessageDigest
 
 private const val TAG = "ChatToolFactory"
 
@@ -133,6 +141,12 @@ class ChatToolFactory(
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
     internal val approvals = SpecialistApprovals()
+
+    internal suspend fun subagentPresetLibraryStamp(): SubagentPresetLibraryStamp? =
+        subagentPresetRepository?.libraryStamp()
+
+    internal fun vaultProjectionStamp(conversationId: String): String? =
+        workVault?.projectionStamp(conversationId)
     internal val specialists: SpecialistRuntime by lazy {
         SpecialistRuntime(
             context, settingsStore, subagentPresetRepository, workspaceRepository, memoryRepository, mcpManager,
@@ -505,8 +519,12 @@ class ChatToolFactory(
                 routedWorkspaceTools = routedBashTool?.let { mapOf(it.name to routedTargets) }.orEmpty(),
             )
         }
-        // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
-        val allSkills = if (readOnly) skillManager.listSkillsReadOnly() else skillManager.listSkills()
+        // 技能与 workspace 元数据每轮只取一次（单次扫描同时收集 frontmatter 与已启用技能文件摘要）
+        val skillCatalog = skillManager.catalogSnapshot(
+            readOnly = readOnly,
+            enabled = effectiveAssistant.enabledSkills,
+        )
+        val allSkills = skillCatalog.skills
         // 绑定归属权威：Conversation.effectiveWorkspaceIds(settings)（未锁时等同助手有序列表）。
         val legacyWorkspace = boundWorkspaceId != null &&
             (conversation == null || effectiveAssistant.subagents.legacyWorkspaceId == boundWorkspaceId)
@@ -562,11 +580,7 @@ class ChatToolFactory(
             },
             dispatchCurrent = dispatchCurrent,
         )
-        val availableSkillTools = if (assistant.enabledSkills.isNotEmpty()) {
-            resolveEnabledSkills(assistant.enabledSkills, allSkills)
-        } else {
-            emptyList()
-        }
+        val availableSkillTools = skillCatalog.enabledSkills
         val useSkillWireName = if (availableSkillTools.isNotEmpty()) {
             BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).resolvedName(overrides).takeUnless { it in disabledTools }
         } else {
@@ -1029,11 +1043,11 @@ class ChatToolFactory(
         )
         var skillVersions = emptyMap<String, String>()
         val skillTools = buildList {
-            if (effectiveAssistant.enabledSkills.isNotEmpty()) {
+            if (availableSkillTools.isNotEmpty()) {
                 addAll(
-                    createSkillTools(
-                        enabledSkills = effectiveAssistant.enabledSkills,
-                        allSkills = allSkills,
+                    buildSkillToolsFromCatalog(
+                        available = availableSkillTools,
+                        digests = skillCatalog.fileDigests,
                         exposedTargets = skillTargets,
                         onIssued = { skillVersions = it },
                     )
@@ -1056,7 +1070,7 @@ class ChatToolFactory(
                 val name = (args as? kotlinx.serialization.json.JsonObject)?.subagentString("name")
                 skillVersions[name]?.let { "skill:$name:$it" }
             })
-        val mcpRawEntries = mcpManager.getLiveTools(effectiveAssistant)
+        val (mcpCapturedSettings, mcpRawEntries) = mcpManager.captureLiveTools(effectiveAssistant)
         val mcpToolList = mcpRawEntries.byWireName().map { (name, issued) ->
             val tool = issued.tool
             Tool(
@@ -1266,7 +1280,7 @@ class ChatToolFactory(
                 isCurrent = {
                     dispatchCurrent() && project?.current() != false && allSlicesCurrent() &&
                         settingsStore.settingsFlow.value.toolOverrides == overrides &&
-                        mcpManager.getLiveTools(effectiveAssistant) == mcpRawEntries
+                        mcpManager.isLiveToolsSnapshotCurrent(mcpCapturedSettings, effectiveAssistant, mcpRawEntries)
                 },
                 collaborationIdentities = projectIdentity + dispatchIdentities() + mcpIdentities + skillIdentities,
                 projectAccess = project,
@@ -1664,7 +1678,7 @@ class ChatToolFactory(
             isCurrent = {
                 dispatchCurrent() && project?.current() != false && allSlicesCurrent() &&
                     settingsStore.settingsFlow.value.toolOverrides == overrides &&
-                    mcpManager.getLiveTools(effectiveAssistant) == mcpRawEntries
+                    mcpManager.isLiveToolsSnapshotCurrent(mcpCapturedSettings, effectiveAssistant, mcpRawEntries)
             },
             collaborationIdentities = projectIdentity + dispatchIdentities() + skillIdentities,
             projectAccess = project,
@@ -1800,6 +1814,76 @@ class ChatToolFactory(
             BuiltinToolIds.GET_SCREEN_TIME,
             BuiltinToolIds.RECENT_CHATS,
             BuiltinToolIds.CONVERSATION_SEARCH,
+        )
+    }
+
+    private fun buildSkillToolsFromCatalog(
+        available: List<SkillMetadata>,
+        digests: Map<String, Map<String, String>>,
+        exposedTargets: Set<String>,
+        onIssued: ((Map<String, String>) -> Unit)? = null,
+    ): List<Tool> {
+        if (available.isEmpty()) return emptyList()
+        onIssued?.invoke(digests.mapValues { (_, files) ->
+            MessageDigest.getInstance("SHA-256")
+                .digest(JsonInstant.encodeToString(files).toByteArray())
+                .toHexString()
+        })
+        return listOf(
+            Tool(
+                name = BuiltinToolIds.USE_SKILL,
+                description = BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).defaultDescription,
+                systemPrompt = { _, _ ->
+                    interpolateToolText(
+                        text = BuiltinToolCatalog.require(BuiltinToolIds.USE_SKILL).defaultSystemPrompt.orEmpty(),
+                        placeholders = mapOf(
+                            "skills" to formatEffectiveSkillsXml(available, exposedTargets)
+                        ),
+                    )
+                },
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("name", buildJsonObject {
+                                put("type", "string")
+                                put("description", "The name of the skill to use")
+                            })
+                            put("path", buildJsonObject {
+                                put("type", "string")
+                                put(
+                                    "description",
+                                    "Optional relative path to a file inside the skill directory. Omit to read the default SKILL.md instructions. Only use paths extracted from Markdown links in the SKILL.md content. Do NOT guess or infer paths."
+                                )
+                            })
+                        },
+                        required = listOf("name")
+                    )
+                },
+                execute = {
+                    val name = it.jsonObject["name"]?.jsonPrimitive?.content
+                        ?: error("name is required")
+                    val skill = available.firstOrNull { skill -> skill.name == name }
+                        ?: error("Skill '$name' is not available. Available skills: ${available.joinToString { it.name }}")
+                    val path = it.jsonObject["path"]?.jsonPrimitive?.content
+                    require(skill.skillDir.canonicalFile == skill.skillDir.absoluteFile.normalize()) {
+                        "Skill directory changed or is unsafe"
+                    }
+                    fun readIssuedFile(relative: String): String {
+                        val target = SkillPaths.resolveSkillFile(skill.skillDir, relative)
+                            ?: error("Path '$relative' is outside the skill directory")
+                        val key = target.relativeTo(skill.skillDir).invariantSeparatorsPath
+                        val expected = digests.getValue(name)[key] ?: error("Skill file was not available when issued.")
+                        val bytes = Files.newInputStream(target.toPath(), LinkOption.NOFOLLOW_LINKS).use { input -> input.readBytes() }
+                        check(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == expected) {
+                            "Skill changed after this tool was issued."
+                        }
+                        return bytes.toString(Charsets.UTF_8)
+                    }
+                    val instructions = readIssuedFile("SKILL.md")
+                    val content = if (path.isNullOrBlank()) SkillFrontmatterParser.extractBody(instructions) else readIssuedFile(path)
+                    listOf(UIMessagePart.Text(content))
+                }
+            )
         )
     }
 

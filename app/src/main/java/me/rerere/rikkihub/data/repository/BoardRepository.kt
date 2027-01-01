@@ -38,6 +38,7 @@ import me.rerere.rikkihub.data.board.boardContentHash
 import me.rerere.rikkihub.data.board.resolveBoardRevision
 import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
+import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
 import me.rerere.rikkihub.data.db.entity.BoardAssistantBindingEntity
 import me.rerere.rikkihub.data.db.entity.BoardBlobEntity
 import me.rerere.rikkihub.data.db.entity.BoardConversationBindingEntity
@@ -86,6 +87,17 @@ sealed interface BundlePublishResult {
 data class BoardAwarenessSnapshot(
     val boardId: String?,
     val mainAware: Boolean,
+)
+
+/** Lightweight authoritative DB stamp for tool snapshot reuse validation (2-3 indexed PK lookups). */
+data class BoardToolStamp(
+    val effectiveBoardId: String?,
+    val inherited: Boolean,
+    val boardKind: String?,
+    val headRevisionId: String?,
+    val locked: Boolean,
+    val settingsJson: String?,
+    val updatedAt: Long,
 )
 
 /** Board images live in [assetRoot]`/<boardId>/<name>`, referenced from panels as `asset:<name>`. */
@@ -151,6 +163,17 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
     ): Flow<BoardView?> = observeSource(conversationId, assistantId).flatMapLatest { (boardId, inherited) ->
         if (boardId == null) return@flatMapLatest flowOf(null)
         ensureSession(boardId, conversationId)
+        var hasCachedRevision = false
+        var cachedRevisionId: String? = null
+        var cachedRevision: BoardRevisionEntity? = null
+        var cachedSnapshot = BoardSnapshot()
+        var cachedBlobs: Map<String, String> = emptyMap()
+        var cachedSettingsJson: String? = null
+        var cachedSettings: BoardSettings? = null
+        var cachedLayoutJson: String? = null
+        var cachedLayout: BoardLayout? = null
+        var cachedRefRows: List<BoardRevisionRefRow>? = null
+        var cachedRefs: List<BoardRevisionRef> = emptyList()
         combine(
             dao.observeBoard(boardId),
             dao.observeSession(boardId, conversationId),
@@ -158,28 +181,56 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
             pathMessageIds.distinctUntilChanged(),
         ) { board, session, refs, path ->
             board ?: return@combine null
+            if (refs !== cachedRefRows) {
+                cachedRefRows = refs
+                cachedRefs = refs.map { BoardRevisionRef(it.id, it.conversationId, it.anchorMessageId, it.createdAt) }
+            }
             val revisionId = resolveBoardRevision(
-                revisions = refs.map { BoardRevisionRef(it.id, it.conversationId, it.anchorMessageId, it.createdAt) },
+                revisions = cachedRefs,
                 conversationId = conversationId,
                 pathMessageIds = path,
                 baseRevisionId = if (session != null) session.baseRevisionId else board.headRevisionId,
             )
-            val revision = revisionId?.let { dao.getRevision(it) }
-            val snapshot = revision?.toSnapshot() ?: BoardSnapshot()
+            if (!hasCachedRevision || revisionId != cachedRevisionId) {
+                val loadedRevision = revisionId?.let { dao.getRevision(it) }
+                val loadedSnapshot = loadedRevision?.toSnapshot() ?: BoardSnapshot()
+                val loadedBlobs = loadBlobs(boardId, loadedSnapshot.panels)
+                cachedRevisionId = revisionId
+                cachedRevision = loadedRevision
+                cachedSnapshot = loadedSnapshot
+                cachedBlobs = loadedBlobs
+                hasCachedRevision = revisionId == null || loadedRevision != null
+            }
+            val settings = if (cachedSettings != null && cachedSettingsJson == board.settings) {
+                cachedSettings!!
+            } else {
+                board.decodeSettings().also {
+                    cachedSettingsJson = board.settings
+                    cachedSettings = it
+                }
+            }
+            val layout = if (cachedLayout != null && cachedLayoutJson == board.layout) {
+                cachedLayout!!
+            } else {
+                board.decodeLayout().also {
+                    cachedLayoutJson = board.layout
+                    cachedLayout = it
+                }
+            }
             val head = board.headRevisionId
             BoardView(
                 board = board,
-                settings = board.decodeSettings(),
-                layout = board.decodeLayout(),
-                revision = revision,
-                snapshot = snapshot,
-                blobs = loadBlobs(boardId, snapshot.panels),
+                settings = settings,
+                layout = layout,
+                revision = cachedRevision,
+                snapshot = cachedSnapshot,
+                blobs = cachedBlobs,
                 resolvedPath = path,
                 inherited = inherited,
                 updatedElsewhere = head != null && head != revisionId && head != session?.seenHeadRevisionId &&
                     refs.none { it.id == head },
             )
-        }
+        }.distinctUntilChanged()
     }
 
     /**
@@ -1113,6 +1164,22 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         val hashes = panels.flatMap { listOfNotNull(it.contentHash, it.dockHash) }.distinct()
         if (hashes.isEmpty()) return emptyMap()
         return dao.getBlobs(boardId, hashes).associate { it.hash to it.content }
+    }
+
+    /** Read-only lightweight PK stamp for tool snapshot reuse validation. */
+    suspend fun toolStamp(conversationId: String, assistantId: String): BoardToolStamp {
+        val convBoard = dao.getConversationBinding(conversationId)?.boardId
+        val effectiveId = convBoard ?: dao.getAssistantBinding(assistantId)?.boardId
+        val board = effectiveId?.let { dao.getBoard(it) }
+        return BoardToolStamp(
+            effectiveBoardId = effectiveId,
+            inherited = convBoard == null && effectiveId != null,
+            boardKind = board?.kind,
+            headRevisionId = board?.headRevisionId,
+            locked = board?.locked ?: false,
+            settingsJson = board?.settings,
+            updatedAt = board?.updatedAt ?: 0L,
+        )
     }
 
     companion object {

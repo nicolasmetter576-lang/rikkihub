@@ -3,10 +3,21 @@ import { Link, Outlet, useLocation } from "react-router";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { I18nRouteGate } from "~/components/lazy-boundary";
 import { Button } from "~/components/ui/button";
 import { useWorkspaceUpdates } from "@overlay/hooks/use-workspace-updates";
 
+const WORKSPACE_I18N_NAMESPACES = ["workspace", "settings", "translator"] as const;
+
 export default function WorkspacesLayout() {
+  return (
+    <I18nRouteGate namespaces={WORKSPACE_I18N_NAMESPACES}>
+      <WorkspacesLayoutContent />
+    </I18nRouteGate>
+  );
+}
+
+function WorkspacesLayoutContent() {
   const { pathname } = useLocation();
   const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("workspace");

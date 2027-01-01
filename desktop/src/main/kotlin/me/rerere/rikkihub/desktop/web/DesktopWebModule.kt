@@ -25,8 +25,12 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.desktop.chat.DesktopChatCoordinator
 import me.rerere.rikkihub.desktop.storage.DesktopConversationStore
@@ -47,6 +51,7 @@ import me.rerere.rikkihub.web.authenticatedWebAuthRoutes
 import me.rerere.rikkihub.web.dto.ErrorResponse
 import me.rerere.rikkihub.web.installWebApiBoundary
 import me.rerere.rikkihub.web.installWebApiStatusPages
+import me.rerere.rikkihub.web.installWebAuthMonitor
 import me.rerere.rikkihub.web.installWebJwtAuth
 import me.rerere.rikkihub.web.installWebSameOriginCors
 import me.rerere.rikkihub.web.isSameOriginRequest
@@ -104,6 +109,7 @@ fun Application.configureDesktopWebApi(
         installWebJwtAuth(security, currentAuthConfig)
     }
     installWebApiBoundary(currentAuthConfig)
+    installWebAuthMonitor(security, currentAuthConfig)
 
     routing {
         // Loopback-only, same-origin graceful shutdown trigger for sidecar / CLI orchestration
@@ -163,6 +169,7 @@ fun Application.configureDesktopWebApi(
                 desktopAssistantRoutes(
                     settingsStore = settingsStore,
                     conversationStore = conversationStore,
+                    coordinator = coordinator,
                 )
                 desktopConversationRoutes(
                     coordinator = coordinator,
@@ -195,13 +202,25 @@ fun Application.configureDesktopWebApi(
 }
 
 private fun Route.desktopMermaidVendorRoute() {
-    val mermaidBytes by lazy {
-        DesktopAssetIcons::class.java.classLoader
-            .getResourceAsStream("desktop-assets/html/mermaid.min.js")
-            ?.use { it.readBytes() }
+    val cachedBytes = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
+    val loaded = AtomicBoolean(false)
+    val loadMutex = Mutex()
+    suspend fun loadMermaidBytes(): ByteArray? {
+        if (loaded.get()) return cachedBytes.get()
+        return loadMutex.withLock {
+            if (loaded.get()) return@withLock cachedBytes.get()
+            val bytes = withContext(Dispatchers.IO) {
+                DesktopAssetIcons::class.java.classLoader
+                    .getResourceAsStream("desktop-assets/html/mermaid.min.js")
+                    ?.use { it.readBytes() }
+            }
+            cachedBytes.set(bytes)
+            loaded.set(true)
+            bytes
+        }
     }
     get("/vendor/mermaid.min.js") {
-        val bytes = mermaidBytes ?: throw NotFoundException("Mermaid asset not bundled")
+        val bytes = loadMermaidBytes() ?: throw NotFoundException("Mermaid asset not bundled")
         call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
         call.respondBytes(
             bytes = bytes,
@@ -230,7 +249,7 @@ private fun Route.desktopAiIconRoutes() {
                 else -> throw BadRequestException("Missing name or key")
             }
             if (iconPath != null) {
-                val bytes = DesktopAssetIcons.loadIconBytes(iconPath)
+                val bytes = withContext(Dispatchers.IO) { DesktopAssetIcons.loadIconBytes(iconPath) }
                 if (bytes != null) {
                     call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
                     call.respondBytes(bytes = bytes, contentType = DesktopAssetIcons.contentTypeFor(iconPath))

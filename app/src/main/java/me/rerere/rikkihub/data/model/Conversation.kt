@@ -134,57 +134,233 @@ data class Conversation(
         return messageNodes.firstOrNull { node -> node.messages.any { it.id == messageId } }
     }
 
+    private class PathMemo(
+        private val history: List<MessageNode>,
+        val tailNodeId: Uuid,
+        val tailMessageId: Uuid,
+        val historyBranch: String,
+        initialStamp: String? = null,
+        initialKeyEntry: Pair<Set<Uuid>, String>? = null,
+    ) {
+        @Volatile
+        private var stamp: String? = initialStamp
+
+        @Volatile
+        private var keyEntry: Pair<Set<Uuid>, String>? = initialKeyEntry
+
+        fun stamp(): String {
+            stamp?.let { return it }
+            val computed = CliPrompts.hash(buildString {
+                for (i in history.indices) {
+                    if (i > 0) append(';')
+                    val node = history[i]
+                    append(node.id).append('/').append(node.currentMessage.id)
+                }
+                if (history.isNotEmpty()) append(';')
+                append(tailNodeId).append('/').append(tailMessageId)
+            })
+            stamp = computed
+            return computed
+        }
+
+        fun key(anchors: Set<Uuid>): String {
+            if (anchors.isEmpty()) return historyBranch
+            val existing = keyEntry
+            if (existing != null && existing.first == anchors) return existing.second
+            val snapshotAnchors = anchors.toSet()
+            val computed = buildString {
+                for (node in history) {
+                    if (node.selectIndex != 0 || node.id in snapshotAnchors) {
+                        append(node.id).append('/').append(node.currentMessage.id).append(';')
+                    }
+                }
+                if (tailNodeId in snapshotAnchors) {
+                    append(tailNodeId).append('/').append(tailMessageId).append(';')
+                }
+            }
+            keyEntry = snapshotAnchors to computed
+            return computed
+        }
+
+        fun inheritFrom(other: PathMemo) {
+            if (stamp == null) other.stamp?.let { stamp = it }
+            if (keyEntry == null) other.keyEntry?.let { keyEntry = it }
+        }
+    }
+
     private class ReplyNodes(
         val history: List<MessageNode>,
         val tail: MessageNode,
         val historyPending: Boolean = history.any { it.hasPendingApproval },
         val branch: String = history.selectedAlternatives(),
+        val pathMemo: PathMemo = PathMemo(
+            history = history,
+            tailNodeId = tail.id,
+            tailMessageId = tail.currentMessage.id,
+            historyBranch = branch,
+        ),
     ) : AbstractList<MessageNode>(), RandomAccess {
+        init {
+            require(history !is ReplyNodes) { "ReplyNodes history must be flat" }
+            require(tail.selectIndex == 0 && tail.messages.size == 1) {
+                "ReplyNodes tail must be a single selected message"
+            }
+        }
+
         override val size = history.size + 1
         override fun get(index: Int) = if (index == history.size) tail else history[index]
-        override fun equals(other: Any?) =
-            if (other is ReplyNodes && history === other.history) tail == other.tail else super.equals(other)
+        override fun equals(other: Any?): Boolean = when {
+            other === this -> true
+            other !is List<*> -> false
+            size != other.size -> false
+            other is ReplyNodes && history === other.history -> tail == other.tail
+            else -> super.equals(other)
+        }
     }
 
     @Transient
+    @Volatile
     private var branchCache: String? = null
 
     internal val selectedBranch: String
         get() = (messageNodes as? ReplyNodes)?.branch ?: branchCache
             ?: messageNodes.selectedAlternatives().also { branchCache = it }
 
-    @Transient private var pathKeyCache: String? = null
-    @Transient private var pathStampCache: String? = null
+    @Transient @Volatile private var pathKeyCache: String? = null
+    @Transient @Volatile private var pathStampCache: String? = null
 
     // A sibling can become index zero after a deletion. Drafts follow the selected IDs.
     internal val replyPathKey: String
-        get() = if (replyAnchorIds.isEmpty()) selectedBranch else pathKeyCache
-            ?: messageNodes.selectedAlternatives(replyAnchorIds).also { pathKeyCache = it }
+        get() {
+            val nodes = messageNodes
+            if (nodes is ReplyNodes) return nodes.pathMemo.key(replyAnchorIds)
+            if (replyAnchorIds.isEmpty()) return selectedBranch
+            return pathKeyCache ?: nodes.selectedAlternatives(replyAnchorIds).also { pathKeyCache = it }
+        }
 
     internal val replyPathStamp: String
-        get() = pathStampCache ?: CliPrompts.hash(messageNodes.joinToString(";") { "${it.id}/${it.currentMessage.id}" })
-            .also { pathStampCache = it }
+        get() {
+            val nodes = messageNodes
+            if (nodes is ReplyNodes) return nodes.pathMemo.stamp()
+            return pathStampCache
+                ?: CliPrompts.hash(nodes.joinToString(";") { "${it.id}/${it.currentMessage.id}" })
+                    .also { pathStampCache = it }
+        }
 
     internal val replyHistory: List<MessageNode>? get() = (messageNodes as? ReplyNodes)?.history
+
+    /**
+     * Wraps a verified single-message assistant tail in [ReplyNodes] once so subsequent frames
+     * update in O(1) without copying the history prefix. Never copies [pendingApprovalCache].
+     */
+    internal fun shareSingleReplyTail(nodeId: Uuid, selectedId: Uuid): Conversation {
+        val nodes = messageNodes
+        if (nodes.isEmpty()) return this
+        val tail = nodes.last()
+        if (tail.id != nodeId || tail.selectIndex != 0 || tail.messages.size != 1) return this
+        val message = tail.messages[0]
+        if (message.role != MessageRole.ASSISTANT || message.id != selectedId) return this
+        if (nodes is ReplyNodes) return this
+        val history = List(nodes.size - 1) { nodes[it] }
+        if (!history.none { it.id == tail.id }) return this
+        val branch = history.selectedAlternatives()
+        val memo = PathMemo(
+            history = history,
+            tailNodeId = tail.id,
+            tailMessageId = selectedId,
+            historyBranch = branch,
+            initialStamp = pathStampCache,
+            initialKeyEntry = pathKeyCache?.takeIf { replyAnchorIds.isNotEmpty() }
+                ?.let { replyAnchorIds.toSet() to it },
+        )
+        return copy(
+            messageNodes = ReplyNodes(
+                history = history,
+                tail = tail,
+                branch = branch,
+                pathMemo = memo,
+            ),
+        )
+    }
+
+    /**
+     * Inherits cached reply path stamp/key across metadata-only [copy] calls when the path is
+     * guaranteed identical. Never copies [pendingApprovalCache].
+     */
+    internal fun inheritReplyPathFrom(source: Conversation): Conversation {
+        if (this === source) return this
+        val targetNodes = messageNodes
+        val sourceNodes = source.messageNodes
+        val samePath = targetNodes === sourceNodes || (
+            targetNodes is ReplyNodes &&
+                sourceNodes is ReplyNodes &&
+                targetNodes.history === sourceNodes.history &&
+                targetNodes.tail.id == sourceNodes.tail.id &&
+                targetNodes.tail.currentMessage.id == sourceNodes.tail.currentMessage.id
+            )
+        if (!samePath) return this
+        if (targetNodes is ReplyNodes && sourceNodes is ReplyNodes) {
+            if (targetNodes.pathMemo !== sourceNodes.pathMemo) {
+                targetNodes.pathMemo.inheritFrom(sourceNodes.pathMemo)
+            }
+        } else {
+            source.branchCache?.let { if (branchCache == null) branchCache = it }
+            source.pathStampCache?.let { if (pathStampCache == null) pathStampCache = it }
+            if (replyAnchorIds == source.replyAnchorIds) {
+                source.pathKeyCache?.let { if (pathKeyCache == null) pathKeyCache = it }
+            }
+        }
+        return this
+    }
 
     /** Share only this turn's flat history, never the previous frame. */
     internal fun updateStreamReply(history: List<MessageNode>, reply: UIMessage): Conversation {
         val nodes = messageNodes
-        if (nodes is ReplyNodes && nodes.history === history && nodes.tail.currentMessage.id == reply.id) {
+        if (nodes is ReplyNodes && nodes.tail.currentMessage.id == reply.id &&
+            (nodes.history === history || nodes.size > history.size)
+        ) {
             if (nodes.tail.currentMessage === reply) return this
             val tail = nodes.tail.copy(messages = listOf(reply))
-            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending, nodes.branch)).also {
-                it.pathKeyCache = pathKeyCache
-                it.pathStampCache = pathStampCache
-            }
+            return copy(
+                messageNodes = ReplyNodes(nodes.history, tail, nodes.historyPending, nodes.branch, nodes.pathMemo),
+            ).inheritReplyPathFrom(this)
         }
 
-        // A different task may have appended a question since this reply began.
+        // A different task may have appended a question since this reply began, or a favourite flattened ReplyNodes.
         if (nodes.size > history.size) {
             val index = nodes.indexOfLast { node -> node.messages.any { it.id == reply.id } }
             if (index >= 0) {
                 val node = nodes[index]
+                if (node.selectIndex in node.messages.indices && node.messages[node.selectIndex] === reply) return this
                 val updated = node.copy(messages = node.messages.map { if (it.id == reply.id) reply else it })
+                if (index == nodes.lastIndex && updated.selectIndex == 0 && updated.messages.size == 1) {
+                    val flatHistory = when {
+                        nodes is ReplyNodes -> nodes.history
+                        index == history.size && history !is ReplyNodes &&
+                            (0 until index).all { nodes[it] === history[it] } -> history
+                        else -> List(index) { nodes[it] }
+                    }
+                    if (flatHistory.none { it.id == updated.id }) {
+                        val branch = flatHistory.selectedAlternatives()
+                        val memo = PathMemo(
+                            history = flatHistory,
+                            tailNodeId = updated.id,
+                            tailMessageId = updated.currentMessage.id,
+                            historyBranch = branch,
+                            initialStamp = pathStampCache,
+                            initialKeyEntry = pathKeyCache?.takeIf { replyAnchorIds.isNotEmpty() }
+                                ?.let { replyAnchorIds.toSet() to it },
+                        )
+                        return copy(
+                            messageNodes = ReplyNodes(
+                                history = flatHistory,
+                                tail = updated,
+                                branch = branch,
+                                pathMemo = memo,
+                            ),
+                        ).inheritReplyPathFrom(this)
+                    }
+                }
                 return copy(messageNodes = nodes.toMutableList().apply { set(index, updated) })
             }
         }
@@ -194,7 +370,10 @@ data class Conversation(
         if (result.size != history.size + 1 || result.last().messages.singleOrNull() !== reply ||
             history.indices.any { result[it] !== history[it] }
         ) return merged
-        return merged.copy(messageNodes = ReplyNodes(history, result.last()))
+        val flatHistory = if (history is ReplyNodes) history.toList() else history
+        val tail = result.last()
+        if (!flatHistory.none { it.id == tail.id }) return merged
+        return merged.copy(messageNodes = ReplyNodes(flatHistory, tail))
     }
 
     /**

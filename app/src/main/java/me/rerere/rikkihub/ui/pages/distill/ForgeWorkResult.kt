@@ -816,13 +816,13 @@ internal fun List<ForgeStep>.latestAttemptOfKinds(kinds: Set<String>): ForgeStep
 
 internal fun List<ForgeStep>.terminalStyleResults(): List<ForgeStep> = resultStyleSteps()
 
-internal fun List<ForgeStep>.resolveTerminalResult(draft: ForgeDraft): ForgeStep? {
-    val structured = terminalStyleResults()
-    if (structured.isNotEmpty()) {
-        val selected = draft.resultId?.let { id -> structured.lastOrNull { it.id == id } }
-        return selected ?: structured.lastOrNull()
-    }
-    return resolveRawOnlyResult(draft)
+internal fun List<ForgeStep>.resolveTerminalResult(
+    draft: ForgeDraft,
+    hydrationStates: Map<String, HydrationState> = emptyMap(),
+): ForgeStep? {
+    val active = resolveActiveResult(draft, hydrationStates)
+    if (active != null) return active
+    return resolveRawOnlyResult(draft, hydrationStates)
 }
 
 internal fun buildInlinePatchDiffAnnotated(
@@ -1038,13 +1038,11 @@ internal fun ForgeResultSection(
     ui: ForgeWorkUi,
 ) {
     val structuredResults = remember(steps) { steps.terminalStyleResults() }
-    val activeStructured = remember(structuredResults, draft.resultId) {
-        if (structuredResults.isEmpty()) null
-        else draft.resultId?.let { id -> structuredResults.lastOrNull { it.id == id } }
-            ?: structuredResults.lastOrNull()
+    val activeStructured = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveActiveResult(draft, ui.hydrationStates)
     }
-    val rawOnlyStep = remember(steps, draft.resultId, activeStructured) {
-        if (activeStructured != null) null else steps.resolveRawOnlyResult(draft)
+    val rawOnlyStep = remember(steps, draft.resultId, activeStructured, ui.hydrationStates) {
+        if (activeStructured != null) null else steps.resolveRawOnlyResult(draft, ui.hydrationStates)
     }
     val emptyTerminalStep = remember(steps, activeStructured, rawOnlyStep) {
         if (activeStructured != null || rawOnlyStep != null) {

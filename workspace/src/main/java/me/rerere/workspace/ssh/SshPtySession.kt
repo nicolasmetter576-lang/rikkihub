@@ -148,6 +148,16 @@ internal class SshPtySession(
         }
     }
 
+    /** Suspend helper that offloads blocking SSH window-change I/O to [Dispatchers.IO]. */
+    suspend fun resizeOnIo(rows: Int, columns: Int) = withContext(Dispatchers.IO) {
+        resize(rows, columns)
+    }
+
+    /** Suspend helper that offloads blocking SSH channel disconnect to [Dispatchers.IO]. */
+    suspend fun closeOnIo() = withContext(Dispatchers.IO) {
+        close()
+    }
+
     override suspend fun awaitExit(): Int = exitSignal.await()
 
     override suspend fun awaitClosed(timeoutMillis: Long): Boolean =
@@ -202,10 +212,13 @@ internal class SshPtySession(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // Disconnect the SSH channel and bridge socket FIRST so any thread blocked inside
+        // output.write() (e.g. full remote SSH window) or input.read() unblocks immediately
+        // instead of deadlocking behind output.close().
         closeBridgeSocket()
+        runCatching { channel.disconnect() }
         runCatching { output.close() }
         runCatching { input.close() }
-        runCatching { channel.disconnect() }
         releaseOnce()
     }
 

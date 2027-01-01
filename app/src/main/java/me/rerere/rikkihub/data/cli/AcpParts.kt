@@ -262,36 +262,60 @@ object AcpParts {
         return diffs.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
-    /** For consumers that read only progress checkpoints and the final reply. Owned by one prompt. */
-    internal class Transcript {
-        private class TextRun(val kind: String, val startedAt: Instant) {
+    /** Coalesces adjacent same-kind ACP text/thought chunks while preserving first timestamps and empty chunks. */
+    internal class TextRuns {
+        private class Run(val kind: String, val startedAt: Instant) {
             val text = StringBuilder()
         }
 
+        private val runs = ArrayList<Run>(2)
+
+        val dirty: Boolean get() = runs.isNotEmpty()
+
+        fun offer(update: JsonObject, now: Instant = Clock.System.now()): Boolean {
+            val kind = update.str("sessionUpdate")
+            if (kind != "agent_message_chunk" && kind != "agent_thought_chunk") return false
+            val text = update.obj("content")?.textOrNull() ?: return true
+            val last = runs.lastOrNull()
+            if (last != null && last.kind == kind) {
+                last.text.append(text)
+            } else {
+                runs.add(Run(kind, now).also { it.text.append(text) })
+            }
+            return true
+        }
+
+        fun drainInto(base: UIMessage): UIMessage {
+            if (runs.isEmpty()) return base
+            var current = base
+            for (i in runs.indices) {
+                val run = runs[i]
+                current = appendChunk(current, run.kind, run.text.toString(), run.startedAt)
+            }
+            runs.clear()
+            return current
+        }
+
+        fun clear() {
+            runs.clear()
+        }
+    }
+
+    /** For consumers that read only progress checkpoints and the final reply. Owned by one prompt. */
+    internal class Transcript {
         private var message = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
-        private var pending: TextRun? = null
+        private val runs = TextRuns()
 
         fun ingest(update: JsonObject, now: Instant = Clock.System.now()) {
-            val kind = update.str("sessionUpdate")
-            if (kind != "agent_message_chunk" && kind != "agent_thought_chunk") {
+            if (!runs.offer(update, now)) {
                 message = fold(snapshot(), update, now)
-                return
-            }
-            val text = update.obj("content")?.textOrNull() ?: return
-            val run = pending
-            if (run != null && run.kind == kind) {
-                run.text.append(text)
-            } else {
-                snapshot()
-                pending = TextRun(kind, now).also { it.text.append(text) }
             }
         }
 
         fun snapshot(): UIMessage {
-            val run = pending ?: return message
+            if (!runs.dirty) return message
             // The first chunk opens a thought or closes it, even when that chunk is empty.
-            message = appendChunk(message, run.kind, run.text.toString(), run.startedAt)
-            pending = null
+            message = runs.drainInto(message)
             return message
         }
 

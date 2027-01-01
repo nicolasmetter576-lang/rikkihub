@@ -158,8 +158,14 @@ interface WorkDAO {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(block: WorkBlock)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBlocks(blocks: List<WorkBlock>): List<Long>
+
     @Query("SELECT body FROM work_block WHERE sha256 = :hash AND position = :position")
     suspend fun block(hash: String, position: Int): ByteArray?
+
+    @Query("SELECT * FROM work_block WHERE sha256 = :sha256 AND position >= :from AND position < :to ORDER BY position ASC")
+    suspend fun blocksRange(sha256: String, from: Int, to: Int): List<WorkBlock>
 
     @Insert
     suspend fun insert(version: WorkVersion)

@@ -18,6 +18,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { useChatInputStore } from "~/stores";
+import { I18nRouteGate } from "~/components/lazy-boundary";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
@@ -97,7 +98,17 @@ function deletionError(error: unknown): StorageDeleteResult {
   return { status: "unconfirmed", error: error instanceof Error ? error.message : null };
 }
 
+const STORAGE_I18N_NAMESPACES = ["storage", "settings"] as const;
+
 export default function StoragePage() {
+  return (
+    <I18nRouteGate namespaces={STORAGE_I18N_NAMESPACES}>
+      <StoragePageContent />
+    </I18nRouteGate>
+  );
+}
+
+function StoragePageContent() {
   const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("storage");
   const [list, setList] = React.useState<AttachmentList>({

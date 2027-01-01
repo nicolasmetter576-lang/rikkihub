@@ -28,6 +28,7 @@ import me.rerere.rikkihub.data.devin.DevinAccountRepository
 import me.rerere.rikkihub.data.devin.DevinAccountStatus
 import me.rerere.rikkihub.data.antigravity.AntigravityTokenStatus
 import me.rerere.rikkihub.data.codex.CodexTokenStatus
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "QuotaTracker"
 
@@ -93,6 +94,7 @@ class QuotaTracker(
     private val pendingRefresh = mutableMapOf<String, Job>()
     private val refreshLock = Any()
     private val usageVersions = mutableMapOf<String, Long>()
+    private val started = AtomicBoolean(false)
 
     /** 每个账号最近一次已结束的查询是什么时候发起的 */
     private val finishedQueries = MutableStateFlow(emptyMap<String, Long>())
@@ -122,6 +124,7 @@ class QuotaTracker(
         window = it.window, remaining = it.remaining, resetAt = it.resetAt) }
 
     internal fun onRequestQuota(readings: List<QuotaReading>) {
+        start()
         scope.launch(Dispatchers.IO) {
             runCatching { record(readings) }.onFailure {
                 if (it is CancellationException) throw it
@@ -130,11 +133,21 @@ class QuotaTracker(
         }
     }
 
+    internal suspend fun onRequestQuotaSync(readings: List<QuotaReading>) {
+        start()
+        runCatching { record(readings) }.onFailure {
+            if (it is CancellationException) throw it
+            Log.w(TAG, "Failed to record request quota", it)
+        }
+    }
+
     fun requestRefresh() {
+        start()
         scope.launch(Dispatchers.IO) { refreshAllIfStale() }
     }
 
     fun start() {
+        if (!started.compareAndSet(false, true)) return
         observe(devin.accounts) { it.flatMap(DevinAccount::quotaReadings) }
         observe(antigravity.accounts) { it.flatMap(AntigravityAccount::quotaReadings) }
         // Codex 的响应头按请求捕获，等该请求的用量写入后再记录，避免 StateFlow 合并并发读数。
@@ -181,6 +194,7 @@ class QuotaTracker(
 
     /** 记了一条带账号的用量后调用 */
     fun onAccountUsage(accountKey: String) {
+        start()
         if (!accountKey.startsWith("devin:") && !accountKey.startsWith("antigravity:")) return
         synchronized(refreshLock) {
             usageVersions[accountKey] = (usageVersions[accountKey] ?: 0) + 1

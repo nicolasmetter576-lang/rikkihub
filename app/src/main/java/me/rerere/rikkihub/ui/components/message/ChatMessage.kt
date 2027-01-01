@@ -955,6 +955,9 @@ internal fun MessagePartsBlock(
                                     "reasoning:${blockIndex}_${step.reasoning.createdAt}"
                                 }
                                 key(stepKey) {
+                                    val reasoningOwner = remember(conversationId, messageId, stepKey) {
+                                        Triple(conversationId, messageId, stepKey)
+                                    }
                                     ChatMessageReasoningStep(
                                         reasoning = step.reasoning,
                                         model = model,
@@ -965,6 +968,7 @@ internal fun MessagePartsBlock(
                                         segments = step.segments,
                                         isCompactSummaryList = step.isCompactSummaryList,
                                         keepPreviewWhileTrailing = loading && isLastBlock && step === lastStep,
+                                        owner = reasoningOwner,
                                     )
                                 }
                             }
@@ -1012,12 +1016,19 @@ internal fun MessagePartsBlock(
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
                         val text = if (role == MessageRole.ASSISTANT) part.text.stripMessageTitle(streaming = loading) else part.text
-                        val displayText = rememberRegexedText(
-                            text,
-                            if (role == MessageRole.USER) MessageRole.USER else MessageRole.ASSISTANT,
-                            settings,
-                            assistant,
+                        val textOwner = remember(conversationId, messageId, block.index) {
+                            Triple(conversationId, messageId, block.index)
+                        }
+                        val displayResult = rememberRegexedDisplay(
+                            text = text,
+                            role = if (role == MessageRole.USER) MessageRole.USER else MessageRole.ASSISTANT,
+                            settings = settings,
+                            assistant = assistant,
+                            streaming = loading && role == MessageRole.ASSISTANT,
+                            owner = textOwner,
                         )
+                        val displayText = displayResult.text
+                        val textSettled = !loading && displayResult.settled
                         val face = LocalFinishes.current
                         val paper = LocalReadingColors.current
                         val opacity = settings.displaySetting.bubbleOpacity
@@ -1034,7 +1045,7 @@ internal fun MessagePartsBlock(
                             val end = accent.copy(alpha = accent.alpha * opacity)
                             paper?.bubbleGradient(start, end) ?: (start to end)
                         }
-                        val views = if (!loading && role == MessageRole.ASSISTANT &&
+                        val views = if (textSettled && role == MessageRole.ASSISTANT &&
                             LocalTavernViewEnabled.current && "```" in displayText
                         ) remember(displayText) { messageViews(displayText) } else emptyList()
                         val textContent = @Composable {
@@ -1056,7 +1067,8 @@ internal fun MessagePartsBlock(
                                             ChatMessageBody(
                                                 content = displayText,
                                                 readingPart = block.index,
-                                                onClickCitation = handleClickCitation
+                                                onClickCitation = handleClickCitation,
+                                                owner = textOwner,
                                             )
                                         }
                                         if (settings.displaySetting.collapseLongUserMessages &&
@@ -1084,6 +1096,7 @@ internal fun MessagePartsBlock(
                                                 readingPart = block.index,
                                                 onClickCitation = handleClickCitation,
                                                 isStreaming = assistantStreaming,
+                                                owner = textOwner,
                                             )
                                         }
                                     }
@@ -1094,6 +1107,7 @@ internal fun MessagePartsBlock(
                                         onClickCitation = handleClickCitation,
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
                                         isStreaming = assistantStreaming,
+                                        owner = textOwner,
                                     )
                                 }
                             }
@@ -1104,7 +1118,7 @@ internal fun MessagePartsBlock(
                         // 对 selectable 列表的排序产生并发修改，导致 ConcurrentModificationException。
                         // 生成结束后内容稳定，再启用文本选择。
                         MessageTextTheme(paper) {
-                            if (loading) {
+                            if (!textSettled) {
                                 textContent()
                             } else {
                                 val marks = if (role == MessageRole.ASSISTANT && messageId != null) {

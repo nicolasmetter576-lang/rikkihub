@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -35,6 +37,7 @@ import me.rerere.rikkihub.utils.encodeBuffered
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
@@ -42,6 +45,7 @@ private const val TAG = "DistillSession"
 private const val OPERATION_DOMAIN = "distill_session"
 private const val LIBRARY_PAGE_SIZE = 50
 private const val STEP_META_CACHE_MAX = 2048
+private const val MAX_RUN_STEP_WORKERS = ForgePermitPool.MAX_API_CONCURRENCY
 private const val CANCEL_JOIN_TIMEOUT_MS = 2_000L
 private val TRASH_RETENTION_MS = TimeUnit.DAYS.toMillis(30)
 
@@ -242,7 +246,7 @@ class DistillSessionService internal constructor(
     }
     private val processToken: String = Uuid.random().toString()
     private val activeRuns = ConcurrentHashMap<String, ActiveRun>()
-    private val stepMetaCache = ConcurrentHashMap<String, StepMeta>()
+    private val stepMetaCache = ForgeStepMetaLruCache<StepMeta>(STEP_META_CACHE_MAX)
     private val reconcileMutex = Mutex()
 
     @Volatile
@@ -281,6 +285,12 @@ class DistillSessionService internal constructor(
         val contentFingerprint: String,
         val analysisFingerprint: String,
         val unchangedPrimary: ForgeStyle? = null,
+    )
+
+    private data class QueuedStepSeed(
+        val step: DistillSessionStepEntity,
+        val input: StepInputPayload,
+        val request: ForgeRequest,
     )
 
     private data class ClaimedStep(
@@ -436,9 +446,47 @@ class DistillSessionService internal constructor(
         if (start < 0 || end < start) fail("forge_invalid_range", 400)
         requireSession(id, allowDeleted = true)
         val row = requireStepInSession(id, stepId)
+        stepInTx(id, row, start = start, end = end)
+    }
+
+    /**
+     * Batch detail loader for on-demand Forge workbench hydration.
+     * Verifies restore generation and session ownership in a single transaction, returning
+     * first-page details in caller order for every requested step present in the session.
+     */
+    internal suspend fun details(
+        sessionId: String,
+        expectedGeneration: String?,
+        ids: List<String>,
+        end: Int = 65536,
+    ): List<ForgeStep> = withTx {
+        if (end < 0) fail("forge_invalid_range", 400)
+        val generation = currentRestoreGeneration()
+        if (expectedGeneration != null && expectedGeneration != generation) {
+            fail(DistillErrorCodes.RESTORE_GENERATION_CHANGED, 409)
+        }
+        requireSession(sessionId, allowDeleted = true)
+        val orderedIds = ids.asSequence().filter { it.isNotBlank() }.distinct().toList()
+        if (orderedIds.isEmpty()) return@withTx emptyList()
+        val byId = dao.sessionSteps(sessionId).associateBy { it.id }
+        val results = ArrayList<ForgeStep>(orderedIds.size)
+        for (stepId in orderedIds) {
+            val row = byId[stepId] ?: continue
+            if (row.sessionId != sessionId) continue
+            results.add(stepInTx(sessionId, row, start = 0, end = end))
+        }
+        results
+    }
+
+    private suspend fun stepInTx(
+        sessionId: String,
+        row: DistillSessionStepEntity,
+        start: Int = 0,
+        end: Int = 65536,
+    ): ForgeStep {
         val input = decodeStepInput(row.inputBlobId)
         val storedOutput = decodeStepOutput(row.outputBlobId)
-        val liveCapture = if (row.status == StepStatus.RUNNING) activeRuns[id]?.captures?.get(stepId) else null
+        val liveCapture = if (row.status == StepStatus.RUNNING) activeRuns[sessionId]?.captures?.get(row.id) else null
 
         val baseOutput: ForgeOutput? = when {
             storedOutput != null -> {
@@ -480,7 +528,7 @@ class DistillSessionService internal constructor(
             }
         }
 
-        ForgeStep(
+        return ForgeStep(
             id = row.id,
             runId = row.runId,
             unitKey = row.unitKey,
@@ -1529,10 +1577,16 @@ class DistillSessionService internal constructor(
                 }
                 continue
             }
+            val workerCount = minOf(queuedIds.size, MAX_RUN_STEP_WORKERS)
+            val cursor = AtomicInteger(0)
             coroutineScope {
-                for (stepId in queuedIds) {
+                repeat(workerCount) {
                     launch {
-                        executeStep(active, stepId, fatal)
+                        while (true) {
+                            val idx = cursor.getAndIncrement()
+                            if (idx >= queuedIds.size) break
+                            executeStep(active, queuedIds[idx], fatal)
+                        }
                     }
                 }
             }
@@ -1544,10 +1598,11 @@ class DistillSessionService internal constructor(
         stepId: String,
         fatal: AtomicReference<String?>,
     ) {
-        val claimed = database.withTransaction {
+        // Phase 1: Lightweight read of the queued step's immutable request without decoding
+        // full execution context or marking RUNNING before acquiring an outbound permit.
+        val seed = database.withTransaction {
             val session = ownedActiveSession(active) ?: return@withTransaction null
-            val allSteps = dao.sessionSteps(session.id)
-            val step = allSteps.firstOrNull { it.id == stepId } ?: return@withTransaction null
+            val step = dao.sessionStep(stepId)?.takeIf { it.sessionId == session.id } ?: return@withTransaction null
             if (step.runId != active.runId || step.status != StepStatus.QUEUED) return@withTransaction null
 
             val now = nowMs()
@@ -1569,8 +1624,7 @@ class DistillSessionService internal constructor(
 
             val input = decodeStepInput(step.inputBlobId)
             val request = input?.request
-            val ctx = input?.let { resolveExecutionContext(session.id, step, it, allSteps) }
-            if (input == null || request == null || ctx == null) {
+            if (input == null || request == null) {
                 dao.updateSessionStep(
                     step.copy(
                         status = StepStatus.FAILED,
@@ -1583,47 +1637,162 @@ class DistillSessionService internal constructor(
                 dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
                 return@withTransaction null
             }
-
-            val runningStep = step.copy(
-                status = StepStatus.RUNNING,
-                seq = nextSeq,
-                processToken = processToken,
-                restoreGeneration = active.generation,
-                updatedAt = now,
-            )
-            dao.updateSessionStep(runningStep)
-            dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
-            ClaimedStep(runningStep, input, request, ctx)
+            QueuedStepSeed(step, input, request)
         } ?: return
 
+        // Phase 2: Resolve target once outside DB transaction & outside permit.
+        val prepared = try {
+            executor.resolveTarget(seed.request, nonStream = seed.input.nonStream)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            val code = (error as? ForgeFailure)?.code
+                ?: (error as? TrialFailure)?.code
+                ?: DistillErrorCodes.UNKNOWN_ERROR
+            if (code in FATAL_ERRORS) fatal.compareAndSet(null, code)
+            failQueuedStepInTx(active, stepId, code)
+            return
+        }
+
+        // Phase 3: Acquire single-layer global permit (total 4 / CLI 2) BEFORE claiming RUNNING
+        // and decoding full execution context, so queued steps never occupy RUNNING or large memory.
+        var claimed: ClaimedStep? = null
         val capture = DistillAttemptCapture()
         val trace = GenerationTrace(withoutPings = true, sendOnce = true)
-        active.captures[stepId] = capture
-        active.traces[stepId] = trace
         var outcome: DistillGenerationOutcome? = null
         var thrown: Throwable? = null
         try {
-            outcome = withContext(trace) {
-                executor.execute(claimed.request, capture, nonStream = claimed.input.nonStream)
+            executor.withGlobalPermit(prepared.isCli) {
+                currentCoroutineContext().ensureActive()
+                val nextClaimed = claimQueuedStepInTx(active, seed, fatal) ?: return@withGlobalPermit
+                claimed = nextClaimed
+                active.captures[stepId] = capture
+                active.traces[stepId] = trace
+                try {
+                    outcome = withContext(trace) {
+                        executor.executePrepared(prepared, capture)
+                    }
+                } finally {
+                    active.captures.remove(stepId, capture)
+                    active.traces.remove(stepId, trace)
+                }
             }
         } catch (cancel: CancellationException) {
-            withContext(NonCancellable) {
-                settleCancelledStep(active, claimed, capture, trace)
+            val activeClaimed = claimed
+            if (activeClaimed != null) {
+                withContext(NonCancellable) {
+                    settleCancelledStep(active, activeClaimed, capture, trace)
+                }
             }
             throw cancel
         } catch (error: Throwable) {
             thrown = error
-        } finally {
-            active.captures.remove(stepId, capture)
-            active.traces.remove(stepId, trace)
         }
 
-        if (outcome != null) {
-            if (outcome.errorCode in FATAL_ERRORS) fatal.compareAndSet(null, outcome.errorCode)
-            settleOutcomeStep(active, claimed, outcome)
-        } else if (thrown != null) {
-            settleThrownStep(active, claimed, capture, trace, thrown, fatal)
+        val activeClaimed = claimed ?: return
+        val resolvedOutcome = outcome
+        val resolvedThrown = thrown
+        if (resolvedOutcome != null) {
+            if (resolvedOutcome.errorCode in FATAL_ERRORS) fatal.compareAndSet(null, resolvedOutcome.errorCode)
+            settleOutcomeStep(active, activeClaimed, resolvedOutcome)
+        } else if (resolvedThrown != null) {
+            settleThrownStep(active, activeClaimed, capture, trace, resolvedThrown, fatal)
         }
+    }
+
+    private suspend fun failQueuedStepInTx(
+        active: ActiveRun,
+        stepId: String,
+        errorCode: String,
+    ) = database.withTransaction {
+        val session = ownedActiveSession(active) ?: return@withTransaction
+        val step = dao.sessionStep(stepId)?.takeIf { it.sessionId == session.id } ?: return@withTransaction
+        if (step.runId != active.runId || step.status != StepStatus.QUEUED) return@withTransaction
+        val now = nowMs()
+        val nextSeq = session.seq + 1L
+        dao.updateSessionStep(
+            step.copy(
+                status = StepStatus.FAILED,
+                errorCode = errorCode,
+                seq = nextSeq,
+                processToken = null,
+                updatedAt = now,
+            )
+        )
+        dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
+    }
+
+    private suspend fun claimQueuedStepInTx(
+        active: ActiveRun,
+        seed: QueuedStepSeed,
+        fatal: AtomicReference<String?>,
+    ): ClaimedStep? = database.withTransaction {
+        val session = ownedActiveSession(active) ?: return@withTransaction null
+        val allSteps = dao.sessionSteps(session.id)
+        val step = allSteps.firstOrNull { it.id == seed.step.id } ?: return@withTransaction null
+        if (step.runId != active.runId ||
+            step.attempt != seed.step.attempt ||
+            step.status != StepStatus.QUEUED
+        ) {
+            return@withTransaction null
+        }
+
+        val now = nowMs()
+        val nextSeq = session.seq + 1L
+        val fatalCode = fatal.get()
+        if (fatalCode != null) {
+            dao.updateSessionStep(
+                step.copy(
+                    status = StepStatus.FAILED,
+                    errorCode = fatalCode,
+                    seq = nextSeq,
+                    processToken = null,
+                    updatedAt = now,
+                )
+            )
+            dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
+            return@withTransaction null
+        }
+        val cancelCode = active.cancelErrorCode.get()
+        if (cancelCode != null) {
+            dao.updateSessionStep(
+                step.copy(
+                    status = StepStatus.STOPPED,
+                    errorCode = cancelCode,
+                    seq = nextSeq,
+                    processToken = null,
+                    updatedAt = now,
+                )
+            )
+            dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
+            return@withTransaction null
+        }
+
+        val ctx = resolveExecutionContext(session.id, step, seed.input, allSteps)
+        if (ctx == null) {
+            dao.updateSessionStep(
+                step.copy(
+                    status = StepStatus.FAILED,
+                    errorCode = DistillErrorCodes.UNKNOWN_ERROR,
+                    seq = nextSeq,
+                    processToken = null,
+                    updatedAt = now,
+                )
+            )
+            dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
+            return@withTransaction null
+        }
+
+        val runningStep = step.copy(
+            status = StepStatus.RUNNING,
+            seq = nextSeq,
+            processToken = processToken,
+            restoreGeneration = active.generation,
+            updatedAt = now,
+        )
+        dao.updateSessionStep(runningStep)
+        dao.updateSession(session.copy(seq = nextSeq, updatedAt = now))
+        ClaimedStep(runningStep, seed.input, seed.request, ctx)
     }
 
     private suspend fun settleOutcomeStep(
@@ -4001,11 +4170,11 @@ class DistillSessionService internal constructor(
     )
 
     private fun stepCacheKey(row: DistillSessionStepEntity): String =
-        "${row.inputBlobId.orEmpty()}|${row.outputBlobId.orEmpty()}"
+        "${row.id}|${row.inputBlobId.orEmpty()}|${row.outputBlobId.orEmpty()}"
 
     private suspend fun stepMeta(row: DistillSessionStepEntity): StepMeta {
         val key = stepCacheKey(row)
-        stepMetaCache[key]?.let { return it }
+        stepMetaCache.get(key)?.let { return it }
         val input = decodeStepInput(row.inputBlobId)
         val output = decodeStepOutput(row.outputBlobId)
         val total = output?.output?.text?.length?.takeIf { it > 0 } ?: output?.rawText?.length ?: 0
@@ -4019,8 +4188,7 @@ class DistillSessionService internal constructor(
             errorHttpStatus = output?.errorHttpStatus,
             canRetryNonStream = output?.canRetryNonStream == true,
         )
-        if (stepMetaCache.size >= STEP_META_CACHE_MAX) stepMetaCache.clear()
-        stepMetaCache[key] = meta
+        stepMetaCache.put(key, meta)
         return meta
     }
 
@@ -4152,4 +4320,44 @@ class DistillSessionService internal constructor(
             }
         }
     }
+}
+
+/**
+ * Thread-safe bounded access-order LRU cache for Forge step summary metadata.
+ * Evicts only the least-recently-accessed entry when full (replacing the legacy full-map clear).
+ */
+internal class ForgeStepMetaLruCache<V : Any>(
+    private val maxSize: Int,
+) {
+    init {
+        require(maxSize > 0) { "maxSize must be positive" }
+    }
+
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<String, V>(minOf(maxSize, 64), 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
+            size > maxSize
+    }
+
+    fun get(key: String): V? = synchronized(lock) { entries[key] }
+
+    fun put(key: String, value: V) {
+        synchronized(lock) {
+            entries[key] = value
+        }
+    }
+
+    fun remove(key: String) {
+        synchronized(lock) {
+            entries.remove(key)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            entries.clear()
+        }
+    }
+
+    fun size(): Int = synchronized(lock) { entries.size }
 }

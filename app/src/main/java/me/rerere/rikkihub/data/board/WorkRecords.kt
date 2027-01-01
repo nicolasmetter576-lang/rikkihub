@@ -167,6 +167,7 @@ data class WorkOperation(
         Index(value = ["document_id", "version"], unique = true),
         Index(value = ["conversation_id", "kind"]),
         Index("sha256"),
+        Index("task_id"),
     ],
 )
 data class WorkVersion(

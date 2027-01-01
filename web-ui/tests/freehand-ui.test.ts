@@ -11,6 +11,7 @@ import { MemoryRouter } from "react-router";
 import { cliExpectations, cliSuggestions, formatCliSessionSummary, isFreehandAgy, selectsFreehand, type CliChoices } from "../app/lib/cli";
 import api, { ApiError } from "../app/services/api";
 import type { ToolPart as Tool, UIMessagePart } from "../app/types";
+import common from "../app/locales/zh-CN/common.json";
 import input from "../app/locales/zh-CN/input.json";
 import message from "../app/locales/zh-CN/message.json";
 import page from "../app/locales/zh-CN/page.json";
@@ -30,7 +31,7 @@ const {
 } = await import("../app/overlay/lib/workspace");
 
 await i18next.use(initReactI18next).init({
-  lng: "zh-CN", resources: { "zh-CN": { input, message, page, workspace } },
+  lng: "zh-CN", resources: { "zh-CN": { common, input, message, page, workspace } },
   interpolation: { escapeValue: false },
 });
 

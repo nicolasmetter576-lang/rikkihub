@@ -57,6 +57,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseConfig
@@ -679,10 +680,65 @@ class SettingsStore private constructor(
     @Volatile private var initialized = false
     @Volatile private var lastCommitted: Pair<Preferences, Settings>? = null
 
-    // 大集合与设置账本在原始 JSON 未变时直接复用上次解码出的不可变实例（见 RawJsonMemo）。
-    // 全部 7 个 Memo 必须声明在 init 之前：init 启动的后台协程会立即调用 decodeSettings / readLedger。
-    private val lorebooksMemo = RawJsonMemo<List<Lorebook>> { JsonInstant.decodeFromString(it) }
-    private val providersMemo = RawJsonMemo<List<ProviderSetting>> { raw ->
+    private data class NullableJsonBox<T>(val value: T?)
+
+    /**
+     * Reuses [RawJsonMemo] per preference key with three safety invariants:
+     * 1. Removing the key (`raw == null`) drops the cached [RawJsonMemo] reference immediately.
+     * 2. Invalid JSON throws inside [RawJsonMemo.get], so bad input NEVER overwrites the last
+     *    good cache entry; keys with [fallback] return a fresh default (never stale good data).
+     * 3. Each key owns its own memo instance (never shared across keys/accounts/generations).
+     */
+    private class KeyJsonMemo<T : Any>(
+        val keyName: String,
+        private val decode: (String) -> T,
+        private val fallback: (() -> T)? = null,
+    ) {
+        private val decodes = AtomicInteger(0)
+
+        @Volatile
+        private var memo: RawJsonMemo<T>? = null
+
+        val decodeCount: Int get() = decodes.get()
+        val hasCachedEntry: Boolean get() = memo != null
+
+        fun get(raw: String?): T? {
+            if (raw == null) {
+                if (memo != null) memo = null
+                return null
+            }
+            val active = memo ?: synchronized(this) {
+                memo ?: RawJsonMemo { input ->
+                    decodes.incrementAndGet()
+                    decode(input)
+                }.also { memo = it }
+            }
+            return if (fallback == null) {
+                active.get(raw)
+            } else {
+                runCatching { active.get(raw) }.getOrElse { fallback.invoke() }
+            }
+        }
+    }
+
+    private val allJsonMemos = LinkedHashMap<String, KeyJsonMemo<*>>()
+
+    private fun <T : Any> keyJsonMemo(
+        key: Preferences.Key<String>,
+        fallback: (() -> T)? = null,
+        decode: (String) -> T,
+    ): KeyJsonMemo<T> = KeyJsonMemo(key.name, decode, fallback).also { allJsonMemos[key.name] = it }
+
+    internal fun jsonMemoDecodeCountsForTest(): Map<String, Int> =
+        allJsonMemos.mapValues { it.value.decodeCount }
+
+    internal fun isJsonMemoCachedForTest(keyName: String): Boolean =
+        allJsonMemos[keyName]?.hasCachedEntry == true
+
+    // 大集合、设置账本与全部 JSON 配置键在原始 JSON 未变时直接复用上次解码出的不可变实例（见 RawJsonMemo）。
+    // 全部 Memo 必须声明在 init 之前：init 启动的后台协程会立即调用 decodeSettings / readLedger。
+    private val lorebooksMemo = keyJsonMemo<List<Lorebook>>(LOREBOOKS) { JsonInstant.decodeFromString(it) }
+    private val providersMemo = keyJsonMemo<List<ProviderSetting>>(PROVIDERS) { raw ->
         JsonInstant.decodeFromString<List<ProviderSetting>>(raw).map(::backfillBuiltInProviderMeta)
     }
     // A single script edit re-decodes the whole assistant list. The 64 snapshots
@@ -705,7 +761,7 @@ class SettingsStore private constructor(
         }
     }
 
-    private val assistantsMemo = RawJsonMemo<List<Assistant>> { raw ->
+    private val assistantsMemo = keyJsonMemo<List<Assistant>>(ASSISTANTS) { raw ->
         val entries = JsonInstant.parseToJsonElement(raw) as JsonArray
         entries.map { entry ->
             val element = if (raw.length < 1024 * 1024) entry else sharePresetText(entry)
@@ -720,18 +776,98 @@ class SettingsStore private constructor(
             ))
         }
     }
-    private val promptLibraryMemo = RawJsonMemo<List<PromptEntry>> {
+    private val promptLibraryMemo = keyJsonMemo<List<PromptEntry>>(PROMPT_LIBRARY) {
         JsonInstant.decodeFromString(ListSerializer(PromptEntrySerializer), it)
     }
-    private val tavernSettingsMemo = RawJsonMemo<TavernSettings> { JsonInstant.decodeFromString(it) }
+    private val tavernSettingsMemo = keyJsonMemo<TavernSettings>(TAVERN_SETTINGS) { JsonInstant.decodeFromString(it) }
     // 整串都解析不了时当作没有自定义模板，不让一个坏值挡住全部设置的读取
-    private val promptTemplatesMemo = RawJsonMemo<List<PromptTemplate>> {
-        runCatching { JsonInstant.decodeFromString(PromptTemplateListSerializer, it) }.getOrDefault(emptyList())
+    private val promptTemplatesMemo = keyJsonMemo<List<PromptTemplate>>(PROMPT_TEMPLATES, fallback = { emptyList() }) {
+        JsonInstant.decodeFromString(PromptTemplateListSerializer, it)
     }
-    private val appearanceMemo = RawJsonMemo<Appearance> { raw ->
-        runCatching { JsonInstant.decodeFromString<Appearance>(raw).fromStorage() }.getOrDefault(Appearance())
+    private val appearanceMemo = keyJsonMemo<Appearance>(APPEARANCE, fallback = { Appearance() }) { raw ->
+        JsonInstant.decodeFromString<Appearance>(raw).fromStorage()
     }
-    private val ledgerMemo = RawJsonMemo<SettingsLedger> { JsonInstant.decodeFromString(it) }
+    private val ledgerMemo = keyJsonMemo<SettingsLedger>(SETTINGS_MUTATION_LEDGER) { JsonInstant.decodeFromString(it) }
+
+    // 剩余全部 35 处 JSON 设置键复用 RawJsonMemo，彻底消除每次设置切换时的重复反序列化。
+    private val favoriteModelsMemo = keyJsonMemo<List<Uuid>>(FAVORITE_MODELS) { JsonInstant.decodeFromString(it) }
+    private val toolOverridesMemo = keyJsonMemo<Map<String, ToolOverride>>(TOOL_OVERRIDES) { JsonInstant.decodeFromString(it) }
+    private val deletedAssistantIdsMemo = keyJsonMemo<Set<Uuid>>(DELETED_ASSISTANT_IDS) { JsonInstant.decodeFromString(it) }
+    private val assistantTagsMemo = keyJsonMemo<List<Tag>>(ASSISTANT_TAGS) { JsonInstant.decodeFromString(it) }
+    private val customThemesMemo = keyJsonMemo<List<CustomTheme>>(CUSTOM_THEMES) { JsonInstant.decodeFromString(it) }
+    private val assistiveBallMemo = keyJsonMemo<AssistiveBallConfig>(ASSISTIVE_BALL_CONFIG, fallback = { AssistiveBallConfig() }) {
+        JsonInstant.decodeFromString<AssistiveBallConfig>(it).withDefaultNoteSlots().normalized()
+    }
+    private val displaySettingMemo = keyJsonMemo<DisplaySetting>(DISPLAY_SETTING) { JsonInstant.decodeFromString(it) }
+    private val networkSettingMemo = keyJsonMemo<NetworkSetting>(NETWORK_SETTING) { JsonInstant.decodeFromString(it) }
+    private val searchServicesMemo = keyJsonMemo<List<SearchServiceOptions>>(SEARCH_SERVICES) { JsonInstant.decodeFromString(it) }
+    private val searchCommonMemo = keyJsonMemo<SearchCommonOptions>(SEARCH_COMMON) { JsonInstant.decodeFromString(it) }
+    private val mcpServersMemo = keyJsonMemo<List<McpServerConfig>>(MCP_SERVERS) { JsonInstant.decodeFromString(it) }
+    private val webDavConfigMemo = keyJsonMemo<WebDavConfig>(WEBDAV_CONFIG) { JsonInstant.decodeFromString(it) }
+    private val s3ConfigMemo = keyJsonMemo<S3Config>(S3_CONFIG) { JsonInstant.decodeFromString(it) }
+    private val uploadS3ConfigMemo = keyJsonMemo<S3Config>(UPLOAD_S3_CONFIG, fallback = { S3Config() }) { JsonInstant.decodeFromString(it) }
+    private val mediaGenerationProvidersMemo =
+        keyJsonMemo<List<MediaGenerationProviderSetting>>(MEDIA_GENERATION_PROVIDERS, fallback = { emptyList() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val ttsProvidersMemo = keyJsonMemo<List<TTSProviderSetting>>(TTS_PROVIDERS) { JsonInstant.decodeFromString(it) }
+    private val asrProvidersMemo = keyJsonMemo<List<ASRProviderSetting>>(ASR_PROVIDERS) { JsonInstant.decodeFromString(it) }
+    private val quickMessagesMemo = keyJsonMemo<List<QuickMessage>>(QUICK_MESSAGES) { JsonInstant.decodeFromString(it) }
+    private val notePresetsMemo = keyJsonMemo<NullableJsonBox<List<QuickMessage>>>(NOTE_PRESETS) {
+        NullableJsonBox(JsonInstant.decodeFromString<List<QuickMessage>?>(it))
+    }
+    private val diceMemo = keyJsonMemo<List<Dice>>(DICE) { JsonInstant.decodeFromString(it) }
+    private val backupReminderConfigMemo = keyJsonMemo<BackupReminderConfig>(BACKUP_REMINDER_CONFIG) { JsonInstant.decodeFromString(it) }
+    private val ccDisguiseConfigMemo = keyJsonMemo<ClaudeCodeDisguiseConfig>(CC_DISGUISE_CONFIG) { JsonInstant.decodeFromString(it) }
+    private val cacheKeepAliveConfigMemo =
+        keyJsonMemo<CacheKeepAliveConfig>(CACHE_KEEP_ALIVE_CONFIG, fallback = { CacheKeepAliveConfig() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val toolExecutionConfigMemo =
+        keyJsonMemo<ToolExecutionConfig>(TOOL_EXECUTION_CONFIG, fallback = { ToolExecutionConfig() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val tuiqiaoConfigMemo = keyJsonMemo<TuiqiaoConfig>(TUIQIAO_CONFIG, fallback = { TuiqiaoConfig() }) {
+        JsonInstant.decodeFromString(it)
+    }
+    private val zaizaoConfigMemo = keyJsonMemo<ZaizaoConfig>(ZAIZAO_CONFIG, fallback = { ZaizaoConfig() }) {
+        JsonInstant.decodeFromString(it)
+    }
+    private val qubaguConfigMemo = keyJsonMemo<QubaguConfig>(QUBAGU_CONFIG, fallback = { QubaguConfig() }) {
+        JsonInstant.decodeFromString(it)
+    }
+    private val promptPolishConfigMemo =
+        keyJsonMemo<PromptPolishConfig>(PROMPT_POLISH_CONFIG, fallback = { PromptPolishConfig() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val memoryDreamConfigMemo =
+        keyJsonMemo<MemoryDreamConfig>(MEMORY_DREAM_CONFIG, fallback = { MemoryDreamConfig() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val compressionConfigMemo =
+        keyJsonMemo<CompressionConfig>(COMPRESSION_CONFIG, fallback = { CompressionConfig() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val providerSpendLimitsMemo =
+        keyJsonMemo<Map<Uuid, ProviderSpendLimit>>(PROVIDER_SPEND_LIMITS, fallback = { emptyMap() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val customCliAgentsMemo =
+        keyJsonMemo<List<CustomCliAgentConfig>>(CUSTOM_CLI_AGENTS, fallback = { emptyList() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val builtInCliEnvOverridesMemo =
+        keyJsonMemo<List<CliEnvOverride>>(BUILT_IN_CLI_ENV_OVERRIDES, fallback = { emptyList() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val cliAgentDefaultsMemo =
+        keyJsonMemo<List<CliAgentDefaultConfig>>(CLI_AGENT_DEFAULTS, fallback = { emptyList() }) {
+            JsonInstant.decodeFromString(it)
+        }
+    private val cliHistoryPromptMemo =
+        keyJsonMemo<CliHistoryPrompt>(CLI_HISTORY_PROMPT, fallback = { CliHistoryPrompt() }) {
+            JsonInstant.decodeFromString(it)
+        }
 
     // No consumer observes an unnormalized/unversioned legacy snapshot.
     val settingsFlowRaw = flow {
@@ -867,8 +1003,7 @@ class SettingsStore private constructor(
     }
 
     private fun readLedger(preferences: Preferences): SettingsLedger =
-        preferences[SETTINGS_MUTATION_LEDGER]?.let { ledgerMemo.get(it) }
-            ?: SettingsLedger()
+        ledgerMemo.get(preferences[SETTINGS_MUTATION_LEDGER]) ?: SettingsLedger()
 
     private fun Settings.stamped(ledger: SettingsLedger, epoch: Long): Settings = copy(
         readRevision = ledger.commitRevision,
@@ -1372,30 +1507,30 @@ class SettingsStore private constructor(
                 } else {
                     var aligned = rawPub
                     if (prev.lorebooks != rawPub.lorebooks) {
-                        aligned = aligned.copy(lorebooks = savedPrefs[LOREBOOKS]?.let(lorebooksMemo::get) ?: emptyList())
+                        aligned = aligned.copy(lorebooks = lorebooksMemo.get(savedPrefs[LOREBOOKS]) ?: emptyList())
                     }
                     if (prev.providers != rawPub.providers) {
-                        aligned = aligned.copy(providers = savedPrefs[PROVIDERS]?.let(providersMemo::get) ?: emptyList())
+                        aligned = aligned.copy(providers = providersMemo.get(savedPrefs[PROVIDERS]) ?: emptyList())
                     }
                     if (prev.assistants != rawPub.assistants) {
-                        aligned = aligned.copy(assistants = savedPrefs[ASSISTANTS]?.let(assistantsMemo::get) ?: emptyList())
+                        aligned = aligned.copy(assistants = assistantsMemo.get(savedPrefs[ASSISTANTS]) ?: emptyList())
                     }
                     if (prev.promptLibrary != rawPub.promptLibrary) {
                         aligned = aligned.copy(
-                            promptLibrary = savedPrefs[PROMPT_LIBRARY]?.let(promptLibraryMemo::get) ?: DEFAULT_PROMPT_LIBRARY
+                            promptLibrary = promptLibraryMemo.get(savedPrefs[PROMPT_LIBRARY]) ?: DEFAULT_PROMPT_LIBRARY
                         )
                     }
                     if (prev.tavern != rawPub.tavern) {
                         aligned = aligned.copy(
-                            tavern = savedPrefs[TAVERN_SETTINGS]?.let(tavernSettingsMemo::get) ?: TavernSettings()
+                            tavern = tavernSettingsMemo.get(savedPrefs[TAVERN_SETTINGS]) ?: TavernSettings()
                         )
                     }
                     if (prev.promptTemplates != rawPub.promptTemplates) {
                         aligned = aligned.copy(
-                            promptTemplates = savedPrefs[PROMPT_TEMPLATES]?.let(promptTemplatesMemo::get) ?: emptyList()
+                            promptTemplates = promptTemplatesMemo.get(savedPrefs[PROMPT_TEMPLATES]) ?: emptyList()
                         )
                     }
-                    savedPrefs[SETTINGS_MUTATION_LEDGER]?.let(ledgerMemo::get)
+                    ledgerMemo.get(savedPrefs[SETTINGS_MUTATION_LEDGER])
                     aligned
                 }
                 lastCommitted = savedPrefs to canonicalPub
@@ -1520,9 +1655,7 @@ class SettingsStore private constructor(
     private fun Preferences.decodeSettings(): Settings {
         val preferences = this
         return Settings(
-                favoriteModels = preferences[FAVORITE_MODELS]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
+                favoriteModels = favoriteModelsMemo.get(preferences[FAVORITE_MODELS]) ?: emptyList(),
                 chatModelId = preferences[SELECT_MODEL]?.let { Uuid.parse(it) }
                     ?: DEFAULT_AUTO_MODEL_ID,
                 fastModelId = preferences[FAST_MODEL]?.let { Uuid.parse(it) }
@@ -1549,19 +1682,13 @@ class SettingsStore private constructor(
                 ocrModelId = preferences[OCR_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
                 ocrPrompt = preferences[OCR_PROMPT] ?: DEFAULT_OCR_PROMPT,
                 messageTitlePrompt = preferences[MESSAGE_TITLE_PROMPT] ?: DEFAULT_MESSAGE_TITLE_PROMPT,
-                toolOverrides = preferences[TOOL_OVERRIDES]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyMap(),
-                promptTemplates = preferences[PROMPT_TEMPLATES]?.let { promptTemplatesMemo.get(it) } ?: emptyList(),
+                toolOverrides = toolOverridesMemo.get(preferences[TOOL_OVERRIDES]) ?: emptyMap(),
+                promptTemplates = promptTemplatesMemo.get(preferences[PROMPT_TEMPLATES]) ?: emptyList(),
                 promptTemplateId = preferences[PROMPT_TEMPLATE_ID] ?: PromptRegistry.ORIGINAL_EN,
                 assistantId = preferences[SELECT_ASSISTANT]?.let { Uuid.parse(it) }
                     ?: DEFAULT_ASSISTANT_ID,
-                deletedAssistantIds = preferences[DELETED_ASSISTANT_IDS]?.let {
-                    JsonInstant.decodeFromString<Set<Uuid>>(it)
-                } ?: emptySet(),
-                assistantTags = preferences[ASSISTANT_TAGS]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
+                deletedAssistantIds = deletedAssistantIdsMemo.get(preferences[DELETED_ASSISTANT_IDS]) ?: emptySet(),
+                assistantTags = assistantTagsMemo.get(preferences[ASSISTANT_TAGS]) ?: emptyList(),
                 titleModelId = preferences[TITLE_MODEL_ID]?.let { Uuid.parse(it) },
                 chatCliEffort = preferences[CHAT_CLI_EFFORT],
                 fastCliEffort = preferences[FAST_CLI_EFFORT],
@@ -1569,62 +1696,40 @@ class SettingsStore private constructor(
                 translateCliEffort = preferences[TRANSLATE_CLI_EFFORT],
                 translateVisionCliEffort = preferences[TRANSLATE_VISION_CLI_EFFORT],
                 ocrCliEffort = preferences[OCR_CLI_EFFORT],
-                providers = preferences[PROVIDERS]?.let { providersMemo.get(it) } ?: emptyList(),
-                assistants = preferences[ASSISTANTS]?.let { assistantsMemo.get(it) } ?: emptyList(),
+                providers = providersMemo.get(preferences[PROVIDERS]) ?: emptyList(),
+                assistants = assistantsMemo.get(preferences[ASSISTANTS]) ?: emptyList(),
                 dynamicColor = preferences[DYNAMIC_COLOR] != false,
                 themeId = preferences[THEME_ID] ?: PresetThemes[0].id,
-                appearance = preferences[APPEARANCE]?.let { appearanceMemo.get(it) } ?: Appearance(),
-                customThemes = preferences[CUSTOM_THEMES]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
+                appearance = appearanceMemo.get(preferences[APPEARANCE]) ?: Appearance(),
+                customThemes = customThemesMemo.get(preferences[CUSTOM_THEMES]) ?: emptyList(),
                 developerMode = preferences[DEVELOPER_MODE] == true,
-                assistiveBall = preferences[ASSISTIVE_BALL_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<AssistiveBallConfig>(it).withDefaultNoteSlots().normalized() }.getOrNull()
-                } ?: AssistiveBallConfig(),
-                displaySetting = JsonInstant.decodeFromString(preferences[DISPLAY_SETTING] ?: "{}"),
-                networkSetting = JsonInstant.decodeFromString(preferences[NETWORK_SETTING] ?: "{}"),
-                searchServices = preferences[SEARCH_SERVICES]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: listOf(SearchServiceOptions.DEFAULT),
-                searchCommonOptions = preferences[SEARCH_COMMON]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: SearchCommonOptions(),
+                assistiveBall = assistiveBallMemo.get(preferences[ASSISTIVE_BALL_CONFIG]) ?: AssistiveBallConfig(),
+                displaySetting = displaySettingMemo.get(preferences[DISPLAY_SETTING]) ?: DisplaySetting(),
+                networkSetting = networkSettingMemo.get(preferences[NETWORK_SETTING]) ?: NetworkSetting(),
+                searchServices = searchServicesMemo.get(preferences[SEARCH_SERVICES])
+                    ?: listOf(SearchServiceOptions.DEFAULT),
+                searchCommonOptions = searchCommonMemo.get(preferences[SEARCH_COMMON]) ?: SearchCommonOptions(),
                 searchServiceSelected = preferences[SEARCH_SELECTED] ?: 0,
-                mcpServers = preferences[MCP_SERVERS]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
-                webDavConfig = preferences[WEBDAV_CONFIG]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: WebDavConfig(),
-                s3Config = preferences[S3_CONFIG]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: S3Config(),
-                uploadS3Config = preferences[UPLOAD_S3_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<S3Config>(it) }.getOrNull()
-                } ?: S3Config(),
-                mediaGenerationProviders = preferences[MEDIA_GENERATION_PROVIDERS]?.let {
-                    runCatching { JsonInstant.decodeFromString<List<MediaGenerationProviderSetting>>(it) }.getOrNull()
-                } ?: emptyList(),
-                ttsProviders = preferences[TTS_PROVIDERS]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
+                mcpServers = mcpServersMemo.get(preferences[MCP_SERVERS]) ?: emptyList(),
+                webDavConfig = webDavConfigMemo.get(preferences[WEBDAV_CONFIG]) ?: WebDavConfig(),
+                s3Config = s3ConfigMemo.get(preferences[S3_CONFIG]) ?: S3Config(),
+                uploadS3Config = uploadS3ConfigMemo.get(preferences[UPLOAD_S3_CONFIG]) ?: S3Config(),
+                mediaGenerationProviders = mediaGenerationProvidersMemo.get(preferences[MEDIA_GENERATION_PROVIDERS])
+                    ?: emptyList(),
+                ttsProviders = ttsProvidersMemo.get(preferences[TTS_PROVIDERS]) ?: emptyList(),
                 selectedTTSProviderId = preferences[SELECTED_TTS_PROVIDER]?.let { Uuid.parse(it) }
                     ?: DEFAULT_SYSTEM_TTS_ID,
                 defaultTTSPlaybackSpeed = preferences[DEFAULT_TTS_PLAYBACK_SPEED]?.coerceIn(0.5f, 2.0f) ?: 1.0f,
-                asrProviders = preferences[ASR_PROVIDERS]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
+                asrProviders = asrProvidersMemo.get(preferences[ASR_PROVIDERS]) ?: emptyList(),
                 selectedASRProviderId = preferences[SELECTED_ASR_PROVIDER]?.let { Uuid.parse(it) },
                 // 新安装时键还不存在：退回内置默认（Learning Mode），不是空列表
-                promptLibrary = preferences[PROMPT_LIBRARY]?.let { promptLibraryMemo.get(it) }
+                promptLibrary = promptLibraryMemo.get(preferences[PROMPT_LIBRARY])
                     ?: DEFAULT_PROMPT_LIBRARY,
-                tavern = preferences[TAVERN_SETTINGS]?.let { tavernSettingsMemo.get(it) } ?: TavernSettings(),
-                lorebooks = preferences[LOREBOOKS]?.let { lorebooksMemo.get(it) } ?: emptyList(),
-                quickMessages = preferences[QUICK_MESSAGES]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: emptyList(),
-                notePresets = preferences[NOTE_PRESETS]?.let { JsonInstant.decodeFromString(it) },
-                dice = preferences[DICE]?.let { JsonInstant.decodeFromString(it) } ?: emptyList(),
+                tavern = tavernSettingsMemo.get(preferences[TAVERN_SETTINGS]) ?: TavernSettings(),
+                lorebooks = lorebooksMemo.get(preferences[LOREBOOKS]) ?: emptyList(),
+                quickMessages = quickMessagesMemo.get(preferences[QUICK_MESSAGES]) ?: emptyList(),
+                notePresets = notePresetsMemo.get(preferences[NOTE_PRESETS])?.value,
+                dice = diceMemo.get(preferences[DICE]) ?: emptyList(),
                 webServerEnabled = preferences[WEB_SERVER_ENABLED] == true,
                 webServerPort = preferences[WEB_SERVER_PORT] ?: 8080,
                 webServerJwtEnabled = preferences[WEB_SERVER_JWT_ENABLED] == true,
@@ -1632,56 +1737,31 @@ class SettingsStore private constructor(
                 webServerLocalhostOnly = preferences[WEB_SERVER_LOCALHOST_ONLY] == true,
                 webServerMdnsEnabled = preferences[WEB_SERVER_MDNS_ENABLED] ?: true,
                 webServerHttpsEnabled = preferences[WEB_SERVER_HTTPS_ENABLED] == true,
-                backupReminderConfig = preferences[BACKUP_REMINDER_CONFIG]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: BackupReminderConfig(),
-                ccDisguiseConfig = preferences[CC_DISGUISE_CONFIG]?.let {
-                    JsonInstant.decodeFromString(it)
-                } ?: ClaudeCodeDisguiseConfig(),
-                cacheKeepAliveConfig = preferences[CACHE_KEEP_ALIVE_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<CacheKeepAliveConfig>(it) }.getOrNull()
-                } ?: CacheKeepAliveConfig(),
-                toolExecution = preferences[TOOL_EXECUTION_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<ToolExecutionConfig>(it) }.getOrNull()
-                } ?: ToolExecutionConfig(),
-                tuiqiao = preferences[TUIQIAO_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<TuiqiaoConfig>(it) }.getOrNull()
-                } ?: TuiqiaoConfig(),
-                zaizao = preferences[ZAIZAO_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<ZaizaoConfig>(it) }.getOrNull()
-                } ?: ZaizaoConfig(),
-                qubagu = preferences[QUBAGU_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<QubaguConfig>(it) }.getOrNull()
-                } ?: QubaguConfig(),
-                promptPolish = preferences[PROMPT_POLISH_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<PromptPolishConfig>(it) }.getOrNull()
-                } ?: PromptPolishConfig(),
-                memoryDream = preferences[MEMORY_DREAM_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<MemoryDreamConfig>(it) }.getOrNull()
-                } ?: MemoryDreamConfig(),
-                compression = preferences[COMPRESSION_CONFIG]?.let {
-                    runCatching { JsonInstant.decodeFromString<CompressionConfig>(it) }.getOrNull()
-                } ?: CompressionConfig(),
-                providerSpendLimits = preferences[PROVIDER_SPEND_LIMITS]?.let {
-                    runCatching { JsonInstant.decodeFromString<Map<Uuid, ProviderSpendLimit>>(it) }.getOrNull()
-                } ?: emptyMap(),
-                customCliAgents = preferences[CUSTOM_CLI_AGENTS]?.let {
-                    runCatching { JsonInstant.decodeFromString<List<CustomCliAgentConfig>>(it) }.getOrNull()
-                } ?: emptyList(),
-                builtInCliEnvOverrides = preferences[BUILT_IN_CLI_ENV_OVERRIDES]?.let {
-                    runCatching { JsonInstant.decodeFromString<List<CliEnvOverride>>(it) }.getOrNull()
-                } ?: emptyList(),
+                backupReminderConfig = backupReminderConfigMemo.get(preferences[BACKUP_REMINDER_CONFIG])
+                    ?: BackupReminderConfig(),
+                ccDisguiseConfig = ccDisguiseConfigMemo.get(preferences[CC_DISGUISE_CONFIG])
+                    ?: ClaudeCodeDisguiseConfig(),
+                cacheKeepAliveConfig = cacheKeepAliveConfigMemo.get(preferences[CACHE_KEEP_ALIVE_CONFIG])
+                    ?: CacheKeepAliveConfig(),
+                toolExecution = toolExecutionConfigMemo.get(preferences[TOOL_EXECUTION_CONFIG])
+                    ?: ToolExecutionConfig(),
+                tuiqiao = tuiqiaoConfigMemo.get(preferences[TUIQIAO_CONFIG]) ?: TuiqiaoConfig(),
+                zaizao = zaizaoConfigMemo.get(preferences[ZAIZAO_CONFIG]) ?: ZaizaoConfig(),
+                qubagu = qubaguConfigMemo.get(preferences[QUBAGU_CONFIG]) ?: QubaguConfig(),
+                promptPolish = promptPolishConfigMemo.get(preferences[PROMPT_POLISH_CONFIG]) ?: PromptPolishConfig(),
+                memoryDream = memoryDreamConfigMemo.get(preferences[MEMORY_DREAM_CONFIG]) ?: MemoryDreamConfig(),
+                compression = compressionConfigMemo.get(preferences[COMPRESSION_CONFIG]) ?: CompressionConfig(),
+                providerSpendLimits = providerSpendLimitsMemo.get(preferences[PROVIDER_SPEND_LIMITS]) ?: emptyMap(),
+                customCliAgents = customCliAgentsMemo.get(preferences[CUSTOM_CLI_AGENTS]) ?: emptyList(),
+                builtInCliEnvOverrides = builtInCliEnvOverridesMemo.get(preferences[BUILT_IN_CLI_ENV_OVERRIDES])
+                    ?: emptyList(),
                 sharedCliWorkspaceId = preferences[SHARED_CLI_WORKSPACE_ID]?.trim()?.takeIf { it.isNotEmpty() },
                 defaultCliPermissionMode = when (preferences[DEFAULT_CLI_PERMISSION_MODE]?.trim()?.lowercase()) {
                     "auto" -> CliPermissionMode.AUTO
                     else -> CliPermissionMode.ASK
                 },
-                cliAgentDefaults = preferences[CLI_AGENT_DEFAULTS]?.let {
-                    runCatching { JsonInstant.decodeFromString<List<CliAgentDefaultConfig>>(it) }.getOrNull()
-                } ?: emptyList(),
-                cliHistoryPrompt = preferences[CLI_HISTORY_PROMPT]?.let {
-                    runCatching { JsonInstant.decodeFromString<CliHistoryPrompt>(it) }.getOrNull()
-                } ?: CliHistoryPrompt(),
+                cliAgentDefaults = cliAgentDefaultsMemo.get(preferences[CLI_AGENT_DEFAULTS]) ?: emptyList(),
+                cliHistoryPrompt = cliHistoryPromptMemo.get(preferences[CLI_HISTORY_PROMPT]) ?: CliHistoryPrompt(),
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
             )
     }

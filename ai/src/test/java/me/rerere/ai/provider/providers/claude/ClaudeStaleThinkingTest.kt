@@ -269,6 +269,168 @@ class ClaudeStaleThinkingTest {
         assertTrue(requests[1].getValue("messages").jsonArray.none { it.jsonObject.getValue("content").jsonArray.isEmpty() })
     }
 
+    @Test
+    fun `unrelated requests skip full prefix hashing via lightweight bad-block index and recover clones once`() = runBlocking {
+        val stale = ClaudeStaleThinking()
+
+        fun requestBody(
+            modelId: String = "claude-opus-5-6",
+            userText: String,
+            thinkingSig: String,
+            extraUserBlock: JsonObject? = null,
+            withCacheControl: Boolean = false,
+        ) = buildJsonObject {
+            put("model", modelId)
+            putJsonArray("messages") {
+                add(buildJsonObject {
+                    put("role", "user")
+                    putJsonArray("content") {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", userText)
+                            if (withCacheControl) {
+                                putJsonObject("cache_control") { put("type", "ephemeral") }
+                            }
+                        })
+                        if (extraUserBlock != null) add(extraUserBlock)
+                    }
+                })
+                add(buildJsonObject {
+                    put("role", "assistant")
+                    putJsonArray("content") {
+                        add(buildJsonObject {
+                            put("type", "thinking")
+                            put("thinking", "t")
+                            put("signature", thinkingSig)
+                        })
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", "ok")
+                        })
+                    }
+                })
+            }
+        }
+
+        // First conversation triggers a 400 repair.
+        val badReq = requestBody(userText = "edited", thinkingSig = "sig-bad-1")
+        var attempts = 0
+        val repairedSent = stale.execute("svc-a", badReq) { current ->
+            attempts++
+            if (attempts == 1) {
+                throw HttpException("messages.1.content.0: $BOUND", statusCode = 400)
+            }
+            current
+        }
+        assertEquals(2, attempts)
+        assertEquals(emptyList<String>(), repairedSent.thoughts())
+        assertEquals(1, stale.keyComputationsForTest)
+        assertEquals(1, stale.renderCallsForTest)
+
+        // Unrelated conversations (including large base64 attachments, other signatures, other service/model)
+        // must hit the O(1) bad-block index miss and completely skip thinkingKeys hashing.
+        val largeImageBlock = buildJsonObject {
+            put("type", "image")
+            putJsonObject("source") {
+                put("type", "base64")
+                put("media_type", "image/png")
+                put("data", "A".repeat(256 * 1024))
+            }
+        }
+        for ((svc, body) in listOf(
+            "svc-a" to requestBody(userText = "other-1", thinkingSig = "sig-other-1", extraUserBlock = largeImageBlock),
+            "svc-a" to requestBody(userText = "other-2", thinkingSig = "sig-other-2"),
+            "svc-b" to requestBody(userText = "edited", thinkingSig = "sig-bad-1"),
+            "svc-a" to requestBody(modelId = "claude-sonnet-4-6", userText = "edited", thinkingSig = "sig-bad-1"),
+        )) {
+            val sent = stale.execute(svc, body) { it }
+            assertEquals(listOf("t"), sent.thoughts())
+        }
+        assertEquals(1, stale.keyComputationsForTest)
+
+        // Same conversation with moved cache_control hits the lightweight index and strips proactively on first try.
+        val followUp = stale.execute("svc-a", requestBody(userText = "edited", thinkingSig = "sig-bad-1", withCacheControl = true)) { it }
+        assertEquals(emptyList<String>(), followUp.thoughts())
+        assertEquals(2, stale.keyComputationsForTest)
+    }
+
+    @Test
+    fun `streaming digest binds large base64 payloads accurately and evicts old index entries`() = runBlocking {
+        val stale = ClaudeStaleThinking()
+
+        fun imageRequest(imageData: String, sig: String, cacheMark: Boolean = false) = buildJsonObject {
+            put("model", "claude-opus-5-6")
+            putJsonArray("messages") {
+                add(buildJsonObject {
+                    put("role", "user")
+                    putJsonArray("content") {
+                        add(buildJsonObject {
+                            put("type", "image")
+                            putJsonObject("source") {
+                                put("type", "base64")
+                                put("media_type", "image/png")
+                                put("data", imageData)
+                            }
+                            if (cacheMark) {
+                                putJsonObject("cache_control") { put("type", "ephemeral") }
+                            }
+                        })
+                    }
+                })
+                add(buildJsonObject {
+                    put("role", "assistant")
+                    putJsonArray("content") {
+                        add(buildJsonObject {
+                            put("type", "thinking")
+                            put("thinking", "img-thought")
+                            put("signature", sig)
+                        })
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", "seen")
+                        })
+                    }
+                })
+            }
+        }
+
+        val payloadA = "A".repeat(128 * 1024) + "X" + "B".repeat(128 * 1024)
+        val payloadB = "A".repeat(128 * 1024) + "Y" + "B".repeat(128 * 1024)
+
+        var first = true
+        stale.execute("svc-img", imageRequest(payloadA, "sig-img-0")) { current ->
+            if (first) {
+                first = false
+                throw HttpException("messages.1.content.0: $BOUND", statusCode = 400)
+            }
+            current
+        }
+
+        // Identical large image with cache_control moved still matches and strips proactively.
+        val matched = stale.execute("svc-img", imageRequest(payloadA, "sig-img-0", cacheMark = true)) { it }
+        assertEquals(emptyList<String>(), matched.thoughts())
+
+        // Single byte change in the middle of the 256 KiB image changes the streamed digest and preserves thinking.
+        val modified = stale.execute("svc-img", imageRequest(payloadB, "sig-img-0")) { it }
+        assertEquals(listOf("img-thought"), modified.thoughts())
+
+        // Fill past MAX_REMEMBERED (500) so sig-img-0 is evicted from both repairs and the lightweight index.
+        repeat(501) { idx ->
+            var failOnce = true
+            stale.execute("svc-evict", imageRequest("small-$idx", "sig-evict-$idx")) { current ->
+                if (failOnce) {
+                    failOnce = false
+                    throw HttpException("messages.1.content.0: $BOUND", statusCode = 400)
+                }
+                current
+            }
+        }
+        val hashesBefore = stale.keyComputationsForTest
+        val evicted = stale.execute("svc-img", imageRequest(payloadA, "sig-img-0")) { it }
+        assertEquals(listOf("img-thought"), evicted.thoughts())
+        assertEquals(hashesBefore, stale.keyComputationsForTest)
+    }
+
     private companion object {
         const val BOUND = "The block is bound to a different conversation."
     }

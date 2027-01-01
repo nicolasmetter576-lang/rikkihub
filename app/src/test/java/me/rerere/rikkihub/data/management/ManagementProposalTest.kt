@@ -20,7 +20,7 @@ class ManagementProposalTest {
         var version = 1
         var now = 1_000L
         val store = FileBackedManagementStore(root, nowMillis = { now })
-        val fences = ObjectFenceRegistry(store) { now }
+        val fences = ObjectFenceRegistry(store, nowMillis = { now })
         val authority = NativeApprovalAuthority({ epoch }, { version }, { now })
         val service = CreatorProposalService(store, store, store, fences, authority,
             object : ManagementWriteGate { override fun status() = WriteGateStatus.Enabled },

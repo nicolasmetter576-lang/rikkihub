@@ -23,6 +23,13 @@ data class SubagentPresetLibraryState(
     val corrupt: Boolean,
 )
 
+/** Lightweight read-only single-row stamp for tool snapshot reuse validation. */
+data class SubagentPresetLibraryStamp(
+    val present: Boolean,
+    val revision: Long,
+    val builtinsVersion: Int,
+)
+
 /** Transaction adapter also enables deterministic offline rollback/concurrency tests. */
 internal interface SubagentPresetLibraryStore {
     fun observe(): Flow<SubagentPresetLibraryEntity?>
@@ -274,6 +281,20 @@ class SubagentPresetRepository internal constructor(
 
     /** Library CAS revision (management read-set baseline). */
     suspend fun libraryRevision(): Long = initialized().revision
+
+    /** Read-only single-row stamp (`revision` + `builtinsVersion`) without mutating or initializing the table. */
+    suspend fun libraryStamp(): SubagentPresetLibraryStamp {
+        val row = store.read()
+        return if (row == null) {
+            SubagentPresetLibraryStamp(present = false, revision = 0L, builtinsVersion = -1)
+        } else {
+            SubagentPresetLibraryStamp(
+                present = true,
+                revision = row.revision,
+                builtinsVersion = row.builtinsVersion,
+            )
+        }
+    }
 
     /** Explicit recovery removes all linked snapshots through the same revoking publication path. */
     suspend fun reset() = mutationMutex.withLock {

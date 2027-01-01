@@ -53,12 +53,13 @@ internal class ChatCompletionsStreamDecoder(
     private val knownToolNames: Set<String> = emptySet(),
     private val preserveIndexedIds: Boolean = false,
 ) : StreamChunkDecoder {
-    private val streamState = ChatCompletionsStreamState()
+    private val reasoningDetailsByIndex = linkedMapOf<Int, ReasoningDetailAccumulator>()
+    private var reasoningDetailsDirty = false
+    private val streamState = ChatCompletionsStreamState(::consumeReasoningMetadata)
     private val toolLedger = ToolCallLedger(preserveIndexedIds)
     // 每个逻辑调用的流式名称解析器（按 streamKey 索引；只在出现工具调用
     // 时才实例化 resolver，纯文本响应不触碰注册表）。
     private val nameResolvers = mutableMapOf<String, ToolNameResolver>()
-    private val reasoningDetailsByIndex = linkedMapOf<Int, ReasoningDetailAccumulator>()
     private var responseId: String? = null
     private var responseModel: String? = null
     private var finishReason: String? = null
@@ -88,8 +89,13 @@ internal class ChatCompletionsStreamDecoder(
                     payload["choices"]?.jsonArrayOrNull?.firstOrNull()?.jsonObjectOrNull?.let { choice ->
                         (choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull)?.let { message ->
                             extractJsonTitleString(message["title"])?.let { conversationTitle = it }
-                            val messageWithoutTools = JsonObject(message.filterKeys { it != "tool_calls" })
-                            addAll(streamState.append(parseMessage(messageWithoutTools), responseId))
+                            val messageWithoutTools = if ("tool_calls" in message) {
+                                JsonObject(message.filterKeys { it != "tool_calls" })
+                            } else {
+                                message
+                            }
+                            val parsed = parseMessage(messageWithoutTools)
+                            addAll(streamState.append(parsed.message, responseId, parsed.hasReasoningDetails))
 
                             message["tool_calls"]?.jsonArrayOrNull?.let { toolCalls ->
                                 // 数组内局部位置不构成稳定调用身份：显式 index 才作
@@ -216,7 +222,12 @@ internal class ChatCompletionsStreamDecoder(
         }
     }
 
-    private fun parseMessage(payload: JsonObject): UIMessage {
+    private class ParsedDelta(
+        val message: UIMessage,
+        val hasReasoningDetails: Boolean,
+    )
+
+    private fun parseMessage(payload: JsonObject): ParsedDelta {
         val role = MessageRole.fromValueOrNull(
             payload["role"]?.jsonPrimitiveOrNull?.contentOrNull
         ) ?: MessageRole.ASSISTANT
@@ -228,18 +239,18 @@ internal class ChatCompletionsStreamDecoder(
                     ?.get("thinking")?.jsonArrayOrNull?.getOrNull(0)?.jsonObjectOrNull
                     ?.get("text")?.jsonPrimitiveOrNull?.contentOrNull
             }
-        val reasoningMetadata = accumulateReasoningDetails(payload["reasoning_details"]?.jsonArrayOrNull)
+        val hasReasoningDetails = accumulateReasoningDetails(payload["reasoning_details"]?.jsonArrayOrNull)
         val images = payload["images"] as? JsonArray ?: JsonArray(emptyList())
 
-        return UIMessage(
+        val message = UIMessage(
             role = role,
             parts = buildList {
-                if (!reasoning.isNullOrEmpty() || reasoningMetadata != null) {
+                if (!reasoning.isNullOrEmpty() || hasReasoningDetails) {
                     add(UIMessagePart.Reasoning(
                         reasoning = reasoning.orEmpty(),
                         createdAt = Clock.System.now(),
                         finishedAt = null,
-                        metadata = reasoningMetadata,
+                        metadata = null,
                     ))
                 }
                 if (content.isNotEmpty()) add(UIMessagePart.Text(content))
@@ -254,17 +265,27 @@ internal class ChatCompletionsStreamDecoder(
             },
             annotations = parseAnnotations(payload["annotations"]?.jsonArrayOrNull ?: JsonArray(emptyList())),
         )
+        return ParsedDelta(message = message, hasReasoningDetails = hasReasoningDetails)
     }
 
-    private fun accumulateReasoningDetails(details: JsonArray?): JsonObject? {
-        if (details == null) return null
+    private fun accumulateReasoningDetails(details: JsonArray?): Boolean {
+        if (details == null) return false
+        var mergedAny = false
         details.forEachIndexed { fallbackIndex, element ->
             val incoming = element.jsonObjectOrNull ?: return@forEachIndexed
             val index = incoming["index"]?.jsonPrimitive?.intOrNull ?: fallbackIndex
             reasoningDetailsByIndex.getOrPut(index) { ReasoningDetailAccumulator() }.merge(incoming)
+            mergedAny = true
         }
-        // Only null elements so far: nothing to carry, and no empty reasoning block either
-        if (reasoningDetailsByIndex.isEmpty()) return null
+        if (mergedAny) {
+            reasoningDetailsDirty = true
+        }
+        return mergedAny
+    }
+
+    private fun consumeReasoningMetadata(): JsonObject? {
+        if (!reasoningDetailsDirty || reasoningDetailsByIndex.isEmpty()) return null
+        reasoningDetailsDirty = false
         return OpenRouterReasoningMetadata(
             reasoningDetails = JsonArray(
                 reasoningDetailsByIndex.toSortedMap().values.map { it.toJsonObject() }
@@ -321,13 +342,15 @@ internal class ChatCompletionsStreamDecoder(
      * 需要 [interruptForTool] 关闭进行中的显示分段，工具调用本身保持
      * 开放到流收尾——text/reasoning/image 交错绝不拆调用。
      */
-    private class ChatCompletionsStreamState {
+    private class ChatCompletionsStreamState(
+        private val consumeReasoningMetadata: () -> JsonObject?,
+    ) {
         private var sequence = 0
         private var textId: String? = null
         private var reasoningId: String? = null
         private var imageId: String? = null
 
-        fun append(message: UIMessage, sourceId: String?): List<StreamChunk> = buildList {
+        fun append(message: UIMessage, sourceId: String?, hasReasoningDetails: Boolean = false): List<StreamChunk> = buildList {
             var firstImage = true
             message.parts.forEach { part ->
                 when (part) {
@@ -338,12 +361,14 @@ internal class ChatCompletionsStreamDecoder(
                         }
                         add(StreamChunk.TextDelta(id, part.text))
                     }
-                    is UIMessagePart.Reasoning -> if (part.reasoning.isNotEmpty() || part.metadata != null) {
+                    is UIMessagePart.Reasoning -> if (part.reasoning.isNotEmpty() || part.metadata != null || hasReasoningDetails) {
                         addAll(closeText()); addAll(closeImage())
                         val id = reasoningId ?: nextId(sourceId, "reasoning").also {
                             reasoningId = it; add(StreamChunk.ReasoningStart(it, part.metadata))
                         }
-                        add(StreamChunk.ReasoningDelta(id, part.reasoning, part.metadata))
+                        if (part.reasoning.isNotEmpty() || part.metadata != null) {
+                            add(StreamChunk.ReasoningDelta(id, part.reasoning, part.metadata))
+                        }
                     }
                     is UIMessagePart.Image -> {
                         addAll(closeText()); addAll(closeReasoning())
@@ -382,7 +407,7 @@ internal class ChatCompletionsStreamDecoder(
 
         private fun closeText() = textId?.let { textId = null; listOf(StreamChunk.TextEnd(it)) }.orEmpty()
         private fun closeReasoning() = reasoningId?.let {
-            reasoningId = null; listOf(StreamChunk.ReasoningEnd(it))
+            reasoningId = null; listOf(StreamChunk.ReasoningEnd(it, consumeReasoningMetadata()))
         }.orEmpty()
         private fun closeImage() = imageId?.let { imageId = null; listOf(StreamChunk.ImageEnd(it)) }.orEmpty()
         private fun nextId(sourceId: String?, kind: String): String =

@@ -14,6 +14,10 @@ internal class WorkArchive(private val db: AppDatabase) {
     private val dao = db.workDao()
 
     companion object {
+        // Fits comfortably within Android's 2 MiB CursorWindow even for 3-byte/char CJK blocks (<= 96 KiB/block).
+        private const val READ_BATCH_BLOCKS = 16
+        private const val COPY_BUFFER_BYTES = 1L shl 20
+
         // A different writer may have staged new work in this process before startup recovery runs.
         private val openedAt = System.currentTimeMillis()
         suspend fun fingerprint(text: String): Pair<String, Long> = withContext(Dispatchers.Default) {
@@ -47,16 +51,35 @@ internal class WorkArchive(private val db: AppDatabase) {
         fingerprint: Pair<String, Long>? = null,
         id: String = Uuid.random().toString(),
     ): WorkVersion = withContext(Dispatchers.Default) {
-        val (hash, size) = fingerprint ?: fingerprint(text)
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        val chunks = ArrayList<ByteArray>()
+        encode(text) { _, bytes ->
+            digest.update(bytes)
+            size += bytes.size
+            chunks += bytes
+        }
+        val hash = digest.digest().toHexString()
+        if (fingerprint != null) {
+            check(fingerprint.first == hash && fingerprint.second == size) {
+                "Invalid work content for $id"
+            }
+        }
         val staged = WorkVersion(
             id = id, documentId = id, version = 1, conversationId = conversationId,
             taskId = taskId, label = label, createdAt = System.currentTimeMillis(),
             kind = "STAGING", sha256 = hash, bytes = size,
         )
-        dao.insert(staged)
+        val blocks = chunks.mapIndexed { position, bytes -> WorkBlock(staged.sha256, position, bytes) }
         try {
-            encode(text) { position, bytes -> dao.insert(WorkBlock(staged.sha256, position, bytes)) }
-            read(staged) {}
+            db.withTransaction {
+                dao.insert(staged)
+                if (blocks.isNotEmpty()) {
+                    val inserted = dao.insertBlocks(blocks)
+                    // Only re-read when IGNORE skipped a pre-existing block so corrupt duplicates cannot slip through.
+                    if (inserted.any { it == -1L }) read(staged) {}
+                }
+            }
         } catch (error: Throwable) {
             abandon(staged, error)
             throw error
@@ -188,8 +211,14 @@ internal class WorkArchive(private val db: AppDatabase) {
     suspend fun copyTo(id: String, output: OutputStream) = withContext(Dispatchers.IO) {
         val version = checkNotNull(dao.version(id))
         // Reject a damaged version before exposing any bytes to an export or another chat.
-        read(version) {}
-        read(version) { output.write(it) }
+        if (version.bytes <= COPY_BUFFER_BYTES) {
+            val chunks = ArrayList<ByteArray>()
+            read(version) { chunks += it }
+            for (chunk in chunks) output.write(chunk)
+        } else {
+            read(version) {}
+            read(version) { output.write(it) }
+        }
     }
 
     private suspend inline fun read(version: WorkVersion, consume: (ByteArray) -> Unit) {
@@ -197,11 +226,17 @@ internal class WorkArchive(private val db: AppDatabase) {
         var size = 0L
         var position = 0
         while (size < version.bytes) {
-            val bytes = checkNotNull(dao.block(version.sha256, position)) { "Missing work block at byte $size" }
-            digest.update(bytes)
-            consume(bytes)
-            size += bytes.size
-            position++
+            val batch = dao.blocksRange(version.sha256, position, position + READ_BATCH_BLOCKS)
+            if (batch.isEmpty()) error("Missing work block at byte $size")
+            for (block in batch) {
+                if (block.position != position) error("Missing work block at byte $size")
+                val bytes = block.body
+                digest.update(bytes)
+                consume(bytes)
+                size += bytes.size
+                position++
+                if (size >= version.bytes) break
+            }
         }
         check(size == version.bytes && digest.digest().toHexString() == version.sha256) {
             "Invalid work content for ${version.id}"

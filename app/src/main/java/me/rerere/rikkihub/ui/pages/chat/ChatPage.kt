@@ -79,18 +79,22 @@ import me.rerere.rikkihub.ui.context.TabletRail
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -175,7 +179,10 @@ import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.effectiveWorkspaceIds
 import me.rerere.rikkihub.data.model.isLockedToEmptyWorkspace
+import me.rerere.rikkihub.data.model.lastContextTokens
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.ui.components.message.MutableTurnSource
+import me.rerere.rikkihub.ui.components.message.TurnSource
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
@@ -283,6 +290,374 @@ import me.rerere.rikkihub.ui.theme.hasReadingBackdrop
 import me.rerere.ai.ui.displayTextOf
 import androidx.compose.runtime.key
 import androidx.compose.ui.unit.IntSize
+
+internal class LiveRow(
+    val nodeId: Uuid,
+    val isNotice: Boolean,
+    initial: MessageNode,
+) {
+    val state: MutableState<MessageNode> = mutableStateOf(initial)
+}
+
+internal fun isSameStructuralPathPrefix(
+    seenPathIds: List<Pair<Uuid, Uuid>>,
+    currentNodes: List<MessageNode>,
+): Boolean {
+    if (currentNodes.size < seenPathIds.size) return false
+    for (i in seenPathIds.indices) {
+        val (nodeId, messageId) = seenPathIds[i]
+        val node = currentNodes[i]
+        if (node.id != nodeId || node.currentMessage.id != messageId) return false
+    }
+    return true
+}
+
+internal fun verifyForkPrefixUnchanged(
+    seenPrefixIds: List<Pair<Uuid, Uuid>>,
+    targetNodeId: Uuid,
+    targetMessageId: Uuid,
+    currentNodes: List<MessageNode>,
+): Boolean {
+    if (seenPrefixIds.isEmpty()) {
+        return currentNodes.any { it.id == targetNodeId && it.currentMessage.id == targetMessageId }
+    }
+    if (!isSameStructuralPathPrefix(seenPrefixIds, currentNodes)) return false
+    val last = seenPrefixIds.last()
+    return last.first == targetNodeId && last.second == targetMessageId
+}
+
+private val DefaultChatSizeInfo = ConversationSizeInfo(
+    nodeCount = 0,
+    lastAssistantInputTokens = 0,
+    exceedNodeCountThreshold = false,
+    exceedInputTokenThreshold = false,
+    showWarning = false,
+)
+
+private fun computeChatSizeInfo(conversation: Conversation): ConversationSizeInfo {
+    val nodeCount = conversation.messageNodes.size
+    if (nodeCount <= MESSAGE_NODE_WARNING_THRESHOLD) return DefaultChatSizeInfo
+    val lastAssistantInputTokens = conversation.lastContextTokens()?.let {
+        conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.ASSISTANT }
+            ?.currentMessage
+            ?.lastRequestUsage()?.promptTokens
+    } ?: 0
+    val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
+    return ConversationSizeInfo(
+        nodeCount = nodeCount,
+        lastAssistantInputTokens = lastAssistantInputTokens,
+        exceedNodeCountThreshold = true,
+        exceedInputTokenThreshold = exceedInputTokenThreshold,
+        showWarning = exceedInputTokenThreshold,
+    )
+}
+
+private fun projectChatHeader(conversation: Conversation): Conversation =
+    conversation.copy(messageNodes = emptyList())
+
+private fun nodeHasPendingTool(node: MessageNode?): Boolean =
+    node?.currentMessage?.parts.orEmpty().any { it is UIMessagePart.Tool && it.isPending }
+
+private fun nodeHasRunningCommand(node: MessageNode?): Boolean =
+    node?.currentMessage?.parts.orEmpty().any { it is UIMessagePart.Tool && it.isRunningCommand }
+
+private fun nodeHasTools(node: MessageNode?): Boolean =
+    node?.currentMessage?.getTools()?.isNotEmpty() == true
+
+private fun computeVisibleIndexMap(nodes: List<MessageNode>): Map<Int, Int> = buildMap(nodes.size) {
+    var visibleIndex = 0
+    for (i in nodes.indices) {
+        if (!nodes[i].currentMessage.isNoticeOnly()) {
+            put(i, visibleIndex++)
+        }
+    }
+}
+
+private fun prefixNodesIdentical(a: List<MessageNode>, b: List<MessageNode>, count: Int): Boolean {
+    if (a === b) return true
+    for (i in 0 until count) {
+        if (a[i] !== b[i]) return false
+    }
+    return true
+}
+
+/**
+ * 页面作用域的结构/正文隔离状态容器：
+ * 50Hz 流式期间仅原位更新活跃尾行的 [LiveRow.state] 与离散结构布尔值，
+ * 避免 [ChatPage]、[ChatPageContent]、[ChatList] 及全部历史消息行重组。
+ */
+internal class ChatRows(
+    initial: Conversation,
+    initialLoadingJob: Job? = null,
+    initialReplyMessageId: Uuid? = null,
+) {
+    @Volatile
+    private var latestFull: Conversation = initial
+
+    private var prevHistoryCount: Int = 0
+
+    var header: Conversation by mutableStateOf(projectChatHeader(initial))
+        private set
+
+    var draftOwner: ChatDraft.Owner by mutableStateOf(initial.draftOwner)
+        private set
+
+    var visibleHistory: List<MessageNode> by mutableStateOf(emptyList())
+        private set
+
+    var liveRow: LiveRow? by mutableStateOf(null)
+        private set
+
+    var structuralVisibleNodes: List<MessageNode> by mutableStateOf(emptyList())
+        private set
+
+    var structuralConversation: Conversation by mutableStateOf(initial)
+        private set
+
+    var visibleIndexByOriginalIndex: Map<Int, Int> by mutableStateOf(emptyMap())
+        private set
+
+    var structuralPathIds: List<Pair<Uuid, Uuid>> by mutableStateOf(emptyList())
+        private set
+
+    var hasPendingApproval: Boolean by mutableStateOf(initial.hasPendingApproval)
+        private set
+
+    var tailHasPendingTool: Boolean by mutableStateOf(nodeHasPendingTool(initial.messageNodes.lastOrNull()))
+        private set
+
+    var tailHasRunningCommand: Boolean by mutableStateOf(nodeHasRunningCommand(initial.messageNodes.lastOrNull()))
+        private set
+
+    var tailHasTools: Boolean by mutableStateOf(nodeHasTools(initial.messageNodes.lastOrNull()))
+        private set
+
+    var lastSelectedMessageId: Uuid? by mutableStateOf(initial.messageNodes.lastOrNull()?.currentMessage?.id)
+        private set
+
+    var latestUserMessageId: Uuid? by mutableStateOf(
+        initial.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }
+            ?.currentMessage?.takeUnless { it.literalInput }?.id
+    )
+        private set
+
+    var hasMessages: Boolean by mutableStateOf(initial.messageNodes.isNotEmpty())
+        private set
+
+    var canClearMainContext: Boolean by mutableStateOf(canClearContext(initial.messageNodes))
+        private set
+
+    var replyPathKey: String by mutableStateOf(initial.replyPathKey)
+        private set
+
+    var selectedBranch: String by mutableStateOf(initial.selectedBranch)
+        private set
+
+    var sizeInfo: ConversationSizeInfo by mutableStateOf(computeChatSizeInfo(initial))
+        private set
+
+    var loadingJob: Job? by mutableStateOf(initialLoadingJob)
+        private set
+
+    var replyMessageId: Uuid? by mutableStateOf(initialReplyMessageId)
+        private set
+
+    private val mutableTurnSource = MutableTurnSource(
+        conversationId = initial.id,
+        generation = initial.generation,
+        initialNodes = initial.messageNodes,
+        sourceKind = "main",
+    )
+
+    val turnSource: TurnSource
+        get() = mutableTurnSource
+
+    init {
+        applyStructural(initial, initialLoadingJob, initialReplyMessageId, isInit = true)
+    }
+
+    fun currentFullConversation(): Conversation = latestFull
+
+    fun currentAllNodes(): List<MessageNode> = latestFull.messageNodes
+
+    fun currentVisibleNodes(): List<MessageNode> {
+        val currentLive = liveRow
+        return if (currentLive == null || currentLive.isNotice) {
+            visibleHistory
+        } else {
+            ArrayList<MessageNode>(visibleHistory.size + 1).apply {
+                addAll(visibleHistory)
+                add(currentLive.state.value)
+            }
+        }
+    }
+
+    fun messageHasTools(messageId: Uuid): Boolean {
+        if (messageId == lastSelectedMessageId) return tailHasTools
+        return latestFull.getMessageNodeByMessageId(messageId)?.currentMessage?.getTools()?.isNotEmpty() == true
+    }
+
+    fun accept(full: Conversation, job: Job?, replyId: Uuid?) {
+        val prevFull = latestFull
+        val prevNodes = prevFull.messageNodes
+        val nodes = full.messageNodes
+        val tail = nodes.lastOrNull()
+        val loading = job != null
+        val shouldHaveLiveTail = loading && tail != null &&
+            (tail.currentMessage.id == replyId || (replyId == null && tail.currentMessage.role == MessageRole.ASSISTANT))
+        val currentLive = liveRow
+        val nextHeader = projectChatHeader(full)
+
+        val fastPath = shouldHaveLiveTail &&
+            currentLive != null &&
+            tail != null &&
+            nodes.size == prevNodes.size &&
+            nodes.isNotEmpty() &&
+            tail.id == currentLive.nodeId &&
+            tail.currentMessage.id == prevNodes[nodes.lastIndex].currentMessage.id &&
+            tail.selectIndex == prevNodes[nodes.lastIndex].selectIndex &&
+            tail.messages.size == prevNodes[nodes.lastIndex].messages.size &&
+            tail.currentMessage.isNoticeOnly() == currentLive.isNotice &&
+            prefixNodesIdentical(prevNodes, nodes, nodes.lastIndex) &&
+            nextHeader == header &&
+            full.draftOwner == draftOwner
+
+        if (fastPath) {
+            val nextPendingApproval = full.hasPendingApproval
+            val nextTailPendingTool = nodeHasPendingTool(tail)
+            val nextTailRunningCmd = nodeHasRunningCommand(tail)
+            val nextTailHasTools = nodeHasTools(tail)
+            val nextCanClear = canClearContext(nodes)
+            val nextSizeInfo = if (nodes.size > MESSAGE_NODE_WARNING_THRESHOLD) computeChatSizeInfo(full) else sizeInfo
+            latestFull = full
+            mutableTurnSource.update(full.id, full.generation, nodes)
+            Snapshot.withMutableSnapshot {
+                currentLive.state.value = tail
+                if (hasPendingApproval != nextPendingApproval) hasPendingApproval = nextPendingApproval
+                if (tailHasPendingTool != nextTailPendingTool) tailHasPendingTool = nextTailPendingTool
+                if (tailHasRunningCommand != nextTailRunningCmd) tailHasRunningCommand = nextTailRunningCmd
+                if (tailHasTools != nextTailHasTools) tailHasTools = nextTailHasTools
+                if (canClearMainContext != nextCanClear) canClearMainContext = nextCanClear
+                if (sizeInfo != nextSizeInfo) sizeInfo = nextSizeInfo
+                if (loadingJob !== job) loadingJob = job
+                if (replyMessageId != replyId) replyMessageId = replyId
+            }
+            return
+        }
+
+        applyStructural(full, job, replyId, isInit = false, precomputedHeader = nextHeader)
+    }
+
+    private fun applyStructural(
+        full: Conversation,
+        job: Job?,
+        replyId: Uuid?,
+        isInit: Boolean,
+        precomputedHeader: Conversation = projectChatHeader(full),
+    ) {
+        val prevNodes = latestFull.messageNodes
+        val nodes = full.messageNodes
+        val tail = nodes.lastOrNull()
+        val loading = job != null
+        val shouldHaveLiveTail = loading && tail != null &&
+            (tail.currentMessage.id == replyId || (replyId == null && tail.currentMessage.role == MessageRole.ASSISTANT))
+        val tailIsNotice = tail?.currentMessage?.isNoticeOnly() == true
+        val existingLive = liveRow
+        val nextLiveRow = if (shouldHaveLiveTail && tail != null) {
+            if (existingLive != null && existingLive.nodeId == tail.id && existingLive.isNotice == tailIsNotice) {
+                existingLive
+            } else {
+                LiveRow(nodeId = tail.id, isNotice = tailIsNotice, initial = tail)
+            }
+        } else {
+            null
+        }
+
+        val historyCount = if (nextLiveRow != null) (nodes.size - 1).coerceAtLeast(0) else nodes.size
+        val reuseHistory = !isInit &&
+            historyCount == prevHistoryCount &&
+            prevNodes.size >= historyCount &&
+            prefixNodesIdentical(prevNodes, nodes, historyCount)
+        val nextVisibleHistory = if (reuseHistory) {
+            visibleHistory
+        } else {
+            buildList(historyCount) {
+                for (i in 0 until historyCount) {
+                    val node = nodes[i]
+                    if (!node.currentMessage.isNoticeOnly()) add(node)
+                }
+            }
+        }
+        val nextStructuralVisible = if (nextLiveRow == null || tail == null || tailIsNotice) {
+            nextVisibleHistory
+        } else {
+            ArrayList<MessageNode>(nextVisibleHistory.size + 1).apply {
+                addAll(nextVisibleHistory)
+                add(tail)
+            }
+        }
+        val nextVisibleMap = computeVisibleIndexMap(nodes)
+        val nextPathIds = nodes.map { it.id to it.currentMessage.id }
+        val nextDraftOwner = full.draftOwner
+        val nextPendingApproval = full.hasPendingApproval
+        val nextTailPendingTool = nodeHasPendingTool(tail)
+        val nextTailRunningCmd = nodeHasRunningCommand(tail)
+        val nextTailHasTools = nodeHasTools(tail)
+        val nextLastSelectedId = tail?.currentMessage?.id
+        val nextLatestUserId = nodes.lastOrNull { it.currentMessage.role == MessageRole.USER }
+            ?.currentMessage?.takeUnless { it.literalInput }?.id
+        val nextHasMessages = nodes.isNotEmpty()
+        val nextCanClear = canClearContext(nodes)
+        val nextReplyPathKey = full.replyPathKey
+        val nextSelectedBranch = full.selectedBranch
+        val nextSizeInfo = computeChatSizeInfo(full)
+
+        latestFull = full
+        prevHistoryCount = historyCount
+        if (!isInit) {
+            mutableTurnSource.update(full.id, full.generation, nodes)
+        }
+
+        val commit = {
+            if (nextLiveRow != null && tail != null) {
+                nextLiveRow.state.value = tail
+            }
+            if (header != precomputedHeader) header = precomputedHeader
+            if (draftOwner != nextDraftOwner) draftOwner = nextDraftOwner
+            if (visibleHistory !== nextVisibleHistory) visibleHistory = nextVisibleHistory
+            if (liveRow !== nextLiveRow) liveRow = nextLiveRow
+            structuralVisibleNodes = nextStructuralVisible
+            structuralConversation = full
+            if (visibleIndexByOriginalIndex != nextVisibleMap) visibleIndexByOriginalIndex = nextVisibleMap
+            if (structuralPathIds != nextPathIds) structuralPathIds = nextPathIds
+            if (hasPendingApproval != nextPendingApproval) hasPendingApproval = nextPendingApproval
+            if (tailHasPendingTool != nextTailPendingTool) tailHasPendingTool = nextTailPendingTool
+            if (tailHasRunningCommand != nextTailRunningCmd) tailHasRunningCommand = nextTailRunningCmd
+            if (tailHasTools != nextTailHasTools) tailHasTools = nextTailHasTools
+            if (lastSelectedMessageId != nextLastSelectedId) lastSelectedMessageId = nextLastSelectedId
+            if (latestUserMessageId != nextLatestUserId) latestUserMessageId = nextLatestUserId
+            if (hasMessages != nextHasMessages) hasMessages = nextHasMessages
+            if (canClearMainContext != nextCanClear) canClearMainContext = nextCanClear
+            if (replyPathKey != nextReplyPathKey) replyPathKey = nextReplyPathKey
+            if (selectedBranch != nextSelectedBranch) selectedBranch = nextSelectedBranch
+            if (sizeInfo != nextSizeInfo) sizeInfo = nextSizeInfo
+            if (loadingJob !== job) loadingJob = job
+            if (replyMessageId != replyId) replyMessageId = replyId
+        }
+        if (isInit) {
+            commit()
+        } else {
+            Snapshot.withMutableSnapshot { commit() }
+        }
+    }
+}
+
+@Composable
+private fun ChatTTSAutoPlayHost(vm: ChatVM, setting: Settings) {
+    if (!setting.displaySetting.autoPlayTTSAfterGeneration) return
+    val observed by vm.conversation.collectAsStateWithLifecycle()
+    TTSAutoPlay(vm = vm, setting = setting, conversation = observed)
+}
 
 private data class PendingRegeneration(
     val message: UIMessage,
@@ -515,12 +890,36 @@ fun ChatPage(
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
-    val observed by vm.conversation.collectAsStateWithLifecycle()
-    val conversation = vm.workspaceView(observed, setting)
-    if (conversation.draftOwner != vm.draft.owner) return
-    val visibleNodes = remember(conversation.messageNodes) {
-        conversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
+    val chatRows = remember(id, vm) {
+        ChatRows(
+            initial = vm.workspaceView(vm.conversation.value, vm.settings.value),
+            initialLoadingJob = vm.conversationJob.value,
+            initialReplyMessageId = vm.replyMessageId.value,
+        )
     }
+    LaunchedEffect(vm, chatRows, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            withContext(Dispatchers.Main.immediate) {
+                combine(
+                    vm.conversation,
+                    vm.settings,
+                    vm.conversationJob,
+                    vm.replyMessageId,
+                ) { rawConv, currentSettings, job, replyId ->
+                    Triple(vm.workspaceView(rawConv, currentSettings), job, replyId)
+                }.collect { (full, job, replyId) ->
+                    if (full.draftOwner == vm.draft.owner) {
+                        vm.draft.displayed = full
+                    }
+                    chatRows.accept(full, job, replyId)
+                }
+            }
+        }
+    }
+    val conversation = chatRows.header
+    val currentDraftOwner = chatRows.draftOwner
+    if (currentDraftOwner != vm.draft.owner) return
+    val structuralVisibleNodes = chatRows.structuralVisibleNodes
     val localScrollIntent by vm.localScrollIntent.collectAsStateWithLifecycle()
     val turnOutcomes by vm.turnOutcomes.collectAsStateWithLifecycle()
     val scrollMode = setting.displaySetting.resolvedChatScrollMode()
@@ -530,14 +929,14 @@ fun ChatPage(
         }
     }
     val draft = vm.draft
-    SideEffect { draft.displayed = conversation }
+    SideEffect { draft.displayed = chatRows.currentFullConversation() }
     LifecycleResumeEffect(draft) {
         onPauseOrDispose { drafts.save(vm.conversation.value, draft) }
     }
     if (draftHost == null || draftHost.activeChatId == id) {
         LaunchedEffect(vm, conversation.assistantId) { vm.activate() }
     }
-    val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
+    val loadingJob = chatRows.loadingJob
     val waiting by vm.waitState.collectAsStateWithLifecycle()
     val chatWait = remember(vm, waiting) {
         waiting?.let { state ->
@@ -545,7 +944,7 @@ fun ChatPage(
         }
     }
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
-    val replyMessageId by vm.replyMessageId.collectAsStateWithLifecycle()
+    val replyMessageId = chatRows.replyMessageId
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val activeCharacter by vm.activeCharacter.collectAsStateWithLifecycle()
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
@@ -611,7 +1010,7 @@ fun ChatPage(
     }
 
     if (draftHost != null && draftHost.activeChatId == id) {
-        val path = remember(conversation.messageNodes) { conversation.messageNodes.map { it.currentMessage.id } }
+        val path = remember(chatRows.structuralPathIds) { chatRows.structuralPathIds.map { it.second } }
         SideEffect {
             draftHost.messagePath = path
             draftHost.workspace = workspaceId
@@ -643,7 +1042,7 @@ fun ChatPage(
                 val request = attachment?.takeIf { it.first == id } ?: return@collect
                 if (!routeActivity.assistiveCaptureAttachment.compareAndSet(request, null)) return@collect
                 fun canAttach() = !vm.showingCompanion && !vm.materialDraft.visible && !inputState.isEditing() &&
-                    vm.conversation.value.draftOwner == conversation.draftOwner &&
+                    vm.conversation.value.draftOwner == chatRows.draftOwner &&
                     (draftHost == null || draftHost.activeChatId == id && !draftHost.rightBack)
                 if (!canAttach()) {
                     routeActivity.showAssistiveMessage(R.string.assistive_action_unavailable)
@@ -795,18 +1194,20 @@ fun ChatPage(
         return RegenHandoverMatch.PENDING_LOOKUP
     }
 
-    val mainAnchor = "main/${conversation.replyPathKey}"
+    val mainAnchor = "main/${chatRows.replyPathKey}"
     val reading = remember(chatListState, draft, mainAnchor) {
         val previous = activeReading.value
         val handover = vm.activeRegenHandover
+        val currentFull = chatRows.currentFullConversation()
+        val currentVisible = chatRows.currentVisibleNodes()
         ChatReadingPosition(chatListState, programmaticScrollCounter = programmaticScrollCounter).also { next ->
             when (
                 evaluateRegenHandover(
                     handover = handover,
                     currentVisitToken = visitToken,
                     currentScrollMode = scrollMode,
-                    conv = conversation,
-                    nodes = visibleNodes,
+                    conv = currentFull,
+                    nodes = currentVisible,
                     anchor = mainAnchor,
                     outcomes = turnOutcomes,
                 )
@@ -846,19 +1247,18 @@ fun ChatPage(
             vm.chatListInitialized = true
         }
         lastRenderedSnapshot.value = LastVisibleChatSnapshot(
-            owner = conversation.draftOwner,
+            owner = chatRows.draftOwner,
             draft = draft,
             mainAnchor = mainAnchor,
-            conversation = conversation,
-            visibleNodes = visibleNodes,
+            conversation = chatRows.currentFullConversation(),
+            visibleNodes = chatRows.currentVisibleNodes(),
             reading = reading,
         )
     }
-    val pathVisibleNodes by key(mainAnchor) { rememberUpdatedState(visibleNodes) }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
     var skipSavedRestoreAnchor by remember(chatListState, draft) { mutableStateOf<String?>(null) }
-    LaunchedEffect(jump, nodeId, visibleNodes.size, mainAnchor) {
-        val nodes = visibleNodes
+    LaunchedEffect(jump, nodeId, structuralVisibleNodes.size, mainAnchor) {
+        val nodes = chatRows.currentVisibleNodes()
         if (jump != null) {
             reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
             reading.clearPinPadding()
@@ -896,7 +1296,7 @@ fun ChatPage(
             val locationMatches = location != null &&
                 (location.replyPathKey == null ||
                     (location.generation == conversation.generation &&
-                        location.replyPathKey == conversation.replyPathKey &&
+                        location.replyPathKey == chatRows.replyPathKey &&
                         (location.assistantId == null || location.assistantId == conversation.assistantId)))
             when {
                 nodeId != null -> {
@@ -1097,7 +1497,7 @@ fun ChatPage(
         val liveConversation = vm.workspaceView(vm.conversation.value, vm.settings.value)
         val liveAnchor = "main/${liveConversation.replyPathKey}"
         val ownerMatches = liveConversation.draftOwner == draft.owner &&
-            liveConversation.draftOwner == conversation.draftOwner &&
+            liveConversation.draftOwner == chatRows.draftOwner &&
             liveAnchor == mainAnchor
         val liveVisibleNodes = liveConversation.messageNodes.filterNot { it.currentMessage.isNoticeOnly() }
         val liveLoading = vm.conversationJob.value != null
@@ -1188,10 +1588,11 @@ fun ChatPage(
         onPauseOrDispose {
             if (!resumedForOwner) return@onPauseOrDispose
             if (!shouldSkipDirectRegenSourcePositionSave(mainAnchor, reading)) {
+                val liveNodes = chatRows.currentVisibleNodes()
                 val index = chatListState.firstVisibleItemIndex
                 val visibleItems = chatListState.layoutInfo.visibleItemsInfo
                 val key = visibleItems.firstOrNull { it.index == index }?.key
-                val first = pathVisibleNodes.getOrNull(index)
+                val first = liveNodes.getOrNull(index)
                 val atBottom = reading.isEffectivelyAtBottom(chatListState)
                 val pinAnchor = reading.persistedPinAnchorNodeId()
                 val pinAnchorMsg = reading.persistedPinAnchorMessageId()
@@ -1207,11 +1608,11 @@ fun ChatPage(
                     )
                     draft.savePosition(mainAnchor, index, reading.saved(current))
                     drafts.save(vm.conversation.value, draft)
-                } else if (atBottom && pathVisibleNodes.isNotEmpty()) {
-                    val last = pathVisibleNodes.last()
+                } else if (atBottom && liveNodes.isNotEmpty()) {
+                    val last = liveNodes.last()
                     draft.savePosition(
                         mainAnchor,
-                        pathVisibleNodes.lastIndex,
+                        liveNodes.lastIndex,
                         ChatDraft.Position(last.id, last.currentMessage.id, 0, atBottom = true),
                     )
                     drafts.save(vm.conversation.value, draft)
@@ -1224,8 +1625,6 @@ fun ChatPage(
 
     val latestSettingState by rememberUpdatedState(setting)
     val latestVisitTokenState by rememberUpdatedState(visitToken)
-    val latestConversationState by rememberUpdatedState(conversation)
-    val latestVisibleNodesState by rememberUpdatedState(visibleNodes)
     val latestReadingState by rememberUpdatedState(reading)
     val latestTurnOutcomesState by rememberUpdatedState(turnOutcomes)
     val latestLoadingState by rememberUpdatedState(loadingJob != null)
@@ -1287,13 +1686,13 @@ fun ChatPage(
     val activeHandover = vm.activeRegenHandover
     val handoverOperationId = activeHandover?.intent?.operationId
     val handoverSelectedAnswerId = activeHandover?.intent?.originalAnswerNodeId?.let { answerNodeId ->
-        visibleNodes.firstOrNull { it.id == answerNodeId }?.currentMessage?.id
+        chatRows.structuralPathIds.firstOrNull { it.first == answerNodeId }?.second
     }
     val handoverOutcome = handoverOperationId?.let { turnOutcomes[it] }
     LaunchedEffect(reading, handoverOperationId, handoverSelectedAnswerId, handoverOutcome) {
         val currentHandover = vm.activeRegenHandover
-        val currentConv = latestConversationState
-        val currentNodes = latestVisibleNodesState
+        val currentConv = chatRows.currentFullConversation()
+        val currentNodes = chatRows.currentVisibleNodes()
         val currentAnchor = "main/${currentConv.replyPathKey}"
         val currentVisit = latestVisitTokenState
         val currentMode = latestSettingState.displaySetting.resolvedChatScrollMode()
@@ -1343,12 +1742,12 @@ fun ChatPage(
                 }
                 val afterHandover = vm.activeRegenHandover ?: run {
                     reading.clearPendingRegenHandover()
-                    runDeferredRegenResume(reading, latestConversationState, latestVisibleNodesState)
+                    runDeferredRegenResume(reading, chatRows.currentFullConversation(), chatRows.currentVisibleNodes())
                     return@LaunchedEffect
                 }
                 if (afterHandover.intent.operationId != currentHandover.intent.operationId) return@LaunchedEffect
-                val afterConv = latestConversationState
-                val afterNodes = latestVisibleNodesState
+                val afterConv = chatRows.currentFullConversation()
+                val afterNodes = chatRows.currentVisibleNodes()
                 val afterAnchor = "main/${afterConv.replyPathKey}"
                 if (afterAnchor != mainAnchor) return@LaunchedEffect
                 val afterVisit = latestVisitTokenState
@@ -1400,9 +1799,9 @@ fun ChatPage(
         val currentVisit = latestVisitTokenState
         val currentMode = latestSettingState.displaySetting.resolvedChatScrollMode()
         val snap = lastRenderedSnapshot.value
-        val currentConv = latestConversationState
+        val currentConv = chatRows.currentFullConversation()
         val currentReading = latestReadingState
-        val currentNodes = latestVisibleNodesState
+        val currentNodes = chatRows.currentVisibleNodes()
         val currentMainAnchor = "main/${currentConv.replyPathKey}"
         if (currentVisit != 0L &&
             intent.visitToken == currentVisit &&
@@ -1440,7 +1839,7 @@ fun ChatPage(
     }
 
     val board = rememberChatBoard(
-        rememberUpdatedState(conversation),
+        rememberUpdatedState(chatRows.structuralConversation),
         rememberUpdatedState(loadingJob != null),
         vm::ensureConversationSaved,
     )
@@ -1488,8 +1887,7 @@ fun ChatPage(
                 refine = { vm.refineWithQubagu(it.id) },
             )
         }
-        val latestUserMessageId = conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }
-            ?.currentMessage?.takeUnless { it.literalInput }?.id
+        val latestUserMessageId = chatRows.latestUserMessageId
         val diceActions = remember(vm, latestUserMessageId, displayedWorkspace) {
             DiceActions(latestUserMessageId) { messageId -> displayedWorkspace?.let { vm.rerollDice(messageId, it) } }
         }
@@ -1542,12 +1940,12 @@ fun ChatPage(
                             replyMessageId = replyMessageId,
                             processingStatus = chatWait?.takeIf {
                                 it.state.messageId == null && it.state.reason !in setOf("write", "approval") &&
-                                    (it.state.replyId == null || conversation.getMessageNodeByMessageId(it.state.replyId)
-                                        ?.currentMessage?.getTools().isNullOrEmpty())
+                                    (it.state.replyId == null || !chatRows.messageHasTools(it.state.replyId))
                             }?.let { stringResource(it.label) } ?: processingStatus,
                             setting = setting,
                             assistant = assistant,
                             conversation = conversation,
+                            chatRows = chatRows,
                             board = board,
                             onBoardSheetActiveChange = {
                                 boardSheetActive = it
@@ -1569,7 +1967,6 @@ fun ChatPage(
                             errors = errors,
                             onDismissError = handleDismissError,
                             onClearAllErrors = handleClearAllErrors,
-                            visibleNodes = visibleNodes,
                             activeVisitToken = visitToken,
                             localScrollIntent = localScrollIntent,
                             turnOutcomes = turnOutcomes,
@@ -1672,6 +2069,7 @@ private fun ChatPageContent(
     assistant: Assistant,
     bigScreen: Boolean,
     conversation: Conversation,
+    chatRows: ChatRows,
     board: ChatBoard,
     onBoardSheetActiveChange: (Boolean) -> Unit,
     onBoardDockBoundsChange: (Rect?) -> Unit,
@@ -1689,7 +2087,6 @@ private fun ChatPageContent(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
-    visibleNodes: List<MessageNode>,
     activeVisitToken: Long,
     localScrollIntent: ChatVM.LocalScrollIntent?,
     turnOutcomes: Map<Uuid, TurnOutcome>,
@@ -1740,6 +2137,13 @@ private fun ChatPageContent(
     val route = remember(conversation, assistant, board.view?.board, library, setting) {
         CompanionRoute(conversation, assistant, board.view?.board, library?.presets.orEmpty(), setting)
     }
+    fun currentFullRoute(): CompanionRoute = CompanionRoute(
+        chatRows.currentFullConversation(),
+        assistant,
+        board.view?.board,
+        library?.presets.orEmpty(),
+        setting,
+    )
     val collaborationAllowed = assistant.id == conversation.assistantId
     val showCompanion = collaborationAllowed && board.viewLoaded && route.mode != CollaborationMode.SOLO
     val companionTitle = if (route.mode == CollaborationMode.FUSION) {
@@ -1773,15 +2177,34 @@ private fun ChatPageContent(
                 .flowOn(Dispatchers.Default).buffer(0)
         }.collectAsStateWithLifecycle(initialValue = null).value
     } else null
-    val stewardInbox = if (stewardViewActive || route.board != null) {
-        remember(route, boardSteward) { boardSteward.observeInbox(route) }
-            .collectAsStateWithLifecycle(initialValue = emptyList()).value
-    } else emptyList()
+    val stewardKey = conversation.id.toString()
+    val observeInboxActive = stewardViewActive || route.board != null || showCollaboration
+    val inboxSourceState = if (observeInboxActive) {
+        remember(boardSteward, conversation.id, conversation.generation) {
+            boardSteward.inboxSource(stewardKey)
+        }.collectAsStateWithLifecycle(initialValue = null).value
+    } else null
+    val stewardInbox by produceState<List<CompanionRoute.InboxItem>>(
+        initialValue = emptyList(),
+        inboxSourceState,
+        route,
+        chatRows.structuralPathIds,
+        loadingJob == null,
+    ) {
+        val source = inboxSourceState
+        if (source == null || source.rows.isEmpty()) {
+            value = emptyList()
+            return@produceState
+        }
+        val fullRoute = currentFullRoute()
+        value = withContext(Dispatchers.Default) {
+            fullRoute.inbox(source.rows, source.cursor)
+        }
+    }
     val stewardLiveReplies = if (stewardViewActive) boardSteward.liveReplies.collectAsStateWithLifecycle() else null
     val stewardProblems by boardSteward.problems.collectAsStateWithLifecycle()
     val stewardModelWarnings by boardSteward.modelWarnings.collectAsStateWithLifecycle()
     val stewardCompressStates by boardSteward.compressStates.collectAsStateWithLifecycle()
-    val stewardKey = conversation.id.toString()
     val stewardProblem = stewardProblems[stewardKey]
     val stewardBackend = remember(route) {
         boardSteward.resolveBackend(route)
@@ -1871,19 +2294,42 @@ private fun ChatPageContent(
     }.collectAsStateWithLifecycle(initialValue = emptySet())
     val visibleTasks = if (deferredTasks.isEmpty()) tasks else tasks.filterNot { it.id in deferredTasks }
     val companionActivity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]
-    val activeBoardRequest = companionActivity?.takeIf { activity ->
-        activity.boardTarget?.let(route::acceptsDestination) == true
+    val soloTarget = boardSteward.soloTargets.collectAsStateWithLifecycle().value[stewardKey]
+    val submittedBoard = board.submitted?.takeIf { it.conversationId == stewardKey }
+    val boardTarget = companionActivity?.boardTarget
+    val buttonInboxRows = remember(stewardInbox) {
+        stewardInbox.filter { it.accepted && it.row.source == CompanionEngine.Source.BUTTON.name }
     }
-    val requested = board.submitted?.takeIf { it.conversationId == stewardKey && route.accepts(it, null) }
-    val pendingUpdates = stewardInbox.filter {
-        it.accepted && it.row.source == CompanionEngine.Source.BUTTON.name && route.accepts(it.row, null)
+    val needFullRouteEval = boardTarget != null || submittedBoard != null || soloTarget != null || buttonInboxRows.isNotEmpty()
+    val fullRouteForBoard = remember(
+        needFullRouteEval,
+        route,
+        chatRows.structuralPathIds,
+        loadingJob == null,
+    ) {
+        if (needFullRouteEval) currentFullRoute() else null
+    }
+    val activeBoardRequest = remember(companionActivity, fullRouteForBoard) {
+        companionActivity?.takeIf { activity ->
+            val target = activity.boardTarget ?: return@takeIf false
+            fullRouteForBoard?.acceptsDestination(target) == true
+        }
+    }
+    val requested = remember(submittedBoard, fullRouteForBoard) {
+        submittedBoard?.takeIf { fullRouteForBoard?.accepts(it, null) == true }
+    }
+    val pendingUpdates = remember(buttonInboxRows, fullRouteForBoard) {
+        if (buttonInboxRows.isEmpty()) emptyList()
+        else buttonInboxRows.filter { fullRouteForBoard?.accepts(it.row, null) == true }
     }
     val manualTask = tasks.firstOrNull { it.id == requested?.id && it.conversationId == stewardKey }
     val requestId = manualTask?.takeIf { !it.status.terminal }?.id ?: activeBoardRequest?.boardRequest
         ?: pendingUpdates.firstOrNull()?.row?.id
-    val soloTarget = boardSteward.soloTargets.collectAsStateWithLifecycle().value[stewardKey]
+    val soloResultHere = remember(soloTarget, fullRouteForBoard) {
+        soloTarget != null && fullRouteForBoard?.acceptsDestination(soloTarget) == true
+    }
     SideEffect {
-        board.soloResultHere = soloTarget?.let(route::acceptsDestination) == true
+        board.soloResultHere = soloResultHere
         board.maintenance = requestId?.let { id ->
             val task = tasks.find { it.id == id && it.conversationId == stewardKey }
             val activity = activeBoardRequest?.takeIf { it.boardRequest == id }
@@ -1963,8 +2409,9 @@ private fun ChatPageContent(
         backgroundShellManager.listTasks(conversation.id)
     }
     if (showBackgroundTasks) {
-        val bgCommands = remember(conversation.messageNodes) {
-            me.rerere.rikkihub.ui.components.ai.extractBackgroundTaskCommands(conversation)
+        val liveConv = chatRows.currentFullConversation()
+        val bgCommands = remember(liveConv.messageNodes) {
+            me.rerere.rikkihub.ui.components.ai.extractBackgroundTaskCommands(liveConv)
         }
         me.rerere.rikkihub.ui.components.ai.BackgroundTasksSheet(
             conversationId = conversation.id,
@@ -1977,10 +2424,10 @@ private fun ChatPageContent(
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var pendingStaleEdit by remember(inputState) { mutableStateOf<PendingMessageEdit?>(null) }
-    var pendingStaleSelection by remember(conversation.draftOwner, conversation.replyEpoch, inputState) {
+    var pendingStaleSelection by remember(chatRows.draftOwner, conversation.replyEpoch, inputState) {
         mutableStateOf<Triple<MessageNode, MessageNode, List<Uuid>>?>(null)
     }
-    var pendingDelete by remember(conversation.draftOwner, conversation.replyEpoch) {
+    var pendingDelete by remember(chatRows.draftOwner, conversation.replyEpoch) {
         mutableStateOf<ChatVM.DeletionRequest?>(null)
     }
     var pendingCascadeCheckpoint by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
@@ -2087,7 +2534,7 @@ private fun ChatPageContent(
         } else stringResource(R.string.freehand_phone)
         "${workspace.name} · ${stringResource(R.string.workspace_mode_short_freehand)} · $location"
     }
-    val latestConversation by rememberUpdatedState(conversation)
+    fun latestConversation(): Conversation = chatRows.currentFullConversation()
     val decideCompact = androidx.compose.runtime.key(conversation.id, stewardViewActive) { rememberCompactDecision() }
     var requestingCompact by remember(conversation.id) { mutableStateOf(false) }
     var pendingShell by remember(conversation.id) { mutableStateOf<Job?>(null) }
@@ -2128,16 +2575,16 @@ private fun ChatPageContent(
                     if (decideCompact(message, false) != true) return@launch
                 }
                 val accepted = vm.compactCli(
-                    conversation.revision, draft, decideCompact, sessions, useAppSummary = appSummary,
+                    latestConversation().revision, draft, decideCompact, sessions, useAppSummary = appSummary,
                     expectedWorkspace = binding?.resolve(target) ?: target,
                 )
-                if (accepted && draft != null && latestConversation.id == id && inputState.textContent.text === commandText &&
+                if (accepted && draft != null && latestConversation().id == id && inputState.textContent.text === commandText &&
                     inputState.messageContent === commandFiles && !inputState.isEditing() && inputState.directAttachments.isEmpty()
                 ) inputState.clearInput()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (latestConversation.id == id) {
+                if (latestConversation().id == id) {
                     val message = workspaceErrorResource(e.message)?.let { context.getString(it) }
                         ?: e.message ?: context.getString(R.string.error_title_compress_conversation)
                     toaster.show(message, type = ToastType.Error)
@@ -2151,18 +2598,19 @@ private fun ChatPageContent(
         if (!stewardViewActive && isAgy) compactMain(null) else showCompressDialog = true
     }
     if (showCliSheet) {
+        val cliSheetConversation = chatRows.currentFullConversation()
         CliSessionSheet(
             target = cliSheetTarget,
             initialMode = cliSheetMode,
             requestId = cliSheetRequestId,
-            conversation = conversation,
+            conversation = cliSheetConversation,
             assistant = assistant,
             settings = setting,
             workspaceId = cliWorkspaceId,
             processState = cliProcess,
             onDismiss = { showCliSheet = false },
             freehandLocation = freehandLocation,
-            generationBusy = loadingJob != null || conversation.hasPendingApproval,
+            generationBusy = loadingJob != null || chatRows.hasPendingApproval,
             onFreehandCompact = { appSummary ->
                 showCliSheet = false
                 compactMain(null, appSummary)
@@ -2184,9 +2632,9 @@ private fun ChatPageContent(
                 showCliSheet = false
             },
             onPermissionMode = vm::setCliPermissionMode,
-            onConfigOption = { id, value -> vm.setCliConfigOption(conversation, id, value) },
-            onModel = { vm.setCliModel(conversation, it) },
-            onMode = { vm.setCliMode(conversation, it) },
+            onConfigOption = { id, value -> vm.setCliConfigOption(chatRows.currentFullConversation(), id, value) },
+            onModel = { vm.setCliModel(chatRows.currentFullConversation(), it) },
+            onMode = { vm.setCliMode(chatRows.currentFullConversation(), it) },
             onRestart = {
                 vm.restartCliSession()
                 showCliSheet = false
@@ -2354,7 +2802,13 @@ private fun ChatPageContent(
         }
     }
     val onUpdateConversation: (Conversation) -> Unit = { updated ->
-        vm.updateConversation(updated)
+        val live = latestConversation()
+        val safeUpdated = if (updated.messageNodes.isEmpty() && live.messageNodes.isNotEmpty()) {
+            updated.copy(messageNodes = live.messageNodes)
+        } else {
+            updated
+        }
+        vm.updateConversation(safeUpdated)
         vm.saveConversationAsync()
     }
 
@@ -2377,13 +2831,16 @@ private fun ChatPageContent(
         }.orEmpty()
     }
 
-    TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
+    ChatTTSAutoPlayHost(vm = vm, setting = setting)
 
     val strongBlack = LocalAmoledStrong.current
     val reading = readingPreset(ReadingScene.CHAT, conversationAssistant)
     val hasCustomBg = !strongBlack && reading == null && conversationAssistant?.hasReadingBackdrop == true
-    val canClear = activeShowContextControls &&
-        remember(activeContextConversation.messageNodes) { canClearContext(activeContextConversation.messageNodes) }
+    val canClear = activeShowContextControls && if (stewardViewActive) {
+        remember(stewardHistory) { canClearContext(stewardHistory?.nodes.orEmpty()) }
+    } else {
+        chatRows.canClearMainContext
+    }
     val stewardSubtitle = if (route.usesAgy) {
         val cliLabel = remember(cliRuntime, cliCatalogs, cliWorkspaceId, conversation.cliSession) {
             conversation.cliSession?.let { cli ->
@@ -2412,8 +2869,10 @@ private fun ChatPageContent(
                         routeActivity.showAssistiveMessage(R.string.assistive_action_unavailable)
                     }
                 }
-                AssistiveChatCommand.SCROLL_BOTTOM ->
-                    requestMainBottom(visibleNodes.size + 5, minItems = visibleNodes.size + 1)
+                AssistiveChatCommand.SCROLL_BOTTOM -> {
+                    val count = chatRows.currentVisibleNodes().size
+                    requestMainBottom(count + 5, minItems = count + 1)
+                }
                 AssistiveChatCommand.DICTATE -> Unit
                 is AssistiveChatCommand.Context -> {
                     stewardViewActive = false
@@ -2452,15 +2911,40 @@ private fun ChatPageContent(
         }
     }
     val filesManager: FilesManager = koinInject()
-    val materialRecipient = recipient?.let { identity ->
+    val materialRecipientBase = recipient?.let { identity ->
         val label = when (stewardBackend) {
             is CompanionEngine.StewardBackend.Api -> stewardBackend.recipientLabel
             is CompanionEngine.StewardBackend.Agy -> stewardSubtitle
             is CompanionEngine.StewardBackend.Unavailable -> return@let null
         }
-        MaterialRecipient(identity, "${route.key}:${route.conversation.generation}:${route.assistant.id}:$companionKey", "$companionTitle · $label",
+        MaterialRecipient(
+            identity,
+            "${route.key}:${route.conversation.generation}:${route.assistant.id}:$companionKey",
+            "$companionTitle · $label",
             stewardBackend !is CompanionEngine.StewardBackend.Api || me.rerere.ai.provider.Modality.IMAGE in stewardBackend.model.inputModalities,
-            route.encodeDestination())
+            branch = null,
+        )
+    }
+    val needMaterialBranch = materialRecipientBase != null &&
+        (stewardViewActive || materialDraft.visible || materialDraft.hasContent() || showFilesSheet || showNotesSheet)
+    val materialBranch by produceState<String?>(
+        initialValue = null,
+        needMaterialBranch,
+        route,
+        chatRows.structuralPathIds,
+        loadingJob == null,
+    ) {
+        if (!needMaterialBranch) {
+            value = null
+            return@produceState
+        }
+        val fullRoute = currentFullRoute()
+        value = withContext(Dispatchers.Default) { fullRoute.encodeDestination() }
+    }
+    val materialRecipient = materialRecipientBase?.copy(branch = materialBranch)
+    fun resolveMaterialRecipient(): MaterialRecipient? {
+        val base = materialRecipient ?: return null
+        return if (base.branch != null) base else base.copy(branch = currentFullRoute().encodeDestination())
     }
     val latestMaterialKey by rememberUpdatedState(materialRecipient?.key)
     var routing by remember(conversation.id) { mutableStateOf(false) }
@@ -2540,8 +3024,8 @@ private fun ChatPageContent(
                         partialDelivery = null
                     }
                 }
-                if (latestConversation.id != target || latestMaterialKey != materialRecipient.key ||
-                    vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState ||
+                if (latestConversation().id != target || latestMaterialKey != materialRecipient.key ||
+                    vm.conversation.value.draftOwner != chatRows.draftOwner || draft.activeInput !== inputState ||
                     direct.any { inputState.materialTarget(it) != materialRecipient.key }
                 ) {
                     toaster.show(context.getString(R.string.collab_reselect_hint), type = ToastType.Error)
@@ -2550,19 +3034,20 @@ private fun ChatPageContent(
                 val submitted = payload.sources.map { it.first }
                 if (submitted.isNotEmpty()) {
                     val operation = inputState.materialSubmission("${materialRecipient.key}:${payload.sources}")
-                    vm.drafts.save(conversation, draft)?.join()
+                    val fullConv = latestConversation()
+                    vm.drafts.save(fullConv, draft)?.join()
                     val result = boardSteward.submitMaterial(target, payload.documents, payload.images,
-                        materialRecipient.identity, operation, route.pathFingerprint)
+                        materialRecipient.identity, operation, currentFullRoute().pathFingerprint)
                     if (result.isFailure) {
                         toaster.show(result.exceptionOrNull()?.message ?: context.getString(R.string.collab_retry_failed), type = ToastType.Error)
                         return@launch
                     }
                     inputState.receivedMaterial(operation)
                     inputState.messageContent = inputState.messageContent.filterNot { part -> submitted.any { it === part } }
-                    vm.drafts.save(conversation, draft)
+                    vm.drafts.save(latestConversation(), draft)
                     toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
                 }
-                if (main.isNotEmpty() && vm.conversation.value.draftOwner == conversation.draftOwner) {
+                if (main.isNotEmpty() && vm.conversation.value.draftOwner == chatRows.draftOwner) {
                     if (!vm.handleMessageSend(main, answer, expectedWorkspace = workspaceTarget, binding = binding, visitToken = capturedVisitToken)) return@launch
                     val sent = originalParts.filterNot { part -> direct.any { it === part } }
                     inputState.messageContent = inputState.messageContent.filterNot { part -> sent.any { it === part } }
@@ -2577,9 +3062,9 @@ private fun ChatPageContent(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (limit: MaterialLimit) {
-                if (latestConversation.id == target) toaster.show(limit.describe(context), type = ToastType.Error)
+                if (latestConversation().id == target) toaster.show(limit.describe(context), type = ToastType.Error)
             } catch (_: Exception) {
-                if (latestConversation.id == target) toaster.show(context.getString(R.string.collab_unreadable), type = ToastType.Error)
+                if (latestConversation().id == target) toaster.show(context.getString(R.string.collab_unreadable), type = ToastType.Error)
             } finally {
                 routing = false
             }
@@ -2637,7 +3122,7 @@ private fun ChatPageContent(
         { state: AttachedSendState -> latestTarget?.let { vm.continueAttachedSend(state, it) } ?: Unit }
     }
     vm.review?.let { item ->
-        WorkspaceReviewSheet(vm, item, conversation, workspaceTarget, allWorkspaces, attachedSend?.messageId)
+        WorkspaceReviewSheet(vm, item, chatRows.currentFullConversation(), workspaceTarget, allWorkspaces, attachedSend?.messageId)
     }
     vm.pendingAttachedSendChoice?.let { (attachedId, pendingParts, pendingAnswer, target, runId) ->
         AlertDialog(
@@ -2731,7 +3216,7 @@ private fun ChatPageContent(
                 handleContinueAttached(pendingAttached)
                 return@regenerate
             }
-            val current = latestConversation
+            val current = latestConversation()
             val agy = current.cliSession?.agentId == CliAgent.AGY
             val question = if (agy) current.agyQuestion(msg) else msg
             if (question == null) {
@@ -2755,7 +3240,7 @@ private fun ChatPageContent(
             confirmButton = {
                 TextButton(onClick = {
                     pendingRegeneration = null
-                    val current = latestConversation
+                    val current = latestConversation()
                     if (current.replyEpoch != source.replyEpoch || current.cliSession?.agentId == CliAgent.AGY &&
                         current.agyQuestion(message)?.let { current.agyFollowing(it) } !=
                         source.agyQuestion(message)?.let { source.agyFollowing(it) }
@@ -2772,17 +3257,46 @@ private fun ChatPageContent(
     val forkHost = LocalTablet.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     fun openFork(id: Uuid) {
-        if (latestConversation.id != conversation.id || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+        val current = latestConversation()
+        if (current.id != conversation.id || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
             forkHost?.enabled == true && (forkHost.activeChatId != conversation.id || forkHost.leaving)
         ) return
         draft.pendingFork = null
-        vm.drafts.save(latestConversation, draft)
+        vm.drafts.save(current, draft)
         navigateToChatPage(navController, chatId = id)
     }
-    val forkPolicy = ContextJournal.policy(conversation.id)
-    val handleForkMessage: (UIMessage) -> Unit = { message ->
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            vm.forkMessage(conversation, message.id, forkPolicy)?.let(::openFork)
+    val forkPolicy = remember(conversation.id) { ContextJournal.policy(conversation.id) }
+    val latestOpenFork by rememberUpdatedState(::openFork)
+    val handleForkMessage: (UIMessage) -> Unit = remember(
+        vm, scope, conversation.id, conversation.generation, forkPolicy, context, toaster,
+    ) {
+        { message ->
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                val live = vm.workspaceView(vm.conversation.value, vm.settings.value)
+                if (live.id != conversation.id || live.generation != conversation.generation ||
+                    live.messageNodes.none { it.currentMessage.id == message.id }
+                ) {
+                    toaster.show(context.getString(R.string.history_edit_changed), type = ToastType.Info)
+                    return@launch
+                }
+                vm.forkMessage(live, message.id, forkPolicy)?.let(latestOpenFork)
+            }
+        }
+    }
+    val handleForkNode: (Uuid, UIMessage, List<Pair<Uuid, Uuid>>) -> Unit = remember(
+        vm, scope, conversation.id, conversation.generation, forkPolicy, context, toaster,
+    ) {
+        { nodeId, message, seenPrefixIds ->
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                val live = vm.workspaceView(vm.conversation.value, vm.settings.value)
+                if (live.id != conversation.id || live.generation != conversation.generation ||
+                    !verifyForkPrefixUnchanged(seenPrefixIds, nodeId, message.id, live.messageNodes)
+                ) {
+                    toaster.show(context.getString(R.string.history_edit_changed), type = ToastType.Info)
+                    return@launch
+                }
+                vm.forkMessage(live, message.id, forkPolicy)?.let(latestOpenFork)
+            }
         }
     }
     draft.deletions.forEach { (token, undo) ->
@@ -2804,14 +3318,14 @@ private fun ChatPageContent(
             }
         }
     }
-    val handleDelete = remember(vm, board, scope, conversation.draftOwner, conversation.replyEpoch) {
+    val handleDelete = remember(vm, board, scope, chatRows.draftOwner, conversation.replyEpoch) {
         delete@{ msg: UIMessage ->
             if (!board.canLeaveEditor()) return@delete
             if (latestLoadingJob != null) {
                 vm.showDeleteBlockedWhileGeneratingError()
                 return@delete
             }
-            val source = latestConversation
+            val source = latestConversation()
             if (msg.isContextCheckpoint) {
                 val record = listContextRecords(source.messageNodes).firstOrNull { it.messageId == msg.id }
                 if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
@@ -2832,7 +3346,7 @@ private fun ChatPageContent(
         val messageId = inputState.editingMessage ?: return
         if (!board.canLeaveEditor()) return
         val parts = inputState.getContents()
-        val affected = conversation.affectedByEdit(expectedCurrentId ?: messageId)
+        val affected = latestConversation().affectedByEdit(expectedCurrentId ?: messageId)
         if (affected.isNotEmpty()) {
             pendingStaleEdit = PendingMessageEdit(messageId, parts, affected.map { it.currentMessage.id }, expectedCurrentId)
         } else {
@@ -2842,7 +3356,7 @@ private fun ChatPageContent(
             )
         }
     }
-    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, conversation.replyEpoch, inputState) {
+    val handleUpdateMessage = remember(vm, board, chatRows.draftOwner, conversation.replyEpoch, inputState) {
         { original: MessageNode, updated: MessageNode ->
             if (board.canLeaveEditor()) vm.updateMessageNode(original, updated, expectedReplyEpoch = conversation.replyEpoch) { checkpoints ->
                 pendingStaleSelection = Triple(original, updated, checkpoints)
@@ -2890,7 +3404,7 @@ private fun ChatPageContent(
     }
     val handleConversationSystemPromptChange = remember(vm) {
         { newPrompt: String? ->
-            vm.updateConversation(latestConversation.copy(customSystemPrompt = newPrompt))
+            vm.updateConversation(latestConversation().copy(customSystemPrompt = newPrompt))
             vm.saveConversationAsync()
         }
     }
@@ -2903,7 +3417,7 @@ private fun ChatPageContent(
         ImeLazyListAutoScroller(
             lazyListState = chatListState,
             allowsImeScroll = { delta -> readingPosition?.allowsImeScroll(delta) ?: true },
-            imeScrollDelta = { delta -> readingPosition?.computeImeScrollDelta(delta, visibleNodes.lastIndex) ?: delta },
+            imeScrollDelta = { delta -> readingPosition?.computeImeScrollDelta(delta, chatRows.currentVisibleNodes().lastIndex) ?: delta },
             onImeHeightChanged = { height -> readingPosition?.onImeHeightChanged(height) },
         )
     }
@@ -2922,7 +3436,7 @@ private fun ChatPageContent(
     }
     val receiveNote = BindChatDraft(
         vm = vm,
-        conversation = conversation,
+        conversation = chatRows.structuralConversation,
         companion = stewardViewActive,
         activeInput = if (stewardViewActive) stewardInputState else inputState,
         recipient = materialRecipient,
@@ -2943,7 +3457,7 @@ private fun ChatPageContent(
         },
         onLongPressSearch = if (canToggleSearch) ({ showSearchSheet = true }) else null,
         onPickImage = if (stewardViewActive) {
-            { materialDraft.open(CompanionMaterialDraft.PickFiles(materialRecipient, "image/*")) }
+            { materialDraft.open(CompanionMaterialDraft.PickFiles(resolveMaterialRecipient(), "image/*")) }
         } else attachmentPickerActions.onPickImage,
         onOpenPrompt = { showPromptSheet = true },
         onLongPressPrompt = if (stewardViewActive) null else {
@@ -2951,7 +3465,7 @@ private fun ChatPageContent(
         },
         onOpenNotes = { inputHost?.takeIf { it.enabled }?.openNotes() ?: run { showNotesSheet = true } },
         onPickFile = if (stewardViewActive) {
-            { materialDraft.open(CompanionMaterialDraft.PickFiles(materialRecipient, "*/*")) }
+            { materialDraft.open(CompanionMaterialDraft.PickFiles(resolveMaterialRecipient(), "*/*")) }
         } else attachmentPickerActions.onPickFile,
         onOpenExtensions = { showInjectionSheet = true },
     )
@@ -2979,7 +3493,7 @@ private fun ChatPageContent(
                             if (decideCompact(error.message.orEmpty(), false) != true) return@launch
                             boardSteward.compress(targetId, request, route.identity, operation, allowMultiple = true).getOrThrow()
                         } else first.getOrThrow()
-                        if (latestConversation.id != targetId) return@launch
+                        if (latestConversation().id != targetId) return@launch
                         if (stewardInputState.textContent.text.toString().trim() == text) {
                             stewardInputState.setMessageText(followUp)
                         }
@@ -2989,7 +3503,7 @@ private fun ChatPageContent(
                     }
                 }
                 val queued = boardSteward.request(targetId, CompanionEngine.Source.STEWARD_VIEW, draft, route.identity)
-                if (latestConversation.id != targetId) return@launch
+                if (latestConversation().id != targetId) return@launch
                 if (queued) {
                     if (boardMessage == null && stewardInputState.textContent.text.toString().trim() == draft) {
                         stewardInputState.clearInput()
@@ -3000,7 +3514,7 @@ private fun ChatPageContent(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (latestConversation.id == targetId) toaster.show(e.message ?: stewardSendFailed, type = ToastType.Error)
+                if (latestConversation().id == targetId) toaster.show(e.message ?: stewardSendFailed, type = ToastType.Error)
             } finally {
                 sendingToCompanion = false
             }
@@ -3016,9 +3530,9 @@ private fun ChatPageContent(
             loadingJob?.isCancelled == true || inputState.savingSketch
         }
     val cliQuote = if (stewardViewActive) stewardBackend is CompanionEngine.StewardBackend.Agy else cliEnabled
-    val insertQuote = remember(conversation.draftOwner, activeInput, cliQuote, boardInputBusy, toaster, context) {
+    val insertQuote = remember(chatRows.draftOwner, activeInput, cliQuote, boardInputBusy, toaster, context) {
         { text: String, source: UIMessage? ->
-            val inserted = latestConversation.draftOwner == conversation.draftOwner && !boardInputBusy &&
+            val inserted = latestConversation().draftOwner == chatRows.draftOwner && !boardInputBusy &&
                 (inputHost?.enabled != true || inputHost.activeChatId == conversation.id && !inputHost.leaving) &&
                 activeInput.insertQuote(text, cliQuote, source)
             if (!inserted) toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
@@ -3027,7 +3541,7 @@ private fun ChatPageContent(
     }
     val annotateReply: ((SelectedText) -> Unit)? = remember(replies, inputState) {
         if (inputState !== replies.input) null else { selected ->
-            replies.annotate(selected, latestConversation.messageNodes.indexOfFirst { it.currentMessage.id == selected.message })
+            replies.annotate(selected, chatRows.currentAllNodes().indexOfFirst { it.currentMessage.id == selected.message })
         }
     }
     val selectionActions = remember(replies, annotateReply) {
@@ -3039,7 +3553,7 @@ private fun ChatPageContent(
         )
     }
     val locateReply: (ReplyNote) -> Unit = { note ->
-        val index = visibleNodes.indexOfFirst { it.currentMessage.id == note.message }
+        val index = chatRows.currentVisibleNodes().indexOfFirst { it.currentMessage.id == note.message }
         if (index < 0) toaster.show(context.getString(R.string.reply_note_source_gone), type = ToastType.Info)
         else {
             requestMainItem(index)
@@ -3052,19 +3566,21 @@ private fun ChatPageContent(
     }
     val destination = draft.main
     val canInsert by rememberUpdatedState(!boardInputBusy && !stewardViewActive && inputState === destination)
-    val insertIntoMainDraft = remember(conversation.draftOwner, destination, toaster, context) {
+    val insertIntoMainDraft = remember(chatRows.draftOwner, destination, toaster, context) {
         { text: String ->
-            val inserted = latestConversation.draftOwner == conversation.draftOwner && draft.main === destination &&
+            val live = latestConversation()
+            val inserted = live.draftOwner == chatRows.draftOwner && draft.main === destination &&
                 canInsert && (inputHost?.enabled != true || inputHost.activeChatId == conversation.id && !inputHost.leaving) &&
                 destination.insertIntoDraftAtCursor(text)
             if (inserted) {
-                vm.drafts.save(latestConversation, draft)
+                vm.drafts.save(live, draft)
                 toaster.show(
                     context.getString(R.string.draft_inserted_unsent),
                     type = ToastType.Info,
                     action = ToastAction(context.getString(R.string.draft_undo_insert)) {
-                        if (draft.main === destination && latestConversation.draftOwner == conversation.draftOwner && destination.undoLastDraftInsert()) {
-                            vm.drafts.save(latestConversation, draft)
+                        val liveUndo = latestConversation()
+                        if (draft.main === destination && liveUndo.draftOwner == chatRows.draftOwner && destination.undoLastDraftInsert()) {
+                            vm.drafts.save(liveUndo, draft)
                             readingPosition?.cancel()
                             toaster.show(context.getString(R.string.draft_insert_undone), type = ToastType.Info)
                         }
@@ -3087,10 +3603,7 @@ private fun ChatPageContent(
     fun acceptBoardText(sending: Boolean): Boolean {
         val current = vm.conversation.value
         // The role switch mutates Compose state before the next frame can retire the old bridge.
-        val samePath = current.messageNodes.size >= conversation.messageNodes.size &&
-            conversation.messageNodes.indices.all { i ->
-                current.messageNodes[i].currentMessage.id == conversation.messageNodes[i].currentMessage.id
-            }
+        val samePath = isSameStructuralPathPrefix(chatRows.structuralPathIds, current.messageNodes)
         val settingsNow = vm.settings.value
         val sameRole = settingsNow.getAssistantById(current.assistantId)?.let { actor ->
             current.automaticCollaboration(actor) == conversation.automaticCollaboration(assistant) &&
@@ -3175,8 +3688,7 @@ private fun ChatPageContent(
                         (workspaceBound && cliWorkspace?.remoteEnabled != true),
                     cliState = when {
                         conversation.cliSession == null -> CliBarState.OFF
-                        conversation.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
-                            .any { it is UIMessagePart.Tool && it.isPending } -> CliBarState.AWAITING_APPROVAL
+                        chatRows.tailHasPendingTool -> CliBarState.AWAITING_APPROVAL
                         cliProcess?.let { it.conversationId == conversation.id && it.busy } == true -> CliBarState.RUNNING
                         else -> CliBarState.DORMANT
                     },
@@ -3398,7 +3910,7 @@ private fun ChatPageContent(
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TextButton(enabled = checked, onClick = {
                                         scope.launch {
-                                            val result = child ?: vm.forkMessage(conversation, pending.message, forkPolicy, pending)
+                                            val result = child ?: vm.forkMessage(latestConversation(), pending.message, forkPolicy, pending)
                                             if (result != null && draft.pendingFork == pending) openFork(result)
                                         }
                                     }) {
@@ -3410,7 +3922,7 @@ private fun ChatPageContent(
                                     }
                                     TextButton(onClick = {
                                         draft.pendingFork = null
-                                        vm.drafts.save(conversation, draft)
+                                        vm.drafts.save(latestConversation(), draft)
                                     }) { Text(stringResource(R.string.cancel)) }
                                 }
                             }
@@ -3427,11 +3939,15 @@ private fun ChatPageContent(
                                 }
                             }
                             WorkspaceDraftStatus(vm, draft, workspaceTarget, allWorkspaces)
-                            WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
+                            WithdrawnDrafts(draft) { vm.drafts.save(latestConversation(), draft) }
                         }
-                        IncomingDrafts(vm, draft, conversation)
+                        IncomingDrafts(vm, draft, chatRows.structuralConversation)
                         if (inputState === draft.activeInput) EditRecovery(
-                            draft, conversation, onCopy = boardCopy, onDelete = handleDelete, saveVersion = { submitEdit(it) },
+                            draft,
+                            if (inputState.editingMessage != null) chatRows.currentFullConversation() else conversation,
+                            onCopy = boardCopy,
+                            onDelete = handleDelete,
+                            saveVersion = { submitEdit(it) },
                         )
                         TavernScriptControls(assistant, conversation, inputState)
                         if (replies.card != null && inputState === replies.input) ReplyCardDock(replies, annotateReply) else ChatInput(
@@ -3485,10 +4001,7 @@ private fun ChatPageContent(
                             onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                             onResumeMessageQueue = vm::resumeMessageQueue,
                             loading = loadingJob != null,
-                            commandRunning = loadingJob != null && conversation.messageNodes.lastOrNull()
-                                ?.currentMessage?.parts?.any { part ->
-                                    part is UIMessagePart.Tool && part.isRunningCommand
-                                } == true,
+                            commandRunning = loadingJob != null && chatRows.tailHasRunningCommand,
                             stopTarget = loadingJob,
                             mainStopVisible = workStripFocus(visibleTasks)?.let {
                                 it.role == "main" && it.status != WorkStatus.STOPPING
@@ -3509,7 +4022,7 @@ private fun ChatPageContent(
                             },
                             assistant = conversationAssistant,
                             onSendClick = rememberSendAction {
-                                if (vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
+                                if (vm.conversation.value.draftOwner != chatRows.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
                                 if (sendRoutedAttachments(answer = true)) return@rememberSendAction
                                 if (conversation.cliSession == null && currentChatModel == null) {
                                     toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
@@ -3540,7 +4053,7 @@ private fun ChatPageContent(
                                         return@rememberSendAction
                                     }
                                     val clearCommand: () -> Unit = {
-                                        if (latestConversation.id == conversation.id && inputState.textContent.text === commandText &&
+                                        if (latestConversation().id == conversation.id && inputState.textContent.text === commandText &&
                                             !inputState.isEditing() && inputState.messageContent.isEmpty()
                                         ) inputState.clearInput()
                                     }
@@ -3584,7 +4097,7 @@ private fun ChatPageContent(
                                 }
                             },
                             onLongSendClick = rememberSendAction {
-                                if (vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
+                                if (vm.conversation.value.draftOwner != chatRows.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
                                 if (sendRoutedAttachments(answer = false)) return@rememberSendAction
                                 if (inputState.isEditing()) {
                                     submitEdit()
@@ -3689,8 +4202,11 @@ private fun ChatPageContent(
                                 recipient != null && !sendingToCompanion && !board.updating &&
                                 loadingJob == null && stewardActiveCompressState?.status != CompressStatus.RUNNING
                         }
+                        val resumablePathFingerprint = remember(resumable?.seq, route, chatRows.structuralPathIds, loadingJob == null) {
+                            resumable?.let { currentFullRoute().pathFingerprint }
+                        }
                         var confirming by remember(
-                            resumable?.seq, recipient, resumable?.let { route.pathFingerprint },
+                            resumable?.seq, recipient, resumablePathFingerprint,
                             route.board?.settings, route.board?.locked, board.view?.revision?.id,
                         ) { mutableStateOf(false) }
                         if (confirming && resumable != null && recipient != null) {
@@ -3711,14 +4227,14 @@ private fun ChatPageContent(
                                         scope.launch {
                                             try {
                                                 val queued = boardSteward.continueLast(target, resumable.seq, recipient)
-                                                if (latestConversation.id != target) return@launch
+                                                if (latestConversation().id != target) return@launch
                                                 if (queued) {
                                                     stewardListState.requestScrollToItem(stewardDisplayItems.size + 5)
                                                 } else toaster.show(failure, type = ToastType.Error)
                                             } catch (e: kotlinx.coroutines.CancellationException) {
                                                 throw e
                                             } catch (_: Exception) {
-                                                if (latestConversation.id == target) toaster.show(failure, type = ToastType.Error)
+                                                if (latestConversation().id == target) toaster.show(failure, type = ToastType.Error)
                                             } finally {
                                                 sendingToCompanion = false
                                             }
@@ -3736,11 +4252,12 @@ private fun ChatPageContent(
                             settings = setting,
                             turnNodes = stewardHistory.nodes,
                             onInsertDraft = { text ->
+                                val live = latestConversation()
                                 val inserted = latestStewardHistory === stewardHistory && vm.showingCompanion &&
-                                    latestConversation.draftOwner == conversation.draftOwner &&
+                                    live.draftOwner == chatRows.draftOwner &&
                                     !boardInputBusy && stewardInputState.insertIntoDraftAtCursor(text)
                                 if (inserted) {
-                                    vm.drafts.save(latestConversation, draft)
+                                    vm.drafts.save(live, draft)
                                     toaster.show(context.getString(R.string.draft_inserted_unsent))
                                 } else toaster.show(context.getString(R.string.cli_delivery_changed))
                                 inserted
@@ -3773,7 +4290,7 @@ private fun ChatPageContent(
                                 val chat = conversation.id
                                 scope.launch {
                                     val body = boardSteward.inboxOriginal(chat, id)
-                                    if (latestConversation.id == chat) {
+                                    if (latestConversation().id == chat) {
                                         if (body == null) toaster.show(context.getString(R.string.work_error), type = ToastType.Error)
                                         else boardCopy(body)
                                     }
@@ -3781,9 +4298,22 @@ private fun ChatPageContent(
                             },
                         )
                     } else {
+                        val canAcceptCompanionReport = recipient != null && route.config.mainAware
+                        val acceptsCompanionReport: ((String) -> Boolean)? = remember(
+                            canAcceptCompanionReport,
+                            route,
+                            chatRows.structuralPathIds,
+                            loadingJob == null,
+                        ) {
+                            if (canAcceptCompanionReport) {
+                                val reportRoute = currentFullRoute()
+                                val checker: (String) -> Boolean = { target -> reportRoute.acceptsDestination(target) }
+                                checker
+                            } else null
+                        }
                         ChatList(
                             assistant = conversationAssistant,
-                            acceptsCompanionReport = if (recipient != null && route.config.mainAware) route::acceptsDestination else null,
+                            acceptsCompanionReport = acceptsCompanionReport,
                             onOpenCompanion = openCompanion.takeIf { showCompanion },
                             innerPadding = innerPadding,
                             conversation = conversation,
@@ -3807,6 +4337,7 @@ private fun ChatPageContent(
                             onRegenerate = handleRegenerate,
                             onEdit = handleEdit,
                             onForkMessage = handleForkMessage,
+                            onForkNode = handleForkNode,
                             onDelete = handleDelete,
                             onUpdateMessage = handleUpdateMessage,
                             onClickSuggestion = handleClickSuggestion,
@@ -3824,7 +4355,8 @@ private fun ChatPageContent(
                             onCancelAttachedSend = vm::cancelAttachedSend,
                             onReconnectHistory = if (isAgy) vm::openHistoryReview else null,
                             workspaceConnectedReply = connectedReply?.let(Uuid::parse),
-                            visibleNodes = visibleNodes,
+                            visibleNodes = null,
+                            chatRows = chatRows,
                             scrollActive = !previewMode && !stewardViewActive && activeVisitToken != 0L &&
                                 (inputHost?.enabled != true || (inputHost.activeChatId == conversation.id && inputHost.chatVisible && !inputHost.leaving)),
                             localScrollIntent = localScrollIntent,
@@ -3838,7 +4370,7 @@ private fun ChatPageContent(
                                     vm.recordConsumedRegenerate(
                                         intent,
                                         published,
-                                        sourceMainAnchor = "main/${conversation.replyPathKey}",
+                                        sourceMainAnchor = "main/${chatRows.replyPathKey}",
                                     )
                                 }
                                 vm.chatListInitialized = true
@@ -3902,10 +4434,14 @@ private fun ChatPageContent(
         )
 
         if ((showCollaboration || stewardViewActive && showPromptSheet) && collaborationAllowed && board.viewLoaded) {
+            val collaborationRoute = remember(route, chatRows.structuralPathIds, loadingJob == null) {
+                currentFullRoute()
+            }
             CollaborationSheet(
                 assistant = assistant,
                 instructionsOnly = showPromptSheet,
-                route = route,
+                route = collaborationRoute,
+                sharedInboxItems = stewardInbox,
                 generating = loadingJob != null,
                 library = library,
                 backend = stewardBackend,
@@ -3920,20 +4456,23 @@ private fun ChatPageContent(
                     focusInboxItem = null
                 },
                 onSave = { value, displayed, chooseMode ->
-                    vm.updateConversationCollaboration(conversation, value, displayed, chooseMode)
+                    vm.updateConversationCollaboration(latestConversation(), value, displayed, chooseMode)
                 },
             )
         }
         if (materialDraft.visible) {
+            val materialRoute = remember(route, chatRows.structuralPathIds, loadingJob == null) {
+                currentFullRoute()
+            }
             MaterialSheet(
-                route = route,
-                recipient = materialRecipient,
+                route = materialRoute,
+                recipient = resolveMaterialRecipient(),
                 draft = materialDraft,
-                saveDraft = { vm.drafts.save(conversation, draft)?.join() },
+                saveDraft = { vm.drafts.save(latestConversation(), draft)?.join() },
                 onDismiss = { materialDraft.visible = false },
                 onSent = {
                     materialDraft.visible = false
-                    if (latestConversation.id == conversation.id) {
+                    if (latestConversation().id == conversation.id) {
                         toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
                     }
                 },
@@ -3948,15 +4487,17 @@ private fun ChatPageContent(
         if (showFilesSheet) {
             val revision by ContextJournal.changes.collectAsStateWithLifecycle()
             val activeRole = if (stewardViewActive) "companion" else "main"
-            val meter = remember(revision, activeRole, activeContextConversation, setting, contextModel, stewardBackend) {
-                contextMeter(activeContextConversation, setting, assistant,
+            val liveMainConversation = chatRows.currentFullConversation()
+            val liveContextConversation = if (stewardViewActive) activeContextConversation else liveMainConversation
+            val meter = remember(revision, activeRole, liveContextConversation, setting, contextModel, stewardBackend) {
+                contextMeter(liveContextConversation, setting, assistant,
                     if (stewardViewActive) stewardApiModel else contextModel, activeRole,
                     if (stewardViewActive) stewardBackend is CompanionEngine.StewardBackend.Agy else isAgy)
             }
             ChatFilesPickerSheet(
                 onOpenReading = {
                     showFilesSheet = false
-                    val nodes = activeContextConversation.messageNodes
+                    val nodes = if (stewardViewActive) activeContextConversation.messageNodes else chatRows.currentVisibleNodes()
                     val list = if (stewardViewActive) stewardListState else chatListState
                     val message = nodes.getOrNull(list.firstVisibleItemIndex)?.currentMessage ?: nodes.lastOrNull()?.currentMessage
                     readingSample = message?.parts?.firstNotNullOfOrNull { part ->
@@ -3964,12 +4505,12 @@ private fun ChatPageContent(
                     }.orEmpty()
                 },
                 onSendMaterial = if (recipient != null || materialDraft.hasContent()) ({
-                    if (!materialDraft.hasContent()) materialDraft.destination = materialRecipient
+                    if (!materialDraft.hasContent()) materialDraft.destination = resolveMaterialRecipient()
                     materialDraft.visible = true
                 }) else null,
-                onSendDraftToWeb = if (stewardViewActive) null else rememberSendDraftToWeb(vm, draft, conversation),
+                onSendDraftToWeb = if (stewardViewActive) null else rememberSendDraftToWeb(vm, draft, liveMainConversation),
                 setting = setting,
-                conversation = conversation,
+                conversation = liveMainConversation,
                 assistant = assistant,
                 allWorkspaces = allWorkspaces,
                 vm = vm,
@@ -3989,7 +4530,7 @@ private fun ChatPageContent(
                 onClearContext = if (activeShowContextControls) ({ showClearContextConfirm = true }) else null,
                 canClearContext = canClear,
                 showContextControls = activeShowContextControls,
-                contextConversation = activeContextConversation,
+                contextConversation = liveContextConversation,
                 meter = meter,
                 isStewardView = stewardViewActive,
                 onOpenBoard = {
@@ -4014,7 +4555,7 @@ private fun ChatPageContent(
             ) {
                 Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).padding(16.dp)) {
                     NoteList(repository = koinInject(), onPaste = { paste ->
-                        fun current() = showNotesSheet && latestConversation.id == targetId &&
+                        fun current() = showNotesSheet && latestConversation().id == targetId &&
                             stewardViewActive == forSteward
                         val accepted = receiveNote(paste, ::current)
                         if (accepted) showNotesSheet = false
@@ -4064,9 +4605,10 @@ private fun ChatPageContent(
                 val compressionModel = remember(setting.providers, chatModel, setting.compression.modelId) {
                     setting.compression.modelId?.takeUnless { it == chatModel?.id }?.let { setting.findModelById(it) } ?: chatModel
                 }
+                val liveMainForCompress = chatRows.currentFullConversation()
                 CompressContextDialog(
                     compressState = compressState,
-                    conversation = ContextJournal.policy(conversation.id).project(conversation),
+                    conversation = ContextJournal.policy(conversation.id).project(liveMainForCompress),
                     config = setting.compression,
                     budget = remember(chatModel, assistant.maxTokens) {
                         chatModel?.let { compressionInputBudget(it, assistant.maxTokens) }
@@ -4100,7 +4642,8 @@ private fun ChatPageContent(
         }
 
         if (showContextRecordsSheet) {
-            val records = remember(activeContextConversation.messageNodes) { listContextRecords(activeContextConversation.messageNodes) }
+            val recordsNodes = if (stewardViewActive) stewardHistory?.nodes.orEmpty() else chatRows.currentAllNodes()
+            val records = remember(recordsNodes) { listContextRecords(recordsNodes) }
             val recordsBusy = if (stewardViewActive) {
                 board.updating || stewardActiveCompressState?.status == CompressStatus.RUNNING
             } else {
@@ -4138,7 +4681,7 @@ private fun ChatPageContent(
                         }
                     } else {
                         previewMode = false
-                        val idx = visibleNodes.indexOfFirst { it.id == targetNodeId }
+                        val idx = chatRows.currentVisibleNodes().indexOfFirst { it.id == targetNodeId }
                         if (idx >= 0) {
                             requestMainItem(idx)
                         }
@@ -4198,11 +4741,11 @@ private fun ChatPageContent(
             ContextUsageBreakdownSheet(
                 conversationId = conversation.id,
                 historyStatus = historyStatus,
-                onReconnectHistory = if (isAgy && inspectorRole == "main" && conversation.messageNodes.isNotEmpty()) ({
+                onReconnectHistory = if (isAgy && inspectorRole == "main" && chatRows.hasMessages) ({
                     showContextBreakdownSheet = false
                     vm.openHistoryReview()
                 }) else null,
-                turnBusy = loadingJob != null || conversation.hasPendingApproval,
+                turnBusy = loadingJob != null || chatRows.hasPendingApproval,
                 freehandAgy = freehandAgy,
                 canCompact = compactAvailable,
                 onAgySummary = {
@@ -4223,7 +4766,7 @@ private fun ChatPageContent(
                 },
                 onSource = { section ->
                     val sourceId = section.messageId?.substringBefore("/tool/") ?: return@ContextUsageBreakdownSheet
-                    val index = visibleNodes.indexOfFirst { it.currentMessage.id.toString() == sourceId }
+                    val index = chatRows.currentVisibleNodes().indexOfFirst { it.currentMessage.id.toString() == sourceId }
                     if (index >= 0) {
                         showContextBreakdownSheet = false
                         stewardViewActive = false
@@ -4510,7 +5053,7 @@ private fun ChatPageContent(
 
         if (showInjectionSheet) {
             InjectionQuickConfigSheet(
-                conversation = conversation,
+                conversation = chatRows.currentFullConversation(),
                 assistant = assistant,
                 settings = setting,
                 onUpdateAssistant = onUpdateAssistant,

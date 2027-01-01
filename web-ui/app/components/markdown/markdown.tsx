@@ -125,7 +125,7 @@ function getNodeText(node: React.ReactNode): string {
   return "";
 }
 
-export default function Markdown({
+function MarkdownComponent({
   content,
   className,
   onClickCitation,
@@ -353,3 +353,8 @@ export default function Markdown({
     </div>
   );
 }
+
+const Markdown = React.memo(MarkdownComponent);
+Markdown.displayName = "Markdown";
+
+export default Markdown;

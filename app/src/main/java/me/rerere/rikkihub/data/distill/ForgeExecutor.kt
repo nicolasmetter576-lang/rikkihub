@@ -13,6 +13,44 @@ import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.datastore.SettingsStore
 
 /**
+ * Pre-resolved outbound target & message payload for a [ForgeRequest], allowing
+ * [DistillSessionService] to acquire global permits once before transitioning a step to
+ * `RUNNING` and executing without nested semaphore re-acquisition or transport drift.
+ */
+internal data class PreparedForgeTarget(
+    val target: DistillResolvedTarget,
+    val assembled: DistillGeneration.MessageInput,
+) {
+    val isCli: Boolean get() = target.transport == DistillTransportMode.AGY_STREAM
+}
+
+/**
+ * Single-layer concurrency pool enforcing global Forge outbound limits
+ * (total API permits and nested CLI sub-permits) without re-entrant locking.
+ */
+internal class ForgePermitPool(
+    maxApiConcurrency: Int = MAX_API_CONCURRENCY,
+    maxCliConcurrency: Int = MAX_CLI_CONCURRENCY,
+) {
+    private val apiPermits = Semaphore(maxApiConcurrency)
+    private val cliPermits = Semaphore(maxCliConcurrency)
+
+    suspend fun <T> withGlobalPermit(isCli: Boolean, block: suspend () -> T): T =
+        if (isCli) {
+            apiPermits.withPermit {
+                cliPermits.withPermit { block() }
+            }
+        } else {
+            apiPermits.withPermit { block() }
+        }
+
+    companion object {
+        const val MAX_API_CONCURRENCY = 4
+        const val MAX_CLI_CONCURRENCY = 2
+    }
+}
+
+/**
  * Executes a single frozen [ForgeRequest] under global Forge concurrency limits
  * (at most 4 concurrent API requests total, at most 2 concurrent AGY CLI requests).
  *
@@ -25,13 +63,12 @@ internal class ForgeExecutor(
     private val usageRecorder: UsageRecorder?,
     private val settingsStore: SettingsStore,
     private val inputs: DistillTrialInputs,
+    private val permitPool: ForgePermitPool = sharedPermitPool,
 ) {
-    suspend fun execute(
+    fun resolveTarget(
         request: ForgeRequest,
-        capture: DistillAttemptCapture,
         nonStream: Boolean = false,
-    ): DistillGenerationOutcome {
-        currentCoroutineContext().ensureActive()
+    ): PreparedForgeTarget {
         val conditions = request.conditions ?: throw ForgeFailure(DistillErrorCodes.MODEL_UNAVAILABLE, 400)
         val resolved = try {
             inputs.resolve(settingsStore.settingsFlow.value, conditions)
@@ -48,27 +85,50 @@ internal class ForgeExecutor(
         }).independentRequest()
 
         val assembled = toMessageInput(request)
-        val isCli = target.transport == DistillTransportMode.AGY_STREAM
-        return withGlobalPermit(isCli) {
-            currentCoroutineContext().ensureActive()
-            val existingTrace = currentCoroutineContext()[GenerationTrace]
-            val trace = if (existingTrace?.sendOnce == true) {
-                existingTrace
-            } else {
-                GenerationTrace(
-                    withoutPings = existingTrace?.withoutPings ?: true,
-                    sendOnce = true,
-                )
-            }
-            withContext(trace) {
-                DistillGeneration.executeMessages(
-                    target = target,
-                    assembled = assembled,
-                    providerManager = providerManager,
-                    usageRecorder = usageRecorder,
-                    capture = capture,
-                )
-            }
+        return PreparedForgeTarget(target = target, assembled = assembled)
+    }
+
+    suspend fun <T> withGlobalPermit(isCli: Boolean, block: suspend () -> T): T =
+        permitPool.withGlobalPermit(isCli, block)
+
+    /**
+     * Executes an already-resolved [PreparedForgeTarget] WITHOUT acquiring any permit.
+     * Callers MUST hold a single outer permit from [withGlobalPermit].
+     */
+    suspend fun executePrepared(
+        prepared: PreparedForgeTarget,
+        capture: DistillAttemptCapture,
+    ): DistillGenerationOutcome {
+        currentCoroutineContext().ensureActive()
+        val existingTrace = currentCoroutineContext()[GenerationTrace]
+        val trace = if (existingTrace?.sendOnce == true) {
+            existingTrace
+        } else {
+            GenerationTrace(
+                withoutPings = existingTrace?.withoutPings ?: true,
+                sendOnce = true,
+            )
+        }
+        return withContext(trace) {
+            DistillGeneration.executeMessages(
+                target = prepared.target,
+                assembled = prepared.assembled,
+                providerManager = providerManager,
+                usageRecorder = usageRecorder,
+                capture = capture,
+            )
+        }
+    }
+
+    suspend fun execute(
+        request: ForgeRequest,
+        capture: DistillAttemptCapture,
+        nonStream: Boolean = false,
+    ): DistillGenerationOutcome {
+        currentCoroutineContext().ensureActive()
+        val prepared = resolveTarget(request, nonStream = nonStream)
+        return withGlobalPermit(prepared.isCli) {
+            executePrepared(prepared, capture)
         }
     }
 
@@ -118,20 +178,8 @@ internal class ForgeExecutor(
         )
     }
 
-    private suspend inline fun <T> withGlobalPermit(isCli: Boolean, block: () -> T): T =
-        if (isCli) {
-            apiPermits.withPermit {
-                cliPermits.withPermit { block() }
-            }
-        } else {
-            apiPermits.withPermit { block() }
-        }
-
     companion object {
-        private const val MAX_API_CONCURRENCY = 4
-        private const val MAX_CLI_CONCURRENCY = 2
-        private val apiPermits = Semaphore(MAX_API_CONCURRENCY)
-        private val cliPermits = Semaphore(MAX_CLI_CONCURRENCY)
+        private val sharedPermitPool = ForgePermitPool()
     }
 }
 

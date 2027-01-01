@@ -68,7 +68,15 @@ internal fun ForgeFreshness.reasonLabelRes(): Int = when (reason) {
 
 private val RESULT_PRODUCING_KINDS = setOf("compose", "revise", "revise_and_retest", "apply", "edit")
 
-internal fun List<ForgeStep>.resolveRawOnlyResult(draft: ForgeDraft): ForgeStep? {
+internal fun List<ForgeStep>.resolveRawOnlyResult(
+    draft: ForgeDraft,
+    hydrationStates: Map<String, HydrationState> = emptyMap(),
+): ForgeStep? {
+    val explicitId = draft.resultId
+    if (explicitId != null) {
+        val explicitStep = lastOrNull { it.id == explicitId }
+        if (explicitStep != null && hydrationStates.isStepIncomplete(explicitStep)) return null
+    }
     val candidates = filter { step ->
         step.status in setOf("done", "partial") &&
             step.kind in RESULT_PRODUCING_KINDS &&
@@ -76,9 +84,18 @@ internal fun List<ForgeStep>.resolveRawOnlyResult(draft: ForgeDraft): ForgeStep?
             !step.effectiveAssessment().canSave &&
             step.output!!.text.isNotBlank()
     }
-    if (candidates.isEmpty()) return null
-    val selected = draft.resultId?.let { id -> candidates.lastOrNull { it.id == id } }
-    return selected ?: candidates.lastOrNull()
+    val selected = explicitId?.let { id -> candidates.lastOrNull { it.id == id } }
+    if (selected != null) return selected
+    val latestLoaded = candidates.lastOrNull()
+    val latestSeq = latestLoaded?.seq ?: -1L
+    val hasNewerIncomplete = any { step ->
+        step.kind in RESULT_PRODUCING_KINDS &&
+            step.status in setOf("done", "partial") &&
+            step.seq > latestSeq &&
+            hydrationStates.isStepIncomplete(step)
+    }
+    if (hasNewerIncomplete) return null
+    return latestLoaded
 }
 
 private fun hasAnyValidStyleSource(draft: ForgeDraft, inputWork: WorkCopy): Boolean =
@@ -435,8 +452,9 @@ internal fun resolveForgeActions(
     val draft = buffer.localDraft
     val inputWork = buffer.record?.workFor(null) ?: work
     val steps = buffer.shownSteps
-    val activeResult = steps.resolveActiveResult(draft)
-    val rawOnlyResult = if (activeResult == null) steps.resolveRawOnlyResult(draft) else null
+    val hydrationStates = buffer.hydrationStates
+    val activeResult = steps.resolveActiveResult(draft, hydrationStates)
+    val rawOnlyResult = if (activeResult == null) steps.resolveRawOnlyResult(draft, hydrationStates) else null
 
     return when (method) {
         "heart" -> resolveHeartActions(buffer, draft, steps, activeResult, rawOnlyResult, work, inputWork)
@@ -595,7 +613,7 @@ private fun resolveBlendActions(
         )
     }
 
-    val activeAnalysis = steps.resolveActiveAnalysis(draft, setOf("analyze_blend"))
+    val activeAnalysis = steps.resolveActiveAnalysis(draft, setOf("analyze_blend"), buffer.hydrationStates)
     val analysisSeq = activeAnalysis?.seq ?: -1L
     if (activeResult != null && steps.isResultStage(activeResult, analysisSeq)) {
         val resultWork = buffer.record?.workFor(activeResult.id) ?: work
@@ -931,7 +949,7 @@ private fun resolveCompareActions(
         src.kind == "style" && src.styleId.isNotBlank() && index !in inputWork.emptySourceIndexes
     }
     val hasTwoStyles = emptyTarget == null && validStyles.size >= 2
-    val activeCompare = steps.resolveActiveAnalysis(draft, setOf("compare"))
+    val activeCompare = steps.resolveActiveAnalysis(draft, setOf("compare"), buffer.hydrationStates)
     val compareValid = activeCompare != null && activeCompare.effectiveAssessment().canUseAnalysis
     val onTrialTab = inputWork.activeTab == 1
 
@@ -1040,7 +1058,7 @@ private fun resolveTemperActions(
     work: WorkCopy,
     inputWork: WorkCopy,
 ): ForgeActions {
-    val activeDiagnose = steps.resolveActiveAnalysis(draft, setOf("diagnose"))
+    val activeDiagnose = steps.resolveActiveAnalysis(draft, setOf("diagnose"), buffer.hydrationStates)
     val diagnoseSeq = activeDiagnose?.seq ?: -1L
     val diagnoseCommand = temperDiagnoseCommand(draft, steps)
 

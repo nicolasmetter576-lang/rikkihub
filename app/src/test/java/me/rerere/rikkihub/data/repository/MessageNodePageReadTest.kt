@@ -34,6 +34,7 @@ import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -326,17 +327,181 @@ class MessageNodePageReadTest {
         }
     }
 
+    @Test
+    fun `keyset pagination loads exact sequence across boundary counts 0 63 64 65 128 129 with and without reply tails`() = runBlocking {
+        for (hasTails in listOf(false, true)) {
+            for (count in listOf(0, 63, 64, 65, 128, 129)) {
+                val parkedIndices = if (hasTails && count >= 10) setOf(0, count / 2, count - 1) else emptySet()
+                val harness = createLoadHarness(
+                    nodeCount = count,
+                    hasReplyTails = hasTails,
+                    parkedRowIndices = parkedIndices,
+                )
+                val loaded = harness.repository.getConversationById(harness.conversationId)
+                assertNotNull("count=$count hasTails=$hasTails", loaded)
+                val expectedIds = harness.rows
+                    .filterIndexed { idx, _ -> idx !in parkedIndices }
+                    .map { it.id }
+                assertEquals(
+                    "Mismatch for count=$count hasTails=$hasTails",
+                    expectedIds,
+                    loaded!!.messageNodes.map { it.id.toString() },
+                )
+                assertFalse("Clean keyset load must not mark dirty", harness.repository.isDirtyConversation(harness.conversationId))
+                if (hasTails) {
+                    assertTrue("Tailed conversation must call active keyset path", harness.activePathCalls > 0)
+                    assertEquals(0, harness.originalPathCalls)
+                } else {
+                    assertTrue("Tail-less conversation must call original keyset path", harness.originalPathCalls > 0)
+                    assertEquals(0, harness.activePathCalls)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `keyset pagination traverses 200 nodes sharing identical nodeIndex in strict rowid order`() = runBlocking {
+        val harness = createLoadHarness(
+            nodeCount = 200,
+            customNodeIndices = List(200) { 42 },
+        )
+
+        val loaded = harness.repository.getConversationById(harness.conversationId)
+        assertNotNull(loaded)
+        assertEquals(200, loaded!!.messageNodes.size)
+        assertEquals(harness.rows.map { it.id }, loaded.messageNodes.map { it.id.toString() })
+        assertFalse(harness.repository.isDirtyConversation(harness.conversationId))
+        assertTrue(harness.repository.hasCachedBaselineForTest(harness.conversationId))
+    }
+
+    @Test
+    fun `first page pure numeric key fallback handles Int MIN_VALUE nodeIndex without sentinel drop or dirty flag`() = runBlocking {
+        val indices = listOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, 0, 1, Int.MAX_VALUE)
+        val harness = createLoadHarness(
+            nodeCount = indices.size,
+            customNodeIndices = indices,
+            failBatchAtOffsets = setOf(0),
+        )
+
+        val loaded = harness.repository.getConversationById(harness.conversationId)
+        assertNotNull(loaded)
+        assertEquals(harness.rows.map { it.id }, loaded!!.messageNodes.map { it.id.toString() })
+        assertTrue("First-page numeric key query must be invoked without sentinel", harness.firstPageKeyFallbackCalls > 0)
+        assertFalse("Full per-key recovery must not mark dirty", harness.repository.isDirtyConversation(harness.conversationId))
+        assertTrue(harness.repository.hasCachedBaselineForTest(harness.conversationId))
+    }
+
+    @Test
+    fun `key page halving and bounded offset rescue skip corrupt rank and resume keyset seek without looping`() = runBlocking {
+        val harness = createLoadHarness(
+            nodeCount = 70,
+            failBatchAtOffsets = setOf(0),
+            // Force key page at offset 0 to fail for every halved limit 64..1 so bounded OFFSET rescue triggers
+            failKeyPageAtOffsetsAndLimits = setOf(
+                0 to 64, 0 to 32, 0 to 16, 0 to 8, 0 to 4, 0 to 2, 0 to 1,
+            ),
+            // Rank 0 unreadable even by offset-1 key lookup; rank 1 recovers and resumes Keyset seek for rows 2..69
+            failOffsetKeyAt = setOf(0),
+        )
+        val skippedId = harness.rows[0].id
+
+        val loaded = harness.repository.getConversationById(harness.conversationId)
+        assertNotNull(loaded)
+        assertEquals(69, loaded!!.messageNodes.size)
+        assertFalse(loaded.messageNodes.any { it.id.toString() == skippedId })
+        assertEquals(harness.rows.drop(1).map { it.id }, loaded.messageNodes.map { it.id.toString() })
+        assertTrue(harness.repository.isDirtyConversation(harness.conversationId))
+        assertFalse(harness.repository.hasCachedBaselineForTest(harness.conversationId))
+    }
+
+    @Test
+    fun `concurrent clean read after partial read does not allow stale partial copy to delete hidden row on persist`() = runBlocking {
+        val harness = createLoadHarness(
+            nodeCount = 64,
+            failBatchAtOffsets = setOf(0),
+            oversizedRowIndices = setOf(17),
+        )
+        val hiddenId = harness.rows[17].id
+
+        // Reader A loads at rev=1 and skips oversized row #17
+        val partialCopyA = harness.repository.getConversationById(harness.conversationId)!!
+        assertEquals(63, partialCopyA.messageNodes.size)
+        assertTrue(harness.repository.isDirtyConversation(harness.conversationId))
+
+        // Transient failure clears -> Reader B loads all 64 rows cleanly at the SAME version (rev=1),
+        // clearing the global dirty flag and seeding a 64-node baseline
+        harness.failBatchAtOffsets.clear()
+        harness.oversizedIds.clear()
+        val completeCopyB = harness.repository.getConversationById(harness.conversationId)!!
+        assertEquals(64, completeCopyB.messageNodes.size)
+        assertFalse("Complete read B cleared global dirty state", harness.repository.isDirtyConversation(harness.conversationId))
+        assertTrue(harness.repository.hasCachedBaselineForTest(harness.conversationId))
+
+        // Reader A now edits node #0 on its stale 63-row copy and persists -> MUST NOT delete hidden row #17!
+        val editedA0 = partialCopyA.messageNodes[0].copy(messages = listOf(UIMessage.user("edited-by-A-v1")))
+        val updatedNodesA1 = partialCopyA.messageNodes.toMutableList().apply { this[0] = editedA0 }
+        val revAfterA1 = harness.repository.persistConversationCas(partialCopyA.copy(messageNodes = updatedNodesA1))
+        assertEquals(2L, revAfterA1)
+        assertTrue("Hidden row #17 must survive stale partial persist", harness.rows.any { it.id == hiddenId })
+        assertEquals(64, harness.rows.size)
+        assertTrue("Must not invoke deleteByIds for hidden row", harness.deletedNodeIds.isEmpty())
+
+        // Chained edit on A's rev=2 copy must also continue protecting hidden row #17
+        val editedA1 = updatedNodesA1[1].copy(messages = listOf(UIMessage.user("edited-by-A-v2")))
+        val updatedNodesA2 = updatedNodesA1.toMutableList().apply { this[1] = editedA1 }
+        val revAfterA2 = harness.repository.persistConversationCas(
+            partialCopyA.copy(revision = revAfterA1, messageNodes = updatedNodesA2),
+        )
+        assertEquals(3L, revAfterA2)
+        assertTrue("Hidden row #17 must survive chained partial persist", harness.rows.any { it.id == hiddenId })
+        assertEquals(64, harness.rows.size)
+        assertTrue(harness.deletedNodeIds.isEmpty())
+    }
+
+    @Test
+    fun `rolled back write transaction does not pollute or clear dirty conversation state`() = runBlocking {
+        val harness = createLoadHarness(
+            nodeCount = 10,
+            failBatchAtOffsets = setOf(0),
+            oversizedRowIndices = setOf(3),
+        )
+
+        val partial = harness.repository.getConversationById(harness.conversationId)!!
+        assertTrue(harness.repository.isDirtyConversation(harness.conversationId))
+
+        // Attempt a write with stale revision -> CAS fails and transaction rolls back
+        try {
+            harness.repository.persistConversationCas(partial.copy(revision = 999L, title = "stale"))
+            fail("Expected MutationConflictException")
+        } catch (_: MutationConflictException) {
+            // Expected
+        }
+        assertTrue("Rolled-back write must keep conversation dirty", harness.repository.isDirtyConversation(harness.conversationId))
+    }
+
     private class LoadHarness(
         val conversationId: Uuid,
         val rows: MutableList<MessageNodeEntity>,
         val repository: ConversationRepository,
-    )
+        val failBatchAtOffsets: MutableSet<Int>,
+        val oversizedIds: MutableSet<String>,
+        val deletedNodeIds: MutableList<String>,
+    ) {
+        var activePathCalls: Int = 0
+        var originalPathCalls: Int = 0
+        var firstPageKeyFallbackCalls: Int = 0
+    }
 
     private fun createLoadHarness(
         nodeCount: Int,
         failBatchAtOffsets: Set<Int> = emptySet(),
         oversizedRowIndices: Set<Int> = emptySet(),
         throwOnRowIndex: Pair<Int, Throwable>? = null,
+        customNodeIndices: List<Int>? = null,
+        hasReplyTails: Boolean = false,
+        parkedRowIndices: Set<Int> = emptySet(),
+        failKeyPageAtOffsetsAndLimits: Set<Pair<Int, Int>> = emptySet(),
+        failOffsetKeyAt: Set<Int> = emptySet(),
     ): LoadHarness {
         val conversationId = Uuid.random()
         val assistantId = Uuid.random()
@@ -356,13 +521,43 @@ class MessageNodePageReadTest {
             MessageNodeEntity(
                 id = Uuid.random().toString(),
                 conversationId = conversationId.toString(),
-                nodeIndex = idx,
+                nodeIndex = customNodeIndices?.get(idx) ?: idx,
                 messages = JsonInstant.encodeToString(listOf(UIMessage.user("msg-$idx"))),
                 selectIndex = 0,
             )
         }
+        var nextRowId = 0L
+        val rowIdById = LinkedHashMap<String, Long>(nodeCount * 2)
+        for (entity in rows) {
+            rowIdById[entity.id] = ++nextRowId
+        }
+        val mutableFailBatchOffsets = failBatchAtOffsets.toMutableSet()
         val oversizedIds = oversizedRowIndices.mapTo(HashSet()) { rows[it].id }
+        val parkedIds = parkedRowIndices.mapTo(HashSet()) { rows[it].id }
         val customThrowId = throwOnRowIndex?.let { rows[it.first].id to it.second }
+        val deletedNodeIds = mutableListOf<String>()
+        lateinit var harness: LoadHarness
+
+        fun orderedKeyed(activeOnly: Boolean): List<MessageNodeDAO.KeyedMessageNode> =
+            rows
+                .filter { !activeOnly || it.id !in parkedIds }
+                .map { entity ->
+                    MessageNodeDAO.KeyedMessageNode(
+                        key = MessageNodeDAO.NodeCursorKey(
+                            nodeIndex = entity.nodeIndex.toLong(),
+                            rowId = rowIdById.getOrPut(entity.id) { ++nextRowId },
+                        ),
+                        entity = entity,
+                    )
+                }
+                .sortedWith(compareBy<MessageNodeDAO.KeyedMessageNode>({ it.key.nodeIndex }, { it.key.rowId }))
+
+        fun startIndexAfter(ordered: List<MessageNodeDAO.KeyedMessageNode>, lastIdx: Long, lastRowId: Long): Int {
+            val pos = ordered.indexOfFirst {
+                it.key.nodeIndex > lastIdx || (it.key.nodeIndex == lastIdx && it.key.rowId > lastRowId)
+            }
+            return if (pos < 0) ordered.size else pos
+        }
 
         val conversationDao = Proxy.newProxyInstance(
             ConversationDAO::class.java.classLoader,
@@ -371,7 +566,7 @@ class MessageNodePageReadTest {
             when (method.name) {
                 "getConversationById", "getConversationByIdIncludingDeleted" -> {
                     val id = args!![0] as String
-                    convEntity.takeIf { it.id == id }
+                    convEntity.takeIf { it.id == id }?.copy()?.also { it.hasReplyTails = hasReplyTails }
                 }
                 "updateCas" -> {
                     val expectedRev = args!![1] as Long
@@ -392,36 +587,96 @@ class MessageNodePageReadTest {
             arrayOf(MessageNodeDAO::class.java),
         ) { _, method, args ->
             when (method.name) {
+                "getActiveNodesFirstPage", "getOriginalNodesFirstPage" -> {
+                    val activeOnly = method.name == "getActiveNodesFirstPage"
+                    if (activeOnly) harness.activePathCalls++ else harness.originalPathCalls++
+                    val limit = args!![1] as Int
+                    if (0 in mutableFailBatchOffsets) throw newBlobTooBigException()
+                    orderedKeyed(activeOnly).take(limit)
+                }
+                "getActiveNodesAfter", "getOriginalNodesAfter" -> {
+                    val activeOnly = method.name == "getActiveNodesAfter"
+                    if (activeOnly) harness.activePathCalls++ else harness.originalPathCalls++
+                    val lastIdx = args!![1] as Long
+                    val lastRowId = args[2] as Long
+                    val limit = args[3] as Int
+                    val ordered = orderedKeyed(activeOnly)
+                    val start = startIndexAfter(ordered, lastIdx, lastRowId)
+                    if (start in mutableFailBatchOffsets) throw newBlobTooBigException()
+                    ordered.drop(start).take(limit)
+                }
+                "getActiveNodeKeysFirstPage", "getOriginalNodeKeysFirstPage" -> {
+                    val activeOnly = method.name == "getActiveNodeKeysFirstPage"
+                    harness.firstPageKeyFallbackCalls++
+                    val limit = args!![1] as Int
+                    if ((0 to limit) in failKeyPageAtOffsetsAndLimits) throw newBlobTooBigException()
+                    orderedKeyed(activeOnly).take(limit).map { it.key }
+                }
+                "getActiveNodeKeysAfter", "getOriginalNodeKeysAfter" -> {
+                    val activeOnly = method.name == "getActiveNodeKeysAfter"
+                    val lastIdx = args!![1] as Long
+                    val lastRowId = args[2] as Long
+                    val limit = args[3] as Int
+                    val ordered = orderedKeyed(activeOnly)
+                    val start = startIndexAfter(ordered, lastIdx, lastRowId)
+                    if ((start to limit) in failKeyPageAtOffsetsAndLimits) throw newBlobTooBigException()
+                    ordered.drop(start).take(limit).map { it.key }
+                }
+                "getActiveNodeByKey", "getOriginalNodeByKey" -> {
+                    val activeOnly = method.name == "getActiveNodeByKey"
+                    val nodeIndex = args!![1] as Long
+                    val rowId = args[2] as Long
+                    val found = orderedKeyed(activeOnly).firstOrNull {
+                        it.key.nodeIndex == nodeIndex && it.key.rowId == rowId
+                    } ?: return@newProxyInstance null
+                    if (customThrowId != null && customThrowId.first == found.entity.id) throw customThrowId.second
+                    if (found.entity.id in oversizedIds) throw newBlobTooBigException()
+                    found
+                }
+                "countActiveNodes", "countOriginalNodes" -> {
+                    orderedKeyed(method.name == "countActiveNodes").size
+                }
+                "getActiveNodeKeyAtOffset", "getOriginalNodeKeyAtOffset" -> {
+                    val offset = args!![1] as Int
+                    if (offset in failOffsetKeyAt) throw IllegalStateException("corrupt key at offset=$offset")
+                    orderedKeyed(method.name == "getActiveNodeKeyAtOffset").getOrNull(offset)?.key
+                }
+                "tails" -> emptyList<Any>()
                 "getNodesOfConversationPaged" -> {
                     val limit = args!![1] as Int
                     val offset = args[2] as Int
-                    if (offset in failBatchAtOffsets) {
-                        throw newBlobTooBigException()
-                    }
-                    rows.sortedBy { it.nodeIndex }.drop(offset).take(limit)
+                    if (offset in mutableFailBatchOffsets) throw newBlobTooBigException()
+                    orderedKeyed(activeOnly = true).map { it.entity }.drop(offset).take(limit)
                 }
                 "getNodeIdsOfConversationPaged" -> {
                     val limit = args!![1] as Int
                     val offset = args[2] as Int
-                    rows.sortedBy { it.nodeIndex }.drop(offset).take(limit).map { it.id }
+                    orderedKeyed(activeOnly = true).map { it.entity.id }.drop(offset).take(limit)
                 }
                 "getNodeById" -> {
                     val nodeId = args!![1] as String
-                    if (customThrowId != null && customThrowId.first == nodeId) {
-                        throw customThrowId.second
-                    }
-                    if (nodeId in oversizedIds) {
-                        throw newBlobTooBigException()
-                    }
-                    rows.firstOrNull { it.id == nodeId }
+                    if (customThrowId != null && customThrowId.first == nodeId) throw customThrowId.second
+                    if (nodeId in oversizedIds) throw newBlobTooBigException()
+                    rows.firstOrNull { it.id == nodeId && it.id !in parkedIds }
                 }
                 "upsertChangedNodes", "insertAll" -> {
                     @Suppress("UNCHECKED_CAST")
                     val incoming = args!![0] as List<MessageNodeEntity>
                     for (entity in incoming) {
                         val idx = rows.indexOfFirst { it.id == entity.id }
-                        if (idx >= 0) rows[idx] = entity else rows.add(entity)
+                        if (idx >= 0) rows[idx] = entity else {
+                            rows.add(entity)
+                            rowIdById.getOrPut(entity.id) { ++nextRowId }
+                        }
                     }
+                    Unit
+                }
+                "deleteByIds" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val ids = args!![1] as List<String>
+                    deletedNodeIds += ids
+                    val idSet = ids.toSet()
+                    rows.removeAll { it.id in idSet }
                     Unit
                 }
                 "deleteByConversation" -> fail("dirty conversation must never call deleteByConversation")
@@ -457,7 +712,15 @@ class MessageNodePageReadTest {
             filesManager = filesManager,
             messageFtsManager = MessageFtsManager(db),
         )
-        return LoadHarness(conversationId, rows, repo)
+        harness = LoadHarness(
+            conversationId = conversationId,
+            rows = rows,
+            repository = repo,
+            failBatchAtOffsets = mutableFailBatchOffsets,
+            oversizedIds = oversizedIds,
+            deletedNodeIds = deletedNodeIds,
+        )
+        return harness
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -489,6 +752,7 @@ class MessageNodePageReadTest {
         @Suppress("OVERRIDE_DEPRECATION")
         override fun endTransaction() { txDepth-- }
         override fun inTransaction(): Boolean = txDepth > 0
+        override val isOpen: Boolean get() = true
         override fun clearAllTables() = Unit
         override fun createInvalidationTracker(): InvalidationTracker =
             InvalidationTracker(this, emptyMap(), emptyMap(), "conversationentity")

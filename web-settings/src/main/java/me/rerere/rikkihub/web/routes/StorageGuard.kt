@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.web.routes
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -536,17 +537,19 @@ internal class StorageDeleter(
             return StorageDeleteOutcome.Protected(outerReasons.sortedBy { it.ordinal }.map { it.wireName })
         }
 
-        // 2) 锁内：最后一次 in-memory 复查 + 租约复查 + 删盘（同一临界区）
+        // 2) 锁内：最后一次 in-memory 复查 + 租约复查 + 删盘（同一临界区，下沉 Dispatchers.IO）
         var innerProtected: List<String>? = null
-        val leaseOutcome = registry.withLeaseLock {
-            val recheck = evaluator.evaluateInMemory(
-                facts.copy(leaseExpiresAt = registry.leaseExpiry(entity.relativePath))
-            )
-            if (recheck.isNotEmpty()) {
-                innerProtected = recheck.sortedBy { it.ordinal }.map { it.wireName }
-                null
-            } else {
-                registry.guardedDeleteIfUnleased(entity.relativePath, file)
+        val leaseOutcome = withContext(Dispatchers.IO) {
+            registry.withLeaseLock {
+                val recheck = evaluator.evaluateInMemory(
+                    facts.copy(leaseExpiresAt = registry.leaseExpiry(entity.relativePath))
+                )
+                if (recheck.isNotEmpty()) {
+                    innerProtected = recheck.sortedBy { it.ordinal }.map { it.wireName }
+                    null
+                } else {
+                    registry.guardedDeleteIfUnleased(entity.relativePath, file)
+                }
             }
         }
 

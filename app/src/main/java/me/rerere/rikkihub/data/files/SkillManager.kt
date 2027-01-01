@@ -5,6 +5,7 @@ import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.security.MessageDigest
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -72,12 +73,73 @@ class SkillManager internal constructor(
         return (users + builtins).distinctBy { it.name }
     }
 
-    private fun listCatalog(root: File, builtin: Boolean): List<SkillMetadata> {
+    /**
+     * Single-pass catalog + enabled skill file digest snapshot on [Dispatchers.IO].
+     * Reuses the `SKILL.md` bytes read during frontmatter parsing so `ChatToolFactory.createSnapshot`
+     * avoids scanning and hashing skill directories twice within the same assembly.
+     */
+    suspend fun catalogSnapshot(readOnly: Boolean, enabled: Set<String>): SkillCatalogSnapshot =
+        withContext(Dispatchers.IO) {
+            fun scan(): SkillCatalogSnapshot {
+                val skillMdDigests = HashMap<String, String>()
+                val skills = if (readOnly) {
+                    val userDir = filesRoot.resolve(FileFolders.SKILLS)
+                    val users = if (userDir.isDirectory) listCatalogWithDigests(userDir, false, skillMdDigests) else emptyList()
+                    val builtinRoot = File(filesRoot, FileFolders.BUILTIN_SKILLS)
+                    val builtins = if (builtinRoot.isDirectory) listCatalogWithDigests(builtinRoot, true, skillMdDigests) else emptyList()
+                    (users + builtins).distinctBy { it.name }
+                } else {
+                    val users = listCatalogWithDigests(getSkillsDir(), false, skillMdDigests)
+                    val builtinRoot = runCatching { ensureBuiltins() }.getOrElse {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        Log.w(TAG, "Builtin publication failed; will retry", it)
+                        File(filesRoot, FileFolders.BUILTIN_SKILLS)
+                    }
+                    (users + listCatalogWithDigests(builtinRoot, true, skillMdDigests)).distinctBy { it.name }
+                }
+                if (enabled.isEmpty()) {
+                    return SkillCatalogSnapshot(
+                        skills = skills,
+                        enabledSkills = emptyList(),
+                        fileDigests = emptyMap(),
+                    )
+                }
+                val enabledSkills = skills.sortedBy { it.isBuiltin }.distinctBy { it.name }
+                    .filter { it.name in enabled }
+                val fileDigests = enabledSkills.associate { skill ->
+                    val canonicalDir = runCatching { skill.skillDir.canonicalPath }.getOrDefault(skill.skillDir.absolutePath)
+                    val cachedSkillMd = skillMdDigests[canonicalDir]
+                    skill.name to skill.filesForProjection(Int.MAX_VALUE).associate { entry ->
+                        val hash = if (entry.path == "SKILL.md" && cachedSkillMd != null) {
+                            cachedSkillMd
+                        } else {
+                            sha256FileNoFollow(entry.file)
+                        }
+                        entry.path to hash
+                    }
+                }
+                return SkillCatalogSnapshot(
+                    skills = skills,
+                    enabledSkills = enabledSkills,
+                    fileDigests = fileDigests,
+                )
+            }
+            if (readOnly) scan() else BuiltinSkillPublisher.locked(filesRoot) { scan() }
+        }
+
+    private fun listCatalog(root: File, builtin: Boolean): List<SkillMetadata> =
+        listCatalogWithDigests(root, builtin, null)
+
+    private fun listCatalogWithDigests(
+        root: File,
+        builtin: Boolean,
+        skillMdDigests: MutableMap<String, String>?,
+    ): List<SkillMetadata> {
         if (root.canonicalFile != root.absoluteFile.normalize()) return emptyList()
         return listSkillDirs(root).sortedBy { it.name }.mapNotNull { dir ->
             val skillFile = SkillPaths.resolveSkillFile(dir, "SKILL.md") ?: return@mapNotNull null
             if (!skillFile.isFile) return@mapNotNull null
-            parseSkillFile(skillFile, dir, builtin)
+            parseSkillFile(skillFile, dir, builtin, skillMdDigests)
         }
     }
 
@@ -299,12 +361,21 @@ class SkillManager internal constructor(
         java.nio.file.Files.createTempDirectory(skillsRoot.toPath(), ".skill-$suffix-").toFile()
     }.getOrNull()
 
-    private fun parseSkillFile(skillFile: File, skillDir: File, builtin: Boolean = false): SkillMetadata? {
+    private fun parseSkillFile(
+        skillFile: File,
+        skillDir: File,
+        builtin: Boolean = false,
+        skillMdDigests: MutableMap<String, String>? = null,
+    ): SkillMetadata? {
         return runCatching {
-            val content = skillFile.readText()
+            val bytes = Files.newInputStream(skillFile.toPath(), NOFOLLOW_LINKS).use { it.readBytes() }
+            val content = bytes.toString(Charsets.UTF_8)
             val frontmatter = SkillFrontmatterParser.parse(content)
             val name = frontmatter["name"]?.takeIf { it.isNotBlank() } ?: return null
             val description = frontmatter["description"]?.takeIf { it.isNotBlank() } ?: return null
+            if (skillMdDigests != null) {
+                skillMdDigests[skillDir.canonicalPath] = sha256Bytes(bytes)
+            }
             SkillMetadata(
                 name = when {
                     !builtin -> userKey(name)
@@ -321,7 +392,29 @@ class SkillManager internal constructor(
             null
         }
     }
+
+    private fun sha256Bytes(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+
+    private fun sha256FileNoFollow(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(file.toPath(), NOFOLLOW_LINKS).use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().toHexString()
+    }
 }
+
+data class SkillCatalogSnapshot(
+    val skills: List<SkillMetadata>,
+    val enabledSkills: List<SkillMetadata>,
+    val fileDigests: Map<String, Map<String, String>>,
+)
 
 data class SkillMetadata(
     val name: String,

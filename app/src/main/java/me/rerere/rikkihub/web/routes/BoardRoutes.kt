@@ -18,6 +18,8 @@ import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -300,11 +302,44 @@ fun Route.boardRuntimePublicRoutes(context: Context) {
 }
 
 internal fun Route.boardRuntimePublicRoutes(readBoardAsset: (String) -> ByteArray?) {
-    val cachedBoardHtml by lazy {
-        readBoardAsset("board.html")?.toString(Charsets.UTF_8)
-            ?: error("Missing board/board.html asset")
+    val cacheMutex = Mutex()
+    val cachedBoardHtml = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    val cachedAllowedPaths = java.util.concurrent.atomic.AtomicReference<Set<String>?>(null)
+    val cachedIndexHtml = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    val cachedEditorHtml = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    suspend fun loadBoardHtml(): String {
+        cachedBoardHtml.get()?.let { return it }
+        return cacheMutex.withLock {
+            cachedBoardHtml.get()?.let { return@withLock it }
+            val loaded = withContext(Dispatchers.IO) {
+                readBoardAsset("board.html")?.toString(Charsets.UTF_8)
+                    ?: error("Missing board/board.html asset")
+            }
+            cachedBoardHtml.set(loaded)
+            loaded
+        }
     }
-    val allowedPaths by lazy { boardRuntimeAllowedPaths(cachedBoardHtml, includeMapEditor = true) }
+
+    suspend fun loadAllowedPaths(): Set<String> {
+        cachedAllowedPaths.get()?.let { return it }
+        val html = loadBoardHtml()
+        return cacheMutex.withLock {
+            cachedAllowedPaths.get()?.let { return@withLock it }
+            boardRuntimeAllowedPaths(html, includeMapEditor = true).also { cachedAllowedPaths.set(it) }
+        }
+    }
+
+    suspend fun loadRuntimeHtml(includeMapEditor: Boolean): String {
+        val holder = if (includeMapEditor) cachedEditorHtml else cachedIndexHtml
+        holder.get()?.let { return it }
+        val html = loadBoardHtml()
+        return cacheMutex.withLock {
+            holder.get()?.let { return@withLock it }
+            buildWebBoardRuntimeHtml(html, includeMapEditor = includeMapEditor).also { holder.set(it) }
+        }
+    }
+
     route("/board/runtime") {
         // A separate opaque document keeps panel scripts out of the host document's script policy.
         get("/panel.html") {
@@ -327,12 +362,12 @@ internal fun Route.boardRuntimePublicRoutes(readBoardAsset: (String) -> ByteArra
             )
         }
         for ((path, editor) in listOf("/index.html" to false, "/editor.html" to true)) {
-            val runtimeIndexHtml by lazy { buildWebBoardRuntimeHtml(cachedBoardHtml, includeMapEditor = editor) }
             get(path) {
+                val html = loadRuntimeHtml(includeMapEditor = editor)
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 call.response.header("Content-Security-Policy", WEB_BOARD_RUNTIME_CSP)
                 call.respondText(
-                    text = runtimeIndexHtml,
+                    text = html,
                     contentType = ContentType.Text.Html.withCharset(Charsets.UTF_8),
                 )
             }
@@ -341,10 +376,10 @@ internal fun Route.boardRuntimePublicRoutes(readBoardAsset: (String) -> ByteArra
         get("/{path...}") {
             val relativePath = call.pathParameters.getAll("path")?.joinToString("/")
                 ?: throw NotFoundException("Runtime asset not found")
-            if (relativePath !in allowedPaths) {
+            if (relativePath !in loadAllowedPaths()) {
                 throw NotFoundException("Runtime asset not found")
             }
-            val bytes = readBoardAsset(relativePath)
+            val bytes = withContext(Dispatchers.IO) { readBoardAsset(relativePath) }
                 ?: throw NotFoundException("Runtime asset not found")
             val contentType = when (relativePath.substringAfterLast('.', "").lowercase()) {
                 "js" -> ContentType.Text.JavaScript.withCharset(Charsets.UTF_8)

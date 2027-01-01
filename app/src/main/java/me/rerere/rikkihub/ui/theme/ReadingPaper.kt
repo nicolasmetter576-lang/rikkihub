@@ -51,6 +51,8 @@ internal data class ReadingPaper(
     val missingImage: Boolean = false,
     val rendering: Boolean = false,
     val bitmap: ImageBitmap? = null,
+    val tiled: Boolean = false,
+    val opaqueBitmap: Boolean = false,
     val sourceSize: IntSize = IntSize.Zero,
     internal val sharePreset: ReadingPreset? = null,
     internal val viewport: IntSize = IntSize.Zero,
@@ -273,8 +275,32 @@ private fun fibers(cotton: Boolean): FloatArray {
 }
 
 private val renderDispatcher = Dispatchers.Default.limitedParallelism(1)
-private data class SurfaceKey(val preset: ReadingPreset, val size: IntSize, val density: Float)
+private data class SurfaceKey(
+    val preset: ReadingPreset,
+    val size: IntSize,
+    val density: Float,
+    val allowTiled: Boolean = true,
+)
 private val surfaces = linkedMapOf<SurfaceKey, WeakReference<ReadingPaper>>()
+
+internal fun readingPaperTileDimensions(
+    photo: Boolean,
+    viewport: IntSize,
+    density: Float,
+): IntSize {
+    if (photo) return viewport
+    val period = (GRAIN_SIZE * density / 1.5f).roundToInt().coerceAtLeast(1)
+    return IntSize(
+        minOf(period, viewport.width).coerceAtLeast(1),
+        minOf(period, viewport.height).coerceAtLeast(1),
+    )
+}
+
+internal fun shouldUseTiledReadingPaper(
+    tileSize: IntSize,
+    viewport: IntSize,
+    allowTiled: Boolean,
+): Boolean = allowTiled && (tileSize.width < viewport.width || tileSize.height < viewport.height)
 
 private fun rasterSize(size: IntSize): IntSize {
     val scale = minOf(1f, 2048f / maxOf(size.width, size.height), sqrt(2_560_000f / size.width / size.height))
@@ -305,6 +331,7 @@ internal suspend fun renderReadingPaper(
     size: IntSize,
     density: Float,
     strongBlack: Boolean = false,
+    allowTiled: Boolean = true,
 ): ReadingPaper {
     val plain = plainReadingPaper(preset, strongBlack)
     if (strongBlack || size.width <= 0 || size.height <= 0) return plain
@@ -313,7 +340,12 @@ internal suspend fun renderReadingPaper(
     val strength = if (style.paper) style.strength.toFloat() else 0f
     if (picture == null && strength == 0f) return plain
     val viewport = rasterSize(size)
-    val key = SurfaceKey(preset, viewport, density * maxOf(viewport.width, viewport.height) / maxOf(size.width, size.height))
+    val key = SurfaceKey(
+        preset = preset,
+        size = viewport,
+        density = density * maxOf(viewport.width, viewport.height) / maxOf(size.width, size.height),
+        allowTiled = allowTiled,
+    )
     return withContext(renderDispatcher) {
         surfaces[key]?.get()?.let { return@withContext it }
         val source = picture?.asset?.let { ReadingFiles.image(context, it) }
@@ -357,12 +389,13 @@ private suspend fun composite(
     source: Bitmap?,
     requestedStrength: Float,
 ): ReadingPaper {
-    val (preset, viewport, density) = key
+    val (preset, viewport, density, allowTiled) = key
     val picture = preset.composition
     val photo = source != null && picture != null
     val period = (GRAIN_SIZE * density / 1.5f).roundToInt().coerceAtLeast(1)
-    val w = if (photo) viewport.width else minOf(period, viewport.width)
-    val h = if (photo) viewport.height else minOf(period, viewport.height)
+    val tileSize = readingPaperTileDimensions(photo, viewport, density)
+    val w = tileSize.width
+    val h = tileSize.height
     val output = if (photo) {
         picture.position(source, viewport, picture.bounds(base.sourceSize, viewport))
     } else {
@@ -469,17 +502,22 @@ private suspend fun composite(
                 output.recycle()
                 return base.copy(opacity = opacity, strength = strength)
             }
-            val bitmap = if (w == viewport.width && h == viewport.height) output else {
-                val tiled = Bitmap.createBitmap(viewport.width, viewport.height, Bitmap.Config.ARGB_8888)
-                Canvas(tiled).drawPaint(Paint().apply { shader = BitmapShader(output, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT) })
+            val isSubViewportTile = w < viewport.width || h < viewport.height
+            val useTiled = shouldUseTiledReadingPaper(tileSize, viewport, allowTiled)
+            val bitmap = if (!isSubViewportTile || useTiled) {
+                output
+            } else {
+                val expanded = Bitmap.createBitmap(viewport.width, viewport.height, Bitmap.Config.ARGB_8888)
+                Canvas(expanded).drawPaint(Paint().apply { shader = BitmapShader(output, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT) })
                 output.recycle()
-                tiled
+                expanded
             }
             return base.copy(
                 minContrast = worst, minLuminance = min, maxLuminance = max,
                 minRgb = Color(minRed, minGreen, minBlue), maxRgb = Color(maxRed, maxGreen, maxBlue),
                 weakest = spot.takeIf { min != max }, opacity = opacity, strength = strength,
-                bitmap = bitmap.asImageBitmap(), sharePreset = preset.takeIf { visible },
+                bitmap = bitmap.asImageBitmap(), tiled = useTiled, opaqueBitmap = true,
+                sharePreset = preset.takeIf { visible },
             ).markers(preset.style)
         }
     } catch (failure: Throwable) {

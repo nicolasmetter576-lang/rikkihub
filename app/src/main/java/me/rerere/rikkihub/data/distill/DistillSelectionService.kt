@@ -318,16 +318,46 @@ class DistillSelectionService(
     private val dao: DistillDao get() = database.distillDao()
     val processToken: String = Uuid.random().toString()
 
-    // Lock ordering: reconcileMutex -> runsMutex (never reversed).
+    // Lock ordering: reconcileMutex -> shards[0..31] ascending -> Room (never reversed).
+    // Normal single-style requests: ensureReconciled() returns -> shardForStyle(styleId).mutex -> Room.
     private val reconcileMutex = Mutex()
-    private val runsMutex = Mutex()
+    private val shards = Array(SELECTION_SHARD_COUNT) { StyleShard(it) }
     @Volatile
     private var reconciledGeneration: String? = null
 
-    private val activeRuns = LinkedHashMap<String, ActiveRun>()
-    private val activeHandoffs = LinkedHashMap<String, ActiveHandoff>()
     private val activeRunIds = ConcurrentHashMap.newKeySet<String>()
     private val liveStates = MutableStateFlow<Map<String, DistillSelectionState>>(emptyMap())
+
+    private class StyleShard(val index: Int) {
+        val mutex = Mutex()
+        val activeRuns = LinkedHashMap<String, ActiveRun>()
+        val activeHandoffs = LinkedHashMap<String, ActiveHandoff>()
+    }
+
+    private fun shardForStyle(styleId: String): StyleShard = shards[selectionShardIndex(styleId)]
+
+    private suspend fun <T> withAllShardsLocked(block: suspend () -> T): T {
+        var acquired = 0
+        try {
+            while (acquired < shards.size) {
+                shards[acquired].mutex.lock()
+                acquired++
+            }
+            return block()
+        } finally {
+            for (i in acquired - 1 downTo 0) {
+                shards[i].mutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun resolveStyleIdForWork(workId: String): String? =
+        dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }?.styleId
+
+    private suspend fun resolveStyleIdForReuse(operationId: String, sourceWorkId: String): String? {
+        dao.getWork(operationId)?.takeIf { it.kind == DistillWorkKind.SELECTION }?.styleId?.let { return it }
+        return dao.getWork(sourceWorkId)?.takeIf { it.kind == DistillWorkKind.SELECTION }?.styleId
+    }
 
     private class ActiveRun(
         val workId: String,
@@ -569,11 +599,12 @@ class DistillSelectionService(
         val builtIns = templateLoader.loadBuiltIns()
         val fingerprint = computeStartFingerprint(request)
 
+        val shard = shardForStyle(request.styleId)
         var outcome: DistillSelectionStartResult? = null
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
@@ -597,7 +628,7 @@ class DistillSelectionService(
                         DistillSelectionStartResult.Accepted(state, reusedExisting = true)
                     }
                     is TxStartOutcome.Created -> {
-                        val state = launchRunLocked(txResult.checkpoint, txResult.seq)
+                        val state = launchRunLocked(shard, txResult.checkpoint, txResult.seq)
                         DistillSelectionStartResult.Accepted(state, reusedExisting = false)
                     }
                 }
@@ -616,12 +647,15 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
                 val tx = database.withTransaction {
-                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == styleId }
                         ?: return@withTransaction TxActionOutcome.NotFound
                     val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
 
@@ -707,7 +741,7 @@ class DistillSelectionService(
                     val savedSeq = saveCheckpointInTx(row, next, now)
                     TxActionOutcome.Saved(next, savedSeq, launchAfter = next.status == DistillSelectionStatus.RUNNING)
                 }
-                finalizeActionLocked(workId, tx)
+                finalizeActionLocked(shard, workId, tx)
             }
         }
         outcome
@@ -724,13 +758,16 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
-                val activeRun = activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
+                val activeRun = shard.activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
                 val tx = database.withTransaction {
-                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == styleId }
                         ?: return@withTransaction TxActionOutcome.NotFound
                     val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
                     if (operationId.isNotBlank() && operationId in checkpoint.appliedOperationIds) {
@@ -740,7 +777,7 @@ class DistillSelectionService(
                         return@withTransaction TxActionOutcome.Conflict(checkpoint, row.seq)
                     }
                     if (checkpoint.status == DistillSelectionStatus.HANDING_OFF ||
-                        workId in activeHandoffs ||
+                        workId in shard.activeHandoffs ||
                         activeRun?.handoffStarted?.get() == true ||
                         activeRun?.proceedRequested?.get() == true
                     ) {
@@ -768,7 +805,7 @@ class DistillSelectionService(
                     }
                     TxActionOutcome.Saved(next, savedSeq, launchAfter = false)
                 }
-                finalizeActionLocked(workId, tx)
+                finalizeActionLocked(shard, workId, tx)
             }
         }
         outcome
@@ -784,14 +821,17 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
             toCancel = null
-            outcome = runsMutex.withLock {
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
-                val activeRun = activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
+                val activeRun = shard.activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
                 val tx = database.withTransaction {
-                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == styleId }
                         ?: return@withTransaction TxActionOutcome.NotFound
                     val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
                     if (operationId.isNotBlank() && operationId in checkpoint.appliedOperationIds) {
@@ -804,7 +844,7 @@ class DistillSelectionService(
                         return@withTransaction TxActionOutcome.Saved(checkpoint, row.seq, launchAfter = false)
                     }
                     if (checkpoint.status == DistillSelectionStatus.HANDING_OFF ||
-                        workId in activeHandoffs ||
+                        workId in shard.activeHandoffs ||
                         activeRun?.handoffStarted?.get() == true ||
                         activeRun?.proceedRequested?.get() == true
                     ) {
@@ -832,7 +872,7 @@ class DistillSelectionService(
                         TxActionOutcome.Saved(next, savedSeq, launchAfter = false)
                     }
                 }
-                finalizeActionLocked(workId, tx)
+                finalizeActionLocked(shard, workId, tx)
             }
         }
         toCancel?.cancel(CancellationException("distill_selection_stopped"))
@@ -850,12 +890,15 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
                 val tx = database.withTransaction {
-                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == styleId }
                         ?: return@withTransaction TxActionOutcome.NotFound
                     val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
                     if (request.operationId.isNotBlank() && request.operationId in checkpoint.appliedOperationIds) {
@@ -1001,7 +1044,7 @@ class DistillSelectionService(
                     val savedSeq = saveCheckpointInTx(row, next, now)
                     TxActionOutcome.Saved(next, savedSeq, launchAfter = true)
                 }
-                finalizeActionLocked(workId, tx)
+                finalizeActionLocked(shard, workId, tx)
             }
         }
         outcome
@@ -1018,12 +1061,15 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
                 val tx = database.withTransaction {
-                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == styleId }
                         ?: return@withTransaction TxActionOutcome.NotFound
                     val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
                     if (request.operationId.isNotBlank() && request.operationId in checkpoint.appliedOperationIds) {
@@ -1097,7 +1143,7 @@ class DistillSelectionService(
                     val savedSeq = saveCheckpointInTx(row, next, now)
                     TxActionOutcome.Saved(next, savedSeq, launchAfter = true)
                 }
-                finalizeActionLocked(workId, tx)
+                finalizeActionLocked(shard, workId, tx)
             }
         }
         outcome
@@ -1108,6 +1154,7 @@ class DistillSelectionService(
     private sealed interface ProceedStep1 {
         data class Done(val result: DistillSelectionActionResult) : ProceedStep1
         data class Ready(
+            val styleId: String,
             val toCancel: Job?,
             val cancelledRun: ActiveRun?,
             val preCancelSeq: Long,
@@ -1129,11 +1176,17 @@ class DistillSelectionService(
         while (step1 == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            step1 = runsMutex.withLock {
+            val styleId = resolveStyleIdForWork(workId)
+                ?: return@withContext DistillSelectionActionResult.NotFound(workId)
+            val shard = shardForStyle(styleId)
+            step1 = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val (row, checkpoint) = loadWorkPair(workId)
                     ?: return@withLock ProceedStep1.Done(DistillSelectionActionResult.NotFound(workId))
+                if (row.styleId != styleId) {
+                    return@withLock ProceedStep1.Done(DistillSelectionActionResult.NotFound(workId))
+                }
                 if (request.operationId.isNotBlank() && request.operationId in checkpoint.appliedOperationIds) {
                     val state = toPublicState(checkpoint, row.seq, inCurrentProcess = workId in activeRunIds)
                     publishState(state)
@@ -1149,14 +1202,14 @@ class DistillSelectionService(
                     publishState(state)
                     return@withLock ProceedStep1.Done(DistillSelectionActionResult.Updated(state, reusedExisting = false))
                 }
-                if (checkpoint.status == DistillSelectionStatus.HANDING_OFF || workId in activeHandoffs) {
+                if (checkpoint.status == DistillSelectionStatus.HANDING_OFF || workId in shard.activeHandoffs) {
                     val state = toPublicState(checkpoint, row.seq, inCurrentProcess = workId in activeRunIds)
                     publishState(state)
                     return@withLock ProceedStep1.Done(
                         DistillSelectionActionResult.Rejected(DistillSelectionErrorCodes.INVALID_STATE, state),
                     )
                 }
-                val activeRun = activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
+                val activeRun = shard.activeRuns[workId]?.takeIf { it.restoreGeneration == currentGen }
                 if (activeRun != null) {
                     if (activeRun.handoffStarted.get()) {
                         val state = toPublicState(checkpoint, row.seq, inCurrentProcess = true)
@@ -1178,6 +1231,7 @@ class DistillSelectionService(
                     activeRun.proceedRequested.set(true)
                     activeRun.stopRequested.set(true)
                     ProceedStep1.Ready(
+                        styleId = styleId,
                         toCancel = activeRun.coroutineJob,
                         cancelledRun = activeRun,
                         preCancelSeq = row.seq,
@@ -1190,6 +1244,7 @@ class DistillSelectionService(
                         return@withLock ProceedStep1.Done(DistillSelectionActionResult.Conflict(state))
                     }
                     ProceedStep1.Ready(
+                        styleId = styleId,
                         toCancel = null,
                         cancelledRun = null,
                         preCancelSeq = row.seq,
@@ -1201,7 +1256,7 @@ class DistillSelectionService(
         if (step1 is ProceedStep1.Done) return@withContext step1.result
         val readyStep1 = step1 as ProceedStep1.Ready
 
-        // Step 2: Cancel and join OUTSIDE runsMutex so persistTransition/finally never deadlock.
+        // Step 2: Cancel and join OUTSIDE shard.mutex so persistTransition/finally never deadlock.
         if (readyStep1.toCancel != null) {
             try {
                 readyStep1.toCancel.cancel(CancellationException("distill_selection_proceed_now"))
@@ -1216,7 +1271,8 @@ class DistillSelectionService(
 
         // Step 3: Re-verify generation/seq/status and freeze latest usable ranges atomically.
         var preparedHandoff: PreparedHandoff? = null
-        val step3Result: DistillSelectionActionResult = runsMutex.withLock {
+        val shard = shardForStyle(readyStep1.styleId)
+        val step3Result: DistillSelectionActionResult = shard.mutex.withLock {
             val currentGen = requireRestoreGeneration()
             if (currentGen != readyStep1.generation || reconciledGeneration != currentGen) {
                 val current = loadWorkState(workId)
@@ -1225,14 +1281,14 @@ class DistillSelectionService(
                     current,
                 )
             }
-            if (activeRuns[workId] != null || workId in activeHandoffs) {
+            if (shard.activeRuns[workId] != null || workId in shard.activeHandoffs) {
                 val current = loadWorkState(workId)
                     ?: return@withLock DistillSelectionActionResult.NotFound(workId)
                 return@withLock DistillSelectionActionResult.Conflict(current)
             }
             val now = clock()
             val tx = database.withTransaction {
-                val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                val row = dao.getWork(workId)?.takeIf { it.kind == DistillWorkKind.SELECTION && it.styleId == readyStep1.styleId }
                     ?: return@withTransaction TxActionOutcome.NotFound
                 val checkpoint = decodeCheckpointInTx(row) ?: return@withTransaction TxActionOutcome.NotFound
                 if (request.operationId.isNotBlank() && request.operationId in checkpoint.appliedOperationIds) {
@@ -1304,16 +1360,16 @@ class DistillSelectionService(
                         restoreGeneration = currentGen,
                         expectedSeq = savedSeq,
                     )
-                    activeHandoffs[workId] = handoffToken
+                    shard.activeHandoffs[workId] = handoffToken
                     activeRunIds.add(workId)
                     preparedHandoff = PreparedHandoff(next, handoffToken)
                 }
                 TxActionOutcome.Saved(next, savedSeq, launchAfter = false)
             }
-            finalizeActionLocked(workId, tx)
+            finalizeActionLocked(shard, workId, tx)
         }
 
-        // Step 4: Execute downstream handoff outside runsMutex if HANDING_OFF was claimed.
+        // Step 4: Execute downstream handoff outside shard.mutex if HANDING_OFF was claimed.
         val handoff = preparedHandoff
         if (handoff != null) {
             val handedOff = executeHandoff(handoff.checkpoint, handoff.token)
@@ -1402,7 +1458,18 @@ class DistillSelectionService(
         while (outcome == null) {
             currentCoroutineContext().ensureActive()
             ensureReconciled()
-            outcome = runsMutex.withLock {
+            val styleId = resolveStyleIdForReuse(request.operationId, request.sourceWorkId)
+            if (styleId == null) {
+                val existing = dao.getWork(request.operationId)
+                val code = if (existing != null && existing.kind != DistillWorkKind.SELECTION) {
+                    DistillErrorCodes.OPERATION_CONFLICT
+                } else {
+                    DistillSelectionErrorCodes.WORK_NOT_FOUND
+                }
+                return@withContext DistillSelectionStartResult.Rejected(code)
+            }
+            val shard = shardForStyle(styleId)
+            outcome = shard.mutex.withLock {
                 val currentGen = requireRestoreGeneration()
                 if (reconciledGeneration != currentGen) return@withLock null
                 val now = clock()
@@ -1425,7 +1492,7 @@ class DistillSelectionService(
                         DistillSelectionStartResult.Accepted(state, reusedExisting = true)
                     }
                     is TxStartOutcome.Created -> {
-                        val state = launchRunLocked(txResult.checkpoint, txResult.seq)
+                        val state = launchRunLocked(shard, txResult.checkpoint, txResult.seq)
                         DistillSelectionStartResult.Accepted(state, reusedExisting = false)
                     }
                 }
@@ -1515,31 +1582,34 @@ class DistillSelectionService(
             val currentGen = requireRestoreGeneration()
             val now = clock()
             val staleJobsToCancel = ArrayList<Job>()
-            val updated = runsMutex.withLock {
+            val updated = withAllShardsLocked {
                 val generationRotated = reconciledGeneration != null && reconciledGeneration != currentGen
-                val staleRunKeys = activeRuns.entries
-                    .filter { it.value.restoreGeneration != currentGen }
-                    .map { it.key }
-                for (key in staleRunKeys) {
-                    activeRuns.remove(key)?.let { stale ->
-                        stale.coroutineJob?.let { staleJobsToCancel.add(it) }
+                val heldRuns = HashSet<String>()
+                val heldHandoffs = HashSet<String>()
+                for (shard in shards) {
+                    val staleRunKeys = shard.activeRuns.entries
+                        .filter { it.value.restoreGeneration != currentGen }
+                        .map { it.key }
+                    for (key in staleRunKeys) {
+                        shard.activeRuns.remove(key)?.let { stale ->
+                            stale.coroutineJob?.let { staleJobsToCancel.add(it) }
+                        }
+                        if (key !in shard.activeHandoffs) activeRunIds.remove(key)
                     }
-                    if (key !in activeHandoffs) activeRunIds.remove(key)
-                }
-                val staleHandoffKeys = activeHandoffs.entries
-                    .filter { it.value.restoreGeneration != currentGen }
-                    .map { it.key }
-                for (key in staleHandoffKeys) {
-                    activeHandoffs.remove(key)
-                    if (key !in activeRuns) activeRunIds.remove(key)
+                    val staleHandoffKeys = shard.activeHandoffs.entries
+                        .filter { it.value.restoreGeneration != currentGen }
+                        .map { it.key }
+                    for (key in staleHandoffKeys) {
+                        shard.activeHandoffs.remove(key)
+                        if (key !in shard.activeRuns) activeRunIds.remove(key)
+                    }
+                    heldRuns.addAll(shard.activeRuns.keys)
+                    heldHandoffs.addAll(shard.activeHandoffs.keys)
                 }
                 if (generationRotated || reconciledGeneration != currentGen) {
                     // Evict all in-memory state from prior generations before re-reading DB.
                     liveStates.value = emptyMap()
                 }
-
-                val heldRuns = activeRuns.keys.toSet()
-                val heldHandoffs = activeHandoffs.keys.toSet()
                 val reconciled = database.withTransaction {
                     val rows = dao.listAllWorkByKind(DistillWorkKind.SELECTION)
                     val results = ArrayList<DistillSelectionState>()
@@ -1737,7 +1807,11 @@ class DistillSelectionService(
 
     // ---- Background execution loop ----
 
-    private fun launchRunLocked(checkpoint: DistillSelectionCheckpoint, seq: Long): DistillSelectionState {
+    private fun launchRunLocked(
+        shard: StyleShard,
+        checkpoint: DistillSelectionCheckpoint,
+        seq: Long,
+    ): DistillSelectionState {
         val run = ActiveRun(
             workId = checkpoint.workId,
             styleId = checkpoint.styleId,
@@ -1745,7 +1819,7 @@ class DistillSelectionService(
             expectedSeq = AtomicLong(seq),
             latestCheckpoint = checkpoint,
         )
-        activeRuns[checkpoint.workId] = run
+        shard.activeRuns[checkpoint.workId] = run
         activeRunIds.add(checkpoint.workId)
 
         val state = toPublicState(checkpoint, seq, inCurrentProcess = true)
@@ -1974,11 +2048,12 @@ class DistillSelectionService(
             withContext(NonCancellable) {
                 var removedRun = false
                 var stillInHandoff = false
-                runsMutex.withLock {
-                    if (activeRuns[run.workId] === run) {
-                        activeRuns.remove(run.workId)
+                val shard = shardForStyle(run.styleId)
+                shard.mutex.withLock {
+                    if (shard.activeRuns[run.workId] === run) {
+                        shard.activeRuns.remove(run.workId)
                         removedRun = true
-                        stillInHandoff = run.workId in activeHandoffs
+                        stillInHandoff = run.workId in shard.activeHandoffs
                         if (!stillInHandoff) {
                             activeRunIds.remove(run.workId)
                         }
@@ -3134,11 +3209,12 @@ class DistillSelectionService(
             withContext(NonCancellable) {
                 var removedHandoff = false
                 var stillRunning = false
-                runsMutex.withLock {
-                    if (activeHandoffs[token.workId] === token) {
-                        activeHandoffs.remove(token.workId)
+                val shard = shardForStyle(token.styleId)
+                shard.mutex.withLock {
+                    if (shard.activeHandoffs[token.workId] === token) {
+                        shard.activeHandoffs.remove(token.workId)
                         removedHandoff = true
-                        stillRunning = token.workId in activeRuns
+                        stillRunning = token.workId in shard.activeRuns
                         if (!stillRunning) {
                             activeRunIds.remove(token.workId)
                         }
@@ -3157,37 +3233,40 @@ class DistillSelectionService(
     private suspend fun persistHandoffResult(
         checkpoint: DistillSelectionCheckpoint,
         token: ActiveHandoff,
-    ): DistillSelectionState = runsMutex.withLock {
-        if (readRestoreGenerationOrNull() != token.restoreGeneration || activeHandoffs[token.workId] !== token) {
-            return@withLock loadLatestPublicStateOrFallback(checkpoint, token.expectedSeq)
-        }
-        val now = clock()
-        val persisted: Pair<DistillSelectionCheckpoint, Long>? = database.withTransaction {
-            val row = dao.getWork(checkpoint.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
-                ?: return@withTransaction null
-            if (row.processToken != processToken ||
-                row.restoreGeneration != token.restoreGeneration ||
-                row.seq != token.expectedSeq ||
-                row.status.lowercase(Locale.ROOT) != "handing_off"
-            ) {
-                return@withTransaction null
+    ): DistillSelectionState {
+        val shard = shardForStyle(token.styleId)
+        return shard.mutex.withLock {
+            if (readRestoreGenerationOrNull() != token.restoreGeneration || shard.activeHandoffs[token.workId] !== token) {
+                return@withLock loadLatestPublicStateOrFallback(checkpoint, token.expectedSeq)
             }
-            val dbCp = decodeCheckpointInTx(row)
-            val merged = checkpoint.copy(
-                appliedOperationIds = mergeAppliedOps(dbCp?.appliedOperationIds.orEmpty(), checkpoint.appliedOperationIds),
-                updatedAt = now,
-            )
-            val seq = saveCheckpointInTx(row, merged, now)
-            merged to seq
+            val now = clock()
+            val persisted: Pair<DistillSelectionCheckpoint, Long>? = database.withTransaction {
+                val row = dao.getWork(checkpoint.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    ?: return@withTransaction null
+                if (row.processToken != processToken ||
+                    row.restoreGeneration != token.restoreGeneration ||
+                    row.seq != token.expectedSeq ||
+                    row.status.lowercase(Locale.ROOT) != "handing_off"
+                ) {
+                    return@withTransaction null
+                }
+                val dbCp = decodeCheckpointInTx(row)
+                val merged = checkpoint.copy(
+                    appliedOperationIds = mergeAppliedOps(dbCp?.appliedOperationIds.orEmpty(), checkpoint.appliedOperationIds),
+                    updatedAt = now,
+                )
+                val seq = saveCheckpointInTx(row, merged, now)
+                merged to seq
+            }
+            if (persisted == null) {
+                return@withLock loadLatestPublicStateOrFallback(checkpoint, token.expectedSeq)
+            }
+            val state = toPublicState(persisted.first, persisted.second, inCurrentProcess = false)
+            if (readRestoreGenerationOrNull() == token.restoreGeneration) {
+                publishState(state)
+            }
+            state
         }
-        if (persisted == null) {
-            return@withLock loadLatestPublicStateOrFallback(checkpoint, token.expectedSeq)
-        }
-        val state = toPublicState(persisted.first, persisted.second, inCurrentProcess = false)
-        if (readRestoreGenerationOrNull() == token.restoreGeneration) {
-            publishState(state)
-        }
-        state
     }
 
     private suspend fun loadLatestPublicStateOrFallback(
@@ -3781,10 +3860,11 @@ class DistillSelectionService(
                 return code to existing.id
             }
         }
-        activeRuns.values.firstOrNull {
+        val shard = shardForStyle(styleId)
+        shard.activeRuns.values.firstOrNull {
             it.styleId == styleId && it.workId != excludeWorkId && it.restoreGeneration == currentGen
         }?.let { return DistillSelectionErrorCodes.SELECTION_ALREADY_ACTIVE to it.workId }
-        activeHandoffs.values.firstOrNull {
+        shard.activeHandoffs.values.firstOrNull {
             it.styleId == styleId && it.workId != excludeWorkId && it.restoreGeneration == currentGen
         }?.let { return DistillSelectionErrorCodes.SELECTION_ALREADY_ACTIVE to it.workId }
         return null
@@ -4072,7 +4152,7 @@ class DistillSelectionService(
      * - Merges hits fully covered by already-approved same-purpose candidates without re-review.
      * - Merges overlapping same-status same-purpose candidates while preserving distinct reasons.
      */
-    private fun ingestSearchHits(
+    internal fun ingestSearchHits(
         checkpoint: DistillSelectionCheckpoint,
         source: DistillSelectionFrozenSource,
         blockId: String?,
@@ -4080,150 +4160,15 @@ class DistillSelectionService(
         origin: DistillSelectionCandidateOrigin,
         hits: List<SelectorHitSpec>,
         segments: List<DistillSelectionSegmentRef>,
-    ): Pair<DistillSelectionCheckpoint, Int> {
-        if (!isAuthorizedPurpose(checkpoint, source, blockId)) {
-            return checkpoint to 0
-        }
-        val segById = segments.associateBy { it.segId }
-        val candidates = checkpoint.candidates.toMutableList()
-        var nextNum = checkpoint.nextCandidateNumber
-        var newHitCount = 0
-
-        val round = checkpoint.searchRounds.firstOrNull { it.roundIndex == roundIndex }
-        val needsReview = when (checkpoint.reviewMode) {
-            DistillSelectionReviewMode.AUTO -> false
-            // Review ALL initial search rounds across all sources/purposes once, never only roundIndex == 0.
-            DistillSelectionReviewMode.FIRST_ONLY ->
-                !checkpoint.initialReviewCompleted && round?.requestedByDistill != true
-            DistillSelectionReviewMode.EVERY_TIME -> true
-        }
-        val targetStatus = if (needsReview) DistillSelectionCandidateStatus.PENDING_REVIEW else DistillSelectionCandidateStatus.APPROVED
-
-        for (hit in hits) {
-            val firstSeg = segById[hit.first] ?: continue
-            val lastSeg = segById[hit.last] ?: continue
-            val rawSpan = DistillTextRange(firstSeg.start, lastSeg.end)
-            val authorizedParts = DistillSelectionProtocol.clampToAuthorized(listOf(rawSpan), source, checkpoint.exclusions)
-            if (authorizedParts.isEmpty()) continue
-
-            for (part in authorizedParts) {
-                val approvedRanges = DistillSelectionProtocol.normalizeUnion(
-                    candidates
-                        .filter {
-                            it.status == DistillSelectionCandidateStatus.APPROVED &&
-                                it.materialId == source.materialId &&
-                                it.blockId == blockId
-                        }
-                        .map { it.range },
-                )
-                val uncovered = DistillMaterialService.subtractRanges(listOf(part), approvedRanges)
-                if (uncovered.isEmpty()) {
-                    // Fully covered by already-approved candidate(s): enrich reasons without re-asking review.
-                    for (i in candidates.indices) {
-                        val existing = candidates[i]
-                        if (existing.status == DistillSelectionCandidateStatus.APPROVED &&
-                            existing.materialId == source.materialId &&
-                            existing.blockId == blockId &&
-                            DistillSelectionProtocol.overlaps(existing.range, part)
-                        ) {
-                            candidates[i] = mergeHitMetadata(existing, hit.description, hit.reason)
-                        }
-                    }
-                    continue
-                }
-
-                for (newRange in uncovered) {
-                    val merged = tryMergeIntoSameStatusCandidate(
-                        candidates = candidates,
-                        source = source,
-                        exclusions = checkpoint.exclusions,
-                        blockId = blockId,
-                        status = targetStatus,
-                        range = newRange,
-                        description = hit.description,
-                        reason = hit.reason,
-                    )
-                    if (!merged) {
-                        val (secIdx, secTitle) = DistillSelectionProtocol.sectionForOffset(source.sections, newRange.start)
-                        candidates.add(
-                            DistillSelectionCandidate(
-                                id = "c${nextNum++}",
-                                materialId = source.materialId,
-                                materialTitle = source.title,
-                                blockId = blockId,
-                                sectionIndex = secIdx,
-                                sectionTitle = secTitle,
-                                range = newRange,
-                                charLength = newRange.length,
-                                description = hit.description,
-                                reasons = listOfNotNull(hit.reason.takeIf { it.isNotBlank() }),
-                                origin = origin,
-                                status = targetStatus,
-                                isFocus = false,
-                                roundIndex = roundIndex,
-                            ),
-                        )
-                    }
-                    newHitCount++
-                }
-            }
-        }
-
-        return checkpoint.copy(
-            candidates = candidates,
-            nextCandidateNumber = nextNum,
-        ) to newHitCount
-    }
-
-    private fun tryMergeIntoSameStatusCandidate(
-        candidates: MutableList<DistillSelectionCandidate>,
-        source: DistillSelectionFrozenSource,
-        exclusions: List<DistillSelectionExclusion>,
-        blockId: String?,
-        status: DistillSelectionCandidateStatus,
-        range: DistillTextRange,
-        description: String,
-        reason: String,
-    ): Boolean {
-        val overlappingIndices = candidates.indices.filter { idx ->
-            val c = candidates[idx]
-            c.materialId == source.materialId &&
-                c.blockId == blockId &&
-                c.status == status &&
-                DistillSelectionProtocol.touchesOrOverlaps(c.range, range)
-        }
-        if (overlappingIndices.isEmpty()) return false
-
-        val minStart = minOf(range.start, overlappingIndices.minOf { candidates[it].range.start })
-        val maxEnd = maxOf(range.end, overlappingIndices.maxOf { candidates[it].range.end })
-        val mergedSpan = DistillTextRange(minStart, maxEnd)
-        // Never merge across an exclusion or unselected gap.
-        val checked = DistillSelectionProtocol.clampToAuthorized(listOf(mergedSpan), source, exclusions)
-        if (checked.size != 1 || checked.single() != mergedSpan) return false
-
-        val primary = candidates[overlappingIndices.first()]
-        var mergedCandidate = primary
-        for (idx in overlappingIndices.drop(1)) {
-            val other = candidates[idx]
-            mergedCandidate = mergeHitMetadata(mergedCandidate, other.description, other.reasons.joinToString("；"))
-                .copy(
-                    isFocus = mergedCandidate.isFocus || other.isFocus,
-                    readVerification = maxVerification(mergedCandidate.readVerification, other.readVerification),
-                )
-        }
-        mergedCandidate = mergeHitMetadata(mergedCandidate, description, reason)
-        val (secIdx, secTitle) = DistillSelectionProtocol.sectionForOffset(source.sections, mergedSpan.start)
-        candidates[overlappingIndices.first()] = mergedCandidate.copy(
-            range = mergedSpan,
-            charLength = mergedSpan.length,
-            sectionIndex = secIdx,
-            sectionTitle = secTitle,
-        )
-        for (idx in overlappingIndices.drop(1).asReversed()) {
-            candidates.removeAt(idx)
-        }
-        return true
-    }
+    ): Pair<DistillSelectionCheckpoint, Int> = ingestSelectionSearchHits(
+        checkpoint = checkpoint,
+        source = source,
+        blockId = blockId,
+        roundIndex = roundIndex,
+        origin = origin,
+        hits = hits,
+        segments = segments,
+    )
 
     private fun mergeHitMetadata(
         existing: DistillSelectionCandidate,
@@ -5128,61 +5073,65 @@ class DistillSelectionService(
     private suspend fun persistTransition(
         run: ActiveRun,
         checkpoint: DistillSelectionCheckpoint,
-    ): DistillSelectionCheckpoint = runsMutex.withLock {
-        if (readRestoreGenerationOrNull() != run.restoreGeneration) {
-            throw RunAbortedException()
-        }
-        if (activeRuns[run.workId] !== run) {
-            throw RunAbortedException()
-        }
-        if (run.proceedRequested.get()) {
-            throw RunAbortedException()
-        }
-        if (run.stopRequested.get() && checkpoint.status != DistillSelectionStatus.STOPPED) {
-            throw RunAbortedException()
-        }
-
-        val now = clock()
-        val persisted: Pair<DistillSelectionCheckpoint, Long> = database.withTransaction {
-            val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
-                ?: throw RunAbortedException()
-            val rowStatusLower = row.status.lowercase(Locale.ROOT)
-            if (row.processToken != processToken ||
-                row.restoreGeneration != run.restoreGeneration ||
-                row.seq != run.expectedSeq.get() ||
-                rowStatusLower !in ACTIVE_PRE_HANDOFF_STATUSES
-            ) {
+    ): DistillSelectionCheckpoint {
+        val shard = shardForStyle(run.styleId)
+        return shard.mutex.withLock {
+            if (readRestoreGenerationOrNull() != run.restoreGeneration) {
                 throw RunAbortedException()
             }
-            val dbCp = decodeCheckpointInTx(row) ?: throw RunAbortedException()
-            if (!dbCp.status.isActive || dbCp.status == DistillSelectionStatus.HANDING_OFF) {
+            if (shard.activeRuns[run.workId] !== run) {
+                throw RunAbortedException()
+            }
+            if (run.proceedRequested.get()) {
+                throw RunAbortedException()
+            }
+            if (run.stopRequested.get() && checkpoint.status != DistillSelectionStatus.STOPPED) {
                 throw RunAbortedException()
             }
 
-            val effective = if (checkpoint.status == DistillSelectionStatus.RUNNING && run.pauseRequested.get()) {
-                checkpoint.copy(status = DistillSelectionStatus.PAUSING, pauseRequested = true)
-            } else {
-                checkpoint
+            val now = clock()
+            val persisted: Pair<DistillSelectionCheckpoint, Long> = database.withTransaction {
+                val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    ?: throw RunAbortedException()
+                val rowStatusLower = row.status.lowercase(Locale.ROOT)
+                if (row.processToken != processToken ||
+                    row.restoreGeneration != run.restoreGeneration ||
+                    row.seq != run.expectedSeq.get() ||
+                    rowStatusLower !in ACTIVE_PRE_HANDOFF_STATUSES
+                ) {
+                    throw RunAbortedException()
+                }
+                val dbCp = decodeCheckpointInTx(row) ?: throw RunAbortedException()
+                if (!dbCp.status.isActive || dbCp.status == DistillSelectionStatus.HANDING_OFF) {
+                    throw RunAbortedException()
+                }
+
+                val effective = if (checkpoint.status == DistillSelectionStatus.RUNNING && run.pauseRequested.get()) {
+                    checkpoint.copy(status = DistillSelectionStatus.PAUSING, pauseRequested = true)
+                } else {
+                    checkpoint
+                }
+                val stamped = effective.copy(
+                    appliedOperationIds = mergeAppliedOps(dbCp.appliedOperationIds, effective.appliedOperationIds),
+                    updatedAt = now,
+                )
+                val nextSeq = saveCheckpointInTx(row, stamped, now)
+                stamped to nextSeq
             }
-            val stamped = effective.copy(
-                appliedOperationIds = mergeAppliedOps(dbCp.appliedOperationIds, effective.appliedOperationIds),
-                updatedAt = now,
-            )
-            val nextSeq = saveCheckpointInTx(row, stamped, now)
-            stamped to nextSeq
+            run.expectedSeq.set(persisted.second)
+            run.latestCheckpoint = persisted.first
+            if (readRestoreGenerationOrNull() == run.restoreGeneration) {
+                publishState(toPublicState(persisted.first, persisted.second, inCurrentProcess = persisted.first.status.isActive))
+            }
+            persisted.first
         }
-        run.expectedSeq.set(persisted.second)
-        run.latestCheckpoint = persisted.first
-        if (readRestoreGenerationOrNull() == run.restoreGeneration) {
-            publishState(toPublicState(persisted.first, persisted.second, inCurrentProcess = persisted.first.status.isActive))
-        }
-        persisted.first
     }
 
     private suspend fun persistStoppedFromDb(run: ActiveRun) {
-        runsMutex.withLock {
+        val shard = shardForStyle(run.styleId)
+        shard.mutex.withLock {
             if (readRestoreGenerationOrNull() != run.restoreGeneration) return
-            if (activeRuns[run.workId] !== run || run.proceedRequested.get() || run.cancelPersisted.get()) return
+            if (shard.activeRuns[run.workId] !== run || run.proceedRequested.get() || run.cancelPersisted.get()) return
             val now = clock()
             val persisted: Pair<DistillSelectionCheckpoint, Long>? = database.withTransaction {
                 val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
@@ -5215,9 +5164,10 @@ class DistillSelectionService(
     }
 
     private suspend fun settleAbandonedProceedRun(run: ActiveRun) {
-        runsMutex.withLock {
+        val shard = shardForStyle(run.styleId)
+        shard.mutex.withLock {
             if (readRestoreGenerationOrNull() != run.restoreGeneration) return
-            if (activeRuns[run.workId] != null || run.workId in activeHandoffs) return
+            if (shard.activeRuns[run.workId] != null || run.workId in shard.activeHandoffs) return
             val now = clock()
             val persisted: Pair<DistillSelectionCheckpoint, Long>? = database.withTransaction {
                 val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
@@ -5247,69 +5197,72 @@ class DistillSelectionService(
     private suspend fun persistTransitionForHandoff(
         run: ActiveRun,
         finalized: DistillSelectionCheckpoint,
-    ): PreparedHandoff? = runsMutex.withLock {
-        if (readRestoreGenerationOrNull() != run.restoreGeneration) {
-            throw RunAbortedException()
-        }
-        if (activeRuns[run.workId] !== run || run.stopRequested.get() || run.proceedRequested.get()) {
-            throw RunAbortedException()
-        }
-        val now = clock()
-        var handoff: PreparedHandoff? = null
-        val persisted: Pair<DistillSelectionCheckpoint, Long> = database.withTransaction {
-            val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
-                ?: throw RunAbortedException()
-            val rowStatusLower = row.status.lowercase(Locale.ROOT)
-            if (row.processToken != processToken ||
-                row.restoreGeneration != run.restoreGeneration ||
-                row.seq != run.expectedSeq.get() ||
-                rowStatusLower !in ACTIVE_PRE_HANDOFF_STATUSES
-            ) {
+    ): PreparedHandoff? {
+        val shard = shardForStyle(run.styleId)
+        return shard.mutex.withLock {
+            if (readRestoreGenerationOrNull() != run.restoreGeneration) {
                 throw RunAbortedException()
             }
-            val dbCp = decodeCheckpointInTx(row) ?: throw RunAbortedException()
-            if (!dbCp.status.isActive || dbCp.status == DistillSelectionStatus.HANDING_OFF) {
+            if (shard.activeRuns[run.workId] !== run || run.stopRequested.get() || run.proceedRequested.get()) {
                 throw RunAbortedException()
             }
-            if (run.pauseRequested.get()) {
-                val paused = dbCp.copy(
-                    status = DistillSelectionStatus.PAUSED,
+            val now = clock()
+            var handoff: PreparedHandoff? = null
+            val persisted: Pair<DistillSelectionCheckpoint, Long> = database.withTransaction {
+                val row = dao.getWork(run.workId)?.takeIf { it.kind == DistillWorkKind.SELECTION }
+                    ?: throw RunAbortedException()
+                val rowStatusLower = row.status.lowercase(Locale.ROOT)
+                if (row.processToken != processToken ||
+                    row.restoreGeneration != run.restoreGeneration ||
+                    row.seq != run.expectedSeq.get() ||
+                    rowStatusLower !in ACTIVE_PRE_HANDOFF_STATUSES
+                ) {
+                    throw RunAbortedException()
+                }
+                val dbCp = decodeCheckpointInTx(row) ?: throw RunAbortedException()
+                if (!dbCp.status.isActive || dbCp.status == DistillSelectionStatus.HANDING_OFF) {
+                    throw RunAbortedException()
+                }
+                if (run.pauseRequested.get()) {
+                    val paused = dbCp.copy(
+                        status = DistillSelectionStatus.PAUSED,
+                        pauseRequested = false,
+                        processToken = "",
+                        updatedAt = now,
+                    )
+                    val nextSeq = saveCheckpointInTx(row, paused, now)
+                    return@withTransaction paused to nextSeq
+                }
+                val readyForHandoff = finalized.copy(
+                    restoreGeneration = run.restoreGeneration,
+                    status = DistillSelectionStatus.HANDING_OFF,
+                    phase = DistillSelectionPhase.FINALIZING,
+                    processToken = processToken,
                     pauseRequested = false,
-                    processToken = "",
+                    stopRequested = false,
+                    appliedOperationIds = mergeAppliedOps(dbCp.appliedOperationIds, finalized.appliedOperationIds),
                     updatedAt = now,
                 )
-                val nextSeq = saveCheckpointInTx(row, paused, now)
-                return@withTransaction paused to nextSeq
+                val nextSeq = saveCheckpointInTx(row, readyForHandoff, now)
+                val token = ActiveHandoff(
+                    workId = run.workId,
+                    styleId = readyForHandoff.styleId,
+                    restoreGeneration = run.restoreGeneration,
+                    expectedSeq = nextSeq,
+                )
+                run.handoffStarted.set(true)
+                shard.activeHandoffs[run.workId] = token
+                activeRunIds.add(run.workId)
+                handoff = PreparedHandoff(readyForHandoff, token)
+                readyForHandoff to nextSeq
             }
-            val readyForHandoff = finalized.copy(
-                restoreGeneration = run.restoreGeneration,
-                status = DistillSelectionStatus.HANDING_OFF,
-                phase = DistillSelectionPhase.FINALIZING,
-                processToken = processToken,
-                pauseRequested = false,
-                stopRequested = false,
-                appliedOperationIds = mergeAppliedOps(dbCp.appliedOperationIds, finalized.appliedOperationIds),
-                updatedAt = now,
-            )
-            val nextSeq = saveCheckpointInTx(row, readyForHandoff, now)
-            val token = ActiveHandoff(
-                workId = run.workId,
-                styleId = readyForHandoff.styleId,
-                restoreGeneration = run.restoreGeneration,
-                expectedSeq = nextSeq,
-            )
-            run.handoffStarted.set(true)
-            activeHandoffs[run.workId] = token
-            activeRunIds.add(run.workId)
-            handoff = PreparedHandoff(readyForHandoff, token)
-            readyForHandoff to nextSeq
+            run.expectedSeq.set(persisted.second)
+            run.latestCheckpoint = persisted.first
+            if (readRestoreGenerationOrNull() == run.restoreGeneration) {
+                publishState(toPublicState(persisted.first, persisted.second, inCurrentProcess = persisted.first.status.isActive))
+            }
+            handoff
         }
-        run.expectedSeq.set(persisted.second)
-        run.latestCheckpoint = persisted.first
-        if (readRestoreGenerationOrNull() == run.restoreGeneration) {
-            publishState(toPublicState(persisted.first, persisted.second, inCurrentProcess = persisted.first.status.isActive))
-        }
-        handoff
     }
 
     private suspend fun saveCheckpointInTx(
@@ -5540,7 +5493,11 @@ class DistillSelectionService(
         )
     }
 
-    private fun finalizeActionLocked(workId: String, outcome: TxActionOutcome): DistillSelectionActionResult =
+    private fun finalizeActionLocked(
+        shard: StyleShard,
+        workId: String,
+        outcome: TxActionOutcome,
+    ): DistillSelectionActionResult =
         when (outcome) {
             TxActionOutcome.NotFound -> DistillSelectionActionResult.NotFound(workId)
             is TxActionOutcome.Conflict -> {
@@ -5559,7 +5516,7 @@ class DistillSelectionService(
             }
             is TxActionOutcome.Saved -> {
                 val state = if (outcome.launchAfter) {
-                    launchRunLocked(outcome.checkpoint, outcome.seq)
+                    launchRunLocked(shard, outcome.checkpoint, outcome.seq)
                 } else {
                     toPublicState(outcome.checkpoint, outcome.seq, inCurrentProcess = workId in activeRunIds)
                         .also { publishState(it) }
@@ -5845,5 +5802,386 @@ class DistillSelectionService(
             DistillErrorCodes.UNCONFIRMED_RESULT,
             DistillErrorCodes.CLI_FAILED,
         )
+    }
+}
+
+internal const val SELECTION_SHARD_COUNT = 32
+
+internal fun selectionShardIndex(styleId: String): Int =
+    (styleId.hashCode() and Int.MAX_VALUE) % SELECTION_SHARD_COUNT
+
+internal fun isSelectionPurposeAuthorized(
+    checkpoint: DistillSelectionCheckpoint,
+    source: DistillSelectionFrozenSource,
+    blockId: String?,
+): Boolean {
+    if (checkpoint.materialMode != DistillSelectionService.MODE_ASSIGNED) return true
+    val assigned = assignedBlockIdsForSource(
+        DistillSelectionService.MODE_ASSIGNED,
+        source.blockIds,
+        checkpoint.frozenJobParams.expectedBlocks,
+    )
+    return blockId != null && blockId in assigned
+}
+
+internal fun ingestSelectionSearchHits(
+    checkpoint: DistillSelectionCheckpoint,
+    source: DistillSelectionFrozenSource,
+    blockId: String?,
+    roundIndex: Int,
+    origin: DistillSelectionCandidateOrigin,
+    hits: List<SelectorHitSpec>,
+    segments: List<DistillSelectionSegmentRef>,
+): Pair<DistillSelectionCheckpoint, Int> {
+    if (!isSelectionPurposeAuthorized(checkpoint, source, blockId)) {
+        return checkpoint to 0
+    }
+    val segById = segments.associateBy { it.segId }
+    val slots = ArrayList<DistillSelectionCandidate?>(checkpoint.candidates.size + hits.size)
+    slots.addAll(checkpoint.candidates)
+    var nextNum = checkpoint.nextCandidateNumber
+    var newHitCount = 0
+
+    val round = checkpoint.searchRounds.firstOrNull { it.roundIndex == roundIndex }
+    val needsReview = when (checkpoint.reviewMode) {
+        DistillSelectionReviewMode.AUTO -> false
+        DistillSelectionReviewMode.FIRST_ONLY ->
+            !checkpoint.initialReviewCompleted && round?.requestedByDistill != true
+        DistillSelectionReviewMode.EVERY_TIME -> true
+    }
+    val targetStatus = if (needsReview) DistillSelectionCandidateStatus.PENDING_REVIEW else DistillSelectionCandidateStatus.APPROVED
+
+    val approvedRanges = ArrayList<DistillTextRange>()
+    val approvedSlotIndex = CandidateSlotIndex()
+    val sameStatusSlotIndex = if (targetStatus == DistillSelectionCandidateStatus.APPROVED) {
+        approvedSlotIndex
+    } else {
+        CandidateSlotIndex()
+    }
+    for (idx in slots.indices) {
+        val c = slots[idx] ?: continue
+        if (c.materialId != source.materialId || c.blockId != blockId) continue
+        if (c.status == DistillSelectionCandidateStatus.APPROVED) {
+            approvedRanges.add(c.range)
+            approvedSlotIndex.add(idx, c.range)
+        } else if (c.status == targetStatus) {
+            sameStatusSlotIndex.add(idx, c.range)
+        }
+    }
+    val approvedIndex = SelectionRangeIndex(approvedRanges)
+
+    for (hit in hits) {
+        val firstSeg = segById[hit.first] ?: continue
+        val lastSeg = segById[hit.last] ?: continue
+        val rawSpan = DistillTextRange(firstSeg.start, lastSeg.end)
+        val authorizedParts = DistillSelectionProtocol.clampToAuthorized(listOf(rawSpan), source, checkpoint.exclusions)
+        if (authorizedParts.isEmpty()) continue
+
+        for (part in authorizedParts) {
+            val uncovered = approvedIndex.subtract(part)
+            if (uncovered.isEmpty()) {
+                for (slotIdx in approvedSlotIndex.findOverlapping(part)) {
+                    val existing = slots[slotIdx] ?: continue
+                    slots[slotIdx] = mergeSelectionHitMetadata(existing, hit.description, hit.reason)
+                }
+                continue
+            }
+
+            for (newRange in uncovered) {
+                val merged = tryMergeSelectionCandidateIndexed(
+                    slots = slots,
+                    sameStatusIndex = sameStatusSlotIndex,
+                    source = source,
+                    exclusions = checkpoint.exclusions,
+                    range = newRange,
+                    description = hit.description,
+                    reason = hit.reason,
+                )
+                if (!merged) {
+                    val (secIdx, secTitle) = DistillSelectionProtocol.sectionForOffset(source.sections, newRange.start)
+                    val newSlotIdx = slots.size
+                    slots.add(
+                        DistillSelectionCandidate(
+                            id = "c${nextNum++}",
+                            materialId = source.materialId,
+                            materialTitle = source.title,
+                            blockId = blockId,
+                            sectionIndex = secIdx,
+                            sectionTitle = secTitle,
+                            range = newRange,
+                            charLength = newRange.length,
+                            description = hit.description,
+                            reasons = listOfNotNull(hit.reason.takeIf { it.isNotBlank() }),
+                            origin = origin,
+                            status = targetStatus,
+                            isFocus = false,
+                            roundIndex = roundIndex,
+                        ),
+                    )
+                    sameStatusSlotIndex.add(newSlotIdx, newRange)
+                }
+                if (targetStatus == DistillSelectionCandidateStatus.APPROVED) {
+                    approvedIndex.add(newRange)
+                }
+                newHitCount++
+            }
+        }
+    }
+
+    val finalCandidates = ArrayList<DistillSelectionCandidate>(slots.size)
+    for (c in slots) {
+        if (c != null) finalCandidates.add(c)
+    }
+    return checkpoint.copy(
+        candidates = finalCandidates,
+        nextCandidateNumber = nextNum,
+    ) to newHitCount
+}
+
+private fun tryMergeSelectionCandidateIndexed(
+    slots: MutableList<DistillSelectionCandidate?>,
+    sameStatusIndex: CandidateSlotIndex,
+    source: DistillSelectionFrozenSource,
+    exclusions: List<DistillSelectionExclusion>,
+    range: DistillTextRange,
+    description: String,
+    reason: String,
+): Boolean {
+    val overlappingSlots = sameStatusIndex.findTouchingOrOverlapping(range)
+    if (overlappingSlots.isEmpty()) return false
+    overlappingSlots.sort()
+
+    var minStart = range.start
+    var maxEnd = range.end
+    for (slotIdx in overlappingSlots) {
+        val c = slots[slotIdx] ?: continue
+        if (c.range.start < minStart) minStart = c.range.start
+        if (c.range.end > maxEnd) maxEnd = c.range.end
+    }
+    val mergedSpan = DistillTextRange(minStart, maxEnd)
+    val checked = DistillSelectionProtocol.clampToAuthorized(listOf(mergedSpan), source, exclusions)
+    if (checked.size != 1 || checked.single() != mergedSpan) return false
+
+    val primarySlot = overlappingSlots[0]
+    val primary = slots[primarySlot] ?: return false
+    var mergedCandidate = primary
+    for (i in 1 until overlappingSlots.size) {
+        val otherSlot = overlappingSlots[i]
+        val other = slots[otherSlot] ?: continue
+        mergedCandidate = mergeSelectionHitMetadata(mergedCandidate, other.description, other.reasons.joinToString("；"))
+            .copy(
+                isFocus = mergedCandidate.isFocus || other.isFocus,
+                readVerification = maxSelectionVerification(mergedCandidate.readVerification, other.readVerification),
+            )
+    }
+    mergedCandidate = mergeSelectionHitMetadata(mergedCandidate, description, reason)
+    val (secIdx, secTitle) = DistillSelectionProtocol.sectionForOffset(source.sections, mergedSpan.start)
+    slots[primarySlot] = mergedCandidate.copy(
+        range = mergedSpan,
+        charLength = mergedSpan.length,
+        sectionIndex = secIdx,
+        sectionTitle = secTitle,
+    )
+    sameStatusIndex.remove(primarySlot)
+    sameStatusIndex.add(primarySlot, mergedSpan)
+    for (i in 1 until overlappingSlots.size) {
+        val otherSlot = overlappingSlots[i]
+        slots[otherSlot] = null
+        sameStatusIndex.remove(otherSlot)
+    }
+    return true
+}
+
+private fun mergeSelectionHitMetadata(
+    existing: DistillSelectionCandidate,
+    description: String,
+    reason: String,
+): DistillSelectionCandidate {
+    val nextReasons = buildList {
+        addAll(existing.reasons)
+        if (reason.isNotBlank() && reason !in existing.reasons) add(reason)
+    }
+    val nextDesc = when {
+        existing.description.isBlank() -> description
+        description.isBlank() || description in existing.description -> existing.description
+        else -> "${existing.description} / $description"
+    }
+    return existing.copy(description = nextDesc, reasons = nextReasons)
+}
+
+private fun maxSelectionVerification(
+    a: DistillSelectionReadVerification,
+    b: DistillSelectionReadVerification,
+): DistillSelectionReadVerification = when {
+    a == DistillSelectionReadVerification.VERIFIED || b == DistillSelectionReadVerification.VERIFIED ->
+        DistillSelectionReadVerification.VERIFIED
+    a == DistillSelectionReadVerification.UNVERIFIED || b == DistillSelectionReadVerification.UNVERIFIED ->
+        DistillSelectionReadVerification.UNVERIFIED
+    else -> DistillSelectionReadVerification.UNREAD
+}
+
+/**
+ * Sorted disjoint union of approved [DistillTextRange]s with O(log K) binary-search subtraction
+ * and incremental merge insertion.
+ */
+internal class SelectionRangeIndex(initial: List<DistillTextRange> = emptyList()) {
+    private val ranges: MutableList<DistillTextRange> =
+        DistillSelectionProtocol.normalizeUnion(initial).toMutableList()
+
+    fun snapshot(): List<DistillTextRange> = ranges.toList()
+
+    fun subtract(part: DistillTextRange): List<DistillTextRange> {
+        if (part.start >= part.end) return emptyList()
+        if (ranges.isEmpty()) return listOf(part)
+
+        var lo = 0
+        var hi = ranges.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (ranges[mid].end <= part.start) lo = mid + 1 else hi = mid
+        }
+
+        var cursor = part.start
+        var out: ArrayList<DistillTextRange>? = null
+        var i = lo
+        while (i < ranges.size) {
+            val r = ranges[i]
+            if (r.start >= part.end) break
+            if (r.start > cursor) {
+                if (out == null) out = ArrayList(2)
+                out.add(DistillTextRange(cursor, minOf(r.start, part.end)))
+            }
+            if (r.end > cursor) cursor = r.end
+            if (cursor >= part.end) return out ?: emptyList()
+            i++
+        }
+        if (cursor < part.end) {
+            if (out == null) return listOf(DistillTextRange(cursor, part.end))
+            out.add(DistillTextRange(cursor, part.end))
+        }
+        return out ?: emptyList()
+    }
+
+    fun add(range: DistillTextRange) {
+        if (range.start >= range.end) return
+        var lo = 0
+        var hi = ranges.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (ranges[mid].end < range.start) lo = mid + 1 else hi = mid
+        }
+        var mergedStart = range.start
+        var mergedEnd = range.end
+        var endIdx = lo
+        while (endIdx < ranges.size && ranges[endIdx].start <= mergedEnd) {
+            val r = ranges[endIdx]
+            if (r.start < mergedStart) mergedStart = r.start
+            if (r.end > mergedEnd) mergedEnd = r.end
+            endIdx++
+        }
+        val merged = DistillTextRange(mergedStart, mergedEnd)
+        if (lo == endIdx) {
+            ranges.add(lo, merged)
+        } else {
+            ranges[lo] = merged
+            if (endIdx > lo + 1) {
+                ranges.subList(lo + 1, endIdx).clear()
+            }
+        }
+    }
+}
+
+/**
+ * Sorted interval index over stable candidate slot indices for a single `(materialId, blockId, status)`.
+ * Bounds overlap / touch queries via binary search on `start` using the tracked maximum span.
+ */
+internal class CandidateSlotIndex {
+    private data class Entry(
+        val slotIdx: Int,
+        val start: Int,
+        val end: Int,
+    )
+
+    private val entries = ArrayList<Entry>()
+    private val bySlot = HashMap<Int, Entry>()
+    private var maxSpan: Long = 0L
+
+    fun add(slotIdx: Int, range: DistillTextRange) {
+        if (bySlot.containsKey(slotIdx)) remove(slotIdx)
+        val entry = Entry(slotIdx, range.start, range.end)
+        val span = (range.end.toLong() - range.start.toLong()).coerceAtLeast(0L)
+        if (span > maxSpan) maxSpan = span
+        val insertAt = lowerBound(entry.start, entry.slotIdx)
+        entries.add(insertAt, entry)
+        bySlot[slotIdx] = entry
+    }
+
+    fun remove(slotIdx: Int) {
+        val existing = bySlot.remove(slotIdx) ?: return
+        val idx = lowerBound(existing.start, existing.slotIdx)
+        if (idx < entries.size && entries[idx].slotIdx == slotIdx) {
+            entries.removeAt(idx)
+            return
+        }
+        val fallback = entries.indexOfFirst { it.slotIdx == slotIdx }
+        if (fallback >= 0) entries.removeAt(fallback)
+    }
+
+    fun findOverlapping(query: DistillTextRange): ArrayList<Int> {
+        val out = ArrayList<Int>()
+        if (entries.isEmpty() || query.start >= query.end) return out
+        val minStart = query.start.toLong() - maxSpan
+        var i = lowerBoundStart(minStart)
+        while (i < entries.size) {
+            val e = entries[i]
+            if (e.start >= query.end) break
+            if (e.end > query.start) {
+                out.add(e.slotIdx)
+            }
+            i++
+        }
+        return out
+    }
+
+    fun findTouchingOrOverlapping(query: DistillTextRange): ArrayList<Int> {
+        val out = ArrayList<Int>()
+        if (entries.isEmpty()) return out
+        val minStart = query.start.toLong() - maxSpan
+        var i = lowerBoundStart(minStart)
+        while (i < entries.size) {
+            val e = entries[i]
+            if (e.start > query.end) break
+            if (e.end >= query.start) {
+                out.add(e.slotIdx)
+            }
+            i++
+        }
+        return out
+    }
+
+    private fun lowerBound(start: Int, slotIdx: Int): Int {
+        var lo = 0
+        var hi = entries.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val e = entries[mid]
+            if (e.start < start || (e.start == start && e.slotIdx < slotIdx)) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private fun lowerBoundStart(minStart: Long): Int {
+        if (minStart <= Int.MIN_VALUE.toLong()) return 0
+        var lo = 0
+        var hi = entries.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (entries[mid].start.toLong() < minStart) lo = mid + 1 else hi = mid
+        }
+        return lo
     }
 }

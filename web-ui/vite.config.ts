@@ -21,6 +21,248 @@ const FONT_FACE_BLOCK_PATTERN = /@font-face\s*\{[^}]*\}/g;
 const FONT_SRC_DECL_PATTERN = /(\bsrc\s*:\s*)([^;}]+)/g;
 const WOFF2_URL_PATTERN = /url\(\s*(['"]?)([^'")]+?\.woff2)\1\s*\)/i;
 const LEGACY_FONT_URL_PATTERN = /url\(\s*(['"]?)[^'")]+?\.(?:woff|ttf)\1\s*\)/i;
+const STYLESHEET_ID_PATTERN = /\.(?:css|scss|sass|less|styl)$/i;
+
+const VENDOR_CHUNK_BY_PACKAGE: Readonly<Record<string, string>> = {
+  react: "vendor-react",
+  "react-dom": "vendor-react",
+  scheduler: "vendor-react",
+  "lucide-react": "vendor-icons",
+  i18next: "vendor-i18n",
+  "react-i18next": "vendor-i18n",
+  "@tanstack/react-query": "vendor-query",
+  "@tanstack/query-core": "vendor-query",
+};
+
+const FORBIDDEN_MERMAID_RUNTIME_PACKAGES = new Set([
+  "mermaid",
+  "cytoscape",
+  "dagre-d3-es",
+]);
+
+export function normalizeModuleId(id: string): string {
+  if (id.startsWith("\0")) {
+    return id;
+  }
+  const cleanId = id.split(/[?#]/, 1)[0].replaceAll("\\", "/");
+  const normalizedOverlayAlias = overlayAliasDir.replaceAll("\\", "/");
+  if (cleanId.startsWith(`${normalizedOverlayAlias}/`)) {
+    const normalizedOverlayReal = overlayDir.replaceAll("\\", "/");
+    return `${normalizedOverlayReal}${cleanId.slice(normalizedOverlayAlias.length)}`;
+  }
+  return cleanId;
+}
+
+export function extractNodeModulesPackageName(id: string): string | null {
+  if (id.startsWith("\0")) {
+    return null;
+  }
+  const cleanId = normalizeModuleId(id);
+  const marker = "/node_modules/";
+  const idx = cleanId.lastIndexOf(marker);
+  if (idx === -1) {
+    return null;
+  }
+  const rest = cleanId.slice(idx + marker.length);
+  if (!rest) {
+    return null;
+  }
+  const parts = rest.split("/");
+  if (parts[0].startsWith("@")) {
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return parts[0] || null;
+}
+
+export function resolveManualChunk(id: string): string | undefined {
+  if (id.startsWith("\0")) {
+    return undefined;
+  }
+  const cleanId = normalizeModuleId(id);
+  if (STYLESHEET_ID_PATTERN.test(cleanId)) {
+    return undefined;
+  }
+  const pkg = extractNodeModulesPackageName(cleanId);
+  if (!pkg) {
+    return undefined;
+  }
+  // Keep react-i18next's side-effect-free barrel and unused <Trans> modules out of
+  // explicit manualChunks so Rollup continues tree-shaking html-parse-stringify / void-elements.
+  if (
+    pkg === "react-i18next" &&
+    /(?:\/index\.js|\/(?:Icu)?Trans(?:WithoutContext|Utils)?(?:\.js|\/))/.test(cleanId)
+  ) {
+    return undefined;
+  }
+  return VENDOR_CHUNK_BY_PACKAGE[pkg];
+}
+
+export interface BundleChunkDescriptor {
+  fileName: string;
+  imports: readonly string[];
+  moduleIds: readonly string[];
+}
+
+export interface ForbiddenMermaidFinding {
+  chunk: string;
+  moduleId: string;
+  pkg: string;
+}
+
+export function isForbiddenMermaidRuntimePackage(pkg: string): boolean {
+  if (pkg === "streamdown" || pkg.startsWith("@streamdown/")) {
+    return false;
+  }
+  if (pkg === "shiki" || pkg.startsWith("@shikijs/")) {
+    return false;
+  }
+  return FORBIDDEN_MERMAID_RUNTIME_PACKAGES.has(pkg) || pkg.startsWith("@mermaid-js/");
+}
+
+export function findForbiddenMermaidModules(
+  chunks: ReadonlyArray<Pick<BundleChunkDescriptor, "fileName" | "moduleIds">>,
+): ForbiddenMermaidFinding[] {
+  const findings: ForbiddenMermaidFinding[] = [];
+  for (const chunk of chunks) {
+    for (const moduleId of chunk.moduleIds) {
+      const pkg = extractNodeModulesPackageName(moduleId);
+      if (!pkg) continue;
+      if (isForbiddenMermaidRuntimePackage(pkg)) {
+        findings.push({ chunk: chunk.fileName, moduleId, pkg });
+      }
+    }
+  }
+  return findings;
+}
+
+export interface BundleGraphAnalysis {
+  cycles: string[][];
+  vendorToAppImports: Array<{ vendor: string; target: string }>;
+  reactRuntimeChunks: string[];
+  duplicateReactEntries: string[];
+}
+
+function isVendorChunkFile(fileName: string): boolean {
+  return /(?:^|\/)vendor-(?:react|icons|i18n|query)-[^/]+\.js$/.test(fileName);
+}
+
+function chunkContainsAppCode(chunk: BundleChunkDescriptor): boolean {
+  return chunk.moduleIds.some((id) => {
+    if (id.startsWith("\0")) return false;
+    const normalized = normalizeModuleId(id);
+    if (normalized.includes("/node_modules/")) return false;
+    return (
+      normalized.includes("/web-ui/app/") ||
+      normalized.includes("/web-settings/web-ui/")
+    );
+  });
+}
+
+export function analyzeBundleGraph(
+  chunks: readonly BundleChunkDescriptor[],
+): BundleGraphAnalysis {
+  const byFile = new Map<string, BundleChunkDescriptor>();
+  for (const chunk of chunks) {
+    byFile.set(chunk.fileName, chunk);
+  }
+
+  // Tarjan strongly connected components over static JS chunk imports
+  let nextIndex = 0;
+  const indexMap = new Map<string, number>();
+  const lowLinkMap = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+
+  const strongConnect = (fileName: string) => {
+    indexMap.set(fileName, nextIndex);
+    lowLinkMap.set(fileName, nextIndex);
+    nextIndex += 1;
+    stack.push(fileName);
+    onStack.add(fileName);
+
+    const chunk = byFile.get(fileName);
+    for (const target of chunk?.imports ?? []) {
+      if (!byFile.has(target)) continue;
+      if (!indexMap.has(target)) {
+        strongConnect(target);
+        lowLinkMap.set(
+          fileName,
+          Math.min(lowLinkMap.get(fileName)!, lowLinkMap.get(target)!),
+        );
+      } else if (onStack.has(target)) {
+        lowLinkMap.set(
+          fileName,
+          Math.min(lowLinkMap.get(fileName)!, indexMap.get(target)!),
+        );
+      }
+    }
+
+    if (lowLinkMap.get(fileName) === indexMap.get(fileName)) {
+      const component: string[] = [];
+      while (true) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        component.push(w);
+        if (w === fileName) break;
+      }
+      if (component.length > 1) {
+        cycles.push(component.sort());
+      }
+    }
+  };
+
+  for (const fileName of byFile.keys()) {
+    if (!indexMap.has(fileName)) {
+      strongConnect(fileName);
+    }
+  }
+
+  // Vendor chunks must never statically import application/route chunks
+  const vendorToAppImports: Array<{ vendor: string; target: string }> = [];
+  for (const chunk of chunks) {
+    if (!isVendorChunkFile(chunk.fileName)) continue;
+    for (const targetFile of chunk.imports) {
+      const targetChunk = byFile.get(targetFile);
+      if (targetChunk && chunkContainsAppCode(targetChunk)) {
+        vendorToAppImports.push({ vendor: chunk.fileName, target: targetFile });
+      }
+    }
+  }
+
+  // Verify React runtime is not split across multiple chunks or duplicated by symlink/realpath
+  const reactRuntimeChunks = new Set<string>();
+  const reactCoreFiles = new Map<string, Set<string>>();
+  for (const chunk of chunks) {
+    for (const moduleId of chunk.moduleIds) {
+      const pkg = extractNodeModulesPackageName(moduleId);
+      if (pkg !== "react" && pkg !== "react-dom") continue;
+      reactRuntimeChunks.add(chunk.fileName);
+      const clean = normalizeModuleId(moduleId);
+      const marker = `/node_modules/${pkg}/`;
+      const pos = clean.lastIndexOf(marker);
+      if (pos !== -1) {
+        const subPath = `${pkg}/${clean.slice(pos + marker.length)}`;
+        const seen = reactCoreFiles.get(subPath) ?? new Set<string>();
+        seen.add(clean);
+        reactCoreFiles.set(subPath, seen);
+      }
+    }
+  }
+  const duplicateReactEntries: string[] = [];
+  for (const [subPath, paths] of reactCoreFiles.entries()) {
+    if (paths.size > 1) {
+      duplicateReactEntries.push(`${subPath} (${[...paths].join(", ")})`);
+    }
+  }
+
+  return {
+    cycles,
+    vendorToAppImports,
+    reactRuntimeChunks: [...reactRuntimeChunks].sort(),
+    duplicateReactEntries,
+  };
+}
 
 function hasKatexWoff2Asset(fontsDir: string, woff2Url: string): boolean {
   const cleanRel = woff2Url.split(/[?#]/, 1)[0];
@@ -120,12 +362,92 @@ function overlayBareModuleResolve(): Plugin {
   };
 }
 
-export default defineConfig({
-  build: { license: { fileName: "web-licenses.json" } },
+function bundleQualityAndMermaidGuard(): Plugin {
+  let isSsr = false;
+  return {
+    name: "bundle-quality-and-mermaid-guard",
+    apply: "build",
+    configResolved(config) {
+      isSsr = Boolean(config.build.ssr);
+    },
+    generateBundle(_options, bundle) {
+      const envName = (this as { environment?: { name?: string } }).environment?.name;
+      if (isSsr || envName === "ssr") {
+        return;
+      }
+
+      const jsChunks: BundleChunkDescriptor[] = [];
+      for (const output of Object.values(bundle)) {
+        if (output.type !== "chunk" || !output.fileName.endsWith(".js")) {
+          continue;
+        }
+        jsChunks.push({
+          fileName: output.fileName,
+          imports: output.imports,
+          moduleIds: output.moduleIds,
+        });
+      }
+
+      // P4 anti-regression guard: reject any second Mermaid runtime bundled into client JS.
+      const forbiddenMermaid = findForbiddenMermaidModules(jsChunks);
+      if (forbiddenMermaid.length > 0) {
+        const preview = forbiddenMermaid
+          .slice(0, 8)
+          .map((item) => `${item.chunk} <- [${item.pkg}] ${item.moduleId}`)
+          .join("\n  ");
+        this.error(
+          `[mermaid-guard] Forbidden Mermaid runtime modules detected in production client bundle (${forbiddenMermaid.length}):\n  ${preview}\n` +
+            `Web UI must reuse /api/vendor/mermaid.min.js via app/lib/mermaid-renderer.ts instead of bundling a second Mermaid runtime.`,
+        );
+      }
+
+      // Static graph checks: zero chunk cycles, zero vendor -> app reverse imports, single React runtime.
+      const graph = analyzeBundleGraph(jsChunks);
+      if (graph.duplicateReactEntries.length > 0) {
+        this.error(
+          `[bundle-guard] Duplicate React runtime paths detected:\n  ${graph.duplicateReactEntries.join("\n  ")}`,
+        );
+      }
+      if (graph.reactRuntimeChunks.length > 1) {
+        this.error(
+          `[bundle-guard] React runtime split across multiple chunks: ${graph.reactRuntimeChunks.join(", ")}`,
+        );
+      }
+      if (graph.vendorToAppImports.length > 0) {
+        const preview = graph.vendorToAppImports
+          .map((edge) => `${edge.vendor} -> ${edge.target}`)
+          .join(", ");
+        this.error(`[bundle-guard] Vendor chunk imports application chunk: ${preview}`);
+      }
+      if (graph.cycles.length > 0) {
+        const preview = graph.cycles.map((cycle) => cycle.join(" <-> ")).join("\n  ");
+        this.error(`[bundle-guard] Circular JS chunk dependencies detected:\n  ${preview}`);
+      }
+    },
+  };
+}
+
+export default defineConfig(({ isSsrBuild }) => ({
+  build: {
+    license: { fileName: "web-licenses.json" },
+    rollupOptions: isSsrBuild
+      ? undefined
+      : {
+          output: {
+            manualChunks(id, meta) {
+              if (meta.getModuleInfo(id)?.isExternal) {
+                return undefined;
+              }
+              return resolveManualChunk(id);
+            },
+          },
+        },
+  },
   plugins: [
     stripKatexLegacyFonts(),
     serveAndroidMermaidAsset(),
     overlayBareModuleResolve(),
+    bundleQualityAndMermaidGuard(),
     tailwindcss(),
     reactRouter(),
     tsconfigPaths(),
@@ -135,6 +457,13 @@ export default defineConfig({
     alias: {
       "@overlay": overlayAliasDir,
     },
+    dedupe: [
+      "react",
+      "react-dom",
+      "i18next",
+      "react-i18next",
+      "@tanstack/react-query",
+    ],
   },
   server: {
     fs: {
@@ -165,4 +494,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

@@ -1889,6 +1889,29 @@ class WorkspaceRepository internal constructor(
         }
     }
 
+    internal suspend fun rootfsFileSha256OrNull(
+        id: String,
+        path: String,
+        filesScope: String?,
+        backgroundLogOwnerDir: File? = null,
+    ): String? = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext null
+        val bgMounts = runCatching {
+            verifiedReadOnlyBackgroundLogMounts(workspace, path, backgroundLogOwnerDir)
+        }.getOrNull()
+        if (bgMounts != null) {
+            return@withContext null
+        }
+        val mounts = try {
+            agentMounts(workspace, filesScope)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext null
+        }
+        manager.rootfsFileSha256OrNull(workspace.root, path, mounts)
+    }
+
     data class RootfsPreviewResult(
         val resolvedPath: String,
         val sizeBytes: Long,

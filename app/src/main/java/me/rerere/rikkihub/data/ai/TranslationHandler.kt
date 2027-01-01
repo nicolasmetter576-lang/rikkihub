@@ -161,6 +161,23 @@ class TranslationHandler(
 
             var messages = listOf(UIMessage.user(prompt))
             val streamChunkHandler = StreamChunkHandler(model)
+            var dirty = false
+            var hasSnapped = false
+            var lastSnapshotNanos = 0L
+            var lastEmittedText = ""
+
+            suspend fun emitPreview() {
+                messages = streamChunkHandler.snapshot()
+                dirty = false
+                hasSnapped = true
+                lastSnapshotNanos = System.nanoTime()
+                val translatedText = messages.lastOrNull()?.toText().orEmpty()
+                if (translatedText.isNotBlank() && translatedText != lastEmittedText) {
+                    lastEmittedText = translatedText
+                    onStreamUpdate?.invoke(translatedText)
+                    emit(translatedText)
+                }
+            }
 
             providerHandler.streamText(
                 providerSetting = provider,
@@ -173,13 +190,19 @@ class TranslationHandler(
                 ),
             ).collect { chunk ->
                 if (chunk is StreamChunk.Finish) checkFinish(chunk.finishReason)
-                messages = streamChunkHandler.handle(messages, chunk)
-                val translatedText = messages.lastOrNull()?.toText() ?: ""
-
-                if (translatedText.isNotBlank()) {
-                    onStreamUpdate?.invoke(translatedText)
-                    emit(translatedText)
+                streamChunkHandler.ingest(messages, chunk)
+                dirty = true
+                val isVisibleDelta = chunk is StreamChunk.TextDelta && chunk.text.isNotEmpty()
+                val now = System.nanoTime()
+                if (
+                    (!hasSnapped && isVisibleDelta) ||
+                    (hasSnapped && now - lastSnapshotNanos >= STREAM_PREVIEW_THROTTLE_NANOS)
+                ) {
+                    emitPreview()
                 }
+            }
+            if (dirty) {
+                emitPreview()
             }
         } else {
             // Use Qwen MT model with special translation options
@@ -241,6 +264,24 @@ class TranslationHandler(
         val streamChunkHandler = StreamChunkHandler(model)
         var lastFinishReason: String? = null
         var lastEmittedProgress: ScreenshotVisionProgress? = null
+        var dirty = false
+        var hasSnapped = false
+        var lastSnapshotNanos = 0L
+
+        suspend fun emitPreview() {
+            messages = streamChunkHandler.snapshot()
+            dirty = false
+            hasSnapped = true
+            lastSnapshotNanos = System.nanoTime()
+            val raw = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.toRawText().orEmpty()
+            if (raw.isNotEmpty()) {
+                val progress = ScreenshotVisionParser.parseStreaming(raw)
+                if (progress != null && progress != lastEmittedProgress) {
+                    lastEmittedProgress = progress
+                    emit(ScreenshotVisionStreamEvent.Partial(progress))
+                }
+            }
+        }
 
         providerHandler.streamText(
             providerSetting = provider,
@@ -255,15 +296,19 @@ class TranslationHandler(
             if (chunk is StreamChunk.Finish && chunk.finishReason != null) {
                 lastFinishReason = chunk.finishReason
             }
-            messages = streamChunkHandler.handle(messages, chunk)
-            val raw = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.toRawText().orEmpty()
-            if (raw.isNotEmpty()) {
-                val progress = ScreenshotVisionParser.parseStreaming(raw)
-                if (progress != null && progress != lastEmittedProgress) {
-                    lastEmittedProgress = progress
-                    emit(ScreenshotVisionStreamEvent.Partial(progress))
-                }
+            streamChunkHandler.ingest(messages, chunk)
+            dirty = true
+            val isVisibleDelta = chunk is StreamChunk.TextDelta && chunk.text.isNotEmpty()
+            val now = System.nanoTime()
+            if (
+                (!hasSnapped && isVisibleDelta) ||
+                (hasSnapped && now - lastSnapshotNanos >= STREAM_PREVIEW_THROTTLE_NANOS)
+            ) {
+                emitPreview()
             }
+        }
+        if (dirty) {
+            emitPreview()
         }
 
         val finalRaw = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.toRawText().orEmpty()
@@ -350,13 +395,14 @@ class TranslationHandler(
             return@withContext BatchParseResult(first.translations + second.translations,
                 first.abnormalStop || second.abnormalStop, first.complete && second.complete)
         }
-        var messages = listOf(UIMessage.user(prompt))
+        val baseMessages = listOf(UIMessage.user(prompt))
         val streamChunkHandler = StreamChunkHandler(model)
+        var hasIngested = false
         var lastFinishReason: String? = null
 
         providerHandler.streamText(
             providerSetting = provider,
-            messages = messages,
+            messages = baseMessages,
             params = TextGenerationParams(
                 model = model,
                 cliEffort = settings.translateCliEffort,
@@ -368,9 +414,11 @@ class TranslationHandler(
             if (chunk is StreamChunk.Finish && chunk.finishReason != null) {
                 lastFinishReason = chunk.finishReason
             }
-            messages = streamChunkHandler.handle(messages, chunk)
+            streamChunkHandler.ingest(baseMessages, chunk)
+            hasIngested = true
         }
 
+        val messages = if (hasIngested) streamChunkHandler.snapshot() else baseMessages
         val finalRaw = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.toRawText().orEmpty()
         AutoTranslateBatchProtocol.parseResponse(
             raw = finalRaw,
@@ -394,7 +442,7 @@ class TranslationHandler(
             UsageTag(UsageSource.TRANSLATION),
         )
         val prompt = AutoTranslateVisionParser.buildPrompt(targetLanguage)
-        var messages = listOf(
+        val baseMessages = listOf(
             UIMessage(
                 role = MessageRole.USER,
                 parts = listOf(
@@ -404,11 +452,12 @@ class TranslationHandler(
             ),
         )
         val streamChunkHandler = StreamChunkHandler(model)
+        var hasIngested = false
         var lastFinishReason: String? = null
 
         providerHandler.streamText(
             providerSetting = provider,
-            messages = messages,
+            messages = baseMessages,
             params = TextGenerationParams(
                 model = model,
                 cliEffort = if (settings.translateVisionModelId == null) settings.translateCliEffort else settings.translateVisionCliEffort,
@@ -420,14 +469,18 @@ class TranslationHandler(
             if (chunk is StreamChunk.Finish && chunk.finishReason != null) {
                 lastFinishReason = chunk.finishReason
             }
-            messages = streamChunkHandler.handle(messages, chunk)
+            streamChunkHandler.ingest(baseMessages, chunk)
+            hasIngested = true
         }
 
+        val messages = if (hasIngested) streamChunkHandler.snapshot() else baseMessages
         val finalRaw = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.toRawText().orEmpty()
         AutoTranslateVisionParser.parseFinal(finalRaw, lastFinishReason)
     }
 
     companion object {
+        private const val STREAM_PREVIEW_THROTTLE_NANOS = 40_000_000L
+
         fun resolveScreenshotVisionModel(settings: Settings): Pair<Model, ProviderSetting> {
             val modelId = settings.translateVisionModelId ?: settings.translateModeId
             val owningProvider = settings.providers.firstOrNull { provider ->

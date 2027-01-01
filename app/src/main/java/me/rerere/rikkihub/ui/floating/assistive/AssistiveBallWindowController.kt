@@ -597,12 +597,14 @@ internal class AssistiveBallWindowController(
                 previous.decision.complete(AutoTranslateGuidanceChoice.CANCEL)
             }
             if (previous is Overlay.AutoTranslateSelectRegion && previous !== value) {
-                if (lazyAutoTranslate.value.uiState.value.phase == AutoWatchPhase.SELECTING) {
-                    lazyAutoTranslate.value.cancelRegionSelection()
+                autoTranslateIfInitialized()?.let { controller ->
+                    if (controller.uiState.value.phase == AutoWatchPhase.SELECTING) {
+                        controller.cancelRegionSelection()
+                    }
                 }
             }
             if (previous is Overlay.AutoTranslateFullText && previous !== value) {
-                lazyAutoTranslate.value.exitFullTextReader()
+                autoTranslateIfInitialized()?.exitFullTextReader()
             }
             if (previous != value) {
                 outsideTaps.reset()
@@ -677,6 +679,26 @@ internal class AssistiveBallWindowController(
         .flatMapLatest { id -> if (id == null) flowOf(null) else chatState(id) }
         .stateIn(scope, SharingStarted.Eagerly, null)
 
+    @Volatile
+    private var autoTranslateHostAttached = false
+
+    private fun autoTranslateIfInitialized(): AutoScreenTranslateController? =
+        if (lazyAutoTranslate.isInitialized()) lazyAutoTranslate.value else null
+
+    private fun ensureAutoTranslate(): AutoScreenTranslateController {
+        val controller = lazyAutoTranslate.value
+        if (!autoTranslateHostAttached) {
+            autoTranslateHostAttached = true
+            controller.attachHost(createAutoTranslateHostBridge())
+            scope.launch {
+                controller.uiState.collect {
+                    scheduleRender()
+                }
+            }
+        }
+        return controller
+    }
+
     init {
         app.registerActivityLifecycleCallbacks(this)
         app.registerComponentCallbacks(object : ComponentCallbacks {
@@ -696,16 +718,10 @@ internal class AssistiveBallWindowController(
                 if (name == app.packageName) {
                     rejectedSystemHost = false
                     if (!Settings.canDrawOverlays(app)) {
-                        lazyAutoTranslate.value.stopAsync()
+                        autoTranslateIfInitialized()?.stopAsync()
                     }
                     scheduleRender()
                 }
-            }
-        }
-        lazyAutoTranslate.value.attachHost(createAutoTranslateHostBridge())
-        scope.launch {
-            lazyAutoTranslate.value.uiState.collect {
-                scheduleRender()
             }
         }
         scope.launch {
@@ -733,7 +749,7 @@ internal class AssistiveBallWindowController(
                 }
                 render()
                 if (!next.enabled) {
-                    lazyAutoTranslate.value.stop()
+                    autoTranslateIfInitialized()?.stop()
                     MediaProjectionHub.activeSessionState()?.let { (requestId, _) ->
                         MediaProjectionHub.stopSessionAndAwaitClosed(requestId, ProjectionMode.SINGLE_SHOT)
                     }
@@ -899,12 +915,12 @@ internal class AssistiveBallWindowController(
             overlay = null
             tracker.update(chatActivity, foreground, panelOpen = false)
         }
-        val autoState = lazyAutoTranslate.value.uiState.value
+        val autoState = autoTranslateIfInitialized()?.uiState?.value
         val expanded = overlay != null && overlay !is Overlay.ScreenshotCapturePending && !hiddenByPage && !captureInProgress && !autoCaptureHiding
         val showStrip = currentHost == Host.SYSTEM && !hiddenByPage && !captureInProgress && !autoCaptureHiding &&
             shouldShowAssistiveStrip(foreground, expanded, config.stripWhileGenerating, targetChat?.let { it in chatActivity.generating } == true)
         val showAutoBar = currentHost == Host.SYSTEM && !hiddenByPage && !captureInProgress && !autoCaptureHiding &&
-            (autoState.isWatching || autoState.isPaused)
+            autoState != null && (autoState.isWatching || autoState.isPaused)
         val chatPanelExpanded = expanded && (overlay is Overlay.Chat || overlay is Overlay.CodemodeReview)
         displayChatContent.value = showStrip || chatPanelExpanded
         needChatMessages.value = chatPanelExpanded
@@ -934,14 +950,15 @@ internal class AssistiveBallWindowController(
         if (showAutoBar) {
             val control = autoTranslateBar ?: install(AUTO_TRANSLATE_BAR_TAG, currentHost) {
                 ChatTheme {
-                    val st by lazyAutoTranslate.value.uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
+                    val controller = ensureAutoTranslate()
+                    val st by controller.uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
                     AutoTranslateMiniControlBar(
                         state = st,
-                        onTogglePause = { lazyAutoTranslate.value.toggleUserPause() },
-                        onReselect = { lazyAutoTranslate.value.startReselect() },
-                        onToggleDisplayMode = { lazyAutoTranslate.value.toggleDisplayMode() },
-                        onExpandFullText = { lazyAutoTranslate.value.openFullTextReader() },
-                        onStop = { lazyAutoTranslate.value.stopAsync() },
+                        onTogglePause = { controller.toggleUserPause() },
+                        onReselect = { controller.startReselect() },
+                        onToggleDisplayMode = { controller.toggleDisplayMode() },
+                        onExpandFullText = { controller.openFullTextReader() },
+                        onStop = { controller.stopAsync() },
                         onDragBy = { dx, dy -> dragAutoBarBy(dx, dy) },
                     )
                 }
@@ -949,7 +966,7 @@ internal class AssistiveBallWindowController(
             if (!showChecked(control, currentHost)) return
         } else {
             autoTranslateBar?.hide()
-            if (!autoState.isWatching && !autoState.isPaused) {
+            if (autoState == null || (!autoState.isWatching && !autoState.isPaused)) {
                 draggedAutoBarPos = null
                 autoBarAnchoredRegion = null
             }
@@ -975,7 +992,7 @@ internal class AssistiveBallWindowController(
         if (expanded) overlayWindow?.let { fitOverlay(it, overlay) }
         if (showBall && !dragging) positionBall(animate = true)
         if (showStrip) positionStrip()
-        if (showAutoBar) positionAutoBar(autoState.region)
+        if (showAutoBar && autoState != null) positionAutoBar(autoState.region)
         if (showBall && tuckTimer == null && !hideHalf) scheduleTuck()
     }
 
@@ -1019,7 +1036,7 @@ internal class AssistiveBallWindowController(
         lastBallPlacement = null
         lastStripPlacement = null
         if (config.enabled && !Settings.canDrawOverlays(app)) {
-            lazyAutoTranslate.value.stopAsync()
+            autoTranslateIfInitialized()?.stopAsync()
         }
         restingBounds = null
         fittedOverlay = null
@@ -1411,7 +1428,7 @@ internal class AssistiveBallWindowController(
             return
         }
         closeOverlay()
-        lazyAutoTranslate.value.triggerFromAssistiveAction()
+        ensureAutoTranslate().triggerFromAssistiveAction()
     }
 
     fun startScreenshotTranslate() = startScreenshotTranslate(null)
@@ -1448,7 +1465,7 @@ internal class AssistiveBallWindowController(
         activeScreenshotRequest = req
         req.job = scope.launch {
             // B4: suspend auto-watch & await any active projection/hide release BEFORE checking busy
-            lazyAutoTranslate.value.suspendForManualCapture()
+            autoTranslateIfInitialized()?.suspendForManualCapture()
             if (activeScreenshotRequest !== req) return@launch
             val captureManager = lazyScreenCapture.value
             if (captureInProgress || captureManager.isAwaitingProjectionConsent()) {
@@ -2042,11 +2059,11 @@ internal class AssistiveBallWindowController(
             AutoTranslateRegionSelector(
                 safeBoundsDp = bounds,
                 initialRegionPx = showing.initialRegion,
-                onConfirm = { rect -> lazyAutoTranslate.value.confirmRegionSelection(rect) },
+                onConfirm = { rect -> ensureAutoTranslate().confirmRegionSelection(rect) },
                 onCancel = {
                     overlay = null
                     render()
-                    lazyAutoTranslate.value.cancelRegionSelection()
+                    autoTranslateIfInitialized()?.cancelRegionSelection()
                 },
             )
             return@ChatTheme
@@ -2188,7 +2205,7 @@ internal class AssistiveBallWindowController(
                     Modifier.fillMaxSize(),
                     contentAlignment = Alignment.TopCenter,
                 ) {
-                    val snap by lazyAutoTranslate.value.uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
+                    val snap by ensureAutoTranslate().uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
                     AutoTranslateFullTextPanel(
                         snapshot = snap.snapshot,
                         bounds = bounds,

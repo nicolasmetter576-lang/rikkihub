@@ -22,14 +22,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -60,6 +66,7 @@ internal fun rememberReadingPaper(
     viewport: IntSize,
     strongBlack: Boolean,
     framing: Boolean = false,
+    allowTiled: Boolean = false,
 ): ReadingPaper? {
     val app = LocalContext.current.applicationContext
     val density = LocalDensity.current.density
@@ -69,14 +76,14 @@ internal fun rememberReadingPaper(
     val layered = !strongBlack && style != null &&
         ((style.paper && style.strength > 0) || showPicture)
     val plain = remember(preset, strongBlack) { preset?.let { plainReadingPaper(it, strongBlack) } }
-    var rendered by remember(background?.asset, showPicture, strongBlack, density, layered, framing) {
+    var rendered by remember(background?.asset, showPicture, strongBlack, density, layered, framing, allowTiled) {
         mutableStateOf<RenderedPaper?>(null)
     }
     if (layered && viewport.width > 0 && viewport.height > 0) {
-        LaunchedEffect(preset, viewport, density, framing) {
+        LaunchedEffect(preset, viewport, density, framing, allowTiled) {
             val paper = withContext(Dispatchers.Default) {
                 if (framing) frameReadingPicture(app, preset, viewport)
-                else renderReadingPaper(app, preset, viewport, density, strongBlack)
+                else renderReadingPaper(app, preset, viewport, density, strongBlack, allowTiled)
             }
             rendered = RenderedPaper(preset, viewport, paper)
         }
@@ -89,14 +96,51 @@ internal fun rememberReadingPaper(
     }
 }
 
+internal fun shouldSkipReadingPaperBgFill(
+    paper: ReadingPaper,
+    canvasSize: Size,
+    viewport: IntSize,
+): Boolean {
+    if (paper.bitmap == null || !paper.opaqueBitmap) return false
+    if (paper.tiled) return true
+    return viewport.width >= canvasSize.width && viewport.height >= canvasSize.height
+}
+
+internal fun DrawScope.drawReadingPaper(
+    paper: ReadingPaper,
+    viewport: IntSize,
+    tiledBrush: ShaderBrush? = null,
+    dstOffset: IntOffset = IntOffset.Zero,
+) {
+    val bitmap = paper.bitmap
+    if (bitmap == null) {
+        drawRect(paper.bg)
+        return
+    }
+    if (paper.tiled) {
+        if (!paper.opaqueBitmap) drawRect(paper.bg)
+        val brush = tiledBrush ?: ShaderBrush(ImageShader(bitmap, TileMode.Repeated, TileMode.Repeated))
+        drawRect(brush = brush)
+        return
+    }
+    val skipBg = dstOffset == IntOffset.Zero && shouldSkipReadingPaperBgFill(paper, size, viewport)
+    if (!skipBg) drawRect(paper.bg)
+    clipRect {
+        drawImage(bitmap, dstOffset = dstOffset, dstSize = viewport, filterQuality = FilterQuality.None)
+    }
+}
+
 internal fun Modifier.readingPaper(paper: ReadingPaper?, viewport: IntSize): Modifier {
     if (paper == null) return this
-    return drawBehind {
-        drawRect(paper.bg)
-        paper.bitmap?.let { bitmap ->
-            clipRect {
-                drawImage(bitmap, dstSize = viewport, filterQuality = FilterQuality.None)
-            }
+    return drawWithCache {
+        val bitmap = paper.bitmap
+        val tiledBrush = if (bitmap != null && paper.tiled) {
+            ShaderBrush(ImageShader(bitmap, TileMode.Repeated, TileMode.Repeated))
+        } else {
+            null
+        }
+        onDrawBehind {
+            drawReadingPaper(paper = paper, viewport = viewport, tiledBrush = tiledBrush)
         }
     }
 }
@@ -115,7 +159,7 @@ internal fun ReadingSurface(
     val preset = readingPreset(scene, assistant)
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val ime = (preset != null || onViewport != null) && WindowInsets.isImeVisible
-    val paper = rememberReadingPaper(preset, viewport, LocalAmoledStrong.current)
+    val paper = rememberReadingPaper(preset, viewport, LocalAmoledStrong.current, allowTiled = true)
     val picture = preset?.composition?.asset
     if (picture != null && paper?.missingImage == true && !paper.rendering) {
         val context = LocalContext.current

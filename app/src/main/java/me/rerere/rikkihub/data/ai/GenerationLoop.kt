@@ -29,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
@@ -169,6 +170,7 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
 import me.rerere.rikkihub.data.ai.tools.ToolCategory
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
+import me.rerere.rikkihub.data.ai.tools.ToolReuseTarget
 import me.rerere.rikkihub.data.ai.tools.ToolExecutionConfig
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
@@ -995,16 +997,6 @@ class GenerationLoop(
         val retiredNames = retiredWorkspaceToolNames(settings.toolOverrides)
         // 本 run 最近一次成功 provider 请求使用的签发快照（响应名表随该请求冻结）。
         var lastIssuedSnapshot: ChatToolSnapshot? = null
-        // 工具选取/审批/执行当前快照：provider 模式下每次取最新；取失败即抛出
-        //（失败不回落旧快照——禁用后沿用旧 tools 会复活已关能力），由调用点转成
-        // 明确的 unavailable/错误结果。固定 caller 用最近一次签发快照，无签发时
-        // 回落入参包装快照（旧 find 语义）。
-        suspend fun currentExecutionSnapshot(): ChatToolSnapshot {
-            if (toolSnapshotProvider != null) {
-                return toolSnapshotProvider.invoke().withProviderWireToolRenames(provider, settings.toolOverrides)
-            }
-            return lastIssuedSnapshot ?: fixedSnapshot
-        }
 
         suspend fun grant(messageId: Uuid, index: Int, tool: UIMessagePart.Tool, identity: String): String {
             if (identity.isEmpty() || conversationId == null) return ""
@@ -1138,6 +1130,15 @@ class GenerationLoop(
             val batch: List<ToolPartRef>
             // 并行分段用的工具表（只用来判定可否并行；执行仍按每次调用取的最新快照）
             var schedulingSnapshot: ChatToolSnapshot? = null
+            // 本步私有的快照复用协调器（不跨步/跨请求/跨重试）
+            val stepSnapshots = ExecutionSnapshots(
+                providerFetch = {
+                    checkNotNull(toolSnapshotProvider).invoke()
+                        .withProviderWireToolRenames(provider, settings.toolOverrides)
+                },
+                fixedFallback = { lastIssuedSnapshot ?: fixedSnapshot },
+                isDynamic = toolSnapshotProvider != null,
+            )
 
             // 置 Pending/进入执行前取一次最新快照：请求发出后被禁用的工具不得进入
             // Pending 卡住审批。快照刷新失败不回落旧表，免审批的调用直接写非空
@@ -1153,7 +1154,7 @@ class GenerationLoop(
                     val implementation = providerManager.getProviderByType(cli)
                     if (implementation is AntigravityCliProvider) implementation.runtime.requireCurrent(cli)
                 }
-                val approvalSnapshot = runCatching { currentExecutionSnapshot() }
+                val approvalSnapshot = runCatching { stepSnapshots.current(ToolReuseTarget.Approval) }
                     .onFailure { failure ->
                         if (failure is CancellationException) throw failure
                         Log.w(TAG, "generateText: tool snapshot refresh failed before approval gating", failure)
@@ -1759,11 +1760,34 @@ class GenerationLoop(
 
                     else -> {
                         // Auto or Approved - execute the tool
-                        // 最新策略快照（provider 模式每调用点取一次；固定 caller 即
-                        // 入参包装）。守卫在 execute 内仍会按最新 DB 复核。取不到
-                        // 最新快照时明确受限写 unavailable：绝不回落旧快照执行
-                        // （禁用后沿用旧表会复活已关能力），也不产出泛化 error。
-                        val executionSnapshot = runCatching { currentExecutionSnapshot() }
+                        // 最新策略快照（provider 模式经步内 ExecutionSnapshots 逐调用校验；
+                        // 未声明 validateReuse 或校验不通过时回退原工厂重建；取不到最新快照时
+                        // 明确受限写 unavailable，绝不回落旧快照）。stillAuthorized 每次现算绝不缓存。
+                        val hintSnapshot = schedulingSnapshot ?: lastIssuedSnapshot
+                        val parsedHintArgs = runCatching {
+                            json.parseToJsonElement(tool.input.ifBlank { "{}" })
+                        }.getOrNull()
+                        val hintRoute = if (hintSnapshot != null && parsedHintArgs != null) {
+                            hintSnapshot.resolveWorkspaceTool(tool.toolName, parsedHintArgs) as? WorkspaceRouteResolution.Resolved
+                        } else null
+                        val hintIdentity = hintRoute?.tool?.workspaceIdentity
+                            ?: hintSnapshot?.bindings?.get(tool.toolName)?.workspaceIdentity
+                            ?: tool.issuedWorkspaceIdentity
+                        val hintCanonicalWire = hintSnapshot?.canonicalWireName(tool.toolName) ?: tool.toolName
+                        val hintStableId = hintIdentity?.stableId
+                            ?: hintSnapshot?.builtinToolId(tool.toolName, settings.toolOverrides)
+                            ?: resolveBuiltinToolId(hintCanonicalWire, settings.toolOverrides)
+                        val hintCategory = hintSnapshot?.toolCategories?.get(tool.toolName)
+                        val executionSnapshot = runCatching {
+                            stepSnapshots.current(
+                                ToolReuseTarget.Execute(
+                                    wireName = hintCanonicalWire,
+                                    stableId = hintStableId,
+                                    category = hintCategory,
+                                    implementationId = hintIdentity?.implementationId,
+                                )
+                            )
+                        }
                             .getOrElse { failure ->
                                 if (failure is CancellationException) throw failure
                                 Log.w(
@@ -2123,50 +2147,88 @@ class GenerationLoop(
                                 base.copy(metadata = JsonObject(base.metadata.orEmpty() + (TOOL_REVIEW to verifiedReview)))
                             } else base
                         }
-                        // 旧 hasShellAccess 口径仅作 capabilities==null（固定 caller）
-                        // 的 fallback；快照 caller 由 planToolOutputTruncation 按
-                        // 真实能力判定，不再用 Override 反查。截断提示渲染前再取一次
-                        // 最新能力：工具执行/返回期间 readback 可能被禁用，不能继续
-                        // 指引去读已不可回读的落盘文件；取不到时回退执行快照（仅影响
-                        // 提示文案，不影响已完成的执行判定）。
-                        val outputSnapshot = runCatching { currentExecutionSnapshot() }
-                            .onFailure { if (it is CancellationException) throw it }
-                            .getOrNull() ?: executionSnapshot
-                        val outputTargetCapabilities = (outputSnapshot.resolveWorkspaceTool(tool.toolName, args) as? WorkspaceRouteResolution.Resolved)
-                            ?.capabilities ?: targetCapabilities
-                        val fallbackCanSave = outputSnapshot.tools.any {
-                            it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL ||
-                                it.name == BuiltinToolIds.WORKSPACE_SHELL ||
-                                resolveBuiltinToolId(it.name, settings.toolOverrides) ==
-                                BuiltinToolIds.WORKSPACE_SHELL
+                        val localizedOutput = executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)?.let { toolId ->
+                            localizeToolOutput(json, executionSnapshot.textsFor(toolId), toolArgumentsAsVars(json, tool.input), result, toolId)
+                        } ?: result
+                        val exempt = tool.isProjectPart() || isToolOutputTruncationExempt(
+                            toolName = tool.toolName,
+                            overrides = settings.toolOverrides,
+                            stableId = resolvedIdentity?.stableId,
+                        )
+                        val totalOutputChars = if (exempt) 0 else localizedOutput.sumOf { part ->
+                            if (part is UIMessagePart.Text) part.text.length else 0
+                        }
+                        val willTruncate = !exempt && totalOutputChars > MAX_TOOL_OUTPUT_CHARS
+                        val isShellOutput = stable == BuiltinToolIds.WORKSPACE_SHELL ||
+                            resolvedIdentity?.implementationId == EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID
+                        val finalOutput = if (!willTruncate) {
+                            localizedOutput
+                        } else {
+                            // 需截断/回读能力时优先复用已校验快照；刷新失败时严禁回落
+                            // executionSnapshot 授权落盘或提示回读，只保留结果预览。
+                            val readbackCanonicalWire = executionSnapshot.canonicalWireName(tool.toolName)
+                            val outputSnapshot = runCatching {
+                                stepSnapshots.current(
+                                    ToolReuseTarget.Readback(
+                                        wireName = readbackCanonicalWire,
+                                        stableId = stable,
+                                        category = executionSnapshot.toolCategories[tool.toolName],
+                                        implementationId = resolvedIdentity?.implementationId,
+                                    )
+                                )
+                            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                            val noReadbackCaps = targetCapabilities?.copy(
+                                availableToolNames = emptyMap(),
+                                exposedTargets = emptySet(),
+                                codemodeCallableTools = emptyMap(),
+                                codemodeWireName = null,
+                            )
+                            val resolvedOutputRoute = outputSnapshot?.resolveWorkspaceTool(tool.toolName, args)
+                                as? WorkspaceRouteResolution.Resolved
+                            val outputStillBound = outputSnapshot != null && (
+                                resolvedOutputRoute != null ||
+                                    resolvedIdentity == null ||
+                                    (!outputSnapshot.isMultiWorkspace &&
+                                        outputSnapshot.bindings[tool.toolName]?.workspaceIdentity?.workspaceId == resolvedIdentity.workspaceId)
+                                )
+                            val outputTargetCapabilities = when {
+                                outputSnapshot == null -> noReadbackCaps
+                                resolvedOutputRoute != null -> resolvedOutputRoute.capabilities
+                                resolvedIdentity == null -> outputSnapshot.workspaceCapabilities
+                                outputStillBound -> outputSnapshot.workspaceCapabilities
+                                else -> noReadbackCaps
+                            }
+                            val fallbackCanSave = outputSnapshot != null && outputStillBound && outputSnapshot.tools.any {
+                                it.workspaceIdentity?.stableId == BuiltinToolIds.WORKSPACE_SHELL ||
+                                    it.name == BuiltinToolIds.WORKSPACE_SHELL ||
+                                    resolveBuiltinToolId(it.name, settings.toolOverrides) ==
+                                    BuiltinToolIds.WORKSPACE_SHELL
+                            }
+                            maybeTruncateToolOutput(
+                                toolCallId = tool.toolCallId,
+                                exempt = false,
+                                output = localizedOutput,
+                                capabilities = outputTargetCapabilities,
+                                fallbackCanSave = fallbackCanSave,
+                                saved = { name, text, partial ->
+                                    if (outputSnapshot != null &&
+                                        outputStillBound &&
+                                        isShellOutput &&
+                                        conversationId != null &&
+                                        outputSnapshot.isCurrent() &&
+                                        executionSnapshot.isCurrent()
+                                    ) {
+                                        toolChanges?.results?.apiOutput(
+                                            conversationId, ownerMessageId, origSlot, tool,
+                                            outputTargetCapabilities, name, text, partial,
+                                        )
+                                    } else null
+                                },
+                            )
                         }
                         executedTools += ref.copy(
                             tool = timedTool.copy(
-                                output = maybeTruncateToolOutput(
-                                    toolCallId = tool.toolCallId,
-                                    exempt = tool.isProjectPart() || isToolOutputTruncationExempt(
-                                        toolName = tool.toolName,
-                                        overrides = settings.toolOverrides,
-                                        stableId = resolvedIdentity?.stableId,
-                                    ),
-                                    output = executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)?.let { toolId ->
-                                        localizeToolOutput(json, executionSnapshot.textsFor(toolId), toolArgumentsAsVars(json, tool.input), result, toolId)
-                                    } ?: result,
-                                    capabilities = outputTargetCapabilities,
-                                    fallbackCanSave = fallbackCanSave,
-                                    saved = { name, text, partial ->
-                                        if ((stable == BuiltinToolIds.WORKSPACE_SHELL ||
-                                                resolvedIdentity?.implementationId == EXTRA_FREEHAND_SHELL_IMPLEMENTATION_ID) &&
-                                            conversationId != null &&
-                                            outputSnapshot.isCurrent() && executionSnapshot.isCurrent()
-                                        ) {
-                                            toolChanges?.results?.apiOutput(
-                                                conversationId, ownerMessageId, origSlot, tool,
-                                                outputTargetCapabilities, name, text, partial,
-                                            )
-                                        } else null
-                                    },
-                                ).ifEmpty { listOf(UIMessagePart.Text(executionSnapshot.texts.text("result.f09"))) }
+                                output = finalOutput.ifEmpty { listOf(UIMessagePart.Text(executionSnapshot.texts.text("result.f09"))) }
                             )
                         )
                     }
@@ -2273,6 +2335,7 @@ class GenerationLoop(
                 progressFlushJob?.cancelAndJoin()
             } finally {
                 progressFlushJob?.cancel()
+                withContext(NonCancellable) { stepSnapshots.clear() }
             }
 
             if (executedTools.isEmpty()) {
@@ -3987,6 +4050,145 @@ internal fun UIMessage.withModelSnapshot(model: Model, providerAvatar: AIAvatar?
     }
 
 /** 本次快照里 [wireName] 对应的内置工具稳定 ID；MCP 工具即使名字撞上内置别名也不算。 */
+private data class SnapshotSlotState(
+    val entry: ChatToolSnapshot?,
+    val generation: Long,
+    val inflight: Pair<Long, CompletableDeferred<ChatToolSnapshot>>?,
+    val reuseEnabled: Boolean,
+)
+
+/**
+ * 步内单次审批批次私有的工具快照复用协调器（每轮 step 重建，不跨请求/重试，不缓存 stillAuthorized）。
+ * Mutex 仅保护 entry / generation / inflight；外部校验、工厂重建与等待全部在锁外执行。
+ */
+private class ExecutionSnapshots(
+    private val providerFetch: suspend () -> ChatToolSnapshot,
+    private val fixedFallback: () -> ChatToolSnapshot,
+    private val isDynamic: Boolean,
+) {
+    private val mutex = Mutex()
+    private var entry: ChatToolSnapshot? = null
+    private var generation: Long = 0L
+    private var reuseEnabled: Boolean = isDynamic
+    private var inflight: Pair<Long, CompletableDeferred<ChatToolSnapshot>>? = null
+
+    private suspend fun isReusable(snapshot: ChatToolSnapshot, target: ToolReuseTarget): Boolean {
+        val validator = snapshot.validateReuse ?: return false
+        return snapshot.isCurrent() && validator(target) && snapshot.isCurrent()
+    }
+
+    suspend fun current(target: ToolReuseTarget): ChatToolSnapshot {
+        if (!isDynamic) return fixedFallback()
+        if (target is ToolReuseTarget.Request) return providerFetch()
+        if (target is ToolReuseTarget.Approval) {
+            val fresh = providerFetch()
+            val canReuse = fresh.validateReuse != null
+            mutex.withLock {
+                generation++
+                reuseEnabled = canReuse
+                entry = if (canReuse && fresh.isCurrent()) fresh else null
+                inflight = null
+            }
+            return fresh
+        }
+        var attempts = 0
+        while (true) {
+            val (candidate, seenGen, existingFlight, allowed) = mutex.withLock {
+                SnapshotSlotState(entry, generation, inflight, reuseEnabled)
+            }
+            if (!allowed) return providerFetch()
+            if (candidate != null && isReusable(candidate, target)) {
+                return candidate
+            }
+            if (existingFlight != null) {
+                val awaited = existingFlight.second.await()
+                if (isReusable(awaited, target)) return awaited
+                if (awaited.isCurrent()) {
+                    // Fresh snapshot is current, meaning this target explicitly opted out of reuse.
+                    return providerFetch()
+                }
+                attempts++
+                if (attempts > MAX_STALE_SNAPSHOT_REBUILDS) {
+                    throw StaleToolSnapshotException(MAX_STALE_SNAPSHOT_REBUILDS)
+                }
+                yield()
+                continue
+            }
+            var flightToRun: CompletableDeferred<ChatToolSnapshot>? = null
+            var flightGen = 0L
+            var flightToJoin: CompletableDeferred<ChatToolSnapshot>? = null
+            var retryLoop = false
+            mutex.withLock {
+                if (!reuseEnabled) {
+                    retryLoop = false
+                } else if (generation != seenGen && entry != null && entry !== candidate) {
+                    retryLoop = true
+                } else if (inflight != null) {
+                    flightToJoin = inflight!!.second
+                } else {
+                    val created = CompletableDeferred<ChatToolSnapshot>()
+                    flightGen = ++generation
+                    inflight = flightGen to created
+                    flightToRun = created
+                }
+            }
+            if (retryLoop) continue
+            val join = flightToJoin
+            if (join != null) {
+                val awaited = join.await()
+                if (isReusable(awaited, target)) return awaited
+                if (awaited.isCurrent()) return providerFetch()
+                attempts++
+                if (attempts > MAX_STALE_SNAPSHOT_REBUILDS) {
+                    throw StaleToolSnapshotException(MAX_STALE_SNAPSHOT_REBUILDS)
+                }
+                yield()
+                continue
+            }
+            val flight = flightToRun ?: return providerFetch()
+            try {
+                val fresh = providerFetch()
+                val canReuse = fresh.validateReuse != null
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        if (generation == flightGen) {
+                            reuseEnabled = canReuse
+                            entry = if (canReuse && fresh.isCurrent()) fresh else null
+                            if (inflight?.first == flightGen) inflight = null
+                        }
+                    }
+                }
+                flight.complete(fresh)
+                return fresh
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        if (generation == flightGen) {
+                            entry = null
+                            if (inflight?.first == flightGen) inflight = null
+                        }
+                    }
+                }
+                flight.completeExceptionally(failure)
+                throw failure
+            }
+        }
+    }
+
+    suspend fun clear() {
+        mutex.withLock {
+            generation++
+            entry = null
+            inflight = null
+        }
+    }
+}
+
+private fun ChatToolSnapshot.canonicalWireName(wireName: String): String {
+    if (wireRenames.isEmpty()) return wireName
+    return wireRenames.entries.firstOrNull { it.value == wireName }?.key ?: wireName
+}
+
 private fun ChatToolSnapshot.builtinToolId(wireName: String, overrides: Map<String, ToolOverride>): String? {
     if (toolCategories[wireName] == ToolCategory.MCP) return null
     return resolveBuiltinToolId(wireName, overrides).takeIf { BuiltinToolCatalog[it] != null }

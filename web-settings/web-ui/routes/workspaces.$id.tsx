@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -26,25 +27,54 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { queueSetting } from "@overlay/hooks/use-settings-draft";
 import { updateToolExecution } from "@overlay/lib/tool-execution";
-import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
-import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
 import { WorkspaceSandboxCard } from "@overlay/components/workspace/workspace-sandbox-card";
-import { WorkspaceSandboxDialog } from "@overlay/components/workspace/workspace-sandbox-dialog";
 import {
   WorkspaceLocalTransfer,
   useWorkspaceRemoteStatus,
   workspaceRemoteStatusKey,
 } from "@overlay/components/workspace/workspace-local-transfer";
 import { WorkspaceLanSync } from "@overlay/components/workspace/workspace-lansync";
-import { WorkspaceSubagentPresets } from "@overlay/components/workspace/workspace-subagent-presets";
-import { WorkspaceSubagentLibrary } from "@overlay/components/workspace/workspace-subagent-library";
-import { WorkspaceFileBrowser } from "@overlay/components/workspace/workspace-file-browser";
-import { WorkspaceTerminal } from "@overlay/components/workspace/workspace-terminal";
 import { WorkspaceRootfsInstall } from "@overlay/components/workspace/workspace-rootfs-install";
 import {
   WorkspaceEnvSetupPanel,
   WorkspaceRuntimeModeCard,
 } from "@overlay/components/workspace/workspace-shared-runtime";
+
+const WorkspaceDevicePanel = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-device-panel").then((m) => ({
+    default: m.WorkspaceDevicePanel,
+  })),
+);
+const WorkspaceRemoteDialog = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-remote-dialog").then((m) => ({
+    default: m.WorkspaceRemoteDialog,
+  })),
+);
+const WorkspaceSandboxDialog = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-sandbox-dialog").then((m) => ({
+    default: m.WorkspaceSandboxDialog,
+  })),
+);
+const WorkspaceSubagentPresets = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-subagent-presets").then((m) => ({
+    default: m.WorkspaceSubagentPresets,
+  })),
+);
+const WorkspaceSubagentLibrary = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-subagent-library").then((m) => ({
+    default: m.WorkspaceSubagentLibrary,
+  })),
+);
+const WorkspaceFileBrowser = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-file-browser").then((m) => ({
+    default: m.WorkspaceFileBrowser,
+  })),
+);
+const WorkspaceTerminal = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-terminal").then((m) => ({
+    default: m.WorkspaceTerminal,
+  })),
+);
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 
 import {
@@ -793,13 +823,15 @@ function WorkspaceDetail({ id }: { id: string }) {
                     <p className="text-xs text-muted-foreground">{t("detail.subagent_allow_context_desc")}</p>
                   </div>
 
-                  <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
-                  <WorkspaceSubagentPresets
-                    key={workspace.id}
-                    workspaceId={workspace.id}
-                    workspaceAllowsContext={workspace.subagentAllowContext === true}
-                    workspaceModelId={workspace.subagentModelId}
-                  />
+                  <LazyBoundary fallback={<LazyLoadingFallback />}>
+                    <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
+                    <WorkspaceSubagentPresets
+                      key={workspace.id}
+                      workspaceId={workspace.id}
+                      workspaceAllowsContext={workspace.subagentAllowContext === true}
+                      workspaceModelId={workspace.subagentModelId}
+                    />
+                  </LazyBoundary>
                 </div>
               </details>
 
@@ -976,32 +1008,34 @@ function WorkspaceDetail({ id }: { id: string }) {
                 </Button>
               </div>
             ) : (
-              <WorkspaceFileBrowser
-                workspaceId={workspace.id}
-                remoteEnabled={remoteEnabled}
-                isSandbox={isSandbox}
-                sandboxWakeAllowed={sandboxWakeConfirmed}
-                onRequestSandboxWake={() => setSandboxWakeConfirmed(true)}
-                onOpenSandboxSettings={() =>
-                  setSearchParams((current) => {
-                    current.set("tab", "settings");
-                    return current;
-                  }, { replace: true })
-                }
-                topologyKey={workspaceFileBrowserKey(workspace)}
-                linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
-                shellReady={isWorkspaceShellReady(workspace)}
-                isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
-                initialFile={searchParams.get("file")}
-                scrollContainerRef={filesPaneRef}
-                onInitialFileClosed={() =>
-                  setSearchParams((current) => {
-                    current.delete("tab");
-                    current.delete("file");
-                    return current;
-                  })
-                }
-              />
+              <LazyBoundary resetKey={`files:${workspace.id}`} fallback={<LazyLoadingFallback />}>
+                <WorkspaceFileBrowser
+                  workspaceId={workspace.id}
+                  remoteEnabled={remoteEnabled}
+                  isSandbox={isSandbox}
+                  sandboxWakeAllowed={sandboxWakeConfirmed}
+                  onRequestSandboxWake={() => setSandboxWakeConfirmed(true)}
+                  onOpenSandboxSettings={() =>
+                    setSearchParams((current) => {
+                      current.set("tab", "settings");
+                      return current;
+                    }, { replace: true })
+                  }
+                  topologyKey={workspaceFileBrowserKey(workspace)}
+                  linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
+                  shellReady={isWorkspaceShellReady(workspace)}
+                  isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
+                  initialFile={searchParams.get("file")}
+                  scrollContainerRef={filesPaneRef}
+                  onInitialFileClosed={() =>
+                    setSearchParams((current) => {
+                      current.delete("tab");
+                      current.delete("file");
+                      return current;
+                    })
+                  }
+                />
+              </LazyBoundary>
             )}
           </div>
         </React.Activity>
@@ -1014,7 +1048,9 @@ function WorkspaceDetail({ id }: { id: string }) {
             onScroll={(e) => recordPaneScroll("device", e.currentTarget)}
             className="min-h-0 flex-1 overflow-y-auto"
           >
-            <WorkspaceDevicePanel workspaceId={workspace.id} scrollContainerRef={devicePaneRef} />
+            <LazyBoundary resetKey={`device:${workspace.id}`} fallback={<LazyLoadingFallback />}>
+              <WorkspaceDevicePanel workspaceId={workspace.id} scrollContainerRef={devicePaneRef} />
+            </LazyBoundary>
           </div>
         </React.Activity>
       )}
@@ -1027,12 +1063,14 @@ function WorkspaceDetail({ id }: { id: string }) {
           onScroll={(e) => recordPaneScroll("terminal", e.currentTarget)}
           className="min-h-0 flex-1 overflow-y-auto"
         >
-          <WorkspaceTerminal
-            key={terminalKey}
-            workspaceId={workspace.id}
-            ready={isWorkspaceTerminalSupported(workspace)}
-            notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
-          />
+          <LazyBoundary resetKey={terminalKey ?? undefined} fallback={<LazyLoadingFallback />}>
+            <WorkspaceTerminal
+              key={terminalKey}
+              workspaceId={workspace.id}
+              ready={isWorkspaceTerminalSupported(workspace)}
+              notReadyAction={remoteEnabled ? undefined : <WorkspaceRootfsInstall workspace={workspace} className="text-left" />}
+            />
+          </LazyBoundary>
         </div>
       )}
 
@@ -1070,40 +1108,46 @@ function WorkspaceDetail({ id }: { id: string }) {
         </DialogContent>
       </Dialog>
       {isSandbox ? (
-        <WorkspaceSandboxDialog
-          open={sandboxDialogOpen}
-          onOpenChange={setSandboxDialogOpen}
-          workspaceId={workspace.id}
-          initialSandbox={workspace.sandbox}
-          onSubmit={async (payload) => {
-            const targetId = workspace.id;
-            await workspaceApi.saveWorkspaceSandbox(targetId, payload);
-            await invalidateSandboxWorkspace(targetId);
-            if (mountedRef.current) {
-              clearDeepLinkFile();
-              toast.success(t("sandbox.saved"));
-            }
-          }}
-        />
-      ) : (
-        <WorkspaceRemoteDialog
-          open={remoteDialogOpen}
-          onOpenChange={setRemoteDialogOpen}
-          workspaceId={workspace.id}
-          initialRemote={workspace.remote}
-          remoteEnabled={isSsh}
-          notice={[
-            !isSsh && remoteStatus.data?.localFiles && t("local_transfer.local_files_notice"),
-            freehand && t("freehand.ssh"),
-          ].filter(Boolean).join(" ")}
-          onSubmit={async (payload) => {
-            await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
-            toast.success(t("remote.saved"));
-            await refreshAfterRemoteChange();
-          }}
-          onUnbind={handleUnbindRemote}
-        />
-      )}
+        sandboxDialogOpen ? (
+          <LazyBoundary>
+            <WorkspaceSandboxDialog
+              open={sandboxDialogOpen}
+              onOpenChange={setSandboxDialogOpen}
+              workspaceId={workspace.id}
+              initialSandbox={workspace.sandbox}
+              onSubmit={async (payload) => {
+                const targetId = workspace.id;
+                await workspaceApi.saveWorkspaceSandbox(targetId, payload);
+                await invalidateSandboxWorkspace(targetId);
+                if (mountedRef.current) {
+                  clearDeepLinkFile();
+                  toast.success(t("sandbox.saved"));
+                }
+              }}
+            />
+          </LazyBoundary>
+        ) : null
+      ) : remoteDialogOpen ? (
+        <LazyBoundary>
+          <WorkspaceRemoteDialog
+            open={remoteDialogOpen}
+            onOpenChange={setRemoteDialogOpen}
+            workspaceId={workspace.id}
+            initialRemote={workspace.remote}
+            remoteEnabled={isSsh}
+            notice={[
+              !isSsh && remoteStatus.data?.localFiles && t("local_transfer.local_files_notice"),
+              freehand && t("freehand.ssh"),
+            ].filter(Boolean).join(" ")}
+            onSubmit={async (payload) => {
+              await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
+              toast.success(t("remote.saved"));
+              await refreshAfterRemoteChange();
+            }}
+            onUnbind={handleUnbindRemote}
+          />
+        </LazyBoundary>
+      ) : null}
 
       <Dialog open={codemodeApprovalOpen && !paused} onOpenChange={setCodemodeApprovalOpen}>
         <DialogContent>

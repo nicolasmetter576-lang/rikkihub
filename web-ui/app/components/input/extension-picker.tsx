@@ -457,8 +457,8 @@ export function ExtensionPickerButton({
                         />
                         <div className="min-w-0">
                           <div className="truncate text-sm font-medium">
-                            {skill.builtin && <span className="mr-1 text-xs text-muted-foreground">{t("settings:skills.badge_builtin")}</span>}
-                            {skillTitle(skill, t("settings:tool_execution.category_creator"))}
+                            {skill.builtin && <span className="mr-1 text-xs text-muted-foreground">{t("common:chat_core.skill_badge_builtin")}</span>}
+                            {skillTitle(skill, t("common:chat_core.skill_category_creator"))}
                           </div>
                           {skill.description ? (
                             <div className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">

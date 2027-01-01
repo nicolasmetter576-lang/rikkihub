@@ -22,6 +22,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.cli.AgyDraftSlice
@@ -277,20 +278,46 @@ class TuiqiaoHandler(
         var output = ""
         var messages = listOf(UIMessage.user(slot.prompt))
         val chunks = StreamChunkHandler(model)
+        var dirty = false
+        var hasSnapped = false
+        var lastSnapshotNanos = 0L
+
+        suspend fun flushCandidates() {
+            messages = chunks.snapshot()
+            dirty = false
+            hasSnapped = true
+            lastSnapshotNanos = System.nanoTime()
+            output = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()
+            collector.offer(parser.feed(output)).forEach { emit(it) }
+        }
+
         handler.streamText(
             providerSetting = provider,
             messages = messages,
             params = params,
         ).collect { chunk ->
-            messages = chunks.handle(messages, chunk)
+            chunks.ingest(messages, chunk)
+            dirty = true
+            val isVisibleDelta = chunk is StreamChunk.TextDelta && chunk.text.isNotEmpty()
+            val now = System.nanoTime()
+            if (
+                (!hasSnapped && isVisibleDelta) ||
+                (hasSnapped && now - lastSnapshotNanos >= STREAM_PREVIEW_THROTTLE_NANOS)
+            ) {
+                flushCandidates()
+            }
+        }
+        if (dirty) {
+            messages = chunks.snapshot()
             output = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()
-            collector.offer(parser.feed(output)).forEach { emit(it) }
         }
         collector.offer(parser.finish(output)).forEach { emit(it) }
         collector.failure()?.let { throw TuiqiaoException(it) }
     }
 
     companion object {
+        private const val STREAM_PREVIEW_THROTTLE_NANOS = 40_000_000L
+
         /** 面板覆盖仅用于本次任务，角色与推敲默认设置保持原样。 */
         fun resolveModel(settings: Settings, role: TuiqiaoRole?, modelId: Uuid? = null): Model? =
             if (modelId != null) settings.findModelById(modelId) else role?.modelId?.let { settings.findModelById(it) }

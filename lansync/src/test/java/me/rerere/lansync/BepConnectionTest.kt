@@ -11,6 +11,8 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -173,5 +175,18 @@ class BepConnectionTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `tlsContext caches SSLContext per identity and isolates different identities`() {
+        val first = BepConnection.tlsContext(clientIdentity)
+        val second = BepConnection.tlsContext(clientIdentity)
+        val reloaded = Identity.load(clientIdentity.privateKeyPkcs8(), clientIdentity.certificate.encoded)
+        val fromReloaded = BepConnection.tlsContext(reloaded)
+        val other = BepConnection.tlsContext(serverIdentity)
+
+        assertSame("repeated calls with same identity should reuse SSLContext", first, second)
+        assertSame("reloaded identical key/cert should reuse cached SSLContext", first, fromReloaded)
+        assertNotSame("distinct identity must get its own SSLContext", first, other)
     }
 }

@@ -12,6 +12,8 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 object DistillMaterialFiles {
@@ -37,7 +39,18 @@ class DistillMaterialStore internal constructor(private val directory: File) {
     constructor(context: Context) : this(File(context.filesDir, DistillMaterialFiles.DIRECTORY))
 
     private val mutex = Mutex()
+    private val sweepListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addOnSweepListener(listener: () -> Unit): AutoCloseable {
+        sweepListeners.add(listener)
+        return AutoCloseable { sweepListeners.remove(listener) }
+    }
     private val backupPins = HashMap<String, Set<String>>()
+    private val writeEpoch = AtomicLong(0L)
+
+    /** Monotonic epoch incremented on every published material file or sweep deletion. */
+    val textWriteEpoch: Long
+        get() = writeEpoch.get()
 
     fun directory(): File = directory
 
@@ -124,6 +137,37 @@ class DistillMaterialStore internal constructor(private val directory: File) {
         }
     }
 
+    /** Runs [block] against a single open UTF-16LE handle for sequential sliding-window reads. */
+    internal fun <T> withOpenTextFile(
+        name: String,
+        block: (
+            fileCharLength: Int,
+            snap: (offset: Int, biasForward: Boolean) -> Int,
+            readSlice: (start: Int, end: Int) -> String,
+        ) -> T,
+    ): T? {
+        val file = resolve(name) ?: return null
+        return RandomAccessFile(file, "r").use { input ->
+            val fileChars = (input.length() / Char.SIZE_BYTES).toInt()
+            block(
+                fileChars,
+                { offset, biasForward -> snapSurrogateOffsetInFile(input, fileChars, offset, biasForward) },
+                { rawStart, rawEnd ->
+                    val start = rawStart.coerceIn(0, fileChars)
+                    val end = rawEnd.coerceIn(start, fileChars)
+                    if (start >= end) {
+                        ""
+                    } else {
+                        val bytes = ByteArray((end - start) * Char.SIZE_BYTES)
+                        input.seek(start.toLong() * Char.SIZE_BYTES)
+                        input.readFully(bytes)
+                        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().toString()
+                    }
+                },
+            )
+        }
+    }
+
     /** Deletes a freshly published file inside [exclusive] when its database transaction did not commit it. */
     internal fun deleteUncommitted(name: String?) {
         resolve(name)?.delete()
@@ -140,7 +184,16 @@ class DistillMaterialStore internal constructor(private val directory: File) {
         withContext(Dispatchers.IO) {
             if (!canSweepNow()) return@withContext
             val keep = referenced() + synchronized(backupPins) { backupPins.values.flatten() }
-            directory.listFiles().orEmpty().filter { it.isFile && it.name !in keep }.forEach { it.delete() }
+            var deletedAny = false
+            directory.listFiles().orEmpty().filter { it.isFile && it.name !in keep }.forEach {
+                if (it.delete()) deletedAny = true
+            }
+            if (deletedAny) {
+                writeEpoch.incrementAndGet()
+                for (listener in sweepListeners) {
+                    runCatching { listener() }
+                }
+            }
         }
     }
 
@@ -154,6 +207,7 @@ class DistillMaterialStore internal constructor(private val directory: File) {
                 output.fd.sync()
             }
             check(temporary.renameTo(File(directory, name))) { "Cannot publish distill material" }
+            writeEpoch.incrementAndGet()
         } finally {
             temporary.delete()
         }

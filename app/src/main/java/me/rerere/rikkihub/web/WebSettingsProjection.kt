@@ -1,6 +1,9 @@
 package me.rerere.rikkihub.web
 
 import me.rerere.rikkihub.web.routes.summaryJson
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -22,8 +25,12 @@ import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.distillLiteralFlags
 import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.utils.JsonInstant
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPOutputStream
 import kotlin.uuid.Uuid
 
 /**
@@ -125,6 +132,350 @@ private fun cachedLorebookSummary(book: Lorebook): JsonObject {
         lorebookSummaryCache[book.id] = CachedBookSummary(WeakReference(book), summary)
     }
     return summary
+}
+
+private val lorebookSummaryVersion = AtomicLong(0L)
+
+/** Advances the in-process lorebook projection generation if lorebooks are ever invalidated externally. */
+fun bumpWebLorebookProjectionVersion() {
+    lorebookSummaryVersion.incrementAndGet()
+}
+
+private fun lorebooksIdentityStamp(books: List<Lorebook>): Long {
+    var h = 1125899906842597L
+    h = 31L * h + System.identityHashCode(books)
+    h = 31L * h + books.size
+    for (book in books) {
+        h = 31L * h + System.identityHashCode(book)
+    }
+    return h
+}
+
+sealed interface WebSettingsSnapshotResult {
+    data class Cached(
+        val identityBytes: ByteArray,
+        val identityEtag: String,
+        val gzipBytes: ByteArray?,
+        val gzipEtag: String?,
+    ) : WebSettingsSnapshotResult {
+        val totalCachedBytes: Int get() = identityBytes.size + (gzipBytes?.size ?: 0)
+    }
+
+    data class Uncached(
+        val json: JsonObject,
+    ) : WebSettingsSnapshotResult
+}
+
+/**
+ * Bounded single-flight cache for desensitized `/api/settings/snapshot` payloads and their
+ * strong SHA-256 ETags (separate validators for identity and gzip representations per RFC 9110 §8.8.3.3).
+ *
+ * Keys compare `settings === ref` (never deep data-class equality), lorebook list identity +
+ * version, `canUseSiwc`, and capability/auth stamps — never sharing entries across `canUseSiwc`
+ * privilege levels. Total memory is strictly capped at [maxTotalBytes] (default 4 MiB); snapshots
+ * exceeding the budget fall back to [WebSettingsSnapshotResult.Uncached] streaming without caching.
+ */
+class WebSettingsSnapshotCache(
+    private val maxTotalBytes: Int = DEFAULT_MAX_TOTAL_BYTES,
+    private val gzipMinBytes: Int = DEFAULT_GZIP_MIN_BYTES,
+    private val projector: (Settings, Boolean) -> JsonObject = ::projectSettingsForWeb,
+) {
+    private data class SlotKey(
+        val canUseSiwc: Boolean,
+        val capabilities: String,
+    )
+
+    private class CacheEntry(
+        val settingsRef: Settings,
+        val lorebooksRef: List<Lorebook>,
+        val lorebooksStamp: Long,
+        val lorebookVersion: Long,
+        val capabilities: String,
+        val canUseSiwc: Boolean,
+        val payload: WebSettingsSnapshotResult.Cached,
+    ) {
+        fun matches(
+            settings: Settings,
+            lorebooksStamp: Long,
+            lorebookVersion: Long,
+            canUseSiwc: Boolean,
+            capabilities: String,
+        ): Boolean =
+            settingsRef === settings &&
+                lorebooksRef === settings.lorebooks &&
+                this.lorebooksStamp == lorebooksStamp &&
+                this.lorebookVersion == lorebookVersion &&
+                this.canUseSiwc == canUseSiwc &&
+                this.capabilities == capabilities
+    }
+
+    private class InFlight(
+        val settingsRef: Settings,
+        val lorebooksRef: List<Lorebook>,
+        val lorebooksStamp: Long,
+        val lorebookVersion: Long,
+        val canUseSiwc: Boolean,
+        val capabilities: String,
+        val deferred: CompletableDeferred<WebSettingsSnapshotResult>,
+    ) {
+        fun matches(
+            settings: Settings,
+            lorebooksStamp: Long,
+            lorebookVersion: Long,
+            canUseSiwc: Boolean,
+            capabilities: String,
+        ): Boolean =
+            settingsRef === settings &&
+                lorebooksRef === settings.lorebooks &&
+                this.lorebooksStamp == lorebooksStamp &&
+                this.lorebookVersion == lorebookVersion &&
+                this.canUseSiwc == canUseSiwc &&
+                this.capabilities == capabilities
+    }
+
+    private val lock = Any()
+    private val slots = LinkedHashMap<SlotKey, CacheEntry>(4, 0.75f, true)
+    private val inFlight = HashMap<SlotKey, InFlight>()
+    private var totalBytes = 0
+
+    suspend fun getOrCompute(
+        settings: Settings,
+        canUseSiwc: Boolean,
+        capabilities: String = DEFAULT_CAPABILITIES,
+    ): WebSettingsSnapshotResult {
+        val key = SlotKey(canUseSiwc = canUseSiwc, capabilities = capabilities)
+        val lbVersion = lorebookSummaryVersion.get()
+        val lbStamp = lorebooksIdentityStamp(settings.lorebooks)
+
+        var existingDeferred: CompletableDeferred<WebSettingsSnapshotResult>? = null
+        var ownedFlight: InFlight? = null
+
+        synchronized(lock) {
+            val cached = slots[key]
+            if (cached != null && cached.matches(settings, lbStamp, lbVersion, canUseSiwc, capabilities)) {
+                return cached.payload
+            }
+            val flight = inFlight[key]
+            if (flight != null && flight.matches(settings, lbStamp, lbVersion, canUseSiwc, capabilities)) {
+                existingDeferred = flight.deferred
+            } else {
+                val created = InFlight(
+                    settingsRef = settings,
+                    lorebooksRef = settings.lorebooks,
+                    lorebooksStamp = lbStamp,
+                    lorebookVersion = lbVersion,
+                    canUseSiwc = canUseSiwc,
+                    capabilities = capabilities,
+                    deferred = CompletableDeferred(),
+                )
+                inFlight[key] = created
+                ownedFlight = created
+            }
+        }
+
+        if (existingDeferred != null) {
+            return existingDeferred!!.await()
+        }
+
+        val flight = checkNotNull(ownedFlight)
+        return try {
+            val computed = withContext(Dispatchers.Default) {
+                computePayload(settings, canUseSiwc)
+            }
+            synchronized(lock) {
+                val isCurrentFlight = inFlight[key] === flight
+                if (isCurrentFlight) {
+                    inFlight.remove(key)
+                }
+                if (isCurrentFlight && computed is WebSettingsSnapshotResult.Cached &&
+                    computed.totalCachedBytes <= maxTotalBytes
+                ) {
+                    val previous = slots.remove(key)
+                    if (previous != null) {
+                        totalBytes -= previous.payload.totalCachedBytes
+                    }
+                    // Keep at most MAX_SLOTS entries and stay strictly under maxTotalBytes.
+                    val iter = slots.entries.iterator()
+                    while (iter.hasNext() && (slots.size >= MAX_SLOTS || totalBytes + computed.totalCachedBytes > maxTotalBytes)) {
+                        val oldest = iter.next()
+                        totalBytes -= oldest.value.payload.totalCachedBytes
+                        iter.remove()
+                    }
+                    if (totalBytes + computed.totalCachedBytes <= maxTotalBytes) {
+                        slots[key] = CacheEntry(
+                            settingsRef = settings,
+                            lorebooksRef = settings.lorebooks,
+                            lorebooksStamp = lbStamp,
+                            lorebookVersion = lbVersion,
+                            capabilities = capabilities,
+                            canUseSiwc = canUseSiwc,
+                            payload = computed,
+                        )
+                        totalBytes += computed.totalCachedBytes
+                    }
+                }
+            }
+            flight.deferred.complete(computed)
+            computed
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                if (inFlight[key] === flight) {
+                    inFlight.remove(key)
+                }
+            }
+            flight.deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            slots.clear()
+            totalBytes = 0
+        }
+    }
+
+    internal fun cachedByteCount(): Int = synchronized(lock) { totalBytes }
+
+    internal fun cachedSlotCount(): Int = synchronized(lock) { slots.size }
+
+    private fun computePayload(settings: Settings, canUseSiwc: Boolean): WebSettingsSnapshotResult {
+        val json = projector(settings, canUseSiwc)
+        val encoded = JsonInstant.encodeToString(JsonObject.serializer(), json)
+        val identityBytes = encoded.toByteArray(Charsets.UTF_8)
+        if (identityBytes.size > maxTotalBytes) {
+            return WebSettingsSnapshotResult.Uncached(json)
+        }
+        val identityEtag = strongSha256Etag(identityBytes)
+        var gzipBytes: ByteArray? = null
+        var gzipEtag: String? = null
+        if (identityBytes.size >= gzipMinBytes) {
+            val compressed = gzipDeterministic(identityBytes)
+            if (identityBytes.size + compressed.size <= maxTotalBytes) {
+                gzipBytes = compressed
+                gzipEtag = strongSha256Etag(compressed)
+            }
+        }
+        return WebSettingsSnapshotResult.Cached(
+            identityBytes = identityBytes,
+            identityEtag = identityEtag,
+            gzipBytes = gzipBytes,
+            gzipEtag = gzipEtag,
+        )
+    }
+
+    companion object {
+        const val DEFAULT_MAX_TOTAL_BYTES: Int = 4 * 1024 * 1024
+        const val DEFAULT_GZIP_MIN_BYTES: Int = 1024
+        const val DEFAULT_CAPABILITIES: String = "v1:distill=1"
+        private const val MAX_SLOTS: Int = 2
+    }
+}
+
+internal fun strongSha256Etag(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val hex = buildString(digest.size * 2) {
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            append(HEX_CHARS[v ushr 4])
+            append(HEX_CHARS[v and 0x0F])
+        }
+    }
+    return "\"$hex\""
+}
+
+private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+internal fun gzipDeterministic(input: ByteArray): ByteArray {
+    val out = ByteArrayOutputStream(minOf(input.size, 16 * 1024))
+    GZIPOutputStream(out).use { gz ->
+        gz.write(input)
+    }
+    return out.toByteArray()
+}
+
+/**
+ * RFC 9110 §13.1.2 `If-None-Match` weak comparison for GET/HEAD requests.
+ * Supports `*`, comma-separated entity-tag lists, and optional `W/` weak prefixes.
+ */
+internal fun matchesIfNoneMatch(headerValue: String?, currentEtag: String): Boolean {
+    if (headerValue.isNullOrBlank()) return false
+    val trimmed = headerValue.trim()
+    if (trimmed == "*") return true
+    val targetOpaque = stripWeakPrefix(currentEtag)
+    if (targetOpaque.isEmpty()) return false
+    for (candidate in splitEtagList(trimmed)) {
+        if (candidate == "*") return true
+        if (stripWeakPrefix(candidate) == targetOpaque) return true
+    }
+    return false
+}
+
+private fun stripWeakPrefix(etag: String): String {
+    val s = etag.trim()
+    return if (s.startsWith("W/")) s.substring(2).trim() else s
+}
+
+private fun splitEtagList(header: String): List<String> {
+    val parts = ArrayList<String>(4)
+    val current = StringBuilder()
+    var inQuotes = false
+    var escaped = false
+    for (ch in header) {
+        when {
+            escaped -> {
+                current.append(ch)
+                escaped = false
+            }
+            ch == '\\' && inQuotes -> {
+                current.append(ch)
+                escaped = true
+            }
+            ch == '"' -> {
+                inQuotes = !inQuotes
+                current.append(ch)
+            }
+            ch == ',' && !inQuotes -> {
+                val token = current.toString().trim()
+                if (token.isNotEmpty()) parts.add(token)
+                current.setLength(0)
+            }
+            else -> current.append(ch)
+        }
+    }
+    val tail = current.toString().trim()
+    if (tail.isNotEmpty()) parts.add(tail)
+    return parts
+}
+
+/**
+ * Evaluates an HTTP `Accept-Encoding` header to decide whether `gzip` is acceptable (q > 0).
+ */
+internal fun acceptsGzipEncoding(acceptEncoding: String?): Boolean {
+    if (acceptEncoding.isNullOrBlank()) return false
+    var explicitGzipQ: Double? = null
+    var wildcardQ: Double? = null
+    for (rawPart in acceptEncoding.split(',')) {
+        val segments = rawPart.split(';')
+        val coding = segments.firstOrNull()?.trim()?.lowercase().orEmpty()
+        if (coding.isEmpty()) continue
+        var q = 1.0
+        for (i in 1 until segments.size) {
+            val param = segments[i].trim()
+            if (param.startsWith("q=", ignoreCase = true)) {
+                q = param.substring(2).trim().toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: 0.0
+            }
+        }
+        when (coding) {
+            "gzip", "x-gzip" -> explicitGzipQ = maxOf(explicitGzipQ ?: 0.0, q)
+            "*" -> wildcardQ = maxOf(wildcardQ ?: 0.0, q)
+        }
+    }
+    return when {
+        explicitGzipQ != null -> explicitGzipQ > 0.0
+        wildcardQ != null -> wildcardQ > 0.0
+        else -> false
+    }
 }
 
 /** Project a full Settings snapshot for events/REST: secret-free. */

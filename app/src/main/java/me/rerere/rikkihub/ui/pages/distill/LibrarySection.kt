@@ -220,6 +220,17 @@ internal fun LibrarySection(
             it.finalizedVersionId != null || it.finalizedBlockVersions.isNotEmpty()
         }
     }
+    val selectedBlockIdsByStyle: Map<String, Set<String>> = remember(state.selectedBlocks) {
+        if (state.selectedBlocks.isEmpty()) {
+            emptyMap()
+        } else {
+            val grouped = HashMap<String, MutableSet<String>>()
+            state.selectedBlocks.forEach { selected ->
+                grouped.getOrPut(selected.styleId) { HashSet() }.add(selected.blockId)
+            }
+            grouped
+        }
+    }
 
     // Neighbours on screen can be further apart in the unfiltered order while "finalized" hides cards.
     fun swapWithVisible(index: Int, targetIndex: Int) {
@@ -544,13 +555,11 @@ internal fun LibrarySection(
                                 multiSelectActive = state.multiSelectActive,
                                 pickingForAssistant = !pickingForAssistantId.isNullOrBlank(),
                                 directApplying = directApplyingStyleId == item.id,
-                                selectedBlockIds = state.selectedBlocks
-                                    .filter { it.styleId == item.id }
-                                    .mapTo(hashSetOf()) { it.blockId },
+                                selectedBlockIds = selectedBlockIdsByStyle[item.id].orEmpty(),
                                 manualSortActive = state.sort == DistillLibrarySort.MANUAL_ORDER,
                                 canMoveUp = index > 0,
                                 canMoveDown = index < visibleStyles.lastIndex,
-                                coverFile = resolveCoverFile(item.coverId),
+                                coverFile = remember(item.coverId, resolveCoverFile) { resolveCoverFile(item.coverId) },
                                 onPrimaryTap = { handlePrimaryCardTap(item) },
                                 onOpenEditor = { onOpenStyle(item.id) },
                                 onToggleExpand = {
@@ -621,13 +630,11 @@ internal fun LibrarySection(
                                 multiSelectActive = state.multiSelectActive,
                                 pickingForAssistant = !pickingForAssistantId.isNullOrBlank(),
                                 directApplying = directApplyingStyleId == item.id,
-                                selectedBlockIds = state.selectedBlocks
-                                    .filter { it.styleId == item.id }
-                                    .mapTo(hashSetOf()) { it.blockId },
+                                selectedBlockIds = selectedBlockIdsByStyle[item.id].orEmpty(),
                                 manualSortActive = state.sort == DistillLibrarySort.MANUAL_ORDER,
                                 canMoveUp = index > 0,
                                 canMoveDown = index < visibleStyles.lastIndex,
-                                coverFile = resolveCoverFile(item.coverId),
+                                coverFile = remember(item.coverId, resolveCoverFile) { resolveCoverFile(item.coverId) },
                                 onPrimaryTap = { handlePrimaryCardTap(item) },
                                 onOpenEditor = { onOpenStyle(item.id) },
                                 onToggleExpand = {
@@ -751,12 +758,7 @@ internal fun LibrarySection(
         }
         is LibraryOverlay.BlockPicker -> {
             val target = overlay.style
-            val initialIds = remember(target.id, state.selectedBlocks) {
-                state.selectedBlocks
-                    .filter { it.styleId == target.id }
-                    .map { it.blockId }
-                    .toSet()
-            }
+            val initialIds = selectedBlockIdsByStyle[target.id].orEmpty()
             StyleBlockPickerSheet(
                 style = target,
                 initialSelectedIds = initialIds,

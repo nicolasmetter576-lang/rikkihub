@@ -1,32 +1,50 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import android.os.PowerManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+private const val AURORA_FRAME_STEP_MS = 50L
+private const val AURORA_MAX_STEP_NANOS = 250_000_000L
+private const val TWO_PI = 2.0 * PI
 
 private class AuroraShaderSet(
     val baseStops: Array<Pair<Float, Color>>,
@@ -63,13 +81,44 @@ private fun AndroidCanvas.drawCachedBlob(
     drawCircle(cx, cy, radius, paint)
 }
 
+@Composable
+private fun rememberPowerSaveMode(): Boolean {
+    val context = LocalContext.current
+    val powerManager = remember(context) {
+        context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+    var powerSave by remember(powerManager) {
+        mutableStateOf(powerManager?.isPowerSaveMode == true)
+    }
+    DisposableEffect(context, powerManager) {
+        if (powerManager == null) return@DisposableEffect onDispose {}
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                powerSave = powerManager.isPowerSaveMode
+            }
+        }
+        val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+        powerSave = powerManager.isPowerSaveMode
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+    return powerSave
+}
+
 /**
  * Gemini 风格动态渐变背景。
  *
  * 原理:
  *  1. 底层一个线性渐变(顶部偏蓝、底部偏白)。
  *  2. 上面叠几个 radialGradient 光斑(中心有色 → 边缘透明),天生就是柔的。
- *  3. 每个光斑用一个独立周期的无限动画,沿正弦/余弦轨迹缓慢漂移。
+ *  3. 每个光斑沿不同周期的正弦/余弦轨迹缓慢漂移，按 ~20fps 步进驱动并在后台/省电模式暂停。
  *
  * 不依赖 Modifier.blur,全 API 级别可用,性能也更好。
  */
@@ -78,22 +127,42 @@ fun MeshGradientBackground(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
-    val transition = rememberInfiniteTransition(label = "aurora")
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            isResumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    // 每个光斑一个相位(0..2π),不同时长 → 错落漂移,避免整齐划一
-    // 增加 loops 参数，按需放大目标值和总动画时长
-    @Composable
-    fun phase(durationMillis: Int, loops: Int, label: String) = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI * loops).toFloat(),
-        animationSpec = infiniteRepeatable(tween(durationMillis * loops, easing = LinearEasing)),
-        label = label,
-    )
-    // 保留 State<Float> 引用，不在组合期解包读取 .value，使组合次数降为 0
-    val p1State = phase(5_500, loops = 20, "p1") // 1.15 对应 20 圈 (总长 110秒)
-    val p2State = phase(7_000, loops = 1, "p2")  // 1.0  对应 1 圈
-    val p3State = phase(8_500, loops = 10, "p3") // 0.9  对应 10 圈 (总长 85秒)
-    val p4State = phase(6_200, loops = 10, "p4") // 1.1  对应 10 圈 (总长 62秒)
+    val isPowerSaveMode = rememberPowerSaveMode()
+    val animating = isResumed && !isPowerSaveMode
+
+    // 保留 MutableLongState 引用，不在组合期读取 .longValue，使动画期间组合次数为 0；
+    // 暂停时保留当前相位，恢复时从当前相位续播，避免画面跳变。
+    val elapsedMillisState = remember { mutableLongStateOf(0L) }
+    LaunchedEffect(animating) {
+        if (!animating) return@LaunchedEffect
+        var lastFrameNanos = withFrameNanos { it }
+        var remainderNanos = 0L
+        while (isActive) {
+            delay(AURORA_FRAME_STEP_MS)
+            val nowNanos = withFrameNanos { it }
+            val deltaNanos = (nowNanos - lastFrameNanos).coerceIn(0L, AURORA_MAX_STEP_NANOS)
+            lastFrameNanos = nowNanos
+            remainderNanos += deltaNanos
+            val stepMs = remainderNanos / 1_000_000L
+            if (stepMs > 0L) {
+                remainderNanos %= 1_000_000L
+                elapsedMillisState.longValue += stepMs
+            }
+        }
+    }
 
     val dark = LocalDarkMode.current
     val resources = remember(dark) {
@@ -145,10 +214,12 @@ fun MeshGradientBackground(
                         val w = size.width
                         val h = size.height
                         val r = maxOf(w, h)
-                        val p1 = p1State.value
-                        val p2 = p2State.value
-                        val p3 = p3State.value
-                        val p4 = p4State.value
+                        val elapsedMs = elapsedMillisState.longValue.toDouble()
+                        // 每个光斑按独立周期循环，确保非整数倍频(1.15 / 0.9 / 1.1)回绕无跳变
+                        val p1 = ((elapsedMs % 110_000.0) / 5_500.0 * TWO_PI).toFloat()
+                        val p2 = ((elapsedMs % 7_000.0) / 7_000.0 * TWO_PI).toFloat()
+                        val p3 = ((elapsedMs % 85_000.0) / 8_500.0 * TWO_PI).toFloat()
+                        val p4 = ((elapsedMs % 62_000.0) / 6_200.0 * TWO_PI).toFloat()
                         val nativeCanvas = drawContext.canvas.nativeCanvas
 
                         // 顶部蓝(主色,横向缓慢漂移)

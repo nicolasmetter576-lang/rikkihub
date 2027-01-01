@@ -51,9 +51,31 @@ class WebDisplayProjector(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, String>?) = size > STREAMING_CACHE_SIZE
     }
 
-    fun clearCache() = synchronized(cacheLock) {
-        cache.clear()
-        streamingCache.clear()
+    fun clearCache() {
+        synchronized(cacheLock) {
+            cache.clear()
+            streamingCache.clear()
+        }
+        synchronized(characterCacheLock) {
+            characterCacheGeneration++
+            characterCache.clear()
+        }
+    }
+
+    /** Invalidates cached character card records (one id or all) and dependent display entries. */
+    fun invalidateCharacter(characterId: Uuid? = null) {
+        synchronized(characterCacheLock) {
+            characterCacheGeneration++
+            if (characterId == null) {
+                characterCache.clear()
+            } else {
+                characterCache.remove(characterId)
+            }
+        }
+        synchronized(cacheLock) {
+            cache.clear()
+            streamingCache.clear()
+        }
     }
 
     /** 有带深度范围的「仅显示」脚本时，会话多了或少了节点，所有节点的深度都变了，要整份重发。 */
@@ -118,22 +140,37 @@ class WebDisplayProjector(
 
     private class CachedCharacter(val loadedAtNanos: Long, val record: CharacterRecord?)
 
-    private val characterCache = HashMap<Uuid, CachedCharacter>()
+    private val characterCacheLock = Any()
+    private var characterCacheGeneration = 0L
+    private val characterCache = object : LinkedHashMap<Uuid, CachedCharacter>(CHARACTER_CACHE_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, CachedCharacter>?): Boolean =
+            size > CHARACTER_CACHE_SIZE
+    }
+
+    internal fun characterCacheSizeForTest(): Int = synchronized(characterCacheLock) { characterCache.size }
 
     /**
-     * 会话绑的角色。流式更新每一帧都会来问，所以短时间内用缓存（角色改了最多晚一小会儿显示），
-     * 不然每帧都要从库里读并解析整张卡。
+     * 会话绑的角色。流式更新每一帧都会来问，所以短时间内用有界 access-order LRU（上限 32，含查空）缓存，
+     * 锁外加载并用代次防过期回填，[clearCache] 同步失效。
      */
     private suspend fun activeCharacter(settings: Settings, characterId: Uuid?): ActiveCharacter? {
         if (characterId == null || characters == null) return null
         val now = System.nanoTime()
-        val cached = synchronized(characterCache) {
-            characterCache[characterId]?.takeIf { now - it.loadedAtNanos < CHARACTER_CACHE_NANOS }
+        val (cached, observedGen) = synchronized(characterCacheLock) {
+            val entry = characterCache[characterId]?.takeIf { now - it.loadedAtNanos < CHARACTER_CACHE_NANOS }
+            entry to characterCacheGeneration
         }
-        val record = if (cached != null) cached.record else {
-            characters.get(characterId).also {
-                synchronized(characterCache) { characterCache[characterId] = CachedCharacter(now, it) }
+        val record = if (cached != null) {
+            cached.record
+        } else {
+            val loaded = characters.get(characterId)
+            val loadedAt = System.nanoTime()
+            synchronized(characterCacheLock) {
+                if (characterCacheGeneration == observedGen) {
+                    characterCache[characterId] = CachedCharacter(loadedAt, loaded)
+                }
             }
+            loaded
         }
         return record?.let { ActiveCharacter.of(it, settings) }
     }
@@ -246,6 +283,7 @@ class WebDisplayProjector(
     private companion object {
         const val SETTLED_CACHE_SIZE = 512
         const val STREAMING_CACHE_SIZE = 32
+        const val CHARACTER_CACHE_SIZE = 32
         const val CHARACTER_CACHE_NANOS = 2_000_000_000L
     }
 }

@@ -566,19 +566,222 @@ class ConversationIncrementalPersistTest {
         )
     }
 
+    @Test
+    fun `async FTS legacy boundary backfill returns load immediately and search barrier awaits completion`() = runBlocking {
+        val env = newEnv()
+        val convId = Uuid.random()
+        val assistantId = Uuid.random()
+        val tailMarker = "TAIL_KEYWORD_ALPHA_999"
+        val longBody = "prefix_content_".repeat(700) + tailMarker // > 10,000 chars
+        val longMsg = UIMessage.assistant(longBody)
+        val longNodeId = Uuid.random()
+
+        env.seedRawConversation(
+            ConversationEntity(
+                id = convId.toString(),
+                assistantId = assistantId.toString(),
+                title = "Long Legacy Chat",
+                nodes = "[]",
+                createAt = 1_000L,
+                updateAt = 2_000L,
+                chatSuggestions = "[]",
+                isPinned = false,
+                revision = 1L,
+                generation = 0L,
+            ),
+            listOf(
+                MessageNodeEntity(
+                    id = longNodeId.toString(),
+                    conversationId = convId.toString(),
+                    nodeIndex = 0,
+                    messages = JsonInstant.encodeToString(listOf(longMsg)),
+                    selectIndex = 0,
+                ),
+            ),
+        )
+        // Legacy untagged FTS row truncated at 10,000 chars (missing tailMarker)
+        env.ftsDb.seedLegacyUntaggedRow(
+            conversationId = convId.toString(),
+            nodeId = longNodeId.toString(),
+            messageId = longMsg.id.toString(),
+            text = longBody.substring(0, 10_000),
+        )
+
+        val backfillStarted = CountDownLatch(1)
+        val allowBackfillProceed = CountDownLatch(1)
+        env.ftsDb.onLegacyBoundaryQuery = {
+            backfillStarted.countDown()
+            check(allowBackfillProceed.await(5, TimeUnit.SECONDS)) { "Timed out releasing backfill latch" }
+        }
+
+        // Load must return IMMEDIATELY without blocking on legacy boundary query
+        val loaded = env.repo.getConversationById(convId)
+        assertNotNull(loaded)
+        assertEquals(1, loaded!!.messageNodes.size)
+        withContext(Dispatchers.IO) {
+            assertTrue("Async backfill worker must have started", backfillStarted.await(5, TimeUnit.SECONDS))
+        }
+
+        // Immediately trigger search while backfill is still blocked -> search barrier must wait for backfill!
+        val searchDeferred = async(Dispatchers.IO) {
+            env.repo.searchMessages(tailMarker)
+        }
+        allowBackfillProceed.countDown()
+        val hits = searchDeferred.await()
+
+        assertEquals(1, hits.size)
+        assertEquals(convId.toString(), hits.single().conversationId)
+        assertEquals(longNodeId.toString(), hits.single().nodeId)
+        assertTrue(
+            "Backfilled FTS chunks must include tail marker",
+            env.ftsDb.textsForConversation(convId.toString()).any { tailMarker in it },
+        )
+    }
+
+    @Test
+    fun `clearBaselines cancels pending async FTS backfill and prevents stale writes`() = runBlocking {
+        val env = newEnv()
+        val convId = Uuid.random()
+        val tailMarker = "CANCELLED_TAIL_777"
+        val longBody = "history_".repeat(1_400) + tailMarker
+        val longMsg = UIMessage.assistant(longBody)
+        val longNodeId = Uuid.random()
+
+        env.seedRawConversation(
+            ConversationEntity(
+                id = convId.toString(),
+                assistantId = Uuid.random().toString(),
+                title = "Cancel Backfill Chat",
+                nodes = "[]",
+                createAt = 1_000L,
+                updateAt = 2_000L,
+                chatSuggestions = "[]",
+                isPinned = false,
+                revision = 1L,
+                generation = 0L,
+            ),
+            listOf(
+                MessageNodeEntity(
+                    id = longNodeId.toString(),
+                    conversationId = convId.toString(),
+                    nodeIndex = 0,
+                    messages = JsonInstant.encodeToString(listOf(longMsg)),
+                    selectIndex = 0,
+                ),
+            ),
+        )
+        env.ftsDb.seedLegacyUntaggedRow(
+            conversationId = convId.toString(),
+            nodeId = longNodeId.toString(),
+            messageId = longMsg.id.toString(),
+            text = longBody.substring(0, 10_000),
+        )
+
+        val backfillEntered = CountDownLatch(1)
+        val releaseWorker = CountDownLatch(1)
+        env.ftsDb.onLegacyBoundaryQuery = {
+            backfillEntered.countDown()
+            releaseWorker.await(5, TimeUnit.SECONDS)
+        }
+
+        assertNotNull(env.repo.getConversationById(convId))
+        withContext(Dispatchers.IO) {
+            assertTrue(backfillEntered.await(5, TimeUnit.SECONDS))
+        }
+
+        // Clearing baselines increments backfill epoch & cancels active worker
+        env.repo.clearBaselines()
+        releaseWorker.countDown()
+        env.repo.awaitPendingBackfills()
+
+        assertFalse(
+            "Cancelled stale backfill must not write tail chunks",
+            env.ftsDb.textsForConversation(convId.toString()).any { tailMarker in it },
+        )
+    }
+
+    @Test
+    fun `async FTS backfill exits silently when database is closed`() = runBlocking {
+        val env = newEnv()
+        val convId = Uuid.random()
+        val tailMarker = "CLOSED_DB_TAIL_555"
+        val longBody = "segment_".repeat(1_400) + tailMarker
+        val longMsg = UIMessage.assistant(longBody)
+        val longNodeId = Uuid.random()
+
+        env.seedRawConversation(
+            ConversationEntity(
+                id = convId.toString(),
+                assistantId = Uuid.random().toString(),
+                title = "Closed DB Chat",
+                nodes = "[]",
+                createAt = 1_000L,
+                updateAt = 2_000L,
+                chatSuggestions = "[]",
+                isPinned = false,
+                revision = 1L,
+                generation = 0L,
+            ),
+            listOf(
+                MessageNodeEntity(
+                    id = longNodeId.toString(),
+                    conversationId = convId.toString(),
+                    nodeIndex = 0,
+                    messages = JsonInstant.encodeToString(listOf(longMsg)),
+                    selectIndex = 0,
+                ),
+            ),
+        )
+        env.ftsDb.seedLegacyUntaggedRow(
+            conversationId = convId.toString(),
+            nodeId = longNodeId.toString(),
+            messageId = longMsg.id.toString(),
+            text = longBody.substring(0, 10_000),
+        )
+
+        val backfillEntered = CountDownLatch(1)
+        val releaseWorker = CountDownLatch(1)
+        env.ftsDb.onLegacyBoundaryQuery = {
+            backfillEntered.countDown()
+            releaseWorker.await(5, TimeUnit.SECONDS)
+        }
+
+        assertNotNull(env.repo.getConversationById(convId))
+        withContext(Dispatchers.IO) {
+            assertTrue(backfillEntered.await(5, TimeUnit.SECONDS))
+        }
+
+        // Simulate Room close before backfill enters write transaction -> must exit silently with zero writes
+        env.dbOpen = false
+        releaseWorker.countDown()
+        env.repo.awaitPendingBackfills()
+
+        assertFalse(
+            "Backfill must abort silently once database.isOpen is false",
+            env.ftsDb.textsForConversation(convId.toString()).any { tailMarker in it },
+        )
+    }
+
     private class TestEnvironment(val filesDir: File) {
         private val txPool = Executors.newCachedThreadPool()
 
         private val conversationsFlow = MutableStateFlow<Map<String, ConversationEntity>>(emptyMap())
         private val nodeRows = LinkedHashMap<String, MutableList<MessageNodeEntity>>()
+        private val nodeRowIds = LinkedHashMap<String, Long>()
+        private var nextNodeRowId = 0L
         private val favorites = LinkedHashMap<String, FavoriteEntity>()
         private val receipts = LinkedHashMap<String, OperationReceiptEntity>()
+        @Volatile
+        var dbOpen: Boolean = true
         val ftsDb = InMemoryFtsDatabase(
             isActiveConversation = { id ->
                 synchronized(this) { conversationsFlow.value[id]?.let { it.deletedAt == null } == true }
             },
             hasNode = { convId, nodeId ->
                 synchronized(this) { nodeRows[convId].orEmpty().any { it.id == nodeId } }
+            },
+            conversationMeta = { id ->
+                synchronized(this) { conversationsFlow.value[id]?.let { it.title to it.updateAt } }
             },
         )
 
@@ -619,6 +822,9 @@ class ConversationIncrementalPersistTest {
             synchronized(this) {
                 conversationsFlow.value = conversationsFlow.value + (entity.id to entity)
                 nodeRows[entity.id] = rows.toMutableList()
+                for (row in rows) {
+                    nodeRowIds.getOrPut(row.id) { ++nextNodeRowId }
+                }
             }
         }
 
@@ -850,6 +1056,19 @@ class ConversationIncrementalPersistTest {
             }
         } as ConversationDAO
 
+        private fun keyedNodesLocked(convId: String): List<MessageNodeDAO.KeyedMessageNode> =
+            nodeRows[convId].orEmpty()
+                .map { entity ->
+                    MessageNodeDAO.KeyedMessageNode(
+                        key = MessageNodeDAO.NodeCursorKey(
+                            nodeIndex = entity.nodeIndex.toLong(),
+                            rowId = nodeRowIds.getOrPut(entity.id) { ++nextNodeRowId },
+                        ),
+                        entity = entity,
+                    )
+                }
+                .sortedWith(compareBy<MessageNodeDAO.KeyedMessageNode>({ it.key.nodeIndex }, { it.key.rowId }))
+
         val messageNodeDao: MessageNodeDAO = Proxy.newProxyInstance(
             MessageNodeDAO::class.java.classLoader,
             arrayOf(MessageNodeDAO::class.java),
@@ -860,6 +1079,7 @@ class ConversationIncrementalPersistTest {
                     val incoming = args!![0] as List<MessageNodeEntity>
                     for (entity in incoming) {
                         insertAllNodeIds += entity.id
+                        nodeRowIds.getOrPut(entity.id) { ++nextNodeRowId }
                         val list = nodeRows.getOrPut(entity.conversationId) { mutableListOf() }
                         val idx = list.indexOfFirst { it.id == entity.id }
                         if (idx >= 0) list[idx] = entity else list.add(entity)
@@ -912,10 +1132,55 @@ class ConversationIncrementalPersistTest {
                     val limit = args[1] as Int
                     val offset = args[2] as Int
                     val snapshot = synchronized(this) {
-                        nodeRows[convId].orEmpty().sortedBy { it.nodeIndex }.drop(offset).take(limit)
+                        keyedNodesLocked(convId).map { it.entity }.drop(offset).take(limit)
                     }
                     onGetNodesPaged?.invoke(convId)
                     snapshot
+                }
+                "getOriginalNodesFirstPage", "getActiveNodesFirstPage" -> {
+                    val convId = args!![0] as String
+                    val limit = args[1] as Int
+                    val snapshot = synchronized(this) {
+                        keyedNodesLocked(convId).take(limit)
+                    }
+                    onGetNodesPaged?.invoke(convId)
+                    snapshot
+                }
+                "getOriginalNodesAfter", "getActiveNodesAfter" -> synchronized(this) {
+                    val convId = args!![0] as String
+                    val lastIdx = args[1] as Long
+                    val lastRowId = args[2] as Long
+                    val limit = args[3] as Int
+                    keyedNodesLocked(convId)
+                        .filter { it.key.nodeIndex > lastIdx || (it.key.nodeIndex == lastIdx && it.key.rowId > lastRowId) }
+                        .take(limit)
+                }
+                "getOriginalNodeKeysFirstPage", "getActiveNodeKeysFirstPage" -> synchronized(this) {
+                    val convId = args!![0] as String
+                    val limit = args[1] as Int
+                    keyedNodesLocked(convId).take(limit).map { it.key }
+                }
+                "getOriginalNodeKeysAfter", "getActiveNodeKeysAfter" -> synchronized(this) {
+                    val convId = args!![0] as String
+                    val lastIdx = args[1] as Long
+                    val lastRowId = args[2] as Long
+                    val limit = args[3] as Int
+                    keyedNodesLocked(convId)
+                        .filter { it.key.nodeIndex > lastIdx || (it.key.nodeIndex == lastIdx && it.key.rowId > lastRowId) }
+                        .take(limit)
+                        .map { it.key }
+                }
+                "getOriginalNodeByKey", "getActiveNodeByKey" -> synchronized(this) {
+                    val convId = args!![0] as String
+                    val nodeIndex = args[1] as Long
+                    val rowId = args[2] as Long
+                    keyedNodesLocked(convId).firstOrNull { it.key.nodeIndex == nodeIndex && it.key.rowId == rowId }
+                }
+                "countOriginalNodes", "countActiveNodes" -> synchronized(this) {
+                    keyedNodesLocked(args!![0] as String).size
+                }
+                "getOriginalNodeKeyAtOffset", "getActiveNodeKeyAtOffset" -> synchronized(this) {
+                    keyedNodesLocked(args!![0] as String).getOrNull(args[1] as Int)?.key
                 }
                 "getNodeIdsOfConversationPaged" -> synchronized(this) {
                     val convId = args!![0] as String
@@ -1034,6 +1299,7 @@ class ConversationIncrementalPersistTest {
             }
 
             override fun inTransaction(): Boolean = txFrame.get().depth > 0
+            override val isOpen: Boolean get() = dbOpen
             override fun clearAllTables() = Unit
             override fun createInvalidationTracker(): InvalidationTracker =
                 InvalidationTracker(this, emptyMap(), emptyMap(), "conversationentity")
@@ -1135,6 +1401,7 @@ class ConversationIncrementalPersistTest {
     private class InMemoryFtsDatabase(
         private val isActiveConversation: (String) -> Boolean = { true },
         private val hasNode: (String, String) -> Boolean = { _, _ -> true },
+        private val conversationMeta: (String) -> Pair<String, Long>? = { "" to 0L },
     ) {
         data class FtsRow(
             val rowid: Long,
@@ -1153,12 +1420,34 @@ class ConversationIncrementalPersistTest {
         val ftsRows = LinkedHashMap<Long, FtsRow>()
         val rowIdOwners = LinkedHashMap<Long, String>()
 
+        @Volatile
+        var onLegacyBoundaryQuery: (() -> Unit)? = null
+
         var selectQueryCount = 0
             private set
         var insertCount = 0
             private set
         var deleteCount = 0
             private set
+
+        @Synchronized
+        fun seedLegacyUntaggedRow(
+            conversationId: String,
+            nodeId: String,
+            messageId: String,
+            text: String,
+        ) {
+            val nextRowId = (ftsRows.keys.maxOrNull() ?: 0L) + 1L
+            ftsRows[nextRowId] = FtsRow(
+                rowid = nextRowId,
+                text = text,
+                nodeId = nodeId,
+                messageId = messageId,
+                conversationId = conversationId,
+                updateAt = "1700000000000",
+            )
+            rowIdOwners[nextRowId] = conversationId
+        }
 
         fun resetCounters() {
             selectQueryCount = 0
@@ -1191,47 +1480,61 @@ class ConversationIncrementalPersistTest {
             arrayOf(SupportSQLiteDatabase::class.java),
         ) { _, method, args ->
             when (method.name) {
-                "query" -> synchronized(this) {
-                    selectQueryCount++
+                "query" -> {
                     val sql = args!![0] as String
                     val bindArgs = if (args.size > 1 && args[1] is Array<*>) args[1] as Array<*> else emptyArray<Any?>()
-                    when {
-                        sql.startsWith("SELECT 1 FROM message_fts_rowid WHERE conversation_id = ?") -> {
-                            val convId = bindArgs[0] as String
-                            val exists = rowIdOwners.values.any { it == convId }
-                            buildExistsCursor(exists)
+                    if (sql.contains("SELECT f.node_id, f.message_id, f.update_at,")) {
+                        onLegacyBoundaryQuery?.invoke()
+                    }
+                    synchronized(this) {
+                        selectQueryCount++
+                        when {
+                            sql.startsWith("SELECT 1 FROM message_fts_rowid WHERE conversation_id = ?") -> {
+                                val convId = bindArgs[0] as String
+                                val exists = rowIdOwners.values.any { it == convId }
+                                buildExistsCursor(exists)
+                            }
+                            sql.contains("SELECT r.fts_rowid, f.rowid, f.node_id, f.message_id, f.text, f.update_at, f.conversation_id") -> {
+                                val convId = bindArgs[0] as String
+                                val joined = rowIdOwners.entries
+                                    .filter { it.value == convId }
+                                    .map { it.key to ftsRows[it.key] }
+                                buildJoinedBaselineCursor(joined)
+                            }
+                            sql.contains("SELECT r.fts_rowid, f.rowid, f.conversation_id") -> {
+                                val convId = bindArgs[0] as String
+                                val joined = rowIdOwners.entries
+                                    .filter { it.value == convId }
+                                    .map { it.key to ftsRows[it.key] }
+                                buildJoinedOwnerCursor(joined)
+                            }
+                            sql.contains("SELECT f.node_id, f.message_id, f.update_at,") -> {
+                                val convId = bindArgs[0] as String
+                                val candidateNodes = bindArgs.drop(2).mapTo(HashSet()) { it as String }
+                                val matched = rowIdOwners.entries
+                                    .filter { it.value == convId }
+                                    .mapNotNull { ftsRows[it.key] }
+                                    .filter { it.conversationId == convId && it.nodeId in candidateNodes }
+                                buildLegacyBoundaryCursor(matched)
+                            }
+                            sql.contains("WITH ranked AS") -> {
+                                val queryText = (bindArgs[0] as String).trim()
+                                val matched = ftsRows.values.filter { row ->
+                                    isActiveConversation(row.conversationId) &&
+                                        hasNode(row.conversationId, row.nodeId) &&
+                                        row.text.contains(queryText, ignoreCase = true)
+                                }
+                                buildSearchCursor(matched)
+                            }
+                            sql.contains("FROM message_fts_rowid") -> {
+                                val convId = bindArgs[0] as String
+                                val resultRows = rowIdOwners.entries
+                                    .filter { it.value == convId }
+                                    .mapNotNull { ftsRows[it.key] }
+                                buildCursor(resultRows)
+                            }
+                            else -> buildCursor(emptyList())
                         }
-                        sql.contains("SELECT r.fts_rowid, f.rowid, f.node_id, f.message_id, f.text, f.update_at, f.conversation_id") -> {
-                            val convId = bindArgs[0] as String
-                            val joined = rowIdOwners.entries
-                                .filter { it.value == convId }
-                                .map { it.key to ftsRows[it.key] }
-                            buildJoinedBaselineCursor(joined)
-                        }
-                        sql.contains("SELECT r.fts_rowid, f.rowid, f.conversation_id") -> {
-                            val convId = bindArgs[0] as String
-                            val joined = rowIdOwners.entries
-                                .filter { it.value == convId }
-                                .map { it.key to ftsRows[it.key] }
-                            buildJoinedOwnerCursor(joined)
-                        }
-                        sql.contains("SELECT f.node_id, f.message_id, f.update_at,") -> {
-                            val convId = bindArgs[0] as String
-                            val candidateNodes = bindArgs.drop(2).mapTo(HashSet()) { it as String }
-                            val matched = rowIdOwners.entries
-                                .filter { it.value == convId }
-                                .mapNotNull { ftsRows[it.key] }
-                                .filter { it.conversationId == convId && it.nodeId in candidateNodes }
-                            buildLegacyBoundaryCursor(matched)
-                        }
-                        sql.contains("FROM message_fts_rowid") -> {
-                            val convId = bindArgs[0] as String
-                            val resultRows = rowIdOwners.entries
-                                .filter { it.value == convId }
-                                .mapNotNull { ftsRows[it.key] }
-                            buildCursor(resultRows)
-                        }
-                        else -> buildCursor(emptyList())
                     }
                 }
                 "compileStatement" -> {
@@ -1539,6 +1842,48 @@ class ConversationIncrementalPersistTest {
                         2 -> rows[pos].updateAt
                         3 -> if (isTaggedChunkMeta(rows[pos].updateAt)) null else rows[pos].text
                         else -> error("Unexpected column index")
+                    }
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Cursor
+        }
+
+        private fun buildSearchCursor(rows: List<FtsRow>): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        pos++
+                        pos < rows.size
+                    }
+                    "moveToFirst" -> {
+                        pos = 0
+                        rows.isNotEmpty()
+                    }
+                    "isNull" -> when (args!![0] as Int) {
+                        7 -> rows[pos].updateAt == null
+                        else -> false
+                    }
+                    "getLong" -> {
+                        check(args!![0] as Int == 4)
+                        conversationMeta(rows[pos].conversationId)?.second ?: 0L
+                    }
+                    "getString" -> {
+                        val row = rows[pos]
+                        when (args!![0] as Int) {
+                            0 -> row.nodeId
+                            1 -> row.messageId
+                            2 -> row.conversationId
+                            3 -> conversationMeta(row.conversationId)?.first ?: ""
+                            5 -> row.text.take(60)
+                            6 -> row.text
+                            7 -> row.updateAt
+                            else -> error("Unexpected search cursor column index")
+                        }
                     }
                     "close" -> Unit
                     else -> null

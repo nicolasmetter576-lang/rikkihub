@@ -145,7 +145,9 @@ internal fun ForgeHeartWork(
             .distinctBy { it.stepId to it.id }
     }
 
-    val activeResult = remember(steps, draft.resultId) { steps.resolveTerminalResult(draft) }
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
+    }
     val latestExploreSeq = exploreSteps.maxOfOrNull { it.seq } ?: -1L
     val showResultFirst = steps.isResultStage(activeResult, latestExploreSeq)
 
@@ -1085,7 +1087,9 @@ internal fun ForgeFeedbackWork(
         }
     }
 
-    val activeResult = remember(steps, draft.resultId) { steps.resolveTerminalResult(draft) }
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
+    }
     val latestReviseAttempt = remember(steps) { steps.latestAttemptOfKinds(setOf("revise")) }
     val latestDeriveAttempt = remember(steps) { steps.latestAttemptOfKinds(setOf("derive_task")) }
     val latestDerive = remember(steps) {

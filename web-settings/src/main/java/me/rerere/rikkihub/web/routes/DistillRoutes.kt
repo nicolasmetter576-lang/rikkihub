@@ -380,11 +380,13 @@ fun Route.distillRoutes(services: WebDistillServices) {
                             is PartData.FileItem -> {
                                 if (publishedCoverId == null) {
                                     val published = try {
-                                        part.provider().toInputStream().use { input ->
-                                            services.coverStore.saveCoverFromStream(
-                                                input = input,
-                                                ownerPin = ownerPin,
-                                            )
+                                        withContext(Dispatchers.IO) {
+                                            part.provider().toInputStream().use { input ->
+                                                services.coverStore.saveCoverFromStream(
+                                                    input = input,
+                                                    ownerPin = ownerPin,
+                                                )
+                                            }
                                         }
                                     } catch (_: InvalidDistillCoverException) {
                                         throw CodedApiException(
@@ -1025,14 +1027,16 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
                     .substringAfterLast('\\')
                 val material = bookReading {
                     try {
-                        part.provider().toInputStream().use { input ->
-                            materials.import(
-                                styleId = styleId,
-                                materialId = materialId.toString(),
-                                fileName = safeFileName,
-                                input = input,
-                                append = append,
-                            )
+                        withContext(Dispatchers.IO) {
+                            part.provider().toInputStream().use { input ->
+                                materials.import(
+                                    styleId = styleId,
+                                    materialId = materialId.toString(),
+                                    fileName = safeFileName,
+                                    input = input,
+                                    append = append,
+                                )
+                            }
                         }
                     } catch (_: IllegalArgumentException) {
                         throw BadRequestException("Invalid material import")
@@ -1427,8 +1431,10 @@ private fun Route.distillPdfRoutes(pdf: DistillPdfService) {
                         is PartData.FileItem -> {
                             val expectedRevision = baseRevision
                                 ?: throw BadRequestException("Missing baseRevision")
-                            val result = part.provider().toInputStream().use { input ->
-                                pdf.attachOriginal(materialId, expectedRevision, input)
+                            val result = withContext(Dispatchers.IO) {
+                                part.provider().toInputStream().use { input ->
+                                    pdf.attachOriginal(materialId, expectedRevision, input)
+                                }
                             }
                             when (result) {
                                 is DistillPdfAttachOriginalResult.Updated -> call.respond(

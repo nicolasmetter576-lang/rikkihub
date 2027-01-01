@@ -826,6 +826,9 @@ class BackupManager(
             db.query("PRAGMA foreign_key_check(distill_session_step)").use {
                 check(!it.moveToFirst()) { "Orphaned distill session steps" }
             }
+            db.query("PRAGMA foreign_key_check(distill_job_preview)").use {
+                check(!it.moveToFirst()) { "Orphaned distill job preview" }
+            }
             WorkArchive(room).verifyContents()
             detachAgySessions(room, json)
             WorkLedger(room).freezeOnStart()
@@ -833,49 +836,105 @@ class BackupManager(
             DatabaseBackup.checkpoint(db)
         }
 
+        private val ACTIVE_DISTILL_JOB_STATUSES = setOf("QUEUED", "RUNNING", "PAUSING", "STOPPING")
         private val ACTIVE_REFINE_WORK_STATUSES = setOf("QUEUED", "RUNNING", "PAUSING", "STOPPING")
         private val ACTIVE_SELECTION_WORK_STATUSES = setOf("running", "pausing", "stopping", "handing_off")
         private val ACTIVE_GENERIC_WORK_STATUSES = setOf("queued", "running", "pausing", "stopping", "handing_off")
 
-        private suspend fun freezeDistillJobs(room: AppDatabase) {
+        internal suspend fun freezeDistillJobs(room: AppDatabase) {
             val db = room.openHelper.writableDatabase
             val dao = room.distillDao()
             val now = System.currentTimeMillis()
-            db.execSQL(
-                """UPDATE distill_job
-                   SET status = 'NEEDS_VERIFICATION',
-                       process_token = '',
-                       pause_requested = 0,
-                       stop_requested = 0,
-                       output_confirmed = 0,
-                       seq = seq + 1,
-                       updated_at = ?
-                   WHERE status IN ('QUEUED', 'RUNNING', 'PAUSING', 'STOPPING')""",
-                arrayOf(now),
-            )
-            db.execSQL("UPDATE distill_job SET process_token = '' WHERE process_token <> ''")
-            db.execSQL(
-                """UPDATE distill_batch
-                   SET status = 'UNCONFIRMED',
-                       error_code = COALESCE(NULLIF(error_code, ''), ?),
-                       updated_at = ?
-                   WHERE status = 'RUNNING'""",
-                arrayOf<Any>(DistillErrorCodes.PROCESS_INTERRUPTED, now),
-            )
-            db.execSQL(
-                """UPDATE distill_material_page
-                   SET status = ?,
-                       updated_at = ?
-                   WHERE lower(status) = ?""",
-                arrayOf<Any>(DistillMaterialPageStatus.PENDING, now, DistillMaterialPageStatus.RECOGNIZING),
-            )
-            db.execSQL(
-                """UPDATE distill_operation
-                   SET status = 'CONFLICT',
-                       updated_at = ?
-                   WHERE domain = 'distill_publish' AND status = 'PENDING'""",
-                arrayOf(now),
-            )
+            room.withTransaction {
+                val previews = dao.listAllJobPreviews()
+                if (previews.isNotEmpty()) {
+                    val blobsToGc = LinkedHashSet<String>()
+                    for (preview in previews) {
+                        val job = dao.getJob(preview.jobId)
+                        val identityMatches = job != null &&
+                            job.attempt == preview.attempt &&
+                            job.restoreGeneration == preview.restoreGeneration &&
+                            job.processToken == preview.processToken
+                        val acceptsPreview = job != null && (
+                            job.status in ACTIVE_DISTILL_JOB_STATUSES ||
+                                (job.status == "NEEDS_VERIFICATION" && job.outputBlobId.isNullOrBlank())
+                            )
+                        if (identityMatches && acceptsPreview) {
+                            val targetJob = checkNotNull(job)
+                            val nextPreviewBlobId = preview.previewBlobId.ifBlank { null }
+                            val nextSeq = maxOf(targetJob.seq, preview.seq)
+                            val nextUsageJson = if (
+                                preview.seq >= targetJob.seq &&
+                                preview.usageJson.isNotBlank() &&
+                                (preview.usageJson != "{}" || targetJob.usageJson.isBlank() || targetJob.usageJson == "{}")
+                            ) {
+                                preview.usageJson
+                            } else {
+                                targetJob.usageJson
+                            }
+                            val nextUpdatedAt = maxOf(targetJob.updatedAt, preview.updatedAt)
+                            val oldPreviewBlobId = targetJob.streamingPreviewBlobId
+                            dao.updateJob(
+                                targetJob.copy(
+                                    streamingPreviewBlobId = nextPreviewBlobId,
+                                    usageJson = nextUsageJson,
+                                    seq = nextSeq,
+                                    updatedAt = nextUpdatedAt,
+                                ),
+                            )
+                            dao.deleteJobPreview(preview.jobId)
+                            if (!oldPreviewBlobId.isNullOrBlank() && oldPreviewBlobId != nextPreviewBlobId) {
+                                blobsToGc.add(oldPreviewBlobId)
+                            }
+                        } else {
+                            // Terminal or identity-mismatched orphan preview row: remove and GC unreferenced blob
+                            // without ever overwriting a user-confirmed output_blob_id.
+                            dao.deleteJobPreview(preview.jobId)
+                            if (preview.previewBlobId.isNotBlank()) {
+                                blobsToGc.add(preview.previewBlobId)
+                            }
+                        }
+                    }
+                    for (blobId in blobsToGc) {
+                        DistillChunkCodec.deleteBlobIfUnreferenced(dao, blobId)
+                    }
+                }
+                db.execSQL(
+                    """UPDATE distill_job
+                       SET status = 'NEEDS_VERIFICATION',
+                           process_token = '',
+                           pause_requested = 0,
+                           stop_requested = 0,
+                           output_confirmed = 0,
+                           seq = seq + 1,
+                           updated_at = ?
+                       WHERE status IN ('QUEUED', 'RUNNING', 'PAUSING', 'STOPPING')""",
+                    arrayOf(now),
+                )
+                db.execSQL("UPDATE distill_job SET process_token = '' WHERE process_token <> ''")
+                db.execSQL(
+                    """UPDATE distill_batch
+                       SET status = 'UNCONFIRMED',
+                           error_code = COALESCE(NULLIF(error_code, ''), ?),
+                           updated_at = ?
+                       WHERE status = 'RUNNING'""",
+                    arrayOf<Any>(DistillErrorCodes.PROCESS_INTERRUPTED, now),
+                )
+                db.execSQL(
+                    """UPDATE distill_material_page
+                       SET status = ?,
+                           updated_at = ?
+                       WHERE lower(status) = ?""",
+                    arrayOf<Any>(DistillMaterialPageStatus.PENDING, now, DistillMaterialPageStatus.RECOGNIZING),
+                )
+                db.execSQL(
+                    """UPDATE distill_operation
+                       SET status = 'CONFLICT',
+                           updated_at = ?
+                       WHERE domain = 'distill_publish' AND status = 'PENDING'""",
+                    arrayOf(now),
+                )
+            }
             freezeDistillWorks(room, db, dao, now)
             val sessions = dao.sessionsToFreeze()
             if (sessions.isNotEmpty()) {

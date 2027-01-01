@@ -145,4 +145,18 @@ class ZaizaoHandlerTest {
         }
         assertEquals(ZaizaoException.Reason.NO_MODEL, (noModel.exceptionOrNull() as ZaizaoException).reason)
     }
+
+    @Test
+    fun throttlesRapidStreamDeltasWhileGuaranteeingCompleteFinalOutput() = runBlocking {
+        val tokens = listOf("<result>") + List(40) { "字$it" } + listOf("</result>")
+        val expectedText = (0 until 40).joinToString("") { "字$it" }
+        val provider = ScriptProvider(tokens)
+        val config = ZaizaoConfig()
+        val updates = handler(provider).generate(settings(config), prepared(config)).toList()
+        assertTrue("rapid deltas should be coalesced below 40 emissions, got ${updates.size}", updates.size < 20)
+        val last = updates.last()
+        assertTrue(last.done)
+        assertEquals(expectedText, last.result)
+        assertEquals("<result>$expectedText</result>", last.output)
+    }
 }

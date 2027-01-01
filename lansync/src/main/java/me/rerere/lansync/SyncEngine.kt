@@ -135,6 +135,9 @@ class SyncEngine(
     private inner class FolderRun(var config: FolderConfig) {
         val index: FolderIndex = FolderIndex.open(config.indexDir, config.id)
         val mutex = Mutex()
+        /** Serializes disk flushes of [index] outside [mutex]; lock order is always [saveMutex] -> [mutex]. */
+        val saveMutex = Mutex()
+        @Volatile var indexDirty = false
         /** Our highest saved sequence: index senders never go past it. */
         val persisted = MutableStateFlow(index.savedSequence)
         val work = Channel<Work>(Channel.UNLIMITED)
@@ -213,13 +216,16 @@ class SyncEngine(
                 }
                 // A device no longer sharing the folder no longer has a say in it.
                 val run = this.folders.getValue(id)
+                var removedPeers = false
                 run.mutex.withLock {
                     val gone = run.index.peerDevices() - config.devices
                     if (gone.isNotEmpty()) {
                         gone.forEach(run.index::forgetPeer)
-                        run.index.save()
+                        run.indexDirty = true
+                        removedPeers = true
                     }
                 }
+                if (removedPeers) saveIndex(run)
             }
             for (conn in connections.values) {
                 if (conn.peer !in this.devices) conn.connection.close("device removed") else refreshConnection(conn)
@@ -360,7 +366,7 @@ class SyncEngine(
      */
     private suspend fun converged(run: FolderRun, active: List<Conn>): Boolean =
         run.mutex.withLock {
-            if (run.error != null || run.index.needed().isNotEmpty()) return@withLock false
+            if (run.error != null || run.indexDirty || run.index.hasNeeded()) return@withLock false
             active.all { conn ->
                 if (run.config.id !in conn.eligible) return@all false
                 val offer = conn.peerConfig?.folders?.firstOrNull { it.id == run.config.id } ?: return@all false
@@ -439,14 +445,48 @@ class SyncEngine(
         }
     }
 
+    /** Snapshots [run]'s index under [FolderRun.mutex] and flushes to disk outside it. */
+    private suspend fun saveIndex(run: FolderRun) {
+        run.saveMutex.withLock {
+            val snapshot = run.mutex.withLock {
+                if (!run.indexDirty) return
+                run.indexDirty = false
+                run.index.snapshot()
+            }
+            withContext(Dispatchers.IO) {
+                try {
+                    run.index.writeSnapshot(snapshot)
+                } catch (e: Throwable) {
+                    run.indexDirty = true
+                    throw e
+                }
+            }
+            run.persisted.value = run.index.savedSequence
+        }
+    }
+
+    private suspend fun flushDirtyIndexes(dirty: MutableSet<FolderRun>) {
+        if (dirty.isEmpty()) return
+        val pending = dirty.toList()
+        dirty.clear()
+        for (run in pending) {
+            saveIndex(run)
+            run.queuePull()
+        }
+        publish()
+    }
+
     private suspend fun doScan(run: FolderRun, paths: Collection<String>?) {
         run.state = FolderState.SCANNING
         publish()
         try {
             run.ignores = withContext(Dispatchers.IO) { Ignores.load(run.config.io.root) }
             val changed = run.mutex.withLock {
-                run.scanner().scan(run.index, run.ignores, paths).also { if (it.isNotEmpty()) run.index.save() }
+                run.scanner().scan(run.index, run.ignores, paths).also {
+                    if (it.isNotEmpty()) run.indexDirty = true
+                }
             }
+            if (changed.isNotEmpty()) saveIndex(run)
             run.persisted.value = run.index.savedSequence
             run.error = null
             if (changed.isNotEmpty()) run.queuePull()
@@ -473,6 +513,7 @@ class SyncEngine(
         run.state = FolderState.SYNCING
         publish()
         var failed: Map<String, String> = emptyMap()
+        val blockCache = Puller.LocalBlockCache()
         for (round in 0 until MAX_PULL_ROUNDS) {
             val result = Puller(
                 index = run.index,
@@ -483,10 +524,11 @@ class SyncEngine(
                 request = { device, file, block, blockNo -> fetchBlock(device, run.config.id, file, block, blockNo) },
                 running = { !run.config.paused && !run.retired },
                 nowMillis = nowMillis,
+                localBlocks = blockCache,
             ).pull(run.ignores)
             if (result.changed.isNotEmpty()) {
-                run.mutex.withLock { run.index.save() }
-                run.persisted.value = run.index.savedSequence
+                run.mutex.withLock { run.indexDirty = true }
+                saveIndex(run)
             }
             failed = result.failed
             run.failed = failed
@@ -643,16 +685,44 @@ class SyncEngine(
             coroutineScope {
                 conn.scope = this
                 conn.configMutex.withLock { sendClusterConfig(conn) }
-                for (message in conn.connection.incoming) {
+                val dirtyFolders = LinkedHashSet<FolderRun>()
+                var coalesced = 0
+                var next: BepMessage? = conn.connection.incoming.receiveCatching().getOrNull()
+                while (next != null) {
+                    val message = next
                     trace?.invoke(conn.peer, message, false)
                     when (message) {
-                        is ClusterConfig -> onClusterConfig(conn, message)
-                        is Index -> onIndex(conn, message.folder, message.files, full = true)
-                        is IndexUpdate -> onIndex(conn, message.folder, message.files, full = false)
+                        is ClusterConfig -> {
+                            flushDirtyIndexes(dirtyFolders)
+                            coalesced = 0
+                            onClusterConfig(conn, message)
+                        }
+                        is Index -> {
+                            onIndex(conn, message.folder, message.files, full = true, dirtyFolders)
+                            coalesced++
+                        }
+                        is IndexUpdate -> {
+                            onIndex(conn, message.folder, message.files, full = false, dirtyFolders)
+                            coalesced++
+                        }
                         is Request -> launch(Dispatchers.IO) { serve(conn, message) }
                         else -> Unit
                     }
+                    if (coalesced >= MAX_COALESCED_INDEX_UPDATES) {
+                        flushDirtyIndexes(dirtyFolders)
+                        coalesced = 0
+                    }
+                    val peeked = conn.connection.incoming.tryReceive()
+                    if (peeked.isSuccess) {
+                        next = peeked.getOrNull()
+                    } else {
+                        flushDirtyIndexes(dirtyFolders)
+                        coalesced = 0
+                        if (peeked.isClosed) break
+                        next = conn.connection.incoming.receiveCatching().getOrNull()
+                    }
                 }
+                flushDirtyIndexes(dirtyFolders)
                 coroutineContext.cancelChildren()
             }
         } catch (e: CancellationException) {
@@ -672,6 +742,7 @@ class SyncEngine(
     private suspend fun clusterConfigFor(peer: DeviceId): ClusterConfig {
         val shared = folders.values.filter { peer in it.config.devices }
         return ClusterConfig(shared.map { run ->
+            if (run.indexDirty) saveIndex(run)
             val (sequence, indexId, peerIndex) = run.mutex.withLock {
                 Triple(run.persisted.value, run.index.indexId, run.index.peer(peer)?.let { it.indexId to it.maxSequence })
             }
@@ -711,10 +782,12 @@ class SyncEngine(
     private suspend fun onClusterConfig(conn: Conn, config: ClusterConfig) {
         if (config.secondary) return
         conn.configMutex.withLock { applyPeerConfig(conn, config) }
+        val dirtyFolders = LinkedHashSet<FolderRun>()
         while (conn.earlyIndexes.isNotEmpty()) {
             val early = conn.earlyIndexes.removeFirst()
-            onIndex(conn, early.folder, early.files, early.full)
+            onIndex(conn, early.folder, early.files, early.full, dirtyFolders)
         }
+        flushDirtyIndexes(dirtyFolders)
     }
 
     private suspend fun applyPeerConfig(conn: Conn, config: ClusterConfig) {
@@ -744,17 +817,20 @@ class SyncEngine(
             }
             val remote = offer.devices.firstOrNull { it.id == conn.peer }
             val local = offer.devices.firstOrNull { it.id == me }
+            var resetPeer = false
             val start = run.mutex.withLock {
                 val stored = run.index.peer(conn.peer)
                 if (remote != null && (stored == null || stored.indexId != remote.indexId)) {
                     // A new index from the peer: what we had of its old one is meaningless.
                     run.index.resetPeer(conn.peer, remote.indexId)
-                    run.index.save()
+                    run.indexDirty = true
+                    resetPeer = true
                 }
                 // The peer's own cursor, even when its ClusterConfig is older than what we sent since: sending rows
                 // again is harmless, skipping some is not.
                 local?.takeIf { it.indexId == run.index.indexId && it.maxSequence <= run.persisted.value }?.maxSequence ?: 0
             }
+            if (resetPeer) saveIndex(run)
             conn.eligible += id
             val sessionScope = conn.scope ?: continue
             if (conn.senders[id]?.isActive != true) {
@@ -791,7 +867,13 @@ class SyncEngine(
         }
     }
 
-    private suspend fun onIndex(conn: Conn, folderId: String, files: List<FileInfo>, full: Boolean) {
+    private suspend fun onIndex(
+        conn: Conn,
+        folderId: String,
+        files: List<FileInfo>,
+        full: Boolean,
+        dirtyFolders: MutableSet<FolderRun>,
+    ) {
         val run = folders[folderId]
         if (run == null || conn.peer !in run.config.devices) {
             conn.connection.close("index for a folder that isn't shared")
@@ -808,10 +890,9 @@ class SyncEngine(
         run.mutex.withLock {
             if (full) run.index.clearPeerFiles(conn.peer)
             run.index.mergePeer(conn.peer, files)
-            run.index.save()
+            run.indexDirty = true
         }
-        run.queuePull()
-        publish()
+        dirtyFolders += run
     }
 
     /** `model.Request`: same checks, order and error codes. */
@@ -861,7 +942,7 @@ class SyncEngine(
         } catch (_: IOException) {
             return ErrorCode.GENERIC to none
         }
-        if (!MessageDigest.getInstance("SHA-256").digest(data).contentEquals(request.hash)) {
+        if (!sha256.get()!!.apply { reset() }.digest(data).contentEquals(request.hash)) {
             run.work.trySend(Work.Scan(listOf(name), null))
             return ErrorCode.NO_SUCH_FILE to none
         }
@@ -875,8 +956,7 @@ class SyncEngine(
             val counts = run.mutex.withLock {
                 var needFiles = 0
                 var needBytes = 0L
-                for (name in run.index.needed()) {
-                    val global = run.index.global(name)?.file ?: continue
+                for (global in run.index.neededFiles()) {
                     needFiles++
                     if (!global.deleted) needBytes += global.size
                 }
@@ -908,11 +988,15 @@ class SyncEngine(
         private const val MIB = 1L shl 20
         private const val UPLOAD_BUDGET_MIB = 64
         private const val MAX_PULL_ROUNDS = 10
+        private const val MAX_COALESCED_INDEX_UPDATES = 64
         private const val MAX_BATCH_FILES = 1000
         private const val MAX_BATCH_BLOCKS = 5000
         private val RETRY_INTERVAL = 60.seconds
         private val RESCAN_INTERVAL = 60.minutes
         private val REQUEST_TIMEOUT = 60.seconds
+        private val sha256 = object : ThreadLocal<MessageDigest>() {
+            override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+        }
 
         /** `tcp://host:port`, `tcp4://`, `tcp6://`; Syncthing's default port when none is given. */
         fun parseAddress(address: String): InetSocketAddress? {

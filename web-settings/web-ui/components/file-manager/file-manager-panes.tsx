@@ -53,7 +53,13 @@ import type { UploadedFileDto } from "~/types/dto";
 import { useEditorDialogViewport, useWorkspaceEditorSession, WorkspaceEditorDialogFooter } from "@overlay/components/workspace/use-workspace-editor-session";
 import { WorkspaceCreateFileDialog } from "@overlay/components/workspace/workspace-create-file-dialog";
 import { WorkspaceExtractDialog } from "@overlay/components/workspace/workspace-extract-dialog";
-import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
+
+const WorkspaceTextEditor = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-text-editor").then((m) => ({
+    default: m.WorkspaceTextEditor,
+  })),
+);
 import {
   deviceRoot,
   downloadFileManagerZip,
@@ -655,19 +661,26 @@ export function FileManagerPanes({
             </details>
           </DialogHeader>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <WorkspaceTextEditor
-              workspaceSession={session}
-              readingScene={session.editable ? "edit" : "preview"}
-              key={`${editorTarget?.root}:${editorTarget?.path}`}
-              value={session.source}
-              onChange={(value) => session.change(value)}
-              readOnly={!session.editable || !session.revision}
-              readOnlyNotice={null}
-              fileName={editorTarget?.path}
-              tuiqiaoKey={`file-manager:${editorTarget?.root}:${editorTarget?.path}`}
-              documentLimit="device"
-              className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
-            />
+            {editorTarget !== null ? (
+              <LazyBoundary
+                resetKey={`${editorTarget.root}:${editorTarget.path}`}
+                fallback={<LazyLoadingFallback />}
+              >
+                <WorkspaceTextEditor
+                  workspaceSession={session}
+                  readingScene={session.editable ? "edit" : "preview"}
+                  key={`${editorTarget?.root}:${editorTarget?.path}`}
+                  value={session.source}
+                  onChange={(value) => session.change(value)}
+                  readOnly={!session.editable || !session.revision}
+                  readOnlyNotice={null}
+                  fileName={editorTarget?.path}
+                  tuiqiaoKey={`file-manager:${editorTarget?.root}:${editorTarget?.path}`}
+                  documentLimit="device"
+                  className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
+                />
+              </LazyBoundary>
+            ) : null}
           </div>
           <WorkspaceEditorDialogFooter
             session={session}

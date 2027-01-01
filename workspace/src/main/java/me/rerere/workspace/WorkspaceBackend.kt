@@ -137,6 +137,12 @@ interface WorkspaceBackend {
     fun <T> readRootfsFileBounded(
         root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
     ): T
+    /**
+     * Optional read-only remote SHA-256 digest (64 lowercase hex chars) of a regular rootfs file.
+     * Returns `null` when unsupported, when the target is missing/non-regular/symlink, or on any fallback;
+     * callers seamlessly fall back to [readRootfsFileBounded]. Never wakes a paused sandbox.
+     */
+    fun rootfsFileSha256OrNull(root: String, path: String, mounts: WorkspaceMountSelection): String? = null
     fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection): WorkspacePathInfo
     /** Host file behind a guest path, for backends whose files live on this device; null when there is none. */
     fun resolveRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection): java.io.File? = null

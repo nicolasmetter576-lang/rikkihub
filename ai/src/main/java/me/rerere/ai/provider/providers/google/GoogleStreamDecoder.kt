@@ -67,16 +67,21 @@ internal class GoogleStreamDecoder(
             }
             throw e
         }
+        return accept(jsonData)
+    }
+
+    fun accept(payload: JsonObject): DecodeResult {
+        if (finished) return DecodeResult(completed = true)
         val hasError = if (vertexAI) {
-            jsonData.containsKey("error")
+            payload.containsKey("error")
         } else {
-            jsonData["error"] != null && jsonData["error"] !is JsonNull
+            payload["error"] != null && payload["error"] !is JsonNull
         }
         if (hasError) {
             finished = true
-            throw upstreamStreamError(jsonData["error"], vertexAI, recovery.active)
+            throw upstreamStreamError(payload["error"], vertexAI, recovery.active)
         }
-        val blockedReason = jsonData["promptFeedback"]?.jsonObjectOrNull
+        val blockedReason = payload["promptFeedback"]?.jsonObjectOrNull
             ?.get("blockReason")?.jsonPrimitiveOrNull?.contentOrNull
         if (blockedReason != null) {
             // 失败路径不能经 finish() 把 pending 参数 flush 成成功
@@ -86,8 +91,8 @@ internal class GoogleStreamDecoder(
 
         val chunks = try {
             buildList<StreamChunk> {
-                usageNormalizer.update(jsonData["usageMetadata"] as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
-                val candidates = jsonData["candidates"]
+                usageNormalizer.update(payload["usageMetadata"] as? JsonObject)?.let { add(StreamChunk.Usage(it)) }
+                val candidates = payload["candidates"]
                 if (vertexAI && candidates != null &&
                     (candidates !is JsonArray || candidates.size > 1)
                 ) {

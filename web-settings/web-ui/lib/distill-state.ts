@@ -42,6 +42,7 @@ export const DISTILL_QUERY_KEYS = {
 const DRAFT_STYLE_KEY_PREFIX = "distill:draft-style:";
 const LOCAL_DRAFT_PREFIX = "rikkihub:distill-local-draft:";
 const LOGIN_MARKER_KEY = "rikkihub:panel-draft-login";
+export const DISTILL_LOCAL_DRAFT_DEBOUNCE_MS = 350;
 
 interface DistillLocalDraftEnvelope<T> {
   login: string;
@@ -49,7 +50,29 @@ interface DistillLocalDraftEnvelope<T> {
   value: T;
 }
 
+interface PendingDistillLocalDraft {
+  value: unknown;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 const inMemoryFallbackDrafts = new Map<string, unknown>();
+const pendingDistillLocalDrafts = new Map<string, PendingDistillLocalDraft>();
+const lastPersistedLocalDraftPayload = new Map<string, string>();
+const lastPersistedLocalDraftRef = new Map<string, unknown>();
+
+function clearPendingDistillLocalDraft(key: string): void {
+  const existing = pendingDistillLocalDrafts.get(key);
+  if (!existing) return;
+  if (existing.timer !== null) clearTimeout(existing.timer);
+  pendingDistillLocalDrafts.delete(key);
+}
+
+function cancelAllPendingDistillLocalDrafts(): void {
+  for (const entry of pendingDistillLocalDrafts.values()) {
+    if (entry.timer !== null) clearTimeout(entry.timer);
+  }
+  pendingDistillLocalDrafts.clear();
+}
 
 function currentLoginMarker(): string {
   if (typeof window === "undefined") return "";
@@ -61,6 +84,9 @@ function currentLoginMarker(): string {
 }
 
 export function clearAllDistillLocalDrafts(): void {
+  cancelAllPendingDistillLocalDrafts();
+  lastPersistedLocalDraftPayload.clear();
+  lastPersistedLocalDraftRef.clear();
   inMemoryFallbackDrafts.clear();
   if (typeof window === "undefined") return;
   for (const name of ["localStorage", "sessionStorage"] as const) {
@@ -83,6 +109,13 @@ if (typeof window !== "undefined") {
   onWebAuthRequired(() => clearAllDistillLocalDrafts());
   window.addEventListener(WEB_LOGOUT_EVENT, () => clearAllDistillLocalDrafts());
   window.addEventListener(WEB_SESSION_CHANGED_EVENT, () => clearAllDistillLocalDrafts());
+  window.addEventListener("pagehide", () => flushDistillLocalDraft());
+  window.addEventListener("beforeunload", () => flushDistillLocalDraft());
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushDistillLocalDraft();
+    });
+  }
   window.addEventListener("storage", (event) => {
     if (event.key === LOGIN_MARKER_KEY) {
       const next = currentLoginMarker();
@@ -108,24 +141,92 @@ export function readDistillLocalDraft<T>(key: string): T | undefined {
   }
 }
 
+function persistDistillLocalDraftNow(
+  key: string,
+  value: unknown,
+  dedupe: boolean,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const storageKey = LOCAL_DRAFT_PREFIX + key;
+    if (value === undefined) {
+      lastPersistedLocalDraftPayload.delete(key);
+      lastPersistedLocalDraftRef.delete(key);
+      window.sessionStorage.removeItem(storageKey);
+      return;
+    }
+    const login = currentLoginMarker();
+    const serializedValue = JSON.stringify(value);
+    const payloadSignature = `${login}\0${serializedValue}`;
+    if (dedupe && lastPersistedLocalDraftPayload.get(key) === payloadSignature) {
+      lastPersistedLocalDraftRef.set(key, value);
+      return;
+    }
+    window.sessionStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        login,
+        updatedAt: Date.now(),
+        value,
+      } satisfies DistillLocalDraftEnvelope<unknown>),
+    );
+    lastPersistedLocalDraftPayload.set(key, payloadSignature);
+    lastPersistedLocalDraftRef.set(key, value);
+  } catch {
+    // Keep the last successful copy and the latest in-memory value.
+  }
+}
+
 // These panels may contain a complete manuscript or recipe. Only scoped Forge records
 // have a cross-window recovery protocol, so other work stays in the signed-in tab.
 export function writeDistillLocalDraft<T>(key: string, value: T | undefined): void {
   if (!key) return;
+  clearPendingDistillLocalDraft(key);
   if (value === undefined) inMemoryFallbackDrafts.delete(key);
   else inMemoryFallbackDrafts.set(key, value);
-  if (typeof window === "undefined") return;
-  try {
-    const storageKey = LOCAL_DRAFT_PREFIX + key;
-    if (value === undefined) window.sessionStorage.removeItem(storageKey);
-    else window.sessionStorage.setItem(storageKey, JSON.stringify({
-      login: currentLoginMarker(),
-      updatedAt: Date.now(),
-      value,
-    } satisfies DistillLocalDraftEnvelope<T>));
-  } catch {
-    // Keep the last successful copy and the latest in-memory value.
+  persistDistillLocalDraftNow(key, value, false);
+}
+
+export function scheduleDistillLocalDraft<T>(
+  key: string,
+  value: T | undefined,
+  delayMs = DISTILL_LOCAL_DRAFT_DEBOUNCE_MS,
+): void {
+  if (!key) return;
+  if (value === undefined) {
+    writeDistillLocalDraft(key, undefined);
+    return;
   }
+  inMemoryFallbackDrafts.set(key, value);
+  if (
+    !pendingDistillLocalDrafts.has(key) &&
+    lastPersistedLocalDraftRef.has(key) &&
+    Object.is(lastPersistedLocalDraftRef.get(key), value)
+  ) {
+    return;
+  }
+  clearPendingDistillLocalDraft(key);
+  const timer = setTimeout(() => {
+    flushDistillLocalDraft(key);
+  }, delayMs);
+  pendingDistillLocalDrafts.set(key, { value, timer });
+}
+
+export function flushDistillLocalDraft(key?: string): boolean {
+  if (key !== undefined) {
+    const entry = pendingDistillLocalDrafts.get(key);
+    if (!entry) return false;
+    clearPendingDistillLocalDraft(key);
+    persistDistillLocalDraftNow(key, entry.value, true);
+    return true;
+  }
+  if (pendingDistillLocalDrafts.size === 0) return false;
+  const entries = Array.from(pendingDistillLocalDrafts.entries());
+  cancelAllPendingDistillLocalDrafts();
+  for (const [entryKey, entry] of entries) {
+    persistDistillLocalDraftNow(entryKey, entry.value, true);
+  }
+  return true;
 }
 
 export function clearDistillLocalDraft(key: string): void {

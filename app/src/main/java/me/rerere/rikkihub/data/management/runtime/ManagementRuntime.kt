@@ -36,6 +36,7 @@ import me.rerere.rikkihub.data.management.coordinator.ManagementWriteGate
 import me.rerere.rikkihub.data.management.coordinator.ObjectFenceRegistry
 import me.rerere.rikkihub.data.management.coordinator.PlanContext
 import me.rerere.rikkihub.data.management.coordinator.WriteGateStatus
+import me.rerere.rikkihub.data.management.persistence.FileBackedFenceStore
 import me.rerere.rikkihub.data.management.persistence.FileBackedManagementStore
 import me.rerere.rikkihub.data.management.persistence.JournalEntry
 import me.rerere.rikkihub.data.management.persistence.JournalPhase
@@ -108,9 +109,12 @@ class ManagementRuntime(
     private val definitionVersion: () -> Int,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     val boardAssetPort: BoardAssetManagementPort? = null,
+    sharedFenceStore: FileBackedFenceStore? = null,
+    sharedFences: ObjectFenceRegistry? = null,
 ) {
-    val store = FileBackedManagementStore(root, cipher, nowMillis)
-    val fences = ObjectFenceRegistry(store, nowMillis)
+    private val fenceStore = sharedFenceStore ?: FileBackedFenceStore(root)
+    val store = FileBackedManagementStore(root, cipher, nowMillis, fenceStore)
+    val fences = sharedFences ?: ObjectFenceRegistry(store, nowMillis)
     private val leases = DomainLeaseRegistry()
 
     val settingsPort = SettingsManagementPort(
@@ -174,8 +178,8 @@ class ManagementRuntime(
     /** Synchronous part of startup: durable fences are live before any ordinary writer runs. */
     suspend fun installStartupProtection() {
         if (protectionInstalled) return
-        fences.restore()
         installOrdinaryWriteAdmission()
+        fences.restore()
         protectionInstalled = true
     }
 
@@ -226,6 +230,15 @@ class ManagementRuntime(
                 settingsStore.removeManagementReceipts(operationIds + retired.map { "config:undo:${it.proposalId}" })
                 roomBackend.removeManagementReceipts(operationIds)
                 store.removeRetiredRecords(retired.mapTo(hashSetOf()) { it.proposalId }, operationIds, payloads)
+            }
+            // Clean up any legacy empty `fences.json` (`{"entries":[]}`) once reconciliation confirms
+            // no fences remain and no APPLYING / NEEDS_RECOVERY proposals exist.
+            val remainingProposals = store.listAll()
+            val hasUnreconciled = remainingProposals.any {
+                it.status == ProposalStatus.APPLYING || it.status == ProposalStatus.NEEDS_RECOVERY
+            }
+            if (!hasUnreconciled && fences.fencedRefs().isEmpty()) {
+                store.deleteFencesFileIfEmpty()
             }
             // A retry from the first tool call must also open the gate after a failed app startup.
             ManagementReadiness.mutationBaseAccepted = true
@@ -341,47 +354,8 @@ class ManagementRuntime(
      * operation fenced: they would otherwise consume a half-applied dependency.
      */
     private fun installOrdinaryWriteAdmission() {
-        mutationRuntime.installWriteAdmission { domain, keys, operationId, actor ->
-            if (actor == MutationActor.MANAGEMENT || actor == MutationActor.MAINTENANCE) return@installWriteAdmission
-            if (domain != MutationDomain.SETTINGS) return@installWriteAdmission
-            val fenced = fences.liveRefs()
-            for (ref in fenced) {
-                val key = runCatching { SettingsManagementPort.objectKey(ref) }.getOrNull()
-                val blocked = when {
-                    ref.id.startsWith("collection:") -> {
-                        val prefix = collectionObjectPrefix(ref.id.removePrefix("collection:"))
-                        prefix != null && keys.any { it.startsWith(prefix) }
-                    }
-                    key != null -> key in keys
-                    else -> false
-                }
-                if (blocked) throw MutationFencedException(domain, key ?: ref.id, operationId)
-            }
-        }
+        ManagementWriteAdmission.install(mutationRuntime, fences)
     }
-
-    private fun collectionObjectPrefix(collection: String): String? = when (collection) {
-        "settings.quickMessages" -> "quickMessage:"
-        "settings.modeInjections" -> "modeInjection:"
-        "settings.lorebooks" -> "lorebook:"
-        "settings.dice" -> "dice:"
-        "settings.assistants" -> "assistant:"
-        "settings.assistantTags" -> "assistantTag:"
-        "settings.providers" -> "provider:"
-        "settings.tavern" -> "setting:tavern"
-        "settings.tavern.regexScripts" -> "globalRegex:"
-        else -> NESTED_PREFIX.matchEntire(collection)?.let { m ->
-            val parent = m.groupValues[2]
-            when (m.groupValues[1] to m.groupValues[3]) {
-                "lorebooks" to "entries" -> "lorebookEntry:$parent/"
-                "assistants" to "presetEntries" -> "presetEntry:$parent/"
-                "assistants" to "regexScripts" -> "assistantRegex:$parent/"
-                else -> null
-            }
-        } ?: if (collection.startsWith("settings.providers.")) "model:" else null
-    }
-
-    private val NESTED_PREFIX = Regex("^settings\\.(lorebooks|assistants)\\.([0-9a-fA-F-]{36})\\.(entries|presetEntries|regexScripts)$")
 
     /** Is an ordinary conversation fenced by a pending/recovering management operation? */
     fun isConversationFenced(conversationId: Uuid): Boolean =
@@ -926,5 +900,107 @@ class AppSkillsBackend(
         temp.outputStream().use { it.write(json.toByteArray()); it.fd.sync() }
         java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
             java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+/**
+ * Shared ordinary-write fence admission installed before Koin starts and reused by
+ * [ManagementRuntime] without any replacement window.
+ */
+internal object ManagementWriteAdmission {
+    private val NESTED_PREFIX =
+        Regex("^settings\\.(lorebooks|assistants)\\.([0-9a-fA-F-]{36})\\.(entries|presetEntries|regexScripts)$")
+
+    fun install(mutationRuntime: MutationRuntime, fences: ObjectFenceRegistry) {
+        mutationRuntime.installWriteAdmission { domain, keys, operationId, actor ->
+            if (actor == MutationActor.MANAGEMENT || actor == MutationActor.MAINTENANCE) return@installWriteAdmission
+            if (domain != MutationDomain.SETTINGS) return@installWriteAdmission
+            val snapshot = fences.admissionSnapshot()
+            if (snapshot.closed) {
+                throw MutationFencedException(
+                    domain,
+                    snapshot.closedReason ?: "management_fences_closed",
+                    operationId,
+                )
+            }
+            for (ref in snapshot.entries.keys) {
+                val key = runCatching { SettingsManagementPort.objectKey(ref) }.getOrNull()
+                val blocked = when {
+                    ref.id.startsWith("collection:") -> {
+                        val prefix = collectionObjectPrefix(ref.id.removePrefix("collection:"))
+                        prefix != null && keys.any { it.startsWith(prefix) }
+                    }
+                    key != null -> key in keys
+                    else -> false
+                }
+                if (blocked) throw MutationFencedException(domain, key ?: ref.id, operationId)
+            }
+        }
+    }
+
+    private fun collectionObjectPrefix(collection: String): String? = when (collection) {
+        "settings.quickMessages" -> "quickMessage:"
+        "settings.modeInjections" -> "modeInjection:"
+        "settings.lorebooks" -> "lorebook:"
+        "settings.dice" -> "dice:"
+        "settings.assistants" -> "assistant:"
+        "settings.assistantTags" -> "assistantTag:"
+        "settings.providers" -> "provider:"
+        "settings.tavern" -> "setting:tavern"
+        "settings.tavern.regexScripts" -> "globalRegex:"
+        else -> NESTED_PREFIX.matchEntire(collection)?.let { m ->
+            val parent = m.groupValues[2]
+            when (m.groupValues[1] to m.groupValues[3]) {
+                "lorebooks" to "entries" -> "lorebookEntry:$parent/"
+                "assistants" to "presetEntries" -> "presetEntry:$parent/"
+                "assistants" to "regexScripts" -> "assistantRegex:$parent/"
+                else -> null
+            }
+        } ?: if (collection.startsWith("settings.providers.")) "model:" else null
+    }
+}
+
+/**
+ * Cold-start Phase C handle created before `startKoin` so ordinary Settings writes are
+ * fail-closed immediately without instantiating [ManagementRuntime] or Room on the main thread.
+ */
+internal class ManagementStartupFences private constructor(
+    val fenceStore: FileBackedFenceStore,
+    val fences: ObjectFenceRegistry,
+    val usedFastPath: Boolean,
+) {
+    companion object {
+        fun installBeforeKoin(
+            mutationRuntime: MutationRuntime,
+            managementRoot: File,
+            nowMillis: () -> Long = System::currentTimeMillis,
+        ): ManagementStartupFences {
+            val fenceStore = FileBackedFenceStore(managementRoot)
+            val fences = ObjectFenceRegistry(fenceStore, nowMillis = nowMillis, initiallyClosed = true)
+            // Fail-closed BEFORE any probe or Koin eager singleton can run.
+            ManagementWriteAdmission.install(mutationRuntime, fences)
+            val fastPath = when (fenceStore.probeStartupFences()) {
+                FileBackedFenceStore.StartupFenceProbe.ABSENT -> {
+                    fences.publishStartupVerified(emptyList())
+                    true
+                }
+                FileBackedFenceStore.StartupFenceProbe.PRESENT -> {
+                    try {
+                        val entries = fenceStore.readStartupFencesSync()
+                        fences.publishStartupVerified(entries)
+                    } catch (failure: Throwable) {
+                        fences.markStartupFailed("STARTUP_FENCE_LOAD_FAILED:${failure::class.java.simpleName}")
+                        runCatching { Log.e(TAG, "Management startup fence load failed; keeping writes closed", failure) }
+                    }
+                    false
+                }
+                FileBackedFenceStore.StartupFenceProbe.INVALID_OR_ERROR -> {
+                    fences.markStartupFailed("STARTUP_FENCE_PROBE_INVALID")
+                    runCatching { Log.e(TAG, "Management startup fence probe invalid; keeping writes closed") }
+                    false
+                }
+            }
+            return ManagementStartupFences(fenceStore, fences, usedFastPath = fastPath)
+        }
     }
 }

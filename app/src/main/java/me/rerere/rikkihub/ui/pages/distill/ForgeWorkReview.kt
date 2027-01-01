@@ -104,10 +104,28 @@ private fun List<ForgeStep>.usableAnalyses(kinds: Set<String>): List<ForgeStep> 
 private fun List<ForgeStep>.pickActiveAnalysis(
     draft: ForgeDraft,
     usable: List<ForgeStep>,
+    kinds: Set<String>,
+    hydrationStates: Map<String, HydrationState> = emptyMap(),
 ): ForgeStep? {
-    if (usable.isEmpty()) return null
-    val selected = draft.analysisId?.let { id -> usable.lastOrNull { it.id == id } }
-    return selected ?: usable.lastOrNull()
+    val explicitId = draft.analysisId
+    if (explicitId != null) {
+        val explicitStep = lastOrNull { it.id == explicitId && it.kind in kinds }
+        if (explicitStep != null && hydrationStates.isStepIncomplete(explicitStep)) {
+            return null
+        }
+    }
+    val selected = explicitId?.let { id -> usable.lastOrNull { it.id == id } }
+    if (selected != null) return selected
+
+    val latestLoaded = usable.lastOrNull()
+    val latestLoadedSeq = latestLoaded?.seq ?: -1L
+    val hasNewerIncomplete = latestUnitAttempts(kinds).any { step ->
+        step.status in setOf("done", "partial") &&
+            step.seq > latestLoadedSeq &&
+            hydrationStates.isStepIncomplete(step)
+    }
+    if (hasNewerIncomplete) return null
+    return latestLoaded
 }
 
 private fun ForgeStep.isFailedOrStoppedOrUnconfirmed(): Boolean =
@@ -443,8 +461,8 @@ internal fun ForgeBlendWork(
     val analysisAttempts = remember(steps) { steps.latestUnitAttempts(setOf("analyze_blend")) }
     val latestAnalysisAttempt = analysisAttempts.lastOrNull()
     val usableAnalyses = remember(steps) { steps.usableAnalyses(setOf("analyze_blend")) }
-    val activeAnalysis = remember(steps, draft.analysisId, usableAnalyses) {
-        steps.pickActiveAnalysis(draft, usableAnalyses)
+    val activeAnalysis = remember(steps, draft.analysisId, usableAnalyses, ui.hydrationStates) {
+        steps.pickActiveAnalysis(draft, usableAnalyses, setOf("analyze_blend"), ui.hydrationStates)
     }
 
     val proseSteps = remember(steps, activeAnalysis) {
@@ -461,8 +479,8 @@ internal fun ForgeBlendWork(
             .sortedWith(compareBy({ it.source }, { it.unitKey.substringAfter(":b", "").substringBefore(':').toIntOrNull() }))
     }
 
-    val activeResult = remember(steps, draft.resultId) {
-        steps.resolveTerminalResult(draft) ?: steps.resolveRawOnlyResult(draft)
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
     }
     val resultIsNewest = steps.isResultStage(activeResult, activeAnalysis?.seq ?: -1L)
 
@@ -1559,8 +1577,8 @@ internal fun ForgeCompareWork(
     val compareAttempts = remember(steps) { steps.latestUnitAttempts(setOf("compare")) }
     val latestCompareAttempt = compareAttempts.lastOrNull()
     val usableCompares = remember(steps) { steps.usableAnalyses(setOf("compare")) }
-    val activeCompare = remember(steps, draft.analysisId, usableCompares) {
-        steps.pickActiveAnalysis(draft, usableCompares)
+    val activeCompare = remember(steps, draft.analysisId, usableCompares, ui.hydrationStates) {
+        steps.pickActiveAnalysis(draft, usableCompares, setOf("compare"), ui.hydrationStates)
     }
     val writeSteps = remember(steps) {
         steps.latestUnitAttempts(setOf("write", "rewrite"))
@@ -2286,14 +2304,14 @@ internal fun ForgeTemperWork(
     val diagnoseAttempts = remember(steps) { steps.latestUnitAttempts(setOf("diagnose")) }
     val latestDiagnoseAttempt = diagnoseAttempts.lastOrNull()
     val usableDiagnoses = remember(steps) { steps.usableAnalyses(setOf("diagnose")) }
-    val activeDiagnose = remember(steps, draft.analysisId, usableDiagnoses) {
-        steps.pickActiveAnalysis(draft, usableDiagnoses)
+    val activeDiagnose = remember(steps, draft.analysisId, usableDiagnoses, ui.hydrationStates) {
+        steps.pickActiveAnalysis(draft, usableDiagnoses, setOf("diagnose"), ui.hydrationStates)
     }
     val retestAnchorStep = remember(steps) {
         steps.latestUnitAttempts(setOf("revise_and_retest")).lastOrNull { it.status in setOf("done", "partial") }
     }
-    val activeResult = remember(steps, draft.resultId) {
-        steps.resolveTerminalResult(draft) ?: steps.resolveRawOnlyResult(draft)
+    val activeResult = remember(steps, draft.resultId, ui.hydrationStates) {
+        steps.resolveTerminalResult(draft, ui.hydrationStates)
     }
     val latestDiagSeq = activeDiagnose?.seq ?: -1L
     val resultIsNewest = steps.isResultStage(activeResult, latestDiagSeq)

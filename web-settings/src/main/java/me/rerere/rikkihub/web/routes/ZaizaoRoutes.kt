@@ -14,6 +14,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
+import me.rerere.rikkihub.web.runWhileAuthValid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
@@ -390,24 +391,26 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
                             period = ZAIZAO_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        val signature = longTextKey(resolved, settings.zaizao.copy(recentRequirements = emptyList()),
-                            ZaizaoHandler.resolveModel(settings)?.id,
-                            settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
-                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            var latestDelivery: LongTextInputDelivery? = null
-                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
-                                latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
-                                task.onProgress(progress)
-                            }) else task
-                            runZaizaoStream(
-                                prepared = prepared,
-                                progress = handler.generate(settings, prepared, trackedTask),
-                                streamTimeout = if (cli) Duration.INFINITE else ZAIZAO_STREAM_TIMEOUT,
-                                inputDelivery = { latestDelivery },
-                            ) { name, data ->
-                                if (cli && name == "done") streams.saveDraft(draftId(task.taskId),
-                                    JsonInstant.decodeFromString<ZaizaoDoneEvent>(data).output)
-                                write(name, data)
+                        runWhileAuthValid {
+                            val signature = longTextKey(resolved, settings.zaizao.copy(recentRequirements = emptyList()),
+                                ZaizaoHandler.resolveModel(settings)?.id,
+                                settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                            longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                                var latestDelivery: LongTextInputDelivery? = null
+                                val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                    latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                    task.onProgress(progress)
+                                }) else task
+                                runZaizaoStream(
+                                    prepared = prepared,
+                                    progress = handler.generate(settings, prepared, trackedTask),
+                                    streamTimeout = if (cli) Duration.INFINITE else ZAIZAO_STREAM_TIMEOUT,
+                                    inputDelivery = { latestDelivery },
+                                ) { name, data ->
+                                    if (cli && name == "done") streams.saveDraft(draftId(task.taskId),
+                                        JsonInstant.decodeFromString<ZaizaoDoneEvent>(data).output)
+                                    write(name, data)
+                                }
                             }
                         }
                     },

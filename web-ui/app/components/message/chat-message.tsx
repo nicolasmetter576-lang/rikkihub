@@ -81,6 +81,7 @@ interface ChatMessageProps {
   onInsertDraft?: InsertDraft;
   expectedWorkspace?: WorkspaceTarget;
   timelineNodes?: readonly MessageNodeDto[];
+  getTimelineNodes?: () => readonly MessageNodeDto[];
   conversationId?: string;
   node: MessageNodeDto;
   message: MessageDto;
@@ -114,6 +115,7 @@ interface ChatMessageProps {
 }
 
 const NO_QUBAGU_RECORDS: QubaguPartRecord[] = [];
+const NOOP = () => {};
 
 function hasRenderablePart(part: UIMessagePart): boolean {
   switch (part.type) {
@@ -698,7 +700,7 @@ const ChatMessageActionsRow = React.memo(
               disabled={actionDisabled}
               alignRight={alignRight}
               onTranslate={onTranslate}
-              onClearTranslation={onClearTranslation ?? (() => {})}
+              onClearTranslation={onClearTranslation ?? NOOP}
             />
           ) : null}
         </span>
@@ -1005,6 +1007,7 @@ export const ChatMessage = React.memo(
     onInsertDraft,
     expectedWorkspace,
     timelineNodes,
+    getTimelineNodes,
     resultVersion = -1,
     linkedTavernSources,
     onEdit,
@@ -1043,6 +1046,18 @@ export const ChatMessage = React.memo(
         window.open(url, "_blank", "noopener,noreferrer");
       },
       [citationUrlMap],
+    );
+    const handleReroll = React.useMemo(
+      () => (onRerollDice && !loading ? () => onRerollDice(message.id) : undefined),
+      [loading, message.id, onRerollDice],
+    );
+    const handleTranslate = React.useMemo(
+      () => (onTranslate ? (language: string) => onTranslate(message.id, language) : undefined),
+      [message.id, onTranslate],
+    );
+    const handleClearTranslation = React.useMemo(
+      () => (onClearTranslation ? () => onClearTranslation(message.id) : undefined),
+      [message.id, onClearTranslation],
     );
 
     if (isNoticeOnly(message)) {
@@ -1164,7 +1179,7 @@ export const ChatMessage = React.memo(
                 <CliDeliveryStatus
                   conversationId={conversationId}
                   message={message}
-                  timelineNodes={timelineNodes}
+                  timelineNodes={timelineNodes ?? getTimelineNodes?.()}
                   onInsertDraft={onInsertDraft}
                   onEditMessage={onEdit}
                   onOpenContextUsage={onOpenContextUsage}
@@ -1188,7 +1203,7 @@ export const ChatMessage = React.memo(
         {diceResults && diceResults.length > 0 ? (
           <DiceBar
             results={diceResults}
-            onReroll={onRerollDice && !loading ? () => onRerollDice(message.id) : undefined}
+            onReroll={handleReroll}
           />
         ) : null}
 
@@ -1214,12 +1229,8 @@ export const ChatMessage = React.memo(
               onFork={onFork}
               onToggleFavorite={onToggleFavorite}
               onOpenContextUsage={onOpenContextUsage}
-              onTranslate={
-                onTranslate ? (language) => onTranslate(message.id, language) : undefined
-              }
-              onClearTranslation={
-                onClearTranslation ? () => onClearTranslation(message.id) : undefined
-              }
+              onTranslate={handleTranslate}
+              onClearTranslation={handleClearTranslation}
             />
           </div>
         )}

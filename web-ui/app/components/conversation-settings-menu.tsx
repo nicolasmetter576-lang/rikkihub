@@ -345,9 +345,9 @@ export function WorkspaceCwdDialog({
             </div>
           ) : sandboxPaused ? (
             <div className="flex h-32 flex-col items-center justify-center gap-2 px-4 text-center text-sm text-muted-foreground">
-              <span>{t("workspace:sandbox.paused_files_notice")}</span>
+              <span>{t("common:chat_core.workspace_sandbox_paused_files_notice")}</span>
               <Button type="button" size="sm" variant="outline" onClick={() => setWakeSandbox(true)}>
-                {t("workspace:sandbox.paused_wake_action")}
+                {t("common:chat_core.workspace_sandbox_paused_wake_action")}
               </Button>
             </div>
           ) : loadError ? (
@@ -496,7 +496,7 @@ export function ConversationSettingsMenu({
           {canCollaboration ? (
             <DropdownMenuItem onSelect={() => setCollaborationOpen(true)}>
               <UsersRound className="size-4" />
-              <span className="min-w-0 flex-1 truncate">{t("workspace:collaboration.title")}</span>
+              <span className="min-w-0 flex-1 truncate">{t("common:chat_core.workspace_collaboration_title")}</span>
             </DropdownMenuItem>
           ) : null}
           {allowSystemPrompt ? (

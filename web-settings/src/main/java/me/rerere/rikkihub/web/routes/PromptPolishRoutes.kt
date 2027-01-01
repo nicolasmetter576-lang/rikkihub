@@ -14,6 +14,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
+import me.rerere.rikkihub.web.runWhileAuthValid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
@@ -213,21 +214,23 @@ fun Route.promptPolishRoutes(
                             period = PROMPT_POLISH_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        val signature = longTextKey(body, settings.promptPolish, PromptPolish.resolveModel(settings)?.id,
-                            PromptPolish.buildPrompt(settings.promptPolish, "", context),
-                            settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
-                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            var latestDelivery: LongTextInputDelivery? = null
-                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
-                                latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
-                                task.onProgress(progress)
-                            }) else task
-                            runPromptPolishStream(
-                                results = handler.polish(settings, text, context, conversationId, trackedTask),
-                                streamTimeout = if (cli) Duration.INFINITE else PROMPT_POLISH_STREAM_TIMEOUT,
-                                inputDelivery = { latestDelivery },
-                                sendEvent = write,
-                            )
+                        runWhileAuthValid {
+                            val signature = longTextKey(body, settings.promptPolish, PromptPolish.resolveModel(settings)?.id,
+                                PromptPolish.buildPrompt(settings.promptPolish, "", context),
+                                settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                            longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                                var latestDelivery: LongTextInputDelivery? = null
+                                val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                    latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                    task.onProgress(progress)
+                                }) else task
+                                runPromptPolishStream(
+                                    results = handler.polish(settings, text, context, conversationId, trackedTask),
+                                    streamTimeout = if (cli) Duration.INFINITE else PROMPT_POLISH_STREAM_TIMEOUT,
+                                    inputDelivery = { latestDelivery },
+                                    sendEvent = write,
+                                )
+                            }
                         }
                     },
                 )

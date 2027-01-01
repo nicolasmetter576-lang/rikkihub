@@ -5,6 +5,7 @@ import { ArrowLeft, GitMerge, Loader2, Pencil, RefreshCw, Settings } from "lucid
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { I18nRouteGate, LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
 import { SettingsSyncNotice } from "~/components/settings-pending";
 import { Button } from "~/components/ui/button";
 import { extractErrorMessage } from "~/lib/error";
@@ -12,15 +13,51 @@ import { isDistillAvailable } from "~/lib/runtime-capabilities";
 import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
-import { DistillEditorPanel } from "@overlay/components/distill/editor-panel";
-import { ForgeShell } from "@overlay/components/distill/forge-shell";
-import { FurnacePanel, type FurnacePanelTab } from "@overlay/components/distill/furnace-panel";
+import type { FurnacePanelTab } from "@overlay/components/distill/furnace-panel";
 import { DistillJobBanner, formatDistillApiError } from "@overlay/components/distill/job-banner";
-import { LibraryMetaDialog } from "@overlay/components/distill/library-meta-dialog";
-import { LibraryView } from "@overlay/components/distill/library-view";
-import { DistillMergeDialog } from "@overlay/components/distill/merge-dialog";
-import { DistillSourcePanel } from "@overlay/components/distill/source-panel";
-import { DistillTrialPanel } from "@overlay/components/distill/trial-panel";
+
+const DISTILL_I18N_NAMESPACES = ["distill", "settings"] as const;
+
+const DistillEditorPanel = React.lazy(() =>
+  import("@overlay/components/distill/editor-panel").then((m) => ({
+    default: m.DistillEditorPanel,
+  })),
+);
+const ForgeShell = React.lazy(() =>
+  import("@overlay/components/distill/forge-shell").then((m) => ({
+    default: m.ForgeShell,
+  })),
+);
+const FurnacePanel = React.lazy(() =>
+  import("@overlay/components/distill/furnace-panel").then((m) => ({
+    default: m.FurnacePanel,
+  })),
+);
+const LibraryMetaDialog = React.lazy(() =>
+  import("@overlay/components/distill/library-meta-dialog").then((m) => ({
+    default: m.LibraryMetaDialog,
+  })),
+);
+const LibraryView = React.lazy(() =>
+  import("@overlay/components/distill/library-view").then((m) => ({
+    default: m.LibraryView,
+  })),
+);
+const DistillMergeDialog = React.lazy(() =>
+  import("@overlay/components/distill/merge-dialog").then((m) => ({
+    default: m.DistillMergeDialog,
+  })),
+);
+const DistillSourcePanel = React.lazy(() =>
+  import("@overlay/components/distill/source-panel").then((m) => ({
+    default: m.DistillSourcePanel,
+  })),
+);
+const DistillTrialPanel = React.lazy(() =>
+  import("@overlay/components/distill/trial-panel").then((m) => ({
+    default: m.DistillTrialPanel,
+  })),
+);
 import {
   acceptMonotonicJobBrief,
   acceptMonotonicJobSnapshot,
@@ -101,6 +138,14 @@ function pickNewestJobBrief(
 }
 
 export default function DistillPage() {
+  return (
+    <I18nRouteGate namespaces={DISTILL_I18N_NAMESPACES}>
+      <DistillPageContent />
+    </I18nRouteGate>
+  );
+}
+
+function DistillPageContent() {
   const { t } = useTranslation("distill");
   const { t: tf } = useTranslation("distillFurnace");
   const chatPath = useChatInputStore((state) => state.chatPath);
@@ -1099,30 +1144,32 @@ export default function DistillPage() {
             </div>
           </div>
         )}
-        <DistillSourcePanel
-          style={extractStyleDetail}
-          draftId={resolvedExtractStyleId ?? extractDraftId}
-          templates={templates}
-          config={config}
-          activeJob={extractJob}
-          activeJobBrief={extractJob ? jobToBrief(extractJob) : extractBrief}
-          isPolling={polling.isPolling}
-          reconnecting={polling.reconnecting}
-          onStyleCreated={handleExtractStyleCreated}
-          onStyleUpdated={handleStyleUpdated}
-          onJobStarted={handleExtractJobUpdated}
-          onJobChanged={handleExtractJobUpdated}
-          onOpenStyleTab={() => {
-            if (resolvedExtractStyleId) {
-              openStyleWorkspace(resolvedExtractStyleId, "style");
-            }
-          }}
-          onOpenSettings={() => {
-            void navigate("/settings/distill");
-          }}
-          onOpenStyle={openStyleWorkspace}
-          onRefreshStyle={refreshExtractStyle}
-        />
+        <LazyBoundary fallback={<LazyLoadingFallback />}>
+          <DistillSourcePanel
+            style={extractStyleDetail}
+            draftId={resolvedExtractStyleId ?? extractDraftId}
+            templates={templates}
+            config={config}
+            activeJob={extractJob}
+            activeJobBrief={extractJob ? jobToBrief(extractJob) : extractBrief}
+            isPolling={polling.isPolling}
+            reconnecting={polling.reconnecting}
+            onStyleCreated={handleExtractStyleCreated}
+            onStyleUpdated={handleStyleUpdated}
+            onJobStarted={handleExtractJobUpdated}
+            onJobChanged={handleExtractJobUpdated}
+            onOpenStyleTab={() => {
+              if (resolvedExtractStyleId) {
+                openStyleWorkspace(resolvedExtractStyleId, "style");
+              }
+            }}
+            onOpenSettings={() => {
+              void navigate("/settings/distill");
+            }}
+            onOpenStyle={openStyleWorkspace}
+            onRefreshStyle={refreshExtractStyle}
+          />
+        </LazyBoundary>
       </div>
     );
   }, [
@@ -1147,26 +1194,28 @@ export default function DistillPage() {
 
   const renderEmbeddedBlendRatio = React.useCallback(
     () => (
-      <FurnacePanel
-        furnaceId={activeEmbeddedFurnaceId}
-        runId={embeddedFurnaceRunId}
-        tab={embeddedFurnaceTab}
-        styles={styles}
-        templates={templates}
-        config={config}
-        initialNotices={pendingLoadNotices}
-        onConsumeInitialNotices={() => setPendingLoadNotices([])}
-        onUrlChange={(next) => {
-          if ("furnaceId" in next && next.furnaceId) setEmbeddedFurnaceId(next.furnaceId);
-          if ("runId" in next) setEmbeddedFurnaceRunId(next.runId ?? null);
-          if ("tab" in next) setEmbeddedFurnaceTab(next.tab ?? null);
-        }}
-        onBackToLibrary={openLibrary}
-        onOpenStyle={openStyleWorkspace}
-        onOpenMerge={handleOpenMerge}
-        onStyleUpdated={handleStyleUpdated}
-        onRefreshLibrary={refreshLibrary}
-      />
+      <LazyBoundary fallback={<LazyLoadingFallback />}>
+        <FurnacePanel
+          furnaceId={activeEmbeddedFurnaceId}
+          runId={embeddedFurnaceRunId}
+          tab={embeddedFurnaceTab}
+          styles={styles}
+          templates={templates}
+          config={config}
+          initialNotices={pendingLoadNotices}
+          onConsumeInitialNotices={() => setPendingLoadNotices([])}
+          onUrlChange={(next) => {
+            if ("furnaceId" in next && next.furnaceId) setEmbeddedFurnaceId(next.furnaceId);
+            if ("runId" in next) setEmbeddedFurnaceRunId(next.runId ?? null);
+            if ("tab" in next) setEmbeddedFurnaceTab(next.tab ?? null);
+          }}
+          onBackToLibrary={openLibrary}
+          onOpenStyle={openStyleWorkspace}
+          onOpenMerge={handleOpenMerge}
+          onStyleUpdated={handleStyleUpdated}
+          onRefreshLibrary={refreshLibrary}
+        />
+      </LazyBoundary>
     ),
     [
       activeEmbeddedFurnaceId,
@@ -1271,98 +1320,113 @@ export default function DistillPage() {
   return (
     <>
       {inFurnace && furnaceParam ? (
-        <FurnacePanel
-          furnaceId={furnaceParam}
-          runId={runParam}
-          tab={furnaceTabParam}
-          trialGroupId={groupParam}
-          trialRoundId={roundParam}
-          trialPieceId={pieceParam}
-          trialCandidateId={trialCandidateParam}
-          styles={styles}
-          templates={templates}
-          config={config}
-          initialNotices={pendingLoadNotices}
-          onConsumeInitialNotices={() => setPendingLoadNotices([])}
-          onUrlChange={handleFurnaceUrlChange}
-          onBackToLibrary={openLibrary}
-          onOpenStyle={openStyleWorkspace}
-          onOpenMerge={handleOpenMerge}
-          onStyleUpdated={handleStyleUpdated}
-          onRefreshLibrary={refreshLibrary}
-        />
+        <LazyBoundary
+          resetKey={`furnace:${furnaceParam}`}
+          fallback={<LazyLoadingFallback className="flex min-h-[50svh] items-center justify-center p-6 text-muted-foreground" />}
+        >
+          <FurnacePanel
+            furnaceId={furnaceParam}
+            runId={runParam}
+            tab={furnaceTabParam}
+            trialGroupId={groupParam}
+            trialRoundId={roundParam}
+            trialPieceId={pieceParam}
+            trialCandidateId={trialCandidateParam}
+            styles={styles}
+            templates={templates}
+            config={config}
+            initialNotices={pendingLoadNotices}
+            onConsumeInitialNotices={() => setPendingLoadNotices([])}
+            onUrlChange={handleFurnaceUrlChange}
+            onBackToLibrary={openLibrary}
+            onOpenStyle={openStyleWorkspace}
+            onOpenMerge={handleOpenMerge}
+            onStyleUpdated={handleStyleUpdated}
+            onRefreshLibrary={refreshLibrary}
+          />
+        </LazyBoundary>
       ) : inForge ? (
-        <ForgeShell
-          key={forgeLoginEpoch}
-          method={activeForgeMethod}
-          sessionId={activeForgeSessionId}
-          stepId={stepParam}
-          styles={styles}
-          config={config}
-          chatPath={chatPath}
-          furnaceItemCount={furnaceItemCount}
-          mergeTarget={mergeTarget}
-          onClearMergeTarget={() => {
-            setMergeTarget(null);
-            setSearchParams(
-              (prev) => {
-                const next = new URLSearchParams(prev);
-                next.delete("assistantId");
-                next.delete("entryId");
-                next.delete("returnTo");
-                return next;
-              },
-              { replace: true },
-            );
-          }}
-          onSelectMethod={handleSelectForgeMethod}
-          onSessionChange={handleForgeSessionChange}
-          onOpenLibrary={openLibrary}
-          onOpenExtract={() => openNewWorkspace("source")}
-          onOpenFreeBlend={() => openFurnace()}
-          onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
-          onOpenMerge={handleOpenMerge}
-          onRefreshStyles={refreshLibrary}
-          onUnsupported={() => setForgeUnsupported(true)}
-          extractActiveJobs={listActiveJobs}
-          renderExtractSource={renderEmbeddedExtractSource}
-          renderBlendRatio={renderEmbeddedBlendRatio}
-          initialSegment={segmentParam}
-          onReturnBack={handleForgeReturnBack}
-          hasReturnPoint={hasReturnPoint}
-        />
+        <LazyBoundary
+          resetKey={`forge:${forgeLoginEpoch}`}
+          fallback={<LazyLoadingFallback className="flex min-h-[50svh] items-center justify-center p-6 text-muted-foreground" />}
+        >
+          <ForgeShell
+            key={forgeLoginEpoch}
+            method={activeForgeMethod}
+            sessionId={activeForgeSessionId}
+            stepId={stepParam}
+            styles={styles}
+            config={config}
+            chatPath={chatPath}
+            furnaceItemCount={furnaceItemCount}
+            mergeTarget={mergeTarget}
+            onClearMergeTarget={() => {
+              setMergeTarget(null);
+              setSearchParams(
+                (prev) => {
+                  const next = new URLSearchParams(prev);
+                  next.delete("assistantId");
+                  next.delete("entryId");
+                  next.delete("returnTo");
+                  return next;
+                },
+                { replace: true },
+              );
+            }}
+            onSelectMethod={handleSelectForgeMethod}
+            onSessionChange={handleForgeSessionChange}
+            onOpenLibrary={openLibrary}
+            onOpenExtract={() => openNewWorkspace("source")}
+            onOpenFreeBlend={() => openFurnace()}
+            onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
+            onOpenMerge={handleOpenMerge}
+            onRefreshStyles={refreshLibrary}
+            onUnsupported={() => setForgeUnsupported(true)}
+            extractActiveJobs={listActiveJobs}
+            renderExtractSource={renderEmbeddedExtractSource}
+            renderBlendRatio={renderEmbeddedBlendRatio}
+            initialSegment={segmentParam}
+            onReturnBack={handleForgeReturnBack}
+            hasReturnPoint={hasReturnPoint}
+          />
+        </LazyBoundary>
       ) : !inWorkspace ? (
-        <LibraryView
-          chatPath={chatPath}
-          styles={styles}
-          activeJobs={listActiveJobs}
-          loading={stylesQuery.isLoading}
-          error={stylesQuery.error}
-          furnaceItemCount={furnaceItemCount}
-          mergeTarget={mergeTarget}
-          onClearMergeTarget={() => {
-            setMergeTarget(null);
-            setSearchParams(
-              (prev) => {
-                const next = new URLSearchParams(prev);
-                next.delete("assistantId");
-                next.delete("entryId");
-                next.delete("returnTo");
-                return next;
-              },
-              { replace: true },
-            );
-          }}
-          onRefresh={refreshLibrary}
-          onCreateNew={(tab) => openNewWorkspace(tab ?? "source")}
-          onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
-          onOpenMerge={handleOpenMerge}
-          onOpenForge={forgeUnsupported ? undefined : () => openForge()}
-          onOpenFurnace={() => openFurnace()}
-          onOpenLoadedFurnace={handleOpenLoadedFurnace}
-          onAddToFurnace={handleAddToFurnace}
-          onStyleUpdated={handleStyleUpdated}
-        />
+        <LazyBoundary
+          resetKey="library"
+          fallback={<LazyLoadingFallback className="flex min-h-[50svh] items-center justify-center p-6 text-muted-foreground" />}
+        >
+          <LibraryView
+            chatPath={chatPath}
+            styles={styles}
+            activeJobs={listActiveJobs}
+            loading={stylesQuery.isLoading}
+            error={stylesQuery.error}
+            furnaceItemCount={furnaceItemCount}
+            mergeTarget={mergeTarget}
+            onClearMergeTarget={() => {
+              setMergeTarget(null);
+              setSearchParams(
+                (prev) => {
+                  const next = new URLSearchParams(prev);
+                  next.delete("assistantId");
+                  next.delete("entryId");
+                  next.delete("returnTo");
+                  return next;
+                },
+                { replace: true },
+              );
+            }}
+            onRefresh={refreshLibrary}
+            onCreateNew={(tab) => openNewWorkspace(tab ?? "source")}
+            onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
+            onOpenMerge={handleOpenMerge}
+            onOpenForge={forgeUnsupported ? undefined : () => openForge()}
+            onOpenFurnace={() => openFurnace()}
+            onOpenLoadedFurnace={handleOpenLoadedFurnace}
+            onAddToFurnace={handleAddToFurnace}
+            onStyleUpdated={handleStyleUpdated}
+          />
+        </LazyBoundary>
       ) : (
         <DistillWorkspaceShell
           styleId={activeStyleId}
@@ -1401,25 +1465,31 @@ export default function DistillPage() {
         />
       )}
 
-      {activeStyleSummary && (
-        <LibraryMetaDialog
-          style={activeStyleSummary}
-          open={metaOpen}
-          onOpenChange={setMetaOpen}
-          onUpdated={handleStyleUpdated}
-        />
+      {activeStyleSummary && metaOpen && (
+        <LazyBoundary>
+          <LibraryMetaDialog
+            style={activeStyleSummary}
+            open={metaOpen}
+            onOpenChange={setMetaOpen}
+            onUpdated={handleStyleUpdated}
+          />
+        </LazyBoundary>
       )}
 
-      <DistillMergeDialog
-        open={mergeRequest !== null}
-        request={mergeRequest}
-        onOpenChange={(open) => {
-          if (!open) setMergeRequest(null);
-        }}
-        onMerged={() => {
-          void refreshActiveStyle();
-        }}
-      />
+      {mergeRequest !== null && (
+        <LazyBoundary>
+          <DistillMergeDialog
+            open={mergeRequest !== null}
+            request={mergeRequest}
+            onOpenChange={(open) => {
+              if (!open) setMergeRequest(null);
+            }}
+            onMerged={() => {
+              void refreshActiveStyle();
+            }}
+          />
+        </LazyBoundary>
+      )}
     </>
   );
 }
@@ -1697,55 +1767,61 @@ function DistillWorkspaceShell({
               <span>{t("common.loading")}</span>
             </p>
           ) : tab === "source" && !style?.unfiled ? (
-            <DistillSourcePanel
-              style={style}
-              draftId={draftId}
-              templates={templates}
-              config={config}
-              activeJob={activeJob}
-              activeJobBrief={activeJobBrief}
-              isPolling={isPolling}
-              reconnecting={reconnecting}
-              onStyleCreated={onStyleCreated}
-              onStyleUpdated={onStyleUpdated}
-              onJobStarted={onJobStarted}
-              onJobChanged={onJobChanged}
-              onOpenStyleTab={() => onTabChange("style")}
-              onOpenSettings={() => {
-                void navigate("/settings/distill");
-              }}
-              onOpenStyle={onOpenStyle}
-              onRefreshStyle={onRefreshStyle}
-            />
+            <LazyBoundary resetKey={`source:${styleId ?? draftId}`} fallback={<LazyLoadingFallback />}>
+              <DistillSourcePanel
+                style={style}
+                draftId={draftId}
+                templates={templates}
+                config={config}
+                activeJob={activeJob}
+                activeJobBrief={activeJobBrief}
+                isPolling={isPolling}
+                reconnecting={reconnecting}
+                onStyleCreated={onStyleCreated}
+                onStyleUpdated={onStyleUpdated}
+                onJobStarted={onJobStarted}
+                onJobChanged={onJobChanged}
+                onOpenStyleTab={() => onTabChange("style")}
+                onOpenSettings={() => {
+                  void navigate("/settings/distill");
+                }}
+                onOpenStyle={onOpenStyle}
+                onRefreshStyle={onRefreshStyle}
+              />
+            </LazyBoundary>
           ) : tab === "trial" ? (
-            <DistillTrialPanel
-              style={style}
-              config={config}
-              initialGroupId={trialGroupId}
-              initialRoundId={trialRoundId}
-              initialPieceId={trialPieceId}
-              initialCandidateId={trialCandidateId}
-              initialVersionId={trialVersionId}
-              onUrlStateChange={onTrialUrlStateChange}
-              onOpenStyleTab={() => onTabChange("style")}
-              onStyleUpdated={onStyleUpdated}
-              onStyleCreated={onStyleCreated}
-              onRefreshStyle={onRefreshStyle}
-            />
+            <LazyBoundary resetKey={`trial:${styleId ?? draftId}`} fallback={<LazyLoadingFallback />}>
+              <DistillTrialPanel
+                style={style}
+                config={config}
+                initialGroupId={trialGroupId}
+                initialRoundId={trialRoundId}
+                initialPieceId={trialPieceId}
+                initialCandidateId={trialCandidateId}
+                initialVersionId={trialVersionId}
+                onUrlStateChange={onTrialUrlStateChange}
+                onOpenStyleTab={() => onTabChange("style")}
+                onStyleUpdated={onStyleUpdated}
+                onStyleCreated={onStyleCreated}
+                onRefreshStyle={onRefreshStyle}
+              />
+            </LazyBoundary>
           ) : (
-            <DistillEditorPanel
-              style={style}
-              draftId={draftId}
-              activeJob={activeJob}
-              templates={templates}
-              onStyleCreated={onStyleCreated}
-              onStyleUpdated={onStyleUpdated}
-              onOpenSourceTab={() => onTabChange("source")}
-              onOpenTrialTab={onOpenTrialTab}
-              onOpenMerge={onOpenMerge}
-              onAddToFurnace={onAddToFurnace}
-              onRefreshStyle={onRefreshStyle}
-            />
+            <LazyBoundary resetKey={`editor:${styleId ?? draftId}`} fallback={<LazyLoadingFallback />}>
+              <DistillEditorPanel
+                style={style}
+                draftId={draftId}
+                activeJob={activeJob}
+                templates={templates}
+                onStyleCreated={onStyleCreated}
+                onStyleUpdated={onStyleUpdated}
+                onOpenSourceTab={() => onTabChange("source")}
+                onOpenTrialTab={onOpenTrialTab}
+                onOpenMerge={onOpenMerge}
+                onAddToFurnace={onAddToFurnace}
+                onRefreshStyle={onRefreshStyle}
+              />
+            </LazyBoundary>
           )}
         </div>
       </main>

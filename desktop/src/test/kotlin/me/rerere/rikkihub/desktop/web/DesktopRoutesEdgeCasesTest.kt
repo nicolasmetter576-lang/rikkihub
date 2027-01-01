@@ -442,6 +442,174 @@ class DesktopRoutesEdgeCasesTest {
         }
     }
 
+    @Test
+    fun deleteAssistantCancelsGenerationClosesSseAndReclaimsRuntime() = runBlocking {
+        val dataDir = tempFolder.newFolder("delete-assistant-live").toPath()
+        val server = DesktopServer.start(dataDir = dataDir, explicitPort = 0)
+        try {
+            // Configure mock OpenAI provider on default assistant, then clone a disposable assistant
+            postJson(
+                server.url,
+                "/api/desktop/onboarding/setup",
+                """{"type":"openai","name":"Mock","baseUrl":"${mockOpenAi.baseUrl}","apiKey":"","modelId":"mock-gpt-4o"}""",
+            ).use { assertEquals(200, it.code) }
+
+            val clonedAssistantId = postJson(
+                server.url,
+                "/api/assistants/$DEFAULT_DESKTOP_ASSISTANT_ID/clone",
+                "{}",
+            ).use { resp ->
+                assertEquals(201, resp.code)
+                json.parseToJsonElement(resp.body.string()).jsonObject["id"]!!.jsonPrimitive.content
+            }
+            postJson(
+                server.url,
+                "/api/settings/assistant",
+                """{"assistantId":"$clonedAssistantId"}""",
+            ).use { assertEquals(200, it.code) }
+
+            val firstChunkSent = CountDownLatch(1)
+            mockOpenAi.enqueueChatScript(
+                MockOpenAiServer.ChatScript.StreamingChunks(
+                    chunks = listOf("开始生成片段...", "第二段", "第三段", "第四段"),
+                    delayPerChunkMs = 2_000L,
+                    onFirstChunkSent = { firstChunkSent.countDown() },
+                ),
+            )
+
+            val convId = Uuid.random()
+            postJson(
+                server.url,
+                "/api/conversations/$convId/messages",
+                """{"parts":[{"type":"text","text":"请慢慢流式回复"}],"answer":true}""",
+            ).use { assertEquals(202, it.code) }
+            assertTrue("Expected mock streaming to start", firstChunkSent.await(10, TimeUnit.SECONDS))
+
+            // Attach SSE stream and wait for initial snapshot before deleting the assistant
+            val snapshotSeen = CountDownLatch(1)
+            val streamEnded = CountDownLatch(1)
+            val sseCall = client.newCall(
+                Request.Builder().url("${server.url}/api/conversations/$convId/stream").get().build(),
+            )
+            val sseThread = thread(isDaemon = true) {
+                try {
+                    sseCall.execute().use { resp ->
+                        val reader = BufferedReader(InputStreamReader(resp.body.byteStream(), Charsets.UTF_8))
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.startsWith("event:") && line.removePrefix("event:").trim() == "snapshot") {
+                                snapshotSeen.countDown()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    streamEnded.countDown()
+                }
+            }
+            assertTrue("Expected initial snapshot over SSE", snapshotSeen.await(10, TimeUnit.SECONDS))
+            assertTrue("Conversation should be generating before assistant deletion", server.coordinator.isGenerating(convId))
+
+            // DELETE /api/assistants/{id} must cancel active generation, close SSE, soft-delete conv, and reclaim runtime
+            delete(server.url, "/api/assistants/$clonedAssistantId").use { resp ->
+                assertEquals(204, resp.code)
+            }
+
+            assertTrue("Active SSE stream must close promptly on assistant deletion", streamEnded.await(5, TimeUnit.SECONDS))
+            sseThread.join(2_000)
+
+            assertFalse("Generation must be stopped after assistant deletion", server.coordinator.isGenerating(convId))
+            get(server.url, "/api/conversations/$convId").use { resp ->
+                assertEquals(404, resp.code)
+            }
+
+            // Wait briefly for SSE finally block to detach and evict the retired runtime
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (server.coordinator.hasRuntime(convId) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L)
+            }
+            assertFalse("Runtime must be reclaimed after assistant deletion", server.coordinator.hasRuntime(convId))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun streamDoesSingleFullLoadQueueDoesZeroAndIdleRuntimeReclaimsKeepingSendReceipts() = runBlocking {
+        val dataDir = tempFolder.newFolder("stream-single-load-reclaim").toPath()
+        val server = DesktopServer.start(dataDir = dataDir, explicitPort = 0)
+        try {
+            val convId = Uuid.random()
+            val opId = Uuid.random()
+            postJson(
+                server.url,
+                "/api/conversations/$convId/messages",
+                """{"parts":[{"type":"text","text":"单次读库与运行时回收验证"}],"webOperation":"$opId","answer":false}""",
+            ).use { assertEquals(202, it.code) }
+
+            // Wait for any idle runtime created during sendMessage to settle (if already reclaimed)
+            val settleDeadline = System.currentTimeMillis() + 2_000L
+            while (server.coordinator.hasRuntime(convId) && System.currentTimeMillis() < settleDeadline) {
+                Thread.sleep(20L)
+            }
+            assertFalse("Idle conversation should not pin runtime before stream attach", server.coordinator.hasRuntime(convId))
+
+            // Reset fullLoadCount and verify GET /queue performs 0 full conversation loads
+            server.conversationStore.fullLoadCount.set(0)
+            get(server.url, "/api/conversations/$convId/queue").use { resp ->
+                assertEquals(200, resp.code)
+            }
+            assertEquals("GET /queue must use existsConversation (0 full loads)", 0, server.conversationStore.fullLoadCount.get())
+
+            // Connect GET /stream -> handle does existsConversation (0 loads), sse does single attachStream (1 load)
+            val snapshotLatch = CountDownLatch(1)
+            val streamCall = client.newCall(
+                Request.Builder().url("${server.url}/api/conversations/$convId/stream").get().build(),
+            )
+            val streamThread = thread(isDaemon = true) {
+                try {
+                    streamCall.execute().use { resp ->
+                        val reader = BufferedReader(InputStreamReader(resp.body.byteStream(), Charsets.UTF_8))
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.startsWith("event:") && line.removePrefix("event:").trim() == "snapshot") {
+                                snapshotLatch.countDown()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            assertTrue("Expected snapshot event over SSE", snapshotLatch.await(10, TimeUnit.SECONDS))
+            assertEquals("GET /stream must perform exactly 1 full conversation load", 1, server.conversationStore.fullLoadCount.get())
+            assertTrue("Active SSE subscriber should hold runtime", server.coordinator.hasRuntime(convId))
+
+            // Disconnect SSE and nudge metadata updates so the server immediately detects
+            // the closed socket (loopback TCP surfaces RST on the second write) and runs detachStream().
+            streamCall.cancel()
+            streamThread.join(3_000)
+            postJson(server.url, "/api/conversations/$convId/pin", "{}").use { assertEquals(200, it.code) }
+            Thread.sleep(100L)
+            postJson(server.url, "/api/conversations/$convId/pin", "{}").use { assertEquals(200, it.code) }
+
+            val evictDeadline = System.currentTimeMillis() + 5_000L
+            while (server.coordinator.activeRuntimeCount() > 0 && System.currentTimeMillis() < evictDeadline) {
+                Thread.sleep(25L)
+            }
+            assertFalse("Idle runtime must be evicted after SSE disconnects", server.coordinator.hasRuntime(convId))
+            assertEquals(0, server.coordinator.activeRuntimeCount())
+
+            // sendReceipts live independently of ConversationRuntime and remain queryable
+            get(server.url, "/api/conversations/$convId/send-receipt/$opId").use { resp ->
+                assertEquals(200, resp.code)
+                val obj = json.parseToJsonElement(resp.body.string()).jsonObject
+                assertTrue("Send receipt must survive runtime eviction", obj["accepted"]!!.jsonPrimitive.boolean)
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
     private fun get(baseUrl: String, path: String) =
         client.newCall(Request.Builder().url("$baseUrl$path").get().build()).execute()
 

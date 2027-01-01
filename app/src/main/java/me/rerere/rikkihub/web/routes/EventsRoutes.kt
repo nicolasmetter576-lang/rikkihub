@@ -1,9 +1,18 @@
 package me.rerere.rikkihub.web.routes
 
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
+import io.ktor.server.http.content.suppressCompression
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToStream
 import io.ktor.server.sse.heartbeat
@@ -33,8 +42,13 @@ import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.encodeBuffered
+import me.rerere.rikkihub.web.WebSettingsSnapshotCache
+import me.rerere.rikkihub.web.WebSettingsSnapshotResult
+import me.rerere.rikkihub.web.acceptsGzipEncoding
 import me.rerere.rikkihub.web.canUseSiwc
+import me.rerere.rikkihub.web.matchesIfNoneMatch
 import me.rerere.rikkihub.web.projectSettingsForWeb
+import me.rerere.rikkihub.web.runWhileAuthValid
 import me.rerere.rikkihub.web.dto.ConversationListInvalidateEvent
 import me.rerere.rikkihub.web.dto.FolderListEvent
 import me.rerere.rikkihub.web.dto.toDto
@@ -88,10 +102,44 @@ fun Route.eventsRoutes(
     backgroundShellManager: me.rerere.rikkihub.service.BackgroundShellManager? = null,
     sandboxService: me.rerere.rikkihub.data.workspace.WorkspaceSandboxService? = null,
 ) {
+    val snapshotCache = WebSettingsSnapshotCache()
+
     get("/settings/snapshot") {
-        val snapshot = projectSettingsForWeb(settingsStore.settingsFlow.value, call.canUseSiwc())
-        call.respondOutputStream(ContentType.Application.Json) {
-            JsonInstant.encodeToStream(JsonObject.serializer(), snapshot, this)
+        val settings = settingsStore.settingsFlow.value
+        val canUseSiwc = call.canUseSiwc()
+        val wantsGzip = acceptsGzipEncoding(call.request.headers[HttpHeaders.AcceptEncoding])
+        val result = snapshotCache.getOrCompute(
+            settings = settings,
+            canUseSiwc = canUseSiwc,
+        )
+        call.response.header(HttpHeaders.CacheControl, "private, no-cache")
+        call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+        when (result) {
+            is WebSettingsSnapshotResult.Cached -> {
+                val useGzip = wantsGzip && result.gzipBytes != null && result.gzipEtag != null
+                val etag = if (useGzip) result.gzipEtag!! else result.identityEtag
+                call.response.header(HttpHeaders.ETag, etag)
+                call.suppressCompression()
+                if (matchesIfNoneMatch(call.request.headers[HttpHeaders.IfNoneMatch], etag)) {
+                    call.respond(HttpStatusCode.NotModified)
+                    return@get
+                }
+                if (useGzip) {
+                    call.response.header(HttpHeaders.ContentEncoding, "gzip")
+                }
+                call.respondBytes(
+                    bytes = if (useGzip) result.gzipBytes!! else result.identityBytes,
+                    contentType = ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                )
+            }
+
+            is WebSettingsSnapshotResult.Uncached -> {
+                call.respondOutputStream(ContentType.Application.Json.withCharset(Charsets.UTF_8)) {
+                    withContext(Dispatchers.IO) {
+                        JsonInstant.encodeToStream(JsonObject.serializer(), result.json, this@respondOutputStream)
+                    }
+                }
+            }
         }
     }
     sse("/events") {
@@ -99,249 +147,251 @@ fun Route.eventsRoutes(
             period = 15.seconds
         }
 
-        // Projected settings snapshot; StateFlow emits the current value
-        // immediately on connect. NEVER serialize the raw Settings — it
-        // contains live credentials (provider keys, MCP oauth, proxy/webdav
-        // passwords). The projection masks secrets to "+Configured flags (see WebSettingsProjection).
-        val settingsEvents = if (call.request.queryParameters["settings"] == "stream") {
-            // Clients opt in to a streamed snapshot so large presets are never
-            // serialized as one SSE line. Keep the existing wire for older clients.
-            settingsStore.settingsFlow.map { EventPayload("settings_changed", "{}") }
-        } else settingsStore.settingsFlow.map { settings ->
-            EventPayload(
-                event = "settings",
-                json = JsonInstant.encodeBuffered(JsonObject.serializer(), projectSettingsForWeb(settings, call.canUseSiwc()))
-            )
-        }.distinctUntilChanged()
+        runWhileAuthValid {
+            // Projected settings snapshot; StateFlow emits the current value
+            // immediately on connect. NEVER serialize the raw Settings — it
+            // contains live credentials (provider keys, MCP oauth, proxy/webdav
+            // passwords). The projection masks secrets to "+Configured flags (see WebSettingsProjection).
+            val settingsEvents = if (call.request.queryParameters["settings"] == "stream") {
+                // Clients opt in to a streamed snapshot so large presets are never
+                // serialized as one SSE line. Keep the existing wire for older clients.
+                settingsStore.settingsFlow.map { EventPayload("settings_changed", "{}") }
+            } else settingsStore.settingsFlow.map { settings ->
+                EventPayload(
+                    event = "settings",
+                    json = JsonInstant.encodeBuffered(JsonObject.serializer(), projectSettingsForWeb(settings, call.canUseSiwc()))
+                )
+            }.distinctUntilChanged()
 
-        // Conversation list invalidation, scoped to the currently selected assistant.
-        val conversationListEvents = settingsStore.settingsFlow
-            .map { it.assistantId }
-            .distinctUntilChanged()
-            .flatMapLatest { assistantId ->
-                combine(
-                    conversationRepo.observeConversationInvalidationRows(assistantId),
-                    chatService.getConversationJobs()
-                ) { rows, generationJobs ->
-                    val activeJobIds = if (generationJobs.isEmpty()) {
-                        emptySet()
-                    } else {
-                        generationJobs.keys.mapTo(HashSet(generationJobs.size * 2)) { it.toString() }
-                    }
-                    // Key per conversation folds in generation state (so start/stop invalidates the
-                    // sidebar even when content isn't persisted) and folderId (so moving a
-                    // conversation between folders invalidates other clients' folder views).
-                    rows.map { row ->
-                        buildString {
-                            append(row.id)
-                            append('|')
-                            append(row.updateAt)
-                            append('|')
-                            append(row.id in activeJobIds)
-                            append('|')
-                            append(row.folderId)
+            // Conversation list invalidation, scoped to the currently selected assistant.
+            val conversationListEvents = settingsStore.settingsFlow
+                .map { it.assistantId }
+                .distinctUntilChanged()
+                .flatMapLatest { assistantId ->
+                    combine(
+                        conversationRepo.observeConversationInvalidationRows(assistantId),
+                        chatService.getConversationJobs()
+                    ) { rows, generationJobs ->
+                        val activeJobIds = if (generationJobs.isEmpty()) {
+                            emptySet()
+                        } else {
+                            generationJobs.keys.mapTo(HashSet(generationJobs.size * 2)) { it.toString() }
+                        }
+                        // Key per conversation folds in generation state (so start/stop invalidates the
+                        // sidebar even when content isn't persisted) and folderId (so moving a
+                        // conversation between folders invalidates other clients' folder views).
+                        rows.map { row ->
+                            buildString {
+                                append(row.id)
+                                append('|')
+                                append(row.updateAt)
+                                append('|')
+                                append(row.id in activeJobIds)
+                                append('|')
+                                append(row.folderId)
+                            }
                         }
                     }
+                        .distinctUntilChanged()
+                        .map { assistantId }
                 }
-                    .distinctUntilChanged()
-                    .map { assistantId }
-            }
-            .map { assistantId ->
-                EventPayload(
-                    event = "conversation_list_invalidate",
-                    json = JsonInstant.encodeToString(
-                        ConversationListInvalidateEvent(
-                            assistantId = assistantId.toString(),
-                            timestamp = System.currentTimeMillis()
-                        )
-                    )
-                )
-            }
-
-        // Folder list for the currently selected assistant (Room flow emits on any change).
-        val folderEvents = settingsStore.settingsFlow
-            .map { it.assistantId }
-            .distinctUntilChanged()
-            .flatMapLatest { assistantId ->
-                folderRepo.getFoldersOfAssistant(assistantId).map { folders ->
+                .map { assistantId ->
                     EventPayload(
-                        event = "folders",
+                        event = "conversation_list_invalidate",
                         json = JsonInstant.encodeToString(
-                            FolderListEvent(
+                            ConversationListInvalidateEvent(
                                 assistantId = assistantId.toString(),
-                                folders = folders.map { it.toDto() }
+                                timestamp = System.currentTimeMillis()
                             )
                         )
                     )
                 }
-            }
 
-        // Workspace 失效事件: Room listFlow 任意行变化后 diff 相邻快照, 推出受影响
-        // 的 workspaceIds (含新增/删除)。首个快照不算变更 —— 页面加载时已自行拉取。
-        // diff 逻辑在 WorkspaceInvalidation.kt; previous 缓存每订阅独立, 不跨连接共享。
-        val workspaceEvents = workspaceUpdateEvents(workspaceRepository.listFlow()).map { event ->
-            EventPayload(event = "workspace_update", json = JsonInstant.encodeToString(event))
-        }
-        // 云沙箱配置表变化（如首次懒创建写入 sandbox_id）与内存态变化（uncertainCreate / PAUSED / LOST / RUNNING）
-        // 复用现有 workspace_update 失效通道；Web 端拉取 GET /workspaces/{id} 为零远端唤醒查询，不会触发计费。
-        val sandboxConfigEvents = if (sandboxService == null) emptyFlow() else kotlinx.coroutines.flow.flow {
-            var previous: Map<String, me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity>? = null
-            sandboxService.observeAllConfigs().collect { current ->
-                val prev = previous
-                previous = current
-                if (prev != null) {
-                    val changed = buildSet {
-                        for ((id, entity) in current) if (prev[id] != entity) add(id)
-                        for (id in prev.keys) if (id !in current) add(id)
-                    }
-                    if (changed.isNotEmpty()) {
-                        emit(
-                            EventPayload(
-                                event = "workspace_update",
-                                json = JsonInstant.encodeToString(
-                                    me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
-                                        workspaceIds = changed.toList(),
-                                        timestamp = System.currentTimeMillis(),
-                                    ),
-                                ),
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-        val sandboxRuntimeEvents = sandboxService?.runtimeStateChangedIds?.map { workspaceId ->
-            EventPayload(
-                event = "workspace_update",
-                json = JsonInstant.encodeToString(
-                    me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
-                        workspaceIds = listOf(workspaceId),
-                        timestamp = System.currentTimeMillis(),
-                    ),
-                ),
-            )
-        } ?: emptyFlow()
-        // Library-only edits (including unassigned roles) must invalidate every client too.
-        val presetEvents = subagentPresetRepository?.libraryFlow()?.map {
-            EventPayload(event = "subagent_presets_update", json = "{\"timestamp\":${System.currentTimeMillis()}}")
-        } ?: emptyFlow()
-        val skillEvents = creatorSkill?.revision?.map {
-            EventPayload("configuration_results", "{}")
-        } ?: emptyFlow()
-        val cliRuntimeEvents = if (acpSessionManager == null) emptyFlow() else
-            acpSessionManager.state.flatMapLatest { processState ->
-                if (processState == null) {
-                    flowOf(
+            // Folder list for the currently selected assistant (Room flow emits on any change).
+            val folderEvents = settingsStore.settingsFlow
+                .map { it.assistantId }
+                .distinctUntilChanged()
+                .flatMapLatest { assistantId ->
+                    folderRepo.getFoldersOfAssistant(assistantId).map { folders ->
                         EventPayload(
-                            event = "cli_runtime",
-                            json = JsonInstant.encodeToString(CliRuntimeSseEvent(active = false))
-                        )
-                    )
-                } else {
-                    var commandRevision = Uuid.random().toString()
-                    var previous = processState.runtime.value
-                    processState.runtime.map { update ->
-                        val cli = chatService.getConversationIfLoaded(processState.conversationId)?.cliSession
-                        val runtime = acpSessionManager.webRuntime(processState, cli, update)
-                        if (runtime.commandsReady != previous.commandsReady || runtime.commands != previous.commands ||
-                            runtime.configOptions != previous.configOptions || runtime.models != previous.models ||
-                            runtime.modes != previous.modes
-                        ) commandRevision = Uuid.random().toString()
-                        previous = runtime
-                        EventPayload(
-                            event = "cli_runtime",
+                            event = "folders",
                             json = JsonInstant.encodeToString(
-                                CliRuntimeSseEvent(
-                                    active = true,
-                                    conversationId = processState.conversationId.toString(),
-                                    agentId = processState.agentId,
-                                    busy = processState.busy,
-                                    commandsReady = runtime.commandsReady,
-                                    commandRevision = commandRevision,
-                                    currentModelId = runtime.effectiveModelId,
-                                    currentModeId = runtime.configOptions.firstOrNull { it.category == "mode" }
-                                        ?.currentValue?.takeIf { it.isNotBlank() } ?: runtime.currentModeId,
-                                    usedTokens = runtime.usedTokens,
-                                    contextTokens = runtime.contextTokens,
-                                    title = runtime.title,
+                                FolderListEvent(
+                                    assistantId = assistantId.toString(),
+                                    folders = folders.map { it.toDto() }
                                 )
                             )
                         )
                     }
                 }
+
+            // Workspace 失效事件: Room listFlow 任意行变化后 diff 相邻快照, 推出受影响
+            // 的 workspaceIds (含新增/删除)。首个快照不算变更 —— 页面加载时已自行拉取。
+            // diff 逻辑在 WorkspaceInvalidation.kt; previous 缓存每订阅独立, 不跨连接共享。
+            val workspaceEvents = workspaceUpdateEvents(workspaceRepository.listFlow()).map { event ->
+                EventPayload(event = "workspace_update", json = JsonInstant.encodeToString(event))
             }
-        val sharedRuntimeEvents = workspaceRepository.sharedRuntimeManager()?.sharedRuntimeState
-            ?.map { snap ->
+            // 云沙箱配置表变化（如首次懒创建写入 sandbox_id）与内存态变化（uncertainCreate / PAUSED / LOST / RUNNING）
+            // 复用现有 workspace_update 失效通道；Web 端拉取 GET /workspaces/{id} 为零远端唤醒查询，不会触发计费。
+            val sandboxConfigEvents = if (sandboxService == null) emptyFlow() else kotlinx.coroutines.flow.flow {
+                var previous: Map<String, me.rerere.rikkihub.data.db.entity.WorkspaceSandboxConfigEntity>? = null
+                sandboxService.observeAllConfigs().collect { current ->
+                    val prev = previous
+                    previous = current
+                    if (prev != null) {
+                        val changed = buildSet {
+                            for ((id, entity) in current) if (prev[id] != entity) add(id)
+                            for (id in prev.keys) if (id !in current) add(id)
+                        }
+                        if (changed.isNotEmpty()) {
+                            emit(
+                                EventPayload(
+                                    event = "workspace_update",
+                                    json = JsonInstant.encodeToString(
+                                        me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
+                                            workspaceIds = changed.toList(),
+                                            timestamp = System.currentTimeMillis(),
+                                        ),
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            val sandboxRuntimeEvents = sandboxService?.runtimeStateChangedIds?.map { workspaceId ->
                 EventPayload(
-                    event = "shared_runtime_update",
+                    event = "workspace_update",
                     json = JsonInstant.encodeToString(
-                        SharedRuntimeSseEvent(
-                            status = snap.status,
-                            ready = snap.ready,
-                            installing = snap.installing,
-                            runtimeGeneration = snap.runtimeGeneration,
-                            revision = snap.revision,
+                        me.rerere.rikkihub.web.dto.WorkspaceUpdateEvent(
+                            workspaceIds = listOf(workspaceId),
                             timestamp = System.currentTimeMillis(),
+                        ),
+                    ),
+                )
+            } ?: emptyFlow()
+            // Library-only edits (including unassigned roles) must invalidate every client too.
+            val presetEvents = subagentPresetRepository?.libraryFlow()?.map {
+                EventPayload(event = "subagent_presets_update", json = "{\"timestamp\":${System.currentTimeMillis()}}")
+            } ?: emptyFlow()
+            val skillEvents = creatorSkill?.revision?.map {
+                EventPayload("configuration_results", "{}")
+            } ?: emptyFlow()
+            val cliRuntimeEvents = if (acpSessionManager == null) emptyFlow() else
+                acpSessionManager.state.flatMapLatest { processState ->
+                    if (processState == null) {
+                        flowOf(
+                            EventPayload(
+                                event = "cli_runtime",
+                                json = JsonInstant.encodeToString(CliRuntimeSseEvent(active = false))
+                            )
+                        )
+                    } else {
+                        var commandRevision = Uuid.random().toString()
+                        var previous = processState.runtime.value
+                        processState.runtime.map { update ->
+                            val cli = chatService.getConversationIfLoaded(processState.conversationId)?.cliSession
+                            val runtime = acpSessionManager.webRuntime(processState, cli, update)
+                            if (runtime.commandsReady != previous.commandsReady || runtime.commands != previous.commands ||
+                                runtime.configOptions != previous.configOptions || runtime.models != previous.models ||
+                                runtime.modes != previous.modes
+                            ) commandRevision = Uuid.random().toString()
+                            previous = runtime
+                            EventPayload(
+                                event = "cli_runtime",
+                                json = JsonInstant.encodeToString(
+                                    CliRuntimeSseEvent(
+                                        active = true,
+                                        conversationId = processState.conversationId.toString(),
+                                        agentId = processState.agentId,
+                                        busy = processState.busy,
+                                        commandsReady = runtime.commandsReady,
+                                        commandRevision = commandRevision,
+                                        currentModelId = runtime.effectiveModelId,
+                                        currentModeId = runtime.configOptions.firstOrNull { it.category == "mode" }
+                                            ?.currentValue?.takeIf { it.isNotBlank() } ?: runtime.currentModeId,
+                                        usedTokens = runtime.usedTokens,
+                                        contextTokens = runtime.contextTokens,
+                                        title = runtime.title,
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+            val sharedRuntimeEvents = workspaceRepository.sharedRuntimeManager()?.sharedRuntimeState
+                ?.map { snap ->
+                    EventPayload(
+                        event = "shared_runtime_update",
+                        json = JsonInstant.encodeToString(
+                            SharedRuntimeSseEvent(
+                                status = snap.status,
+                                ready = snap.ready,
+                                installing = snap.installing,
+                                runtimeGeneration = snap.runtimeGeneration,
+                                revision = snap.revision,
+                                timestamp = System.currentTimeMillis(),
+                            )
                         )
                     )
-                )
-            }
-            ?.distinctUntilChanged { a, b -> a.json.substringBefore(",\"timestamp\"") == b.json.substringBefore(",\"timestamp\"") }
-            ?: emptyFlow()
-        // Room emits an initial invalidation on each new subscription, including reconnects.
-        val workEvents = chatService.work?.ledger?.observeChanges()?.conflate()?.transform {
-            emit(EventPayload("work_changed", """{"revision":${System.currentTimeMillis()}}"""))
-            delay(250)
-        } ?: emptyFlow()
-        val boardSignalFlows = buildList {
-            if (boardChanges != null) add(boardChanges)
-            chatService.boardSteward?.running?.let { flow -> add(flow.map { }) }
-            chatService.boardSteward?.activity?.let { flow -> add(flow.map { }) }
-        }
-        val boardEvents = if (boardSignalFlows.isEmpty()) {
-            emptyFlow()
-        } else {
-            merge(*boardSignalFlows.toTypedArray()).conflate().transform {
-                emit(EventPayload("board_changed", """{"revision":${System.currentTimeMillis()}}"""))
+                }
+                ?.distinctUntilChanged { a, b -> a.json.substringBefore(",\"timestamp\"") == b.json.substringBefore(",\"timestamp\"") }
+                ?: emptyFlow()
+            // Room emits an initial invalidation on each new subscription, including reconnects.
+            val workEvents = chatService.work?.ledger?.observeChanges()?.conflate()?.transform {
+                emit(EventPayload("work_changed", """{"revision":${System.currentTimeMillis()}}"""))
                 delay(250)
+            } ?: emptyFlow()
+            val boardSignalFlows = buildList {
+                if (boardChanges != null) add(boardChanges)
+                chatService.boardSteward?.running?.let { flow -> add(flow.map { }) }
+                chatService.boardSteward?.activity?.let { flow -> add(flow.map { }) }
             }
-        }
-        val backgroundTasksSyncEvents = if (backgroundShellManager != null) {
-            flowOf(EventPayload(event = "background_tasks_sync", json = "{}"))
-        } else {
-            emptyFlow()
-        }
-        val backgroundTaskEvents = backgroundShellManager?.events?.map { event ->
-            EventPayload(
-                event = "background_tasks",
-                json = JsonInstant.encodeToString(event.toSseDto()),
-            )
-        } ?: emptyFlow()
-        val backgroundKeepAliveEvents = backgroundShellManager?.keepAliveState?.map { state ->
-            EventPayload(
-                event = "background_keep_alive",
-                json = JsonInstant.encodeToString(state.toDto()),
-            )
-        }?.distinctUntilChanged() ?: emptyFlow()
-        merge(
-            workEvents,
-            boardEvents,
-            settingsEvents,
-            conversationListEvents,
-            folderEvents,
-            workspaceEvents,
-            sandboxConfigEvents,
-            sandboxRuntimeEvents,
-            presetEvents,
-            skillEvents,
-            cliRuntimeEvents,
-            sharedRuntimeEvents,
-            backgroundTasksSyncEvents,
-            backgroundTaskEvents,
-            backgroundKeepAliveEvents,
-            draftHandoffChanges?.map { EventPayload("draft_handoffs", "{}") } ?: emptyFlow(),
-        ).collect { payload ->
-            send(data = payload.json, event = payload.event)
+            val boardEvents = if (boardSignalFlows.isEmpty()) {
+                emptyFlow()
+            } else {
+                merge(*boardSignalFlows.toTypedArray()).conflate().transform {
+                    emit(EventPayload("board_changed", """{"revision":${System.currentTimeMillis()}}"""))
+                    delay(250)
+                }
+            }
+            val backgroundTasksSyncEvents = if (backgroundShellManager != null) {
+                flowOf(EventPayload(event = "background_tasks_sync", json = "{}"))
+            } else {
+                emptyFlow()
+            }
+            val backgroundTaskEvents = backgroundShellManager?.events?.map { event ->
+                EventPayload(
+                    event = "background_tasks",
+                    json = JsonInstant.encodeToString(event.toSseDto()),
+                )
+            } ?: emptyFlow()
+            val backgroundKeepAliveEvents = backgroundShellManager?.keepAliveState?.map { state ->
+                EventPayload(
+                    event = "background_keep_alive",
+                    json = JsonInstant.encodeToString(state.toDto()),
+                )
+            }?.distinctUntilChanged() ?: emptyFlow()
+            merge(
+                workEvents,
+                boardEvents,
+                settingsEvents,
+                conversationListEvents,
+                folderEvents,
+                workspaceEvents,
+                sandboxConfigEvents,
+                sandboxRuntimeEvents,
+                presetEvents,
+                skillEvents,
+                cliRuntimeEvents,
+                sharedRuntimeEvents,
+                backgroundTasksSyncEvents,
+                backgroundTaskEvents,
+                backgroundKeepAliveEvents,
+                draftHandoffChanges?.map { EventPayload("draft_handoffs", "{}") } ?: emptyFlow(),
+            ).collect { payload ->
+                send(data = payload.json, event = payload.event)
+            }
         }
     }
 }

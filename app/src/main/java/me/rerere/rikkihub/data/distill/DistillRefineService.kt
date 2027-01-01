@@ -334,7 +334,7 @@ class DistillRefineService(
                 }
 
                 val now = clock()
-                val baseSha = DistillEntityCodec.sha256Hex(baseText)
+                val baseSha = sha256HexChunked(baseText)
                 val immediateComplete = plan.batches.isEmpty()
 
                 val checkpoint = DistillRefineCheckpoint(
@@ -1357,7 +1357,7 @@ class DistillRefineService(
         try {
             val initial = loadWork(run.workId)?.second ?: return
             val baseText = readFullText(initial.baseTextFile, initial.baseCharLength)
-                ?.takeIf { DistillEntityCodec.sha256Hex(it) == initial.baseTextSha256 }
+                ?.takeIf { sha256HexChunked(it) == initial.baseTextSha256 }
             if (baseText == null) {
                 finishFailedIfCurrent(run, null, DistillErrorCodes.SOURCE_UNAVAILABLE, null, false)
                 return

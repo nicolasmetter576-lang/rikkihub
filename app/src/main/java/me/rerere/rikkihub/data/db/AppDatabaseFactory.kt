@@ -24,6 +24,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_42_43
 import me.rerere.rikkihub.data.db.migrations.Migration_44_45
 import me.rerere.rikkihub.data.db.migrations.Migration_46_47
 import me.rerere.rikkihub.data.db.migrations.Migration_60_61
+import me.rerere.rikkihub.data.db.migrations.Migration_71_72
 
 /** Shared schema, migrations and extensions for the app and staged backup validation. */
 internal object AppDatabaseFactory {
@@ -50,6 +51,7 @@ internal object AppDatabaseFactory {
                 Migration_44_45,
                 Migration_46_47,
                 Migration_60_61,
+                Migration_71_72,
             )
             .openHelperFactory(SQLiteConfiguration.openHelperFactory(context))
         if (initFts) {

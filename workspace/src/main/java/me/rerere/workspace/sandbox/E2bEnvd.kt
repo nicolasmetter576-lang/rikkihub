@@ -351,6 +351,72 @@ class E2bEnvd internal constructor(
         )
     }
 
+    /**
+     * 内部文件算子专用命令执行：走独立进程组与取消清理，强制 `injectSandboxHost = false`，
+     * 绝不向内部脚本暴露公网主机名环境变量。
+     */
+    internal fun execSystem(
+        args: List<String>,
+        timeoutMillis: Long,
+        stdin: ByteArray? = null,
+        extraEnv: Map<String, String> = emptyMap(),
+        maxOutputChars: Int = MAX_OUTPUT_CHARS,
+        cwd: String? = null,
+    ): WorkspaceCommandResult {
+        require(args.isNotEmpty()) { "Command arguments must not be empty" }
+        require(timeoutMillis > 0L) { "Command timeout must be positive" }
+        return execInternal(
+            args = args,
+            timeoutMillis = timeoutMillis,
+            stdin = stdin,
+            extraEnv = extraEnv,
+            cwd = cwd,
+            injectSandboxHost = false,
+            maxOutputChars = maxOutputChars,
+        )
+    }
+
+    /**
+     * 只读计算沙箱内单个常规文件的 SHA-256（64 位小写 hex）：
+     * 强制 `injectSandboxHost = false`、校验 [allowedRoot] 与非软链，遇缺失/非文件/软链/工具缺失或异常返回 null。
+     */
+    internal fun sha256RegularFileOrNull(
+        targetPath: String,
+        allowedRoot: String,
+        rejectSymlinkParents: Boolean,
+        timeoutMillis: Long = DEFAULT_HASH_TIMEOUT_MS,
+    ): String? {
+        if (!targetPath.startsWith('/') || !allowedRoot.startsWith('/') ||
+            '\u0000' in targetPath || '\u0000' in allowedRoot
+        ) {
+            return null
+        }
+        val res = execSystem(
+            args = listOf(
+                "/bin/sh",
+                "-c",
+                READ_ONLY_SHA256_SCRIPT,
+                "sh",
+                targetPath,
+                allowedRoot,
+                rejectSymlinkParents.toString(),
+            ),
+            timeoutMillis = timeoutMillis,
+            maxOutputChars = 256,
+        )
+        if (res.timedOut || res.truncated || res.exitCode != 0 || res.stderr.isNotEmpty()) {
+            return null
+        }
+        val line = when {
+            res.stdout.endsWith("\r\n") -> res.stdout.dropLast(2)
+            res.stdout.endsWith("\n") -> res.stdout.dropLast(1)
+            else -> return null
+        }
+        if ('\n' in line || '\r' in line) return null
+        val lower = line.lowercase()
+        return lower.takeIf { it.matches(SHA256_HEX_REGEX) }
+    }
+
     private fun execInternal(
         args: List<String>,
         timeoutMillis: Long,
@@ -761,6 +827,7 @@ class E2bEnvd internal constructor(
         const val EXIT_IS_DIR = 77
         const val EXIT_CONFLICT = 78
         const val EXIT_NO_HASH_TOOL = 79
+        const val DEFAULT_HASH_TIMEOUT_MS = 30_000L
 
         const val UNCONFIRMED_CLEANUP_NOTE =
             "[sandbox] Command timed out; remote process termination could not be confirmed."
@@ -824,7 +891,7 @@ class E2bEnvd internal constructor(
               elif command -v openssl >/dev/null 2>&1; then
                 openssl dgst -sha256 -r -- "${'$'}1" | { read -r h _ && printf '%s\n' "${'$'}h"; }
               elif command -v python3 >/dev/null 2>&1; then
-                python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${'$'}1"
+                python3 -c 'import collections,hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); collections.deque(map(h.update,iter(lambda: f.read(65536),b"")),maxlen=0); f.close(); print(h.hexdigest())' "${'$'}1"
               else
                 return 1
               fi
@@ -942,6 +1009,68 @@ class E2bEnvd internal constructor(
             MTIME=${'$'}(stat -c '%Y' -- "${'$'}REAL_TARGET" 2>/dev/null || printf '0')
             REV=${'$'}(calc_sha256 "${'$'}REAL_TARGET" 2>/dev/null || true)
             printf '%s %s %s\n' "${'$'}SIZE" "${'$'}MTIME" "${'$'}REV"
+        """.trimIndent()
+
+        val READ_ONLY_SHA256_SCRIPT = """
+            set -eu
+            TARGET="${'$'}1"
+            ROOT="${'$'}2"
+            REJECT_SYMLINK_PARENTS="${'$'}{3:-false}"
+
+            calc_sha256() {
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum -- "${'$'}1" | { read -r h _ && printf '%s\n' "${'$'}h"; }
+              elif command -v shasum >/dev/null 2>&1; then
+                shasum -a 256 -- "${'$'}1" | { read -r h _ && printf '%s\n' "${'$'}h"; }
+              elif command -v openssl >/dev/null 2>&1; then
+                openssl dgst -sha256 -r -- "${'$'}1" | { read -r h _ && printf '%s\n' "${'$'}h"; }
+              elif command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import collections,hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); collections.deque(map(h.update,iter(lambda: f.read(65536),b"")),maxlen=0); f.close(); print(h.hexdigest())' "${'$'}1"
+              else
+                return 1
+              fi
+            }
+
+            is_within_root() {
+              p="${'$'}1"
+              r="${'$'}2"
+              if [ "${'$'}r" = "/" ] || [ "${'$'}p" = "${'$'}r" ]; then return 0; fi
+              case "${'$'}p" in
+                "${'$'}r"/*) return 0 ;;
+                *) return 1 ;;
+              esac
+            }
+
+            check_no_symlink_chain() {
+              cur="${'$'}1"
+              stop="${'$'}2"
+              while [ "${'$'}cur" != "${'$'}stop" ] && [ "${'$'}cur" != "/" ]; do
+                if [ -L "${'$'}cur" ]; then return 1; fi
+                cur=${'$'}(dirname -- "${'$'}cur")
+              done
+              if [ -L "${'$'}stop" ]; then return 1; fi
+              return 0
+            }
+
+            if [ "${'$'}TARGET" = "/" ] || [ "${'$'}TARGET" = "${'$'}ROOT" ]; then exit $EXIT_ESCAPE; fi
+            if [ ! -d "${'$'}ROOT" ]; then exit $EXIT_PARENT_MISSING; fi
+            if [ "${'$'}REJECT_SYMLINK_PARENTS" = "true" ] && [ -L "${'$'}ROOT" ]; then exit $EXIT_SYMLINK; fi
+            REAL_ROOT=${'$'}(cd -P -- "${'$'}ROOT" && pwd -P)
+
+            PARENT=${'$'}(dirname -- "${'$'}TARGET")
+            BASE=${'$'}(basename -- "${'$'}TARGET")
+            if [ -z "${'$'}BASE" ] || [ "${'$'}BASE" = "." ] || [ "${'$'}BASE" = ".." ]; then exit $EXIT_ESCAPE; fi
+            if [ "${'$'}REJECT_SYMLINK_PARENTS" = "true" ]; then
+              if ! check_no_symlink_chain "${'$'}PARENT" "${'$'}ROOT"; then exit $EXIT_SYMLINK; fi
+            fi
+            if [ ! -d "${'$'}PARENT" ]; then exit $EXIT_PARENT_MISSING; fi
+            REAL_PARENT=${'$'}(cd -P -- "${'$'}PARENT" && pwd -P)
+            if ! is_within_root "${'$'}REAL_PARENT" "${'$'}REAL_ROOT"; then exit $EXIT_ESCAPE; fi
+
+            REAL_TARGET="${'$'}REAL_PARENT/${'$'}BASE"
+            if [ -L "${'$'}REAL_TARGET" ]; then exit $EXIT_SYMLINK; fi
+            if [ ! -f "${'$'}REAL_TARGET" ]; then exit $EXIT_IS_DIR; fi
+            calc_sha256 "${'$'}REAL_TARGET" || exit $EXIT_NO_HASH_TOOL
         """.trimIndent()
 
         fun sha256Hex(bytes: ByteArray): String =

@@ -190,13 +190,13 @@ internal fun rememberObservedDistillJobSnapshot(
     LaunchedEffect(jobService) {
         jobService.reconcileOrphanedJobs()
     }
-    val styleJobsFlow = remember(jobService, styleId) {
-        if (styleId != null) jobService.observeJobsForStyle(styleId) else flowOf(emptyList())
+    val latestJobIdFlow = remember(jobService, styleId) {
+        if (styleId != null) jobService.observeLatestJobIdForStyle(styleId) else flowOf(null)
     }
-    val styleJobs by styleJobsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val latestJobId by latestJobIdFlow.collectAsStateWithLifecycle(initialValue = null)
     // The newest job wins, so one started from the web page replaces an older one started here.
-    val resolvedJobId = remember(styleId, preferredJobId, styleJobs) {
-        if (styleId == null) null else styleJobs.maxByOrNull { it.createdAt }?.id ?: preferredJobId
+    val resolvedJobId = remember(styleId, preferredJobId, latestJobId) {
+        if (styleId == null) null else latestJobId ?: preferredJobId
     }
     val snapshotFlow = remember(jobService, resolvedJobId) {
         if (resolvedJobId != null) jobService.observeJobSnapshot(resolvedJobId) else flowOf(null)

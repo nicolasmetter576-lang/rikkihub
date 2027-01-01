@@ -19,6 +19,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -169,17 +170,41 @@ class ZaizaoHandler(
         var messages = prepared.messages
         val chunks = StreamChunkHandler(model)
         var last: ZaizaoProgress? = null
-        handler.streamText(
-            providerSetting = provider,
-            messages = messages,
-            params = params(model, config).copy(cliEffort = if (config.modelId == model.id) config.cliEffort else settings.chatEffort()),
-        ).collect { chunk ->
-            messages = chunks.handle(messages, chunk)
+        var dirty = false
+        var hasSnapped = false
+        var lastSnapshotNanos = 0L
+
+        suspend fun emitPreview() {
+            messages = chunks.snapshot()
+            dirty = false
+            hasSnapped = true
+            lastSnapshotNanos = System.nanoTime()
             val progress = progressOf(messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }, finished = false)
             if (progress != last) {
                 last = progress
                 emit(progress)
             }
+        }
+
+        handler.streamText(
+            providerSetting = provider,
+            messages = messages,
+            params = params(model, config).copy(cliEffort = if (config.modelId == model.id) config.cliEffort else settings.chatEffort()),
+        ).collect { chunk ->
+            chunks.ingest(messages, chunk)
+            dirty = true
+            val isVisibleDelta = (chunk is StreamChunk.TextDelta && chunk.text.isNotEmpty()) ||
+                (chunk is StreamChunk.ReasoningDelta && chunk.text.isNotEmpty())
+            val now = System.nanoTime()
+            if (
+                (!hasSnapped && isVisibleDelta) ||
+                (hasSnapped && now - lastSnapshotNanos >= STREAM_PREVIEW_THROTTLE_NANOS)
+            ) {
+                emitPreview()
+            }
+        }
+        if (dirty) {
+            emitPreview()
         }
         val final = progressOf(messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }, finished = true)
         if (final.result.isEmpty()) throw ZaizaoException(ZaizaoException.Reason.EMPTY_RESULT)
@@ -204,6 +229,8 @@ class ZaizaoHandler(
     }
 
     companion object {
+        private const val STREAM_PREVIEW_THROTTLE_NANOS = 40_000_000L
+
         /** 指定的模型（被删了就退回）→ 当前助手的模型 → 全局对话模型。 */
         fun resolveModel(settings: Settings): Model? =
             settings.zaizao.modelId?.let { settings.findModelById(it) } ?: settings.getCurrentChatModel()

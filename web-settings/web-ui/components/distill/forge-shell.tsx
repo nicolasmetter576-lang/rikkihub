@@ -71,7 +71,9 @@ import {
   createEmptyForgeDraft,
   createEmptyForgeWorkCopy,
   deleteForgeLocalCopy,
+  FORGE_EMPTY_POLL_HEARTBEAT_EVERY,
   FORGE_QUERY_KEYS,
+  flushLocalForgeDraft,
   forgeApi,
   formatForgeError,
   formatForgeErrorCode,
@@ -104,6 +106,9 @@ import {
   readLocalForgeLostOp,
   resolveForgeActions,
   resolveForgeErrorPresentation,
+  resolveForgeMethodStatusPollInterval,
+  scheduleLocalForgeDraft,
+  shouldRefreshForgeSessionOnEmptyDelta,
   writeLastDistillSurface,
   writeLocalForgeDraft,
   writeLocalForgeLostOp,
@@ -431,6 +436,48 @@ export interface ForgeShellProps {
   hasReturnPoint?: boolean;
 }
 
+const ForgeElapsedTimer = React.memo(function ForgeElapsedTimer({
+  startedAt,
+  stepLabel,
+  totalChars,
+}: {
+  startedAt: number | null;
+  stepLabel: string;
+  totalChars: number;
+}) {
+  const { t } = useTranslation("distillForge");
+  const [elapsedSec, setElapsedSec] = React.useState(0);
+
+  React.useEffect(() => {
+    if (startedAt === null) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      if (!isDocumentVisible()) return;
+      setElapsedSec(Math.max(0, Math.floor((performance.now() - startedAt) / 1000)));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [startedAt]);
+
+  return (
+    <span className="min-w-0 flex-1 truncate text-foreground">
+      {totalChars > 0
+        ? t("bar.runningProgress", {
+            step: stepLabel,
+            chars: totalChars,
+            sec: elapsedSec,
+          })
+        : t("bar.runningWaiting", {
+            step: stepLabel,
+            sec: elapsedSec,
+          })}
+    </span>
+  );
+});
+
 export function ForgeShell({
   method,
   sessionId,
@@ -570,8 +617,7 @@ export function ForgeShell({
   const [expandedStepIds, setExpandedStepIds] = React.useState<Set<string>>(() => new Set());
   const [loadingStepIds, setLoadingStepIds] = React.useState<Set<string>>(() => new Set());
   const [liveTail, setLiveTail] = React.useState<ForgeLiveTail | null>(null);
-  const [runElapsedSec, setRunElapsedSec] = React.useState(0);
-  const runStartedAtRef = React.useRef<number | null>(null);
+  const [runStartedAt, setRunStartedAt] = React.useState<number | null>(null);
 
   // Capability handshake & instance/generation state
   const [clientContext, setClientContext] = React.useState<ForgeClientContext | null>(null);
@@ -767,6 +813,7 @@ export function ForgeShell({
       dirty?: boolean;
       baseRevision?: number;
       updatedAt?: number;
+      immediate?: boolean;
     }) => {
       if (loginEpoch.current !== getForgeWriteEpoch() || instanceChangedRef.current || restoreGenMismatchRef.current) return;
       const m = overrides?.targetMethod ?? methodRef.current;
@@ -783,7 +830,7 @@ export function ForgeShell({
         writeLocalForgeDraft(m, sid, undefined);
         return;
       }
-      writeLocalForgeDraft(m, sid, {
+      const record = {
         draft: d,
         baseRevision: rev,
         updatedAt: ts,
@@ -792,7 +839,12 @@ export function ForgeShell({
         byStep,
         dirty,
         storageScopeId: getBoundForgeInstanceId(),
-      });
+      };
+      if (overrides?.immediate) {
+        writeLocalForgeDraft(m, sid, record);
+      } else {
+        scheduleLocalForgeDraft(m, sid, record);
+      }
       if (
         getBoundForgeInstanceId() !== null &&
         (dirty || hasAnyUnsavedWorkEdits(byStep)) &&
@@ -803,6 +855,21 @@ export function ForgeShell({
     },
     [],
   );
+
+  const flushPendingLocalRecord = React.useCallback(() => {
+    if (anchorSaveTimerRef.current !== null) {
+      clearTimeout(anchorSaveTimerRef.current);
+      anchorSaveTimerRef.current = null;
+      persistCurrentRecordLocally({ nextByStep: workByStepRef.current, immediate: true });
+    }
+    flushLocalForgeDraft();
+  }, [persistCurrentRecordLocally]);
+
+  React.useEffect(() => {
+    return () => {
+      flushPendingLocalRecord();
+    };
+  }, [flushPendingLocalRecord]);
 
   const persistAndSetLostOp = React.useCallback(
     (targetMethod: ForgeMethod, targetSessionId: string | null, next: PersistedForgeLostOp | null) => {
@@ -943,6 +1010,8 @@ export function ForgeShell({
   }, [presentationQuery.data, presentationQuery.isSuccess]);
 
   // ---- Method Status Dots (`GET /method-status`) ----
+  const hasExtractActiveJobRef = React.useRef(false);
+  hasExtractActiveJobRef.current = extractActiveJobs.some((job) => isDistillJobActive(job.status));
   const hasMethodStatusCap = capabilities.has("methodStatus");
   const methodStatusQuery = useQuery<ForgeMethodStatus | null>({
     queryKey: FORGE_QUERY_KEYS.methodStatus(),
@@ -956,8 +1025,24 @@ export function ForgeShell({
     },
     enabled: !forgeUnsupported && hasMethodStatusCap,
     retry: false,
-    refetchInterval: () =>
-      isDocumentVisible() && isBrowserOnline() && !forgeUnsupportedRef.current ? 10_000 : false,
+    refetchInterval: (query) => {
+      const currentSession = serverSessionRef.current;
+      const data = query.state.data;
+      const hasActiveRun =
+        Boolean(currentSession && isForgeSessionRunning(currentSession, currentSession.steps)) ||
+        hasExtractActiveJobRef.current ||
+        Boolean(data?.runningMethods && data.runningMethods.length > 0) ||
+        Boolean(data?.sessionStatus && Object.values(data.sessionStatus).some((s) => s === "running"));
+      return resolveForgeMethodStatusPollInterval({
+        visible: isDocumentVisible(),
+        online: isBrowserOnline(),
+        disabled:
+          forgeUnsupportedRef.current ||
+          restoreGenMismatchRef.current ||
+          instanceChangedRef.current,
+        hasActiveRun,
+      });
+    },
   });
 
   // ---- Records Queries: All, Current Method, Trash ----
@@ -1548,22 +1633,13 @@ export function ForgeShell({
 
   const isRunning = isForgeSessionRunning(serverSession, steps);
 
-  // Monotonic local timer for elapsed seconds while running.
+  // Track run start timestamp once per run; 1s ticking lives inside `<ForgeElapsedTimer />`.
   React.useEffect(() => {
     if (!isRunning) {
-      runStartedAtRef.current = null;
-      setRunElapsedSec(0);
+      setRunStartedAt(null);
       return;
     }
-    runStartedAtRef.current = performance.now();
-    setRunElapsedSec(0);
-    const tick = () => {
-      if (!isDocumentVisible() || runStartedAtRef.current === null) return;
-      setRunElapsedSec(Math.max(0, Math.floor((performance.now() - runStartedAtRef.current) / 1000)));
-    };
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
+    setRunStartedAt(performance.now());
   }, [isRunning, serverSession?.summary.activeRunId]);
 
   // Incremental step polling + optional liveTail window.
@@ -1577,6 +1653,7 @@ export function ForgeShell({
     let timer: ReturnType<typeof setTimeout> | null = null;
     let controller: AbortController | null = null;
     let failures = 0;
+    let emptyPolls = 0;
 
     const clearTimer = () => {
       if (timer !== null) {
@@ -1644,12 +1721,14 @@ export function ForgeShell({
         ) {
           return;
         }
+        const reconnected = failures > 0;
         failures = 0;
         setReconnecting(false);
 
         let activeStepForTail: ForgeStep | null = null;
 
         if (delta.length > 0) {
+          emptyPolls = 0;
           const latestCur = serverSessionRef.current;
           if (latestCur && latestCur.summary.id === sessionId) {
             const mergedSteps = mergeForgeStepsMonotonic(latestCur.steps, delta);
@@ -1682,17 +1761,21 @@ export function ForgeShell({
             }
           }
         } else {
-          const refreshed = await refreshSession(sessionId);
-          if (
-            restoreGenMismatchRef.current ||
-            instanceChangedRef.current ||
-            (refreshed && !isForgeSessionRunning(refreshed, refreshed.steps))
-          ) {
-            setLiveTail(null);
-            void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.library(null, false) });
-            void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.library(method, false) });
-            void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.methodStatus() });
-            return;
+          emptyPolls += 1;
+          if (shouldRefreshForgeSessionOnEmptyDelta(emptyPolls, reconnected)) {
+            emptyPolls = 0;
+            const refreshed = await refreshSession(sessionId);
+            if (
+              restoreGenMismatchRef.current ||
+              instanceChangedRef.current ||
+              (refreshed && !isForgeSessionRunning(refreshed, refreshed.steps))
+            ) {
+              setLiveTail(null);
+              void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.library(null, false) });
+              void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.library(method, false) });
+              void queryClient.invalidateQueries({ queryKey: FORGE_QUERY_KEYS.methodStatus() });
+              return;
+            }
           }
           const latestCur = serverSessionRef.current;
           activeStepForTail =
@@ -1738,6 +1821,7 @@ export function ForgeShell({
                 markRestoreGenMismatch();
               } else if (isForgeLiveEndedError(tailErr)) {
                 setLiveTail(null);
+                emptyPolls = FORGE_EMPTY_POLL_HEARTBEAT_EVERY;
               }
               // Live tail errors never trigger retries or mutations.
             }
@@ -1858,8 +1942,8 @@ export function ForgeShell({
       const visible = isDocumentVisible();
       if (!visible) {
         wasHidden = true;
-        // Persist local copy immediately on tab hide.
-        persistCurrentRecordLocally();
+        // Flush any pending debounced local copy immediately on tab hide.
+        flushPendingLocalRecord();
         return;
       }
       if (wasHidden) {
@@ -1868,7 +1952,7 @@ export function ForgeShell({
       }
     };
     const onPageHide = () => {
-      persistCurrentRecordLocally();
+      flushPendingLocalRecord();
     };
     const onWake = () => triggerReadOnlyRefresh();
     const onWebSessionChanged = () => {
@@ -1896,7 +1980,7 @@ export function ForgeShell({
         window.removeEventListener(WEB_SESSION_CHANGED_EVENT, onWebSessionChanged);
       }
     };
-  }, [clearAutosaveTimer, persistCurrentRecordLocally, triggerReadOnlyRefresh]);
+  }, [clearAutosaveTimer, flushPendingLocalRecord, triggerReadOnlyRefresh]);
 
   const prevSettingsStatusRef = React.useRef(settingsStatus);
   React.useEffect(() => {
@@ -2315,6 +2399,7 @@ export function ForgeShell({
       }
 
       const run = async (): Promise<FlushResult> => {
+        flushPendingLocalRecord();
         const startEpoch = getForgeWriteEpoch();
         const curSessionId = sessionIdRef.current;
         const curMethod = methodRef.current;
@@ -2490,6 +2575,7 @@ export function ForgeShell({
                         targetSessionId: targetId,
                         dirty: false,
                         baseRevision: effectiveRev,
+                        immediate: true,
                       });
                     } else {
                       persistCurrentRecordLocally({
@@ -2497,6 +2583,7 @@ export function ForgeShell({
                         targetSessionId: targetId,
                         dirty: true,
                         baseRevision: effectiveRev,
+                        immediate: true,
                       });
                     }
                   }
@@ -2574,6 +2661,7 @@ export function ForgeShell({
                   targetSessionId: targetId,
                   dirty: false,
                   baseRevision: receipt.revision,
+                  immediate: true,
                 });
               } else {
                 persistCurrentRecordLocally({
@@ -2581,6 +2669,7 @@ export function ForgeShell({
                   targetSessionId: targetId,
                   dirty: true,
                   baseRevision: receipt.revision,
+                  immediate: true,
                 });
                 setDraftSaveState("dirty");
                 if (!restoreGenMismatchRef.current && !instanceChangedRef.current && !conflictRef.current) {
@@ -2650,6 +2739,7 @@ export function ForgeShell({
                 targetSessionId: targetId,
                 dirty: true,
                 baseRevision: effectiveRev,
+                immediate: true,
               });
               setDraftSaveState("error");
               setDraftSaveError(err);
@@ -2902,6 +2992,7 @@ export function ForgeShell({
       applyServerSession,
       clearAutosaveTimer,
       ensureClientContextBound,
+      flushPendingLocalRecord,
       markForgeUnsupported,
       markInstanceChanged,
       markRestoreGenMismatch,
@@ -2977,7 +3068,7 @@ export function ForgeShell({
 
   React.useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      persistCurrentRecordLocally();
+      flushPendingLocalRecord();
       if (hasUnsavedLeaveRisk()) {
         event.preventDefault();
         event.returnValue = "";
@@ -2987,7 +3078,7 @@ export function ForgeShell({
       window.addEventListener("beforeunload", onBeforeUnload);
       return () => window.removeEventListener("beforeunload", onBeforeUnload);
     }
-  }, [hasUnsavedLeaveRisk, persistCurrentRecordLocally]);
+  }, [flushPendingLocalRecord, hasUnsavedLeaveRisk]);
 
   // Router-level coverage includes browser Back and jumps from nested work panels.
   const leaveBlocker = useBlocker(({ currentLocation, nextLocation }) => {
@@ -2998,16 +3089,16 @@ export function ForgeShell({
   });
   React.useEffect(() => {
     if (leaveBlocker.state !== "blocked") return;
-    persistCurrentRecordLocally();
+    flushPendingLocalRecord();
     if (!hasUnsavedLeaveRisk()) leaveBlocker.proceed();
     else closeRightPane();
-  }, [closeRightPane, hasUnsavedLeaveRisk, leaveBlocker, persistCurrentRecordLocally]);
+  }, [closeRightPane, flushPendingLocalRecord, hasUnsavedLeaveRisk, leaveBlocker]);
 
   // Flush before deliberate navigation. The router handles any remaining edits.
   const attemptLeave = React.useCallback(
     async (proceed: () => void) => {
       clearAutosaveTimer();
-      persistCurrentRecordLocally();
+      flushPendingLocalRecord();
       if (
         isDirtyRef.current &&
         !restoreGenMismatchRef.current &&
@@ -3019,7 +3110,7 @@ export function ForgeShell({
       }
       if (mountedRef.current && loginEpoch.current === getForgeWriteEpoch()) proceed();
     },
-    [clearAutosaveTimer, flushDraft, persistCurrentRecordLocally],
+    [clearAutosaveTimer, flushDraft, flushPendingLocalRecord],
   );
 
   // Reconcile a successful receipt from mutate / save-visible / operation recovery
@@ -3038,7 +3129,7 @@ export function ForgeShell({
       if (verb === "create" && receipt.sessionId) {
         const changed = !cmd.draft || JSON.stringify(cmd.draft) !== JSON.stringify(draftRef.current);
         if (changed || Object.keys(workByStepRef.current).length) {
-          persistCurrentRecordLocally({ targetMethod, targetSessionId: receipt.sessionId, dirty: changed, baseRevision: receipt.revision });
+          persistCurrentRecordLocally({ targetMethod, targetSessionId: receipt.sessionId, dirty: changed, baseRevision: receipt.revision, immediate: true });
         }
         if (!changed || getForgeStorageStatus() === "ok") writeLocalForgeDraft(targetMethod, null, undefined);
         if (mountedRef.current && methodRef.current === targetMethod && !sessionIdRef.current) {
@@ -3070,7 +3161,7 @@ export function ForgeShell({
             const nextMap = { ...workByStepRef.current, [stepKey]: nextWc };
             workByStepRef.current = nextMap;
             setWorkByStep(nextMap);
-            persistCurrentRecordLocally({ nextByStep: nextMap });
+            persistCurrentRecordLocally({ nextByStep: nextMap, immediate: true });
           }
         }
         toast.success(
@@ -3411,7 +3502,7 @@ export function ForgeShell({
           const nextMap = { ...workByStepRef.current, [targetStepId]: nextWc };
           workByStepRef.current = nextMap;
           setWorkByStep(nextMap);
-          persistCurrentRecordLocally({ nextByStep: nextMap });
+          persistCurrentRecordLocally({ nextByStep: nextMap, immediate: true });
         }
         toast.success(t("session.savedStyleToast", { name: created.name || name }), {
           duration: 6000,
@@ -3506,6 +3597,7 @@ export function ForgeShell({
       let restoreGen: string | null = boundRestoreGenRef.current;
 
       // Stop runs immediately without waiting for draft save!
+      flushPendingLocalRecord();
       const needsSession = verb !== "create" && verb !== "stop";
       if (needsSession && (isDirtyRef.current || !targetSessionId)) {
         const flushed = await flushDraft({
@@ -3802,6 +3894,7 @@ export function ForgeShell({
       ensureClientContextBound,
       finalActions.activeResultStep?.id,
       flushDraft,
+      flushPendingLocalRecord,
       getLatestStepsByUnitForRun,
       handleCopyDraftToStyle,
       handleSaveVisible,
@@ -3987,7 +4080,8 @@ export function ForgeShell({
         return;
       }
       clearAutosaveTimer();
-      persistCurrentRecordLocally();
+      persistCurrentRecordLocally({ immediate: true });
+      flushPendingLocalRecord();
       if (
         sessionIdRef.current &&
         isDirtyRef.current &&
@@ -4004,7 +4098,7 @@ export function ForgeShell({
       if (!isWide) setGridExpanded(false);
       onSelectMethod(nextMethodRaw);
     },
-    [clearAutosaveTimer, flushDraft, isWide, method, onSelectMethod, persistCurrentRecordLocally, t],
+    [clearAutosaveTimer, flushDraft, flushPendingLocalRecord, isWide, method, onSelectMethod, persistCurrentRecordLocally, t],
   );
 
   const handleSwitchSession = React.useCallback(
@@ -4015,7 +4109,8 @@ export function ForgeShell({
         return;
       }
       clearAutosaveTimer();
-      persistCurrentRecordLocally();
+      persistCurrentRecordLocally({ immediate: true });
+      flushPendingLocalRecord();
       if (
         sessionIdRef.current &&
         isDirtyRef.current &&
@@ -4041,6 +4136,7 @@ export function ForgeShell({
       clearAutosaveTimer,
       closeRightPane,
       flushDraft,
+      flushPendingLocalRecord,
       isWide,
       onSessionChange,
       persistCurrentRecordLocally,
@@ -4266,7 +4362,7 @@ export function ForgeShell({
       isDirtyRef.current = false;
       setIsDirty(false);
       setDraftSaveState("idle");
-      persistCurrentRecordLocally({ dirty: false, baseRevision: receipt.revision });
+      persistCurrentRecordLocally({ dirty: false, baseRevision: receipt.revision, immediate: true });
       if (rightPane === "conflict") closeRightPane();
       await refreshSession(id, { forceDraft: true });
       if (receipt.revision) {
@@ -4304,7 +4400,7 @@ export function ForgeShell({
     setConflict(null);
     pendingDraftOpRef.current = null;
     applyServerSession(remote, { forceDraft: true });
-    persistCurrentRecordLocally({ nextDraft: remote.draft, dirty: false, baseRevision: remote.summary.revision });
+    persistCurrentRecordLocally({ nextDraft: remote.draft, dirty: false, baseRevision: remote.summary.revision, immediate: true });
     if (rightPane === "conflict") closeRightPane();
   }, [applyServerSession, closeRightPane, conflict, persistCurrentRecordLocally, rightPane]);
 
@@ -5888,7 +5984,7 @@ export function ForgeShell({
                             }
                             handleDraftChange(entry.record.draft);
                           } else {
-                            persistCurrentRecordLocally({ nextByStep: restored });
+                            persistCurrentRecordLocally({ nextByStep: restored, immediate: true });
                           }
                           setPeerChangedBanner(false);
                           toast.success(isZh ? "已取回这份副本" : "Copy restored");
@@ -5995,18 +6091,11 @@ export function ForgeShell({
           <div className="flex min-h-[28px] flex-wrap items-center gap-x-1.5 gap-y-0.5 pt-1 text-xs text-muted-foreground">
             {isRunningBar ? (
               <>
-                <span className="min-w-0 flex-1 truncate text-foreground">
-                  {status.total > 0
-                    ? t("bar.runningProgress", {
-                        step: runningStepLabel,
-                        chars: status.total,
-                        sec: runElapsedSec,
-                      })
-                    : t("bar.runningWaiting", {
-                        step: runningStepLabel,
-                        sec: runElapsedSec,
-                      })}
-                </span>
+                <ForgeElapsedTimer
+                  startedAt={runStartedAt}
+                  stepLabel={runningStepLabel}
+                  totalChars={status.total}
+                />
                 <button
                   type="button"
                   onClick={() => openRightPane(capabilities.has("liveTail") ? "liveTail" : "process")}
@@ -6357,7 +6446,8 @@ export function ForgeShell({
                 size="xs"
                 variant="secondary"
                 onClick={() => {
-                  persistCurrentRecordLocally();
+                  persistCurrentRecordLocally({ immediate: true });
+                  flushPendingLocalRecord();
                   leaveBlocker.proceed();
                 }}
               >
@@ -6573,7 +6663,7 @@ export function ForgeShell({
                           type="button"
                           variant="outline"
                           size="xs"
-                          onClick={() => persistCurrentRecordLocally()}
+                          onClick={() => persistCurrentRecordLocally({ immediate: true })}
                         >
                           {t("draft.retrySave")}
                         </Button>

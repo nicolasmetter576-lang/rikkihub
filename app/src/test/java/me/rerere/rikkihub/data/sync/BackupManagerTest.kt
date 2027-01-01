@@ -30,10 +30,17 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import androidx.room.InvalidationTracker
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
+import me.rerere.rikkihub.data.distill.DistillDao
+import me.rerere.rikkihub.data.distill.DistillJobEntity
+import me.rerere.rikkihub.data.distill.DistillJobPreviewEntity
+import me.rerere.rikkihub.data.distill.DistillJobStatus
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.reflect.Proxy
 import java.util.Random
+import java.util.concurrent.Executor
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -293,7 +300,340 @@ class BackupManagerTest {
         assertNull(restored.approvedImageTrial)
     }
 
-    private class UnusedAppDatabase : AppDatabase() {
+    @Test
+    fun `freezeDistillJobs atomically hands off matching previews cleans orphans preserves confirmed output and is idempotent`() = runBlocking {
+        val jobs = linkedMapOf(
+            // 1. Active RUNNING job with matching preview -> handoff + freeze + GC old preview column
+            "job-active" to DistillJobEntity(
+                id = "job-active",
+                styleId = "s1",
+                operationId = "op-1",
+                attempt = 2,
+                seq = 5L,
+                processToken = "tok-1",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.RUNNING.name,
+                streamingPreviewBlobId = "old-preview-1",
+                usageJson = """{"promptTokens":10}""",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+            // 2. Active RUNNING job whose preview explicitly cleared text ("") -> clears old column + GCs old blob
+            "job-reset-empty" to DistillJobEntity(
+                id = "job-reset-empty",
+                styleId = "s1",
+                operationId = "op-2",
+                attempt = 1,
+                seq = 3L,
+                processToken = "tok-2",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.RUNNING.name,
+                streamingPreviewBlobId = "old-preview-2",
+                usageJson = """{"promptTokens":20}""",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+            // 3. NEEDS_VERIFICATION without output_blob_id & matching identity -> handoff preview
+            "job-needs-verify-no-output" to DistillJobEntity(
+                id = "job-needs-verify-no-output",
+                styleId = "s1",
+                operationId = "op-3",
+                attempt = 1,
+                seq = 8L,
+                processToken = "tok-3",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.NEEDS_VERIFICATION.name,
+                streamingPreviewBlobId = "old-preview-3",
+                outputBlobId = null,
+                usageJson = "{}",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+            // 4. NEEDS_VERIFICATION with existing output_blob_id -> orphan preview deleted, output untouched
+            "job-needs-verify-has-output" to DistillJobEntity(
+                id = "job-needs-verify-has-output",
+                styleId = "s1",
+                operationId = "op-4",
+                attempt = 1,
+                seq = 8L,
+                processToken = "tok-4",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.NEEDS_VERIFICATION.name,
+                outputBlobId = "confirmed-out-4",
+                outputConfirmed = true,
+                usageJson = """{"promptTokens":40}""",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+            // 5. COMPLETED terminal job -> orphan preview deleted & GC'd, confirmed output untouched
+            "job-completed" to DistillJobEntity(
+                id = "job-completed",
+                styleId = "s1",
+                operationId = "op-5",
+                attempt = 1,
+                seq = 10L,
+                processToken = "",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.COMPLETED.name,
+                outputBlobId = "confirmed-out-5",
+                outputConfirmed = true,
+                usageJson = """{"promptTokens":50}""",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+            // 6. Active job with mismatched attempt in preview -> orphan preview deleted & GC'd, old preview kept
+            "job-mismatched" to DistillJobEntity(
+                id = "job-mismatched",
+                styleId = "s1",
+                operationId = "op-6",
+                attempt = 3,
+                seq = 4L,
+                processToken = "tok-6",
+                restoreGeneration = "gen-1",
+                status = DistillJobStatus.RUNNING.name,
+                streamingPreviewBlobId = "keep-preview-6",
+                usageJson = """{"promptTokens":60}""",
+                createdAt = 100L,
+                updatedAt = 200L,
+            ),
+        )
+        val previews = linkedMapOf(
+            "job-active" to DistillJobPreviewEntity(
+                jobId = "job-active",
+                attempt = 2,
+                restoreGeneration = "gen-1",
+                processToken = "tok-1",
+                seq = 12L,
+                previewBlobId = "new-preview-1",
+                usageJson = """{"promptTokens":10,"completionTokens":99}""",
+                updatedAt = 500L,
+            ),
+            "job-reset-empty" to DistillJobPreviewEntity(
+                jobId = "job-reset-empty",
+                attempt = 1,
+                restoreGeneration = "gen-1",
+                processToken = "tok-2",
+                seq = 4L,
+                previewBlobId = "",
+                usageJson = "{}",
+                updatedAt = 500L,
+            ),
+            "job-needs-verify-no-output" to DistillJobPreviewEntity(
+                jobId = "job-needs-verify-no-output",
+                attempt = 1,
+                restoreGeneration = "gen-1",
+                processToken = "tok-3",
+                seq = 11L,
+                previewBlobId = "new-preview-3",
+                usageJson = """{"completionTokens":33}""",
+                updatedAt = 550L,
+            ),
+            "job-needs-verify-has-output" to DistillJobPreviewEntity(
+                jobId = "job-needs-verify-has-output",
+                attempt = 1,
+                restoreGeneration = "gen-1",
+                processToken = "tok-4",
+                seq = 9L,
+                previewBlobId = "orphan-preview-4",
+                usageJson = """{"completionTokens":44}""",
+                updatedAt = 550L,
+            ),
+            "job-completed" to DistillJobPreviewEntity(
+                jobId = "job-completed",
+                attempt = 1,
+                restoreGeneration = "gen-1",
+                processToken = "",
+                seq = 11L,
+                previewBlobId = "orphan-preview-5",
+                usageJson = """{"completionTokens":55}""",
+                updatedAt = 550L,
+            ),
+            "job-mismatched" to DistillJobPreviewEntity(
+                jobId = "job-mismatched",
+                attempt = 2, // stale attempt
+                restoreGeneration = "gen-1",
+                processToken = "tok-6",
+                seq = 99L,
+                previewBlobId = "orphan-preview-6",
+                usageJson = """{"completionTokens":66}""",
+                updatedAt = 550L,
+            ),
+        )
+        val deletedBlobs = mutableListOf<String>()
+        var txDepth = 0
+        var txStarts = 0
+        val observedInTxDuringFreezeSql = mutableListOf<Boolean>()
+
+        val distillDao = Proxy.newProxyInstance(
+            DistillDao::class.java.classLoader,
+            arrayOf(DistillDao::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "listAllJobPreviews" -> {
+                    assertTrue("listAllJobPreviews must execute inside transaction", txDepth > 0)
+                    previews.values.toList()
+                }
+                "getJob" -> jobs[args!![0] as String]
+                "updateJob" -> {
+                    assertTrue("updateJob must execute inside transaction", txDepth > 0)
+                    val updated = args!![0] as DistillJobEntity
+                    jobs[updated.id] = updated
+                    1
+                }
+                "deleteJobPreview" -> {
+                    assertTrue("deleteJobPreview must execute inside transaction", txDepth > 0)
+                    if (previews.remove(args!![0] as String) != null) 1 else 0
+                }
+                "isBlobReferenced" -> {
+                    val blobId = args!![0] as String
+                    jobs.values.any {
+                        it.streamingPreviewBlobId == blobId || it.outputBlobId == blobId
+                    } || previews.values.any { it.previewBlobId == blobId }
+                }
+                "deleteBlob" -> {
+                    deletedBlobs.add(args!![0] as String)
+                    Unit
+                }
+                "sessionsToFreeze" -> emptyList<Any>()
+                else -> error("Unexpected DistillDao.${method.name}")
+            }
+        } as DistillDao
+
+        val sqliteDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "execSQL" -> {
+                    observedInTxDuringFreezeSql.add(txDepth > 0)
+                    val sql = args!![0] as String
+                    val bindArgs = if (args.size > 1 && args[1] is Array<*>) args[1] as Array<*> else emptyArray<Any?>()
+                    when {
+                        sql.contains("UPDATE distill_job") && sql.contains("SET status = 'NEEDS_VERIFICATION'") -> {
+                            val now = bindArgs[0] as Long
+                            val active = setOf("QUEUED", "RUNNING", "PAUSING", "STOPPING")
+                            for ((id, job) in jobs.entries.toList()) {
+                                if (job.status in active) {
+                                    jobs[id] = job.copy(
+                                        status = "NEEDS_VERIFICATION",
+                                        processToken = "",
+                                        pauseRequested = false,
+                                        stopRequested = false,
+                                        outputConfirmed = false,
+                                        seq = job.seq + 1L,
+                                        updatedAt = now,
+                                    )
+                                }
+                            }
+                        }
+                        sql == "UPDATE distill_job SET process_token = '' WHERE process_token <> ''" -> {
+                            for ((id, job) in jobs.entries.toList()) {
+                                if (job.processToken.isNotEmpty()) jobs[id] = job.copy(processToken = "")
+                            }
+                        }
+                    }
+                    Unit
+                }
+                "query" -> Proxy.newProxyInstance(
+                    android.database.Cursor::class.java.classLoader,
+                    arrayOf(android.database.Cursor::class.java),
+                ) { _, cMethod, _ ->
+                    when (cMethod.name) {
+                        "moveToNext", "moveToFirst" -> false
+                        "close" -> Unit
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        val helper = object : SupportSQLiteOpenHelper {
+            override val databaseName: String = "freeze-test"
+            override fun setWriteAheadLoggingEnabled(enabled: Boolean) = Unit
+            override val writableDatabase: SupportSQLiteDatabase = sqliteDb
+            override val readableDatabase: SupportSQLiteDatabase = sqliteDb
+            override fun close() = Unit
+        }
+        val room = object : UnusedAppDatabase() {
+            private val exec = Executor { it.run() }
+            override val transactionExecutor: Executor get() = exec
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun beginTransaction() {
+                if (txDepth == 0) txStarts++
+                txDepth++
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun setTransactionSuccessful() = Unit
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun endTransaction() { txDepth-- }
+            override fun inTransaction(): Boolean = txDepth > 0
+            override val openHelper: SupportSQLiteOpenHelper get() = helper
+            override fun distillDao(): DistillDao = distillDao
+        }
+
+        BackupManager.freezeDistillJobs(room)
+
+        // All preview handoffs and freeze statements ran atomically in a single transaction
+        assertEquals(1, txStarts)
+        assertEquals(5, observedInTxDuringFreezeSql.size)
+        assertTrue(observedInTxDuringFreezeSql.all { it })
+        assertTrue("All distill_job_preview rows must be drained during freeze", previews.isEmpty())
+
+        // 1. Active matching job handed off preview + usage + max(seq) then +1 by freeze SQL
+        val activeJob = jobs.getValue("job-active")
+        assertEquals("NEEDS_VERIFICATION", activeJob.status)
+        assertEquals("", activeJob.processToken)
+        assertEquals("new-preview-1", activeJob.streamingPreviewBlobId)
+        assertEquals("""{"promptTokens":10,"completionTokens":99}""", activeJob.usageJson)
+        assertEquals(13L, activeJob.seq)
+
+        // 2. Empty preview cleared old column and preserved non-empty prior usage
+        val resetJob = jobs.getValue("job-reset-empty")
+        assertEquals("NEEDS_VERIFICATION", resetJob.status)
+        assertNull(resetJob.streamingPreviewBlobId)
+        assertEquals("""{"promptTokens":20}""", resetJob.usageJson)
+        assertEquals(5L, resetJob.seq)
+
+        // 3. NEEDS_VERIFICATION without output handed off preview and cleared processToken
+        val nvNoOut = jobs.getValue("job-needs-verify-no-output")
+        assertEquals("new-preview-3", nvNoOut.streamingPreviewBlobId)
+        assertEquals("""{"completionTokens":33}""", nvNoOut.usageJson)
+        assertEquals(11L, nvNoOut.seq)
+        assertEquals("", nvNoOut.processToken)
+
+        // 4 & 5. Confirmed outputs untouched
+        val nvHasOut = jobs.getValue("job-needs-verify-has-output")
+        assertEquals("confirmed-out-4", nvHasOut.outputBlobId)
+        assertTrue(nvHasOut.outputConfirmed)
+        assertNull(nvHasOut.streamingPreviewBlobId)
+
+        val completed = jobs.getValue("job-completed")
+        assertEquals("confirmed-out-5", completed.outputBlobId)
+        assertTrue(completed.outputConfirmed)
+        assertEquals(10L, completed.seq)
+
+        // 6. Mismatched attempt preview ignored & GC'd; existing preview column kept
+        val mismatched = jobs.getValue("job-mismatched")
+        assertEquals("NEEDS_VERIFICATION", mismatched.status)
+        assertEquals("keep-preview-6", mismatched.streamingPreviewBlobId)
+        assertEquals(5L, mismatched.seq)
+
+        // Obsolete old columns + orphan preview blobs all GC'd; handed-off blobs and confirmed outputs preserved
+        assertEquals(
+            setOf("old-preview-1", "old-preview-2", "old-preview-3", "orphan-preview-4", "orphan-preview-5", "orphan-preview-6"),
+            deletedBlobs.toSet(),
+        )
+
+        // Repeated freeze is 100% idempotent (no seq drift, no extra GC, confirmed outputs untouched)
+        val snapshotAfterFirstFreeze = jobs.toMap()
+        deletedBlobs.clear()
+        BackupManager.freezeDistillJobs(room)
+        assertEquals(snapshotAfterFirstFreeze, jobs)
+        assertTrue(deletedBlobs.isEmpty())
+    }
+
+    private open class UnusedAppDatabase : AppDatabase() {
         override fun clearAllTables() = Unit
         override fun createInvalidationTracker(): InvalidationTracker =
             InvalidationTracker(this, emptyMap(), emptyMap(), "conversationentity")
@@ -323,6 +663,6 @@ class BackupManagerTest {
         override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao() = error("unused")
         override fun workDao() = error("unused")
-        override fun distillDao() = error("unused")
+        override fun distillDao(): DistillDao = error("unused")
     }
 }

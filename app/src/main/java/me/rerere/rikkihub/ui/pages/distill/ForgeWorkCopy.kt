@@ -6,6 +6,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -91,6 +92,9 @@ internal data class ForgeWorkUi(
     val onAnchor: (ForgeAnchor) -> Unit,
     val freshness: ForgeFreshness?,
     val inspectStep: (String) -> Unit,
+    val hydrationStates: Map<String, HydrationState> = emptyMap(),
+    val hydrationGate: ForgeHydrationGateStatus = ForgeHydrationGateStatus(),
+    val onRetryHydration: () -> Unit = {},
 )
 
 internal fun newForgeDraftUuid(): String = Uuid.random().toString()
@@ -348,77 +352,143 @@ private data class ForgeUnsavedIndex(
 
 /**
  * Per-record AtomicFile store under `noBackupFilesDir/forge-work-copies`.
- * Serializes writes per record key, coalesces rapid edits by [ForgeRecordCopy.editSeq],
- * migrates `draftUuid -> sessionId` by writing the new key before deleting the old key,
- * isolates discarded sessions into `trash/`, and surfaces older restore generations for manual recovery only.
+ *
+ * - Coalesces rapid keystrokes per record key with a 150ms trailing debounce and 500ms max wait
+ *   from the first queued edit, performing sanitization and JSON encoding strictly on IO.
+ * - First substantive unsaved draft registration persists immediately; explicit flushes
+ *   ([flushRecord] / [flushThrough]) bypass the coalescing window.
+ * - Enforces lock order: controller `writeMutex` -> single `keyMutex` -> `indexMutex`
+ *   (`stateLock` is strictly short-lived in-memory synchronization).
+ * - Never silently swallows unsaved-index write failures: pending state stays dirty and
+ *   surfaces errors to callers (`workCopySaveError`).
+ * - Retires migrated/deleted keys so late writers cannot resurrect obsolete copies.
  */
-internal class ForgeWorkCopyStore(
-    context: Context,
+internal class ForgeWorkCopyStore internal constructor(
+    private val rootDir: File,
     private val ioScope: CoroutineScope,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val debounceMs: Long = WORK_COPY_DEBOUNCE_MS,
+    private val maxWaitMs: Long = WORK_COPY_MAX_WAIT_MS,
+    private val atomicWriter: (File, ByteArray) -> Unit = ::defaultWriteAtomicFile,
+    private val atomicReader: (File) -> ByteArray = ::defaultReadAtomicFile,
+    private val atomicDeleter: (File) -> Unit = ::defaultDeleteAtomicFile,
 ) {
-    private val rootDir = File(context.applicationContext.noBackupFilesDir, DIR_NAME)
+    constructor(context: Context, ioScope: CoroutineScope) : this(
+        rootDir = File(context.applicationContext.noBackupFilesDir, DIR_NAME),
+        ioScope = ioScope,
+    )
+
     private val trashDir = File(rootDir, TRASH_DIR_NAME)
     private val indexFile = File(rootDir, INDEX_FILE_NAME)
+
+    private data class PendingEntry(
+        val copy: ForgeRecordCopy,
+        val firstQueuedAtMs: Long,
+        val lastUpdatedAtMs: Long,
+        val immediate: Boolean,
+        val onError: ((Throwable) -> Unit)?,
+    )
 
     private val stateLock = Any()
     private val keyMutexes = ConcurrentHashMap<String, Mutex>()
     private val indexMutex = Mutex()
-    private val pendingByKey = HashMap<String, ForgeRecordCopy>()
+    private val pendingByKey = HashMap<String, PendingEntry>()
     private val writtenSeqByKey = HashMap<String, Long>()
     private val activeWriters = HashSet<String>()
+    private val retiredKeys = HashSet<String>()
 
     fun enqueueSave(
         copy: ForgeRecordCopy,
+        immediate: Boolean = false,
         onError: ((Throwable) -> Unit)? = null,
     ) {
-        val sanitized = sanitizeForDisk(copy)
-        val key = sanitized.recordKey()
+        val key = copy.recordKey()
+        val now = clock()
         val shouldLaunch: Boolean
         synchronized(stateLock) {
+            if (key in retiredKeys) return
             val prev = pendingByKey[key]
-            if (prev == null || sanitized.editSeq >= prev.editSeq) {
-                pendingByKey[key] = sanitized
+            if (prev != null && copy.editSeq < prev.copy.editSeq) {
+                return
             }
+            val firstUnsaved = copy.sessionId == null && copy.hasPersistableState() && key !in writtenSeqByKey
+            val effectiveImmediate = immediate || firstUnsaved || (prev?.immediate == true)
+            pendingByKey[key] = PendingEntry(
+                copy = copy,
+                firstQueuedAtMs = prev?.firstQueuedAtMs ?: now,
+                lastUpdatedAtMs = now,
+                immediate = effectiveImmediate,
+                onError = onError ?: prev?.onError,
+            )
             shouldLaunch = activeWriters.add(key)
         }
         if (shouldLaunch) {
             ioScope.launch(Dispatchers.IO) {
-                drainKey(key, onError)
+                drainKey(key)
             }
         }
     }
 
+    /**
+     * Bypasses coalescing delay and durably persists [copy] (or any newer pending snapshot for the
+     * same key) through [ForgeRecordCopy.editSeq].
+     */
     suspend fun flushRecord(copy: ForgeRecordCopy): Result<Unit> {
-        val sanitized = sanitizeForDisk(copy)
-        val key = sanitized.recordKey()
+        val key = copy.recordKey()
+        val now = clock()
         synchronized(stateLock) {
+            if (key in retiredKeys) return Result.success(Unit)
             val prev = pendingByKey[key]
-            if (prev == null || sanitized.editSeq >= prev.editSeq) {
-                pendingByKey[key] = sanitized
+            if (prev == null || copy.editSeq > prev.copy.editSeq) {
+                pendingByKey[key] = PendingEntry(
+                    copy = copy,
+                    firstQueuedAtMs = prev?.firstQueuedAtMs ?: now,
+                    lastUpdatedAtMs = now,
+                    immediate = true,
+                    onError = prev?.onError,
+                )
+            } else if (!prev.immediate) {
+                pendingByKey[key] = prev.copy(immediate = true)
             }
         }
-        return withContext(Dispatchers.IO) {
-            val mutex = mutexFor(key)
-            mutex.withLock {
-                val target = synchronized(stateLock) { pendingByKey[key] ?: sanitized }
-                val result = writeCopyInternal(target)
-                if (result.isSuccess) {
-                    synchronized(stateLock) {
-                        writtenSeqByKey[key] = maxOf(writtenSeqByKey[key] ?: -1L, target.editSeq)
-                        if (pendingByKey[key]?.editSeq == target.editSeq) {
-                            pendingByKey.remove(key)
-                        }
-                    }
-                    updateUnsavedIndexForCopy(target)
+        return flushThrough(key, copy.editSeq, fallbackCopy = copy)
+    }
+
+    /**
+     * Ensures all edits for [key] up to at least [minSeq] are durably written to disk and indexed.
+     */
+    suspend fun flushThrough(
+        key: String,
+        minSeq: Long,
+        fallbackCopy: ForgeRecordCopy? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        mutexFor(key).withLock {
+            val target: ForgeRecordCopy? = synchronized(stateLock) {
+                if (key in retiredKeys) {
+                    pendingByKey.remove(key)
+                    return@synchronized null
                 }
-                result
+                val currentWritten = writtenSeqByKey[key] ?: -1L
+                val pending = pendingByKey[key]?.copy
+                when {
+                    pending != null && pending.editSeq > currentWritten -> pending
+                    pending != null && pending.editSeq <= currentWritten -> {
+                        pendingByKey.remove(key)
+                        null
+                    }
+                    fallbackCopy != null && fallbackCopy.editSeq > currentWritten && fallbackCopy.editSeq >= minSeq ->
+                        fallbackCopy
+                    else -> null
+                }
             }
+            if (target == null) return@withLock Result.success(Unit)
+            persistLocked(key, target)
         }
     }
 
     suspend fun flushAllPending() {
         val snapshot: List<ForgeRecordCopy> = synchronized(stateLock) {
-            pendingByKey.values.toList()
+            pendingByKey.values.map { it.copy }
         }
         for (copy in snapshot) {
             runCatching { flushRecord(copy) }
@@ -426,21 +496,24 @@ internal class ForgeWorkCopyStore(
     }
 
     /**
-     * Writes the new session-keyed copy first, then removes the temporary draftUuid file only after
-     * the new write succeeds.
+     * Writes the new session-keyed copy first, then retires and removes the temporary draftUuid
+     * key only after the new write succeeds (never holding two key mutexes simultaneously).
      */
     suspend fun migrateKey(
         oldCopy: ForgeRecordCopy,
         newCopy: ForgeRecordCopy,
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val newKey = newCopy.recordKey()
+        synchronized(stateLock) {
+            retiredKeys.remove(newKey)
+        }
         val writeRes = flushRecord(newCopy)
         if (writeRes.isFailure) return@withContext writeRes
         val oldKey = oldCopy.recordKey()
-        val newKey = newCopy.recordKey()
         if (oldKey != newKey) {
-            val oldMutex = mutexFor(oldKey)
-            oldMutex.withLock {
+            mutexFor(oldKey).withLock {
                 synchronized(stateLock) {
+                    retiredKeys.add(oldKey)
                     pendingByKey.remove(oldKey)
                     writtenSeqByKey.remove(oldKey)
                 }
@@ -460,7 +533,7 @@ internal class ForgeWorkCopyStore(
     ): ForgeRecordCopy? = withContext(Dispatchers.IO) {
         val key = buildForgeRecordKey(restoreGeneration, method, sessionId)
         mutexFor(key).withLock {
-            synchronized(stateLock) { pendingByKey[key] }?.let { return@withLock it }
+            synchronized(stateLock) { pendingByKey[key]?.copy }?.let { return@withLock it }
             readCopyInternal(recordFile(key))?.takeIf {
                 it.restoreGeneration == restoreGeneration &&
                     it.method == method &&
@@ -474,17 +547,56 @@ internal class ForgeWorkCopyStore(
         method: String,
     ): ForgeRecordCopy? = withContext(Dispatchers.IO) {
         val idxKey = unsavedIndexKey(restoreGeneration, method)
-        val draftUuid = indexMutex.withLock { readUnsavedIndex().entries[idxKey] } ?: return@withContext null
-        val key = buildForgeRecordKey(restoreGeneration, method, draftUuid)
-        mutexFor(key).withLock {
-            synchronized(stateLock) { pendingByKey[key] }?.let { return@withLock it }
-            readCopyInternal(recordFile(key))?.takeIf {
-                it.restoreGeneration == restoreGeneration &&
-                    it.method == method &&
-                    it.sessionId == null &&
-                    it.draftUuid == draftUuid
+        val indexedUuid = indexMutex.withLock { readUnsavedIndex().entries[idxKey] }
+        if (indexedUuid != null) {
+            val key = buildForgeRecordKey(restoreGeneration, method, indexedUuid)
+            val found = mutexFor(key).withLock {
+                synchronized(stateLock) { pendingByKey[key]?.copy }?.let { return@withLock it }
+                readCopyInternal(recordFile(key))?.takeIf {
+                    it.restoreGeneration == restoreGeneration &&
+                        it.method == method &&
+                        it.sessionId == null &&
+                        it.draftUuid == indexedUuid
+                }
+            }
+            if (found != null) return@withContext found
+        }
+
+        // Index is non-authoritative: fall back to scanning valid unmigrated envelopes on disk.
+        val pendingCandidate = synchronized(stateLock) {
+            pendingByKey.values
+                .map { it.copy }
+                .filter {
+                    it.restoreGeneration == restoreGeneration &&
+                        it.method == method &&
+                        it.sessionId == null &&
+                        it.hasPersistableState()
+                }
+                .maxByOrNull { it.editSeq }
+        }
+        if (pendingCandidate != null) return@withContext pendingCandidate
+
+        if (!rootDir.isDirectory) return@withContext null
+        val files = rootDir.listFiles { f ->
+            f.isFile && f.name.endsWith(".json") && f.name != INDEX_FILE_NAME
+        }.orEmpty()
+        var best: ForgeRecordCopy? = null
+        for (file in files) {
+            val copy = readCopyInternal(file) ?: continue
+            if (copy.restoreGeneration == restoreGeneration &&
+                copy.method == method &&
+                copy.sessionId == null &&
+                copy.hasPersistableState()
+            ) {
+                if (best == null || copy.editSeq > best.editSeq) {
+                    best = copy
+                }
             }
         }
+        if (best != null) {
+            runCatching { updateUnsavedIndexForCopy(best) }
+        }
+        best
     }
 
     /**
@@ -514,10 +626,12 @@ internal class ForgeWorkCopyStore(
     ) = withContext(Dispatchers.IO) {
         val key = buildForgeRecordKey(restoreGeneration, method, sessionId)
         mutexFor(key).withLock {
-            val active = synchronized(stateLock) { pendingByKey.remove(key) }
-                ?: readCopyInternal(recordFile(key))
+            val active = synchronized(stateLock) {
+                retiredKeys.add(key)
+                pendingByKey.remove(key)?.copy
+            } ?: readCopyInternal(recordFile(key))
             if (active != null && active.hasPersistableState()) {
-                writeEnvelopeToFile(trashFile(key), active)
+                writeEnvelopeToFile(trashFile(key), sanitizeForDisk(active))
             }
             deleteFileQuietly(recordFile(key))
             synchronized(stateLock) { writtenSeqByKey.remove(key) }
@@ -531,6 +645,7 @@ internal class ForgeWorkCopyStore(
     ): ForgeRecordCopy? = withContext(Dispatchers.IO) {
         val key = buildForgeRecordKey(restoreGeneration, method, sessionId)
         mutexFor(key).withLock {
+            synchronized(stateLock) { retiredKeys.remove(key) }
             val trashed = readCopyInternal(trashFile(key)) ?: return@withLock null
             if (trashed.restoreGeneration != restoreGeneration) {
                 deleteFileQuietly(trashFile(key))
@@ -551,6 +666,7 @@ internal class ForgeWorkCopyStore(
         val key = buildForgeRecordKey(restoreGeneration, method, recordId)
         mutexFor(key).withLock {
             synchronized(stateLock) {
+                retiredKeys.add(key)
                 pendingByKey.remove(key)
                 writtenSeqByKey.remove(key)
             }
@@ -564,42 +680,85 @@ internal class ForgeWorkCopyStore(
         deleteCopy(copy.restoreGeneration, copy.method, copy.recordId())
     }
 
-    private suspend fun drainKey(key: String, onError: ((Throwable) -> Unit)?) {
+    private suspend fun drainKey(key: String) {
         while (true) {
-            val next: ForgeRecordCopy? = synchronized(stateLock) {
-                val pending = pendingByKey[key]
-                val written = writtenSeqByKey[key] ?: -1L
-                if (pending == null || pending.editSeq < written) {
+            val sleepMs: Long
+            var onError: ((Throwable) -> Unit)? = null
+            val hasWork: Boolean = synchronized(stateLock) {
+                if (key in retiredKeys) {
                     pendingByKey.remove(key)
                     activeWriters.remove(key)
-                    null
+                    sleepMs = 0L
+                    return@synchronized false
+                }
+                val entry = pendingByKey[key]
+                val written = writtenSeqByKey[key] ?: -1L
+                if (entry == null || entry.copy.editSeq <= written) {
+                    pendingByKey.remove(key)
+                    activeWriters.remove(key)
+                    sleepMs = 0L
+                    return@synchronized false
+                }
+                onError = entry.onError
+                if (entry.immediate || debounceMs <= 0L) {
+                    sleepMs = 0L
                 } else {
-                    pending
+                    val now = clock()
+                    val trailingRemaining = debounceMs - (now - entry.lastUpdatedAtMs)
+                    val maxWaitRemaining = maxWaitMs - (now - entry.firstQueuedAtMs)
+                    sleepMs = minOf(trailingRemaining, maxWaitRemaining).coerceAtLeast(0L)
                 }
+                true
             }
-            if (next == null) return
+            if (!hasWork) return
+            if (sleepMs > 0L) {
+                delay(sleepMs)
+                continue
+            }
 
-            val res = mutexFor(key).withLock {
-                val latest = synchronized(stateLock) { pendingByKey[key] ?: next }
-                val writeRes = writeCopyInternal(latest)
-                if (writeRes.isSuccess) {
-                    synchronized(stateLock) {
-                        writtenSeqByKey[key] = maxOf(writtenSeqByKey[key] ?: -1L, latest.editSeq)
-                        if (pendingByKey[key]?.editSeq == latest.editSeq) {
-                            pendingByKey.remove(key)
-                        }
+            val res: Result<Unit>? = mutexFor(key).withLock {
+                val target: ForgeRecordCopy? = synchronized(stateLock) {
+                    if (key in retiredKeys) {
+                        pendingByKey.remove(key)
+                        return@synchronized null
                     }
-                    updateUnsavedIndexForCopy(latest)
+                    val entry = pendingByKey[key] ?: return@synchronized null
+                    val written = writtenSeqByKey[key] ?: -1L
+                    if (entry.copy.editSeq <= written) {
+                        pendingByKey.remove(key)
+                        return@synchronized null
+                    }
+                    onError = entry.onError ?: onError
+                    entry.copy
                 }
-                writeRes
+                if (target == null) null else persistLocked(key, target)
             }
 
-            if (res.isFailure) {
+            if (res != null && res.isFailure) {
                 synchronized(stateLock) { activeWriters.remove(key) }
                 onError?.invoke(res.exceptionOrNull() ?: IllegalStateException("work_copy_write_failed"))
                 return
             }
         }
+    }
+
+    /** Caller must already hold `mutexFor(key)`. Lock order: `keyMutex -> indexMutex`. */
+    private suspend fun persistLocked(key: String, target: ForgeRecordCopy): Result<Unit> {
+        val sanitized = sanitizeForDisk(target)
+        val writeRes = writeCopyInternal(sanitized)
+        if (writeRes.isFailure) return writeRes
+
+        val indexRes = updateUnsavedIndexForCopy(sanitized)
+        if (indexRes.isFailure) return indexRes
+
+        synchronized(stateLock) {
+            writtenSeqByKey[key] = maxOf(writtenSeqByKey[key] ?: -1L, target.editSeq)
+            val currentPending = pendingByKey[key]
+            if (currentPending != null && currentPending.copy.editSeq <= target.editSeq) {
+                pendingByKey.remove(key)
+            }
+        }
+        return Result.success(Unit)
     }
 
     private fun writeCopyInternal(copy: ForgeRecordCopy): Result<Unit> {
@@ -620,24 +779,16 @@ internal class ForgeWorkCopyStore(
             }
             val envelope = ForgeWorkCopyEnvelope(
                 version = 1,
-                savedAt = System.currentTimeMillis(),
+                savedAt = clock(),
                 copy = copy,
             )
             val bytes = JsonInstant.encodeToString(ForgeWorkCopyEnvelope.serializer(), envelope).encodeToByteArray()
-            val atomic = AtomicFile(file)
-            val out = atomic.startWrite()
-            try {
-                out.write(bytes)
-                atomic.finishWrite(out)
-            } catch (e: Throwable) {
-                atomic.failWrite(out)
-                throw e
-            }
+            atomicWriter(file, bytes)
             Result.success(Unit)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Throwable) {
-            Log.w(TAG, "Failed to persist forge work copy: ${e.javaClass.simpleName}")
+            runCatching { Log.w(TAG, "Failed to persist forge work copy: ${e.javaClass.simpleName}") }
             Result.failure(e)
         }
     }
@@ -645,20 +796,20 @@ internal class ForgeWorkCopyStore(
     private fun readCopyInternal(file: File): ForgeRecordCopy? {
         if (!file.exists()) return null
         return try {
-            val raw = AtomicFile(file).readFully().decodeToString()
+            val raw = atomicReader(file).decodeToString()
             val envelope = JsonInstant.decodeFromString(ForgeWorkCopyEnvelope.serializer(), raw)
             if (envelope.version == 1) envelope.copy else null
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Throwable) {
-            Log.w(TAG, "Discarding unreadable forge work copy: ${e.javaClass.simpleName}")
+            runCatching { Log.w(TAG, "Discarding unreadable forge work copy: ${e.javaClass.simpleName}") }
             null
         }
     }
 
-    private suspend fun updateUnsavedIndexForCopy(copy: ForgeRecordCopy) {
+    private suspend fun updateUnsavedIndexForCopy(copy: ForgeRecordCopy): Result<Unit> {
         val idxKey = unsavedIndexKey(copy.restoreGeneration, copy.method)
-        indexMutex.withLock {
+        return indexMutex.withLock {
             val current = readUnsavedIndex()
             val nextEntries = LinkedHashMap(current.entries)
             if (copy.sessionId == null && copy.hasPersistableState()) {
@@ -668,6 +819,8 @@ internal class ForgeWorkCopyStore(
             }
             if (nextEntries != current.entries) {
                 writeUnsavedIndex(ForgeUnsavedIndex(version = 1, entries = nextEntries))
+            } else {
+                Result.success(Unit)
             }
         }
     }
@@ -676,12 +829,14 @@ internal class ForgeWorkCopyStore(
         restoreGeneration: String,
         method: String,
         draftUuid: String,
-    ) {
+    ): Result<Unit> {
         val idxKey = unsavedIndexKey(restoreGeneration, method)
-        indexMutex.withLock {
+        return indexMutex.withLock {
             val current = readUnsavedIndex()
             if (current.entries[idxKey] == draftUuid) {
                 writeUnsavedIndex(ForgeUnsavedIndex(version = 1, entries = current.entries - idxKey))
+            } else {
+                Result.success(Unit)
             }
         }
     }
@@ -689,32 +844,31 @@ internal class ForgeWorkCopyStore(
     private fun readUnsavedIndex(): ForgeUnsavedIndex {
         if (!indexFile.exists()) return ForgeUnsavedIndex()
         return runCatching {
-            val raw = AtomicFile(indexFile).readFully().decodeToString()
+            val raw = atomicReader(indexFile).decodeToString()
             JsonInstant.decodeFromString(ForgeUnsavedIndex.serializer(), raw)
         }.getOrDefault(ForgeUnsavedIndex())
     }
 
-    private fun writeUnsavedIndex(index: ForgeUnsavedIndex) {
-        runCatching {
-            if (!rootDir.isDirectory && !rootDir.mkdirs()) return
+    private fun writeUnsavedIndex(index: ForgeUnsavedIndex): Result<Unit> = try {
+        if (!rootDir.isDirectory && !rootDir.mkdirs()) {
+            Result.failure(IllegalStateException("mkdir_failed"))
+        } else {
             val bytes = JsonInstant.encodeToString(ForgeUnsavedIndex.serializer(), index).encodeToByteArray()
-            val atomic = AtomicFile(indexFile)
-            val out = atomic.startWrite()
-            try {
-                out.write(bytes)
-                atomic.finishWrite(out)
-            } catch (e: Throwable) {
-                atomic.failWrite(out)
-                throw e
-            }
+            atomicWriter(indexFile, bytes)
+            Result.success(Unit)
         }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (e: Throwable) {
+        runCatching { Log.w(TAG, "Failed to persist forge unsaved index: ${e.javaClass.simpleName}") }
+        Result.failure(e)
     }
 
     /**
      * Leaves out book text the saved session already holds. Text that differs from the saved draft
      * exists nowhere else yet, so it is always written.
      */
-    private fun sanitizeForDisk(copy: ForgeRecordCopy): ForgeRecordCopy {
+    internal fun sanitizeForDisk(copy: ForgeRecordCopy): ForgeRecordCopy {
         val saved = copy.baseDraft?.takeIf { copy.sessionId != null } ?: return copy
         val stored = saved.sources.filterTo(HashSet()) { it.isReloadableBookText() }
         if (stored.isEmpty()) return copy
@@ -737,7 +891,7 @@ internal class ForgeWorkCopyStore(
         "$restoreGeneration|$method"
 
     private fun deleteFileQuietly(file: File) {
-        runCatching { AtomicFile(file).delete() }
+        runCatching { atomicDeleter(file) }
     }
 
     private fun sha256Hex(value: String): String {
@@ -752,10 +906,30 @@ internal class ForgeWorkCopyStore(
         return String(out)
     }
 
-    private companion object {
-        const val TAG = "ForgeWorkCopyStore"
-        const val DIR_NAME = "forge-work-copies"
-        const val TRASH_DIR_NAME = "trash"
-        const val INDEX_FILE_NAME = "unsaved-index.json"
+    companion object {
+        private const val TAG = "ForgeWorkCopyStore"
+        private const val DIR_NAME = "forge-work-copies"
+        private const val TRASH_DIR_NAME = "trash"
+        private const val INDEX_FILE_NAME = "unsaved-index.json"
+        internal const val WORK_COPY_DEBOUNCE_MS = 150L
+        internal const val WORK_COPY_MAX_WAIT_MS = 500L
+
+        private fun defaultWriteAtomicFile(file: File, bytes: ByteArray) {
+            val atomic = AtomicFile(file)
+            val out = atomic.startWrite()
+            try {
+                out.write(bytes)
+                atomic.finishWrite(out)
+            } catch (e: Throwable) {
+                atomic.failWrite(out)
+                throw e
+            }
+        }
+
+        private fun defaultReadAtomicFile(file: File): ByteArray = AtomicFile(file).readFully()
+
+        private fun defaultDeleteAtomicFile(file: File) {
+            AtomicFile(file).delete()
+        }
     }
 }

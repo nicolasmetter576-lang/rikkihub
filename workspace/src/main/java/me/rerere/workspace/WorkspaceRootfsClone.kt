@@ -7,6 +7,8 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -120,25 +122,83 @@ object WorkspaceRootfsCloneRecovery {
     var lastStartupDiagnostics: List<String> = emptyList()
         private set
 
+    enum class ClonePermissionProbe {
+        ABSENT,
+        PRESENT,
+        INVALID_OR_ERROR,
+    }
+
+    /**
+     * Constant-time O(1) NOFOLLOW probe for `filesDir/workspace_runtimes/.clone-permissions`.
+     * Allows Application.onCreate to fast-path with zero `runBlocking` when absent.
+     */
+    fun probePending(filesRoot: File): ClonePermissionProbe {
+        if (activeCloneCount.get() > 0) return ClonePermissionProbe.ABSENT
+        val runtimeBaseDir = File(filesRoot, "workspace_runtimes")
+        try {
+            val rtAttrs = Files.readAttributes(
+                runtimeBaseDir.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (rtAttrs.isSymbolicLink || !rtAttrs.isDirectory) {
+                return ClonePermissionProbe.INVALID_OR_ERROR
+            }
+        } catch (_: NoSuchFileException) {
+            return ClonePermissionProbe.ABSENT
+        } catch (_: Throwable) {
+            return ClonePermissionProbe.INVALID_OR_ERROR
+        }
+        val journalDir = File(runtimeBaseDir, CloneJournalCodec.JOURNAL_DIR_NAME)
+        return try {
+            val attrs = Files.readAttributes(
+                journalDir.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (attrs.isDirectory && !attrs.isSymbolicLink) {
+                ClonePermissionProbe.PRESENT
+            } else {
+                ClonePermissionProbe.INVALID_OR_ERROR
+            }
+        } catch (_: NoSuchFileException) {
+            ClonePermissionProbe.ABSENT
+        } catch (_: Throwable) {
+            ClonePermissionProbe.INVALID_OR_ERROR
+        }
+    }
+
+    fun resetStartupDiagnosticsForFastPath() {
+        lastStartupQuarantineShared = false
+        lastStartupDiagnostics = emptyList()
+    }
+
+    fun markStartupRecoveryError(cause: Throwable) {
+        val diag = "Startup clone permission recovery failed: ${cause.message ?: cause::class.java.simpleName}"
+        logger.log(Level.WARNING, diag, cause)
+        lastStartupQuarantineShared = true
+        lastStartupDiagnostics = listOf(diag)
+    }
+
     fun recoverIfNeeded(filesRoot: File): ClonePermissionRecoveryReport {
         if (activeCloneCount.get() > 0) {
             return ClonePermissionRecoveryReport(false, 0, false, emptyList())
         }
+        when (probePending(filesRoot)) {
+            ClonePermissionProbe.ABSENT -> {
+                resetStartupDiagnosticsForFastPath()
+                return ClonePermissionRecoveryReport(false, 0, false, emptyList())
+            }
+            ClonePermissionProbe.INVALID_OR_ERROR -> {
+                val diag = "Clone permission journal path is invalid or unreadable; quarantining shared runtime"
+                logger.warning(diag)
+                lastStartupQuarantineShared = true
+                lastStartupDiagnostics = listOf(diag)
+                return ClonePermissionRecoveryReport(true, 0, true, listOf(diag))
+            }
+            ClonePermissionProbe.PRESENT -> Unit
+        }
         val runtimeBaseDir = File(filesRoot, "workspace_runtimes")
-        val journalDir = File(runtimeBaseDir, CloneJournalCodec.JOURNAL_DIR_NAME)
-        val journalPath = journalDir.toPath()
-        if (!Files.exists(journalPath, LinkOption.NOFOLLOW_LINKS)) {
-            lastStartupQuarantineShared = false
-            lastStartupDiagnostics = emptyList()
-            return ClonePermissionRecoveryReport(false, 0, false, emptyList())
-        }
-        if (Files.isSymbolicLink(journalPath) || !Files.isDirectory(journalPath, LinkOption.NOFOLLOW_LINKS)) {
-            val diag = "Clone permission journal path is not a regular directory; skipping recovery"
-            logger.warning(diag)
-            lastStartupQuarantineShared = false
-            lastStartupDiagnostics = listOf(diag)
-            return ClonePermissionRecoveryReport(true, 0, false, listOf(diag))
-        }
 
         val diagnostics = ArrayList<String>()
         var restoredCount = 0

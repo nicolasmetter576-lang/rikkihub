@@ -63,8 +63,8 @@ class BepConnection private constructor(
     receiveTimeout: Duration,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val input = DataInputStream(socket.inputStream.buffered())
-    private val output = DataOutputStream(socket.outputStream.buffered())
+    private val input = DataInputStream(socket.inputStream.buffered(STREAM_BUFFER_SIZE))
+    private val output = DataOutputStream(socket.outputStream.buffered(STREAM_BUFFER_SIZE))
     private val writeLock = Mutex()
     @Volatile private var clusterConfigSent = false
     @Volatile private var lastWriteNanos = System.nanoTime()
@@ -237,8 +237,26 @@ class BepConnection private constructor(
         // most 32 MiB, so 64 MiB fits what Syncthing sends without letting a peer make a phone allocate 500 MB.
         private const val MAX_MESSAGE_SIZE = 64 shl 20
         private const val MAX_REQUEST_SIZE = 32 shl 20
+        private const val STREAM_BUFFER_SIZE = 64 * 1024
+        private const val TLS_CONTEXT_CACHE_MAX = 8
 
         private val bc = BouncyCastleProvider()
+        private val jsse = BouncyCastleJsseProvider(bc)
+
+        private class TlsContextKey(
+            private val certDer: ByteArray,
+            private val keyDer: ByteArray,
+        ) {
+            private val hash = 31 * certDer.contentHashCode() + keyDer.contentHashCode()
+            override fun equals(other: Any?): Boolean =
+                other is TlsContextKey && certDer.contentEquals(other.certDer) && keyDer.contentEquals(other.keyDer)
+            override fun hashCode(): Int = hash
+        }
+
+        private val tlsContextCache = object : LinkedHashMap<TlsContextKey, SSLContext>(TLS_CONTEXT_CACHE_MAX, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TlsContextKey, SSLContext>?): Boolean =
+                size > TLS_CONTEXT_CACHE_MAX
+        }
 
         /** Connects to [address] and proves the peer is [expectedPeer] before anything is sent. */
         suspend fun dial(
@@ -345,14 +363,20 @@ class BepConnection private constructor(
         }
 
         internal fun tlsContext(identity: Identity): SSLContext {
+            val key = TlsContextKey(identity.certificate.encoded, identity.privateKey.encoded ?: ByteArray(0))
+            synchronized(tlsContextCache) {
+                tlsContextCache[key]?.let { return it }
+            }
             val keyStore = KeyStore.getInstance("PKCS12", bc).apply {
                 load(null, null)
                 setKeyEntry("device", identity.privateKey, CharArray(0), arrayOf(identity.certificate))
             }
-            val jsse = BouncyCastleJsseProvider(bc)
             val keyManagers = KeyManagerFactory.getInstance("PKIX", jsse).apply { init(keyStore, CharArray(0)) }.keyManagers
-            return SSLContext.getInstance(TLS_VERSION, jsse).apply {
+            val created = SSLContext.getInstance(TLS_VERSION, jsse).apply {
                 init(keyManagers, arrayOf(PinnedAfterHandshake), SecureRandom())
+            }
+            synchronized(tlsContextCache) {
+                return tlsContextCache.getOrPut(key) { created }
             }
         }
 

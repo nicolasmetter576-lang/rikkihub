@@ -109,14 +109,20 @@ interface DistillDao {
     suspend fun deleteBlob(blobId: String)
 
     @Query(
-        "SELECT EXISTS(SELECT 1 FROM distill_style WHERE template_snapshot_blob_id = :blobId OR supplement_blob_id = :blobId) " +
+        "SELECT EXISTS(SELECT 1 FROM distill_style WHERE template_snapshot_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_style WHERE supplement_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_block WHERE content_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_source WHERE content_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_version WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_template WHERE payload_blob_id = :blobId) " +
-            "OR EXISTS(SELECT 1 FROM distill_job WHERE source_blob_id = :blobId OR template_snapshot_blob_id = :blobId OR streaming_preview_blob_id = :blobId OR output_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job WHERE source_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job WHERE template_snapshot_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job WHERE streaming_preview_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job WHERE output_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job_preview WHERE preview_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_batch WHERE output_blob_id = :blobId) " +
-            "OR EXISTS(SELECT 1 FROM distill_candidate WHERE raw_text_blob_id = :blobId OR payload_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_candidate WHERE raw_text_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_candidate WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_operation WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_draft_recovery WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_material WHERE pre_refine_blob_id = :blobId) " +
@@ -540,6 +546,42 @@ interface DistillDao {
     @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC, rowid DESC LIMIT 1")
     suspend fun latestJobForStyle(styleId: String): DistillJobEntity?
 
+    @Query(
+        "SELECT id FROM distill_job WHERE style_id = :styleId " +
+            "ORDER BY created_at DESC, updated_at DESC, rowid DESC LIMIT 1"
+    )
+    fun observeLatestJobIdForStyle(styleId: String): Flow<String?>
+
+    @Query(
+        "SELECT id FROM distill_job WHERE style_id = :styleId " +
+            "ORDER BY created_at DESC, updated_at DESC, rowid DESC LIMIT 1"
+    )
+    suspend fun latestJobIdForStyle(styleId: String): String?
+
+    // ---- Job Streaming Previews ----
+
+    @Query("SELECT * FROM distill_job_preview WHERE job_id = :jobId LIMIT 1")
+    fun observeJobPreview(jobId: String): Flow<DistillJobPreviewEntity?>
+
+    @Query("SELECT * FROM distill_job_preview WHERE job_id = :jobId LIMIT 1")
+    suspend fun getJobPreview(jobId: String): DistillJobPreviewEntity?
+
+    @Query("SELECT * FROM distill_job_preview")
+    suspend fun listAllJobPreviews(): List<DistillJobPreviewEntity>
+
+    @Upsert
+    suspend fun upsertJobPreview(preview: DistillJobPreviewEntity)
+
+    @Query("DELETE FROM distill_job_preview WHERE job_id = :jobId")
+    suspend fun deleteJobPreview(jobId: String): Int
+
+    @Query(
+        "SELECT p.preview_blob_id FROM distill_job_preview p " +
+            "JOIN distill_job j ON j.id = p.job_id " +
+            "WHERE j.style_id = :styleId AND p.preview_blob_id != ''"
+    )
+    suspend fun listJobPreviewBlobIdsForStyle(styleId: String): List<String>
+
     @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC, rowid DESC")
     fun observeJobsForStyle(styleId: String): Flow<List<DistillJobEntity>>
 
@@ -627,6 +669,32 @@ interface DistillDao {
 
     @Query("SELECT * FROM distill_operation WHERE domain = :domain AND created_at < :olderThan")
     suspend fun listOperationsBefore(domain: String, olderThan: Long): List<DistillOperationEntity>
+
+    /**
+     * Batch-selects expired `style_update` receipt rows whose chunk payload can be safely pruned
+     * while strictly protecting any pending recovery key (stored either raw or with domain prefix).
+     */
+    @Query(
+        "SELECT * FROM distill_operation " +
+            "WHERE domain = '$DISTILL_OP_STYLE_UPDATE' " +
+            "AND updated_at < :cutoff " +
+            "AND payload_blob_id != '' " +
+            "AND operation_id NOT IN (" +
+            "SELECT pending_operation_id FROM distill_draft_recovery WHERE pending_operation_id IS NOT NULL" +
+            ") " +
+            "AND operation_id NOT IN (" +
+            "SELECT '$DISTILL_OP_STYLE_UPDATE:' || pending_operation_id FROM distill_draft_recovery WHERE pending_operation_id IS NOT NULL" +
+            ") " +
+            "ORDER BY updated_at ASC, rowid ASC " +
+            "LIMIT :limit"
+    )
+    suspend fun listPrunableStyleUpdateOperations(cutoff: Long, limit: Int): List<DistillOperationEntity>
+
+    @Query(
+        "UPDATE distill_operation SET payload_blob_id = '' " +
+            "WHERE operation_id = :operationId AND payload_blob_id = :expectedPayloadBlobId"
+    )
+    suspend fun clearOperationPayloadBlob(operationId: String, expectedPayloadBlobId: String): Int
 
     // ---- Draft recovery ----
 

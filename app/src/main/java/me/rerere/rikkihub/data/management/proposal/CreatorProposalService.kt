@@ -88,6 +88,14 @@ class CreatorProposalService(
     }
 
     internal suspend fun claimConfiguration(planned: Proposal): Proposal {
+        // Durable fences precede persisting APPLYING so a crash before coordinator.drive
+        // leaves fences.json on disk for cold-start fail-closed admission.
+        val snapshot = get(planned.proposalId)
+        check(snapshot.runId?.startsWith("config:") == true && snapshot.canonicalDigest == planned.canonicalDigest)
+        verifyDigest(snapshot)
+        if (snapshot.status != ProposalStatus.PENDING_APPROVAL)
+            throw ProposalServiceError.NotApplicableState(snapshot.proposalId, snapshot.status)
+        fences.install(snapshot.proposalId, snapshot.affectedRefs)
         val claimed = store.updateProposal(planned.proposalId) { current ->
             val proposal = checkNotNull(current)
             check(proposal.runId?.startsWith("config:") == true && proposal.canonicalDigest == planned.canonicalDigest)

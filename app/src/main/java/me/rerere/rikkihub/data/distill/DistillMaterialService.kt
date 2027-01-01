@@ -2249,24 +2249,23 @@ class DistillMaterialService(
     }
 
     suspend fun search(materialId: String, query: String): DistillMaterialMatches? = withContext(Dispatchers.IO) {
-        val row = dao.getMaterial(materialId) ?: return@withContext null
-        val text = read(row, 0, row.charLength) ?: return@withContext null
-        val sections = dao.listMaterialSections(materialId).map { it.section }
-        if (text.isEmpty() || sections.isEmpty() || query.isBlank()) {
-            return@withContext DistillMaterialMatches(emptyList(), truncated = false)
-        }
-        val matches = ArrayList<DistillMaterialMatch>()
-        var section = 0
-        var at = text.indexOf(query, ignoreCase = true)
-        while (at >= 0 && matches.size < MAX_MATCHES) {
-            while (section < sections.lastIndex && at >= sections[section].end) section++
-            val end = at + query.length
-            val from = DistillEditing.snapSurrogateOffset(text, maxOf(0, at - SNIPPET_BEFORE))
-            val to = DistillEditing.snapSurrogateOffset(text, minOf(text.length, end + SNIPPET_AFTER))
-            matches.add(DistillMaterialMatch(section, at, end, text.substring(from, to), at - from))
-            at = text.indexOf(query, end, ignoreCase = true)
-        }
-        DistillMaterialMatches(matches, truncated = at >= 0)
+        val snapshot = database.withTransaction {
+            val row = dao.getMaterial(materialId) ?: return@withTransaction null
+            val sections = dao.listMaterialSections(materialId).map { it.section }
+            row to sections
+        } ?: return@withContext null
+        val (row, sections) = snapshot
+        searchSlidingWindow(
+            store = store,
+            textFile = row.textFile,
+            charLength = row.charLength,
+            sections = sections,
+            query = query,
+            windowChars = SEARCH_WINDOW_CHARS,
+            maxMatches = MAX_MATCHES,
+            snippetBefore = SNIPPET_BEFORE,
+            snippetAfter = SNIPPET_AFTER,
+        )
     }
 
     /** Selected text of the first active material, or null when the style uses its pasted text. */
@@ -3266,9 +3265,95 @@ class DistillMaterialService(
 
     companion object {
         private const val MAX_MATCHES = 200
+        private const val SEARCH_WINDOW_CHARS = 131_072 // 256 KiB of UTF-16LE code units
         private const val STALE_IMPORT_MILLIS = 60L * 60 * 1000
         private const val SNIPPET_BEFORE = 20
         private const val SNIPPET_AFTER = 60
+
+        /**
+         * Sequential sliding-window search over a UTF-16LE material file, byte-for-byte equivalent
+         * to whole-book `indexOf(ignoreCase = true)` while bounding peak memory to ~256 KiB.
+         *
+         * Each window reads `[max(0, searchStart - snippetBefore - 1), min(totalLen, winEnd + query.length - 1 + snippetAfter + 1)]`
+         * aligned to surrogate-pair boundaries on both ends so matches straddling window seams and
+         * snippets ending/starting near surrogate pairs match the full-book oracle identically.
+         */
+        internal fun searchSlidingWindow(
+            store: DistillMaterialStore,
+            textFile: String,
+            charLength: Int,
+            sections: List<DistillMaterialSection>,
+            query: String,
+            windowChars: Int = SEARCH_WINDOW_CHARS,
+            maxMatches: Int = MAX_MATCHES,
+            snippetBefore: Int = SNIPPET_BEFORE,
+            snippetAfter: Int = SNIPPET_AFTER,
+        ): DistillMaterialMatches? {
+            require(windowChars > 0) { "windowChars must be positive" }
+            return store.withOpenTextFile(textFile) { fileChars, snap, readSlice ->
+                val totalLen = minOf(charLength.coerceAtLeast(0), fileChars)
+                if (totalLen <= 0 || sections.isEmpty() || query.isBlank() || query.length > totalLen) {
+                    return@withOpenTextFile DistillMaterialMatches(emptyList(), truncated = false)
+                }
+
+                val matches = ArrayList<DistillMaterialMatch>()
+                var section = 0
+                var nextAllowed = 0
+                var winStart = 0
+
+                while (winStart < totalLen) {
+                    val winEnd = minOf(totalLen.toLong(), winStart.toLong() + windowChars.toLong()).toInt()
+                    val searchStart = maxOf(winStart, nextAllowed)
+                    if (searchStart >= winEnd) {
+                        winStart = winEnd
+                        continue
+                    }
+
+                    // Include 1 extra code unit on each side before surrogate-aligning so
+                    // DistillEditing.snapSurrogateOffset sees the exact neighbor chars of rawFrom/rawTo.
+                    val rawReadStart = maxOf(0, searchStart - snippetBefore - 1)
+                    val rawReadEnd = minOf(
+                        totalLen.toLong(),
+                        (winEnd - 1).toLong() + query.length.toLong() + snippetAfter.toLong() + 1L,
+                    ).toInt()
+                    val readStart = snap(rawReadStart, false).coerceIn(0, searchStart)
+                    val readEnd = snap(rawReadEnd, true).coerceIn(readStart, totalLen)
+                    val window = readSlice(readStart, readEnd)
+
+                    var localFrom = searchStart - readStart
+                    while (localFrom <= window.length - query.length) {
+                        val localAt = window.indexOf(query, startIndex = localFrom, ignoreCase = true)
+                        if (localAt < 0) break
+                        val globalAt = readStart + localAt
+                        if (globalAt >= winEnd) break
+                        if (matches.size >= maxMatches) {
+                            return@withOpenTextFile DistillMaterialMatches(matches, truncated = true)
+                        }
+                        while (section < sections.lastIndex && globalAt >= sections[section].end) section++
+                        val globalEnd = globalAt + query.length
+                        val rawFromGlobal = maxOf(0, globalAt - snippetBefore)
+                        val rawToGlobal = minOf(totalLen, globalEnd + snippetAfter)
+                        val snappedFromLocal = DistillEditing.snapSurrogateOffset(window, rawFromGlobal - readStart)
+                        val snappedToLocal = DistillEditing.snapSurrogateOffset(window, rawToGlobal - readStart)
+                        val snappedFromGlobal = readStart + snappedFromLocal
+                        matches.add(
+                            DistillMaterialMatch(
+                                section = section,
+                                start = globalAt,
+                                end = globalEnd,
+                                snippet = window.substring(snappedFromLocal, snappedToLocal),
+                                snippetStart = globalAt - snappedFromGlobal,
+                            ),
+                        )
+                        nextAllowed = globalEnd
+                        if (nextAllowed >= winEnd) break
+                        localFrom = nextAllowed - readStart
+                    }
+                    winStart = winEnd
+                }
+                DistillMaterialMatches(matches, truncated = false)
+            }
+        }
         private const val PREVIEW_CHARS = 40
         private const val PLAIN_SEGMENT_CHARS = 10_000
         private const val MAX_SAMPLE_COUNT = 500

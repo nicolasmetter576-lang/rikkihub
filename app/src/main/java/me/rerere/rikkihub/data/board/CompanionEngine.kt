@@ -329,9 +329,21 @@ class CompanionEngine(
     private suspend fun inboxPreviews(key: String) =
         dao.observeInboxPreviews(key, CompanionRoute.INBOX_PREVIEW_CHARS + 1).first()
 
+    internal data class InboxSource(
+        val rows: List<BoardStewardInboxEntity>,
+        val cursor: BoardStewardEntity?,
+    )
+
+    internal fun inboxSource(key: String): Flow<InboxSource> =
+        combine(
+            dao.observeInboxPreviews(key, CompanionRoute.INBOX_PREVIEW_CHARS + 1),
+            dao.observeSteward(key),
+            ::InboxSource,
+        ).distinctUntilChanged()
+
     internal fun observeInbox(route: CompanionRoute): Flow<List<CompanionRoute.InboxItem>> =
-        combine(dao.observeInboxPreviews(route.key, CompanionRoute.INBOX_PREVIEW_CHARS + 1), dao.observeSteward(route.key)) { rows, cursor ->
-            route.inbox(rows, cursor)
+        inboxSource(route.key).map { source ->
+            if (source.rows.isEmpty()) emptyList() else route.inbox(source.rows, source.cursor)
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     internal suspend fun inboxOriginal(conversationId: Uuid, id: String): String? {

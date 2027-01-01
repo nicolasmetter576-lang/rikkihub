@@ -1,6 +1,12 @@
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
 import { useEditorDialogViewport, useWorkspaceEditorSession, WorkspaceEditorDialogFooter } from "@overlay/components/workspace/use-workspace-editor-session";
-import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
+import { LazyBoundary, LazyLoadingFallback } from "~/components/lazy-boundary";
+
+const WorkspaceTextEditor = React.lazy(() =>
+  import("@overlay/components/workspace/workspace-text-editor").then((m) => ({
+    default: m.WorkspaceTextEditor,
+  })),
+);
 import type { WorkspaceDeviceFileContent } from "@overlay/types/workspace";
 import * as React from "react";
 
@@ -263,19 +269,26 @@ export function WorkspaceDevicePanel({
             </details>
           </DialogHeader>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            <WorkspaceTextEditor
-              workspaceSession={session}
-              readingKey={JSON.stringify([workspaceId, editorTarget?.mount.id, editorTarget?.mount.viewToken, editorTarget?.file.path])}
-              readingScene={session.editable ? "edit" : "preview"}
-              key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`}
-              value={session.source}
-              onChange={value => session.change(value)}
-              readOnly={!session.editable || !session.revision}
-              fileName={editorTarget?.file.path}
-              tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`}
-              documentLimit="device"
-              className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
-            />
+            {editorTarget !== null ? (
+              <LazyBoundary
+                resetKey={`${workspaceId}:${editorTarget.mount.id}:${editorTarget.file.path}`}
+                fallback={<LazyLoadingFallback />}
+              >
+                <WorkspaceTextEditor
+                  workspaceSession={session}
+                  readingKey={JSON.stringify([workspaceId, editorTarget?.mount.id, editorTarget?.mount.viewToken, editorTarget?.file.path])}
+                  readingScene={session.editable ? "edit" : "preview"}
+                  key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`}
+                  value={session.source}
+                  onChange={value => session.change(value)}
+                  readOnly={!session.editable || !session.revision}
+                  fileName={editorTarget?.file.path}
+                  tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`}
+                  documentLimit="device"
+                  className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
+                />
+              </LazyBoundary>
+            ) : null}
           </div>
           <WorkspaceEditorDialogFooter
             session={session}

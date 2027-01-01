@@ -62,22 +62,31 @@ class ModelsDevUpdater(
 
     suspend fun refresh(): Status = refresh(automatic = false)
 
+    private fun isAutoRefreshDue(now: Long): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastAttemptAt = prefs.getLong(KEY_LAST_ATTEMPT_AT_MS, Long.MIN_VALUE)
+        return lastAttemptAt == Long.MIN_VALUE ||
+            now < lastAttemptAt ||
+            now - lastAttemptAt >= AUTO_REFRESH_INTERVAL_MS
+    }
+
     private suspend fun refresh(automatic: Boolean): Status = withContext(Dispatchers.IO) {
-        // Resolve the old lazy loader before publishing a new catalog or changing its status.
-        ModelRegistry.catalogSize
+        if (automatic && !isAutoRefreshDue(System.currentTimeMillis())) {
+            return@withContext state.value
+        }
         if (!updateLock.tryLock()) return@withContext updateLock.withLock { state.value }
         try {
             if (automatic) {
-                val prefs = context.getSharedPreferences("models_dev", Context.MODE_PRIVATE)
                 val now = System.currentTimeMillis()
-                val lastAttemptAt = prefs.getLong(KEY_LAST_ATTEMPT_AT_MS, Long.MIN_VALUE)
-                val due = lastAttemptAt == Long.MIN_VALUE ||
-                    now < lastAttemptAt ||
-                    now - lastAttemptAt >= AUTO_REFRESH_INTERVAL_MS
-                if (!due) return@withContext state.value
+                if (!isAutoRefreshDue(now)) return@withContext state.value
                 // 失败也按本次尝试计入 4 小时节流，仍允许用户在设置中手动重试。
-                prefs.edit().putLong(KEY_LAST_ATTEMPT_AT_MS, now).apply()
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_LAST_ATTEMPT_AT_MS, now)
+                    .apply()
             }
+            // Resolve the old lazy loader before publishing a new catalog or changing its status.
+            ModelRegistry.catalogSize
             state.value = state.value.copy(refreshing = true, failed = false)
             val request = Request.Builder().url("https://models.dev/api.json")
                 .header("Accept", "application/json")
@@ -123,6 +132,7 @@ class ModelsDevUpdater(
 
     private companion object {
         const val TAG = "ModelsDevUpdater"
+        const val PREFS_NAME = "models_dev"
         const val KEY_LAST_ATTEMPT_AT_MS = "last_attempt_at_ms"
         const val AUTO_REFRESH_INTERVAL_MS = 4L * 60 * 60 * 1000
         const val MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024

@@ -7,7 +7,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.serialization.json.Json
 import android.content.Context
+import me.rerere.rikkihub.AppForegroundSignal
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.RikkihubApp
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.fonts.FontDownloadService
 import me.rerere.rikkihub.data.fonts.okHttpFontFetcher
@@ -87,6 +89,10 @@ val appModule = module {
     }
 
     single {
+        AppForegroundSignal()
+    }
+
+    single {
         TranslatorDraftStore(
             context = get(),
             appScope = get(),
@@ -118,7 +124,11 @@ val appModule = module {
     }
 
     single {
-        AcpSessionManager(get(), get(), get(), get(), get(), get())
+        AcpSessionManager(get(), get(), get(), get(), get(), get()).also { manager ->
+            get<AppForegroundSignal>().attachForeground { inForeground ->
+                manager.onAppBackgroundChanged(!inForeground)
+            }
+        }
     }
 
     single {
@@ -314,7 +324,7 @@ val appModule = module {
 
     single { me.rerere.rikkihub.data.projects.ProjectStore(get(), get(), get(), get<AppScope>()) }
     single { me.rerere.rikkihub.data.board.WorkLedger(get()) }
-    single(createdAtStart = true) { me.rerere.rikkihub.data.vault.WorkVault(get(), get(), get()) }
+    single { me.rerere.rikkihub.data.vault.WorkVault(get(), get(), get()) }
     single { get<ChatToolFactory>().approvals }
     single {
         ChatToolFactory(
@@ -390,6 +400,7 @@ val appModule = module {
     single {
         val context = get<android.content.Context>()
         val mutationRuntime = me.rerere.rikkihub.data.mutation.MutationRuntime.forContext(context)
+        val startupFences = (context.applicationContext as? RikkihubApp)?.startupFences
         val scope = this
         me.rerere.rikkihub.data.management.runtime.ManagementRuntime(
             root = java.io.File(context.noBackupFilesDir, "management"),
@@ -412,6 +423,8 @@ val appModule = module {
             cipher = me.rerere.rikkihub.data.management.recovery.AesGcmPayloadCipher.android(),
             mutationAccepted = { me.rerere.rikkihub.data.management.runtime.ManagementReadiness.mutationBaseAccepted },
             definitionVersion = { me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.DEFINITION_VERSION },
+            sharedFenceStore = startupFences?.fenceStore,
+            sharedFences = startupFences?.fences,
         )
     }
 
@@ -514,7 +527,11 @@ val appModule = module {
             stewards = get(),
             work = get<me.rerere.rikkihub.data.db.AppDatabase>().workDao(),
             appScope = get(),
-        )
+        ).also { host ->
+            get<AppForegroundSignal>().attachForeground { inForeground ->
+                host.onAppBackgroundChanged(!inForeground)
+            }
+        }
     }
 
     single { me.rerere.rikkihub.data.board.BoardTemplates(get()) }

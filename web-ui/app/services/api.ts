@@ -83,37 +83,180 @@ const kyInstance = ky.create({
   },
 });
 
+async function handleHttpResponseError(
+  response: Response,
+  requestUrl: string,
+  fallbackMessage: string,
+  generation: number,
+): Promise<never> {
+  let errorData: ErrorResponse | undefined;
+  try {
+    errorData = await response.json();
+  } catch {
+    // Ignore JSON parse error
+  }
+  const code = errorData?.code ?? response.status;
+  const message = errorData?.error ?? fallbackMessage;
+  const isAuthTokenEndpoint = new URL(requestUrl, "http://localhost").pathname.endsWith(
+    "/api/auth/token",
+  );
+  const isAuthDisabled =
+    typeof errorData?.errorCode === "string" &&
+    WEB_AUTH_CLOSED_ERROR_CODES.has(errorData.errorCode);
+  if (!isAuthTokenEndpoint && (isAuthDisabled || code === 401)) {
+    dispatchWebAuthRequired({ message, code, disabled: isAuthDisabled }, generation);
+  }
+  throw new ApiError(
+    message,
+    code,
+    typeof errorData?.errorCode === "string" ? errorData.errorCode : undefined,
+    errorData && typeof errorData === "object"
+      ? (errorData as unknown as Record<string, unknown>)
+      : undefined,
+  );
+}
+
 async function handleError(error: unknown): Promise<never> {
   if (error instanceof HTTPError) {
     const { response } = error;
-    let errorData: ErrorResponse | undefined;
-    try {
-      errorData = await response.json();
-    } catch {
-      // Ignore JSON parse error
-    }
-    const code = errorData?.code ?? response.status;
-    const message = errorData?.error ?? error.message;
-    const isAuthTokenEndpoint = new URL(error.request.url).pathname.endsWith("/api/auth/token");
-    const isAuthDisabled =
-      typeof errorData?.errorCode === "string" &&
-      WEB_AUTH_CLOSED_ERROR_CODES.has(errorData.errorCode);
-    if (!isAuthTokenEndpoint && (isAuthDisabled || code === 401)) {
-      dispatchWebAuthRequired(
-        { message, code, disabled: isAuthDisabled },
-        error.options.context.webLoginGeneration as number,
-      );
-    }
-    throw new ApiError(
-      message,
-      code,
-      typeof errorData?.errorCode === "string" ? errorData.errorCode : undefined,
-      errorData && typeof errorData === "object"
-        ? (errorData as unknown as Record<string, unknown>)
-        : undefined,
+    return handleHttpResponseError(
+      response,
+      error.request.url,
+      error.message,
+      error.options.context.webLoginGeneration as number,
     );
   }
   throw error;
+}
+
+export interface ConditionalJsonResponse<T> {
+  status: number;
+  notModified: boolean;
+  etag: string | null;
+  data: T | null;
+  loginGeneration: number;
+}
+
+export interface CachedSettingsSnapshot<T = unknown> {
+  data: T;
+  etag: string | null;
+  loginGeneration: number;
+}
+
+/**
+ * Performs a GET request that preserves HTTP status and ETag so callers (such as
+ * `/api/settings/snapshot`) can handle `304 Not Modified` before error handling and
+ * JSON parsing while preserving the unified HTTP error and 401 auth-required pipeline.
+ */
+export async function getConditionalJson<T>(
+  url: string,
+  options?: Options & { ifNoneMatch?: string | null },
+): Promise<ConditionalJsonResponse<T>> {
+  const generation = webLoginGeneration;
+  const { ifNoneMatch, headers: rawHeaders, ...restOptions } = options ?? {};
+  const headers = new Headers(rawHeaders as HeadersInit | undefined);
+  if (ifNoneMatch) {
+    headers.set("If-None-Match", ifNoneMatch);
+  }
+  try {
+    const response = await kyInstance.get(url, {
+      ...restOptions,
+      headers,
+      throwHttpErrors: false,
+    });
+    if (response.status === 304) {
+      return {
+        status: 304,
+        notModified: true,
+        etag: response.headers.get("etag") ?? ifNoneMatch ?? null,
+        data: null,
+        loginGeneration: generation,
+      };
+    }
+    if (!response.ok) {
+      const requestUrl = response.url || `http://localhost/api/${url.replace(/^\/+/, "")}`;
+      return handleHttpResponseError(
+        response,
+        requestUrl,
+        `Request failed with status code ${response.status}`,
+        generation,
+      );
+    }
+    const data = (await response.json()) as T;
+    return {
+      status: response.status,
+      notModified: false,
+      etag: response.headers.get("etag"),
+      data,
+      loginGeneration: generation,
+    };
+  } catch (error) {
+    return handleError(error);
+  }
+}
+
+/**
+ * Fetches `/api/settings/snapshot` with strong-ETag revalidation.
+ *
+ * - Attaches `If-None-Match` ONLY when a local snapshot exists for the current
+ *   `webLoginGeneration` and carries an ETag.
+ * - On `304 Not Modified`, reuses the local snapshot when present; if no local
+ *   entity is available (or auth generation advanced), performs one unconditional
+ *   re-fetch without `If-None-Match`.
+ */
+export async function fetchSettingsSnapshot<T = unknown>(
+  cached: CachedSettingsSnapshot<T> | null,
+  options?: Options,
+  fetcher: typeof getConditionalJson = getConditionalJson,
+): Promise<{ data: T; etag: string | null; fromCache: boolean; loginGeneration: number }> {
+  const canValidate =
+    cached !== null &&
+    cached.loginGeneration === webLoginGeneration &&
+    typeof cached.etag === "string" &&
+    cached.etag.length > 0;
+
+  const first = await fetcher<T>("settings/snapshot", {
+    timeout: false,
+    retry: 0,
+    cache: "no-store",
+    ...options,
+    ifNoneMatch: canValidate ? cached.etag : null,
+  });
+
+  if (first.notModified) {
+    if (canValidate && cached !== null && first.loginGeneration === cached.loginGeneration) {
+      return {
+        data: cached.data,
+        etag: first.etag ?? cached.etag,
+        fromCache: true,
+        loginGeneration: first.loginGeneration,
+      };
+    }
+    // Received 304 without a reusable local entity: unconditionally re-fetch once.
+    const retry = await fetcher<T>("settings/snapshot", {
+      timeout: false,
+      retry: 0,
+      cache: "no-store",
+      ...options,
+      ifNoneMatch: null,
+    });
+    if (retry.notModified || retry.data === null) {
+      throw new ApiError("Settings snapshot returned 304 without body", 304);
+    }
+    return {
+      data: retry.data,
+      etag: retry.etag,
+      fromCache: false,
+      loginGeneration: retry.loginGeneration,
+    };
+  }
+
+  return {
+    data: first.data as T,
+    etag: first.etag,
+    fromCache: false,
+    loginGeneration: first.loginGeneration,
+  };
 }
 
 export function onWebAuthRequired(

@@ -1,8 +1,13 @@
 package me.rerere.rikkihub
 
+import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewTreeObserver
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.rikkihub.data.ai.GenerationDiagnostics
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
@@ -13,6 +18,7 @@ import androidx.compose.runtime.Composer
 import androidx.compose.runtime.tooling.ComposeStackTraceMode
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -22,17 +28,25 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.tools.markStaleRunningSubagentLogs
+import me.rerere.rikkihub.data.cli.cliProvider
 import me.rerere.rikkihub.data.files.FileFolders
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
@@ -42,14 +56,17 @@ import me.rerere.rikkihub.utils.AndroidImageCodec
 import me.rerere.rikkihub.utils.appTempFolder
 import me.rerere.rikkihub.di.appModule
 import me.rerere.rikkihub.di.dataSourceModule
+import me.rerere.rikkihub.di.newChildClient
 import me.rerere.rikkihub.di.repositoryModule
 import me.rerere.rikkihub.di.viewModelModule
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.ReadingFiles
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.management.runtime.ManagementStartupFences
 import me.rerere.rikkihub.data.sync.BackupManager
 import me.rerere.rikkihub.data.sync.LocalSnapshotScheduler
 import me.rerere.rikkihub.data.sync.LocalSnapshotStore
+import me.rerere.rikkihub.data.sync.PendingRestore
 import me.rerere.rikkihub.data.sync.RestoreFailedException
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.service.WebServerController
@@ -91,6 +108,8 @@ import okhttp3.OkHttpClient
 private const val TAG = "RikkihubApp"
 private const val COIL_MEMORY_CACHE_BYTES = 40L * 1024 * 1024
 private const val COIL_DISK_CACHE_BYTES = 128L * 1024 * 1024
+private const val FIRST_FRAME_FALLBACK_MS = 2_000L
+private const val LOW_PRIORITY_MAINTENANCE_DELAY_MS = 1_500L
 
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
@@ -104,8 +123,17 @@ const val BACKGROUND_SHELL_NOTIFICATION_CHANNEL_ID = "background_shell"
 const val LAN_SYNC_NOTIFICATION_CHANNEL_ID = "lan_sync"
 
 class RikkihubApp : Application(), SingletonImageLoader.Factory {
+    internal var startupFences: ManagementStartupFences? = null
+        private set
+
+    private val firstFrameSignal = CompletableDeferred<Unit>()
+
     override fun onCreate() {
         super.onCreate()
+        val startupWallClockMs = System.currentTimeMillis()
+        val processStartMs = startupWallClockMs - (
+            android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+        )
         PlatformImageCodecs.install(AndroidImageCodec)
         // 关闭 Compose 智能选择：ColorOS 的 TextClassifier 会把长按的词异步扩成整句，
         // 之后系统浮动工具栏只剩「全选」、没有「复制」。必须在任何 Compose 内容组合前设置。
@@ -113,32 +141,67 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // 「记录请求」开关（默认开启）在任何网络请求之前恢复用户的选择
         me.rerere.rikkihub.data.ai.RequestLoggingPreference.restore(this)
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
-        // Restore files and settings before eager Koin singletons or workers can access them.
-        try {
-            val restored = runBlocking(Dispatchers.IO) {
-                BackupManager.applyPendingRestore(this@RikkihubApp, JsonInstant)
+
+        // Phase A: Constant-time NOFOLLOW probe for pending backup restore before any Koin/DB/DataStore consumer.
+        val pendingBackupProbe = PendingRestore.probePending(noBackupFilesDir)
+        val needsBackupStaleCleanup = when (pendingBackupProbe) {
+            PendingRestore.PendingProbeResult.ROOT_ABSENT -> false
+            PendingRestore.PendingProbeResult.PENDING_ABSENT -> true
+            PendingRestore.PendingProbeResult.PRESENT,
+            PendingRestore.PendingProbeResult.UNCERTAIN_OR_INVALID -> {
+                try {
+                    val restored = runBlocking(Dispatchers.IO) {
+                        BackupManager.applyPendingRestore(this@RikkihubApp, JsonInstant)
+                    }
+                    if (restored) {
+                        Log.i(TAG, "Pending backup restore committed")
+                    }
+                } catch (e: RestoreFailedException) {
+                    Log.e(TAG, "Backup restore rolled back", e)
+                }
+                false
             }
-            if (restored) {
-                Log.i(TAG, "Pending backup restore committed")
-            }
-        } catch (e: RestoreFailedException) {
-            Log.e(TAG, "Backup restore rolled back", e)
         }
-        // Recover any temporary shared-rootfs clone source permission widenings before Koin or PRoot starts.
-        try {
-            val report = runBlocking(Dispatchers.IO) {
-                me.rerere.workspace.WorkspaceRootfsCloneRecovery.recoverIfNeeded(filesDir.canonicalFile)
+
+        // Phase B: Constant-time NOFOLLOW probe for shared-rootfs clone permission journal before Koin or PRoot.
+        when (me.rerere.workspace.WorkspaceRootfsCloneRecovery.probePending(filesDir)) {
+            me.rerere.workspace.WorkspaceRootfsCloneRecovery.ClonePermissionProbe.ABSENT -> {
+                me.rerere.workspace.WorkspaceRootfsCloneRecovery.resetStartupDiagnosticsForFastPath()
             }
-            if (report.hadPendingRecords) {
-                Log.i(
-                    TAG,
-                    "Clone source permission recovery: restored=${report.restoredCount}, quarantineShared=${report.quarantineShared}",
-                )
+            me.rerere.workspace.WorkspaceRootfsCloneRecovery.ClonePermissionProbe.PRESENT,
+            me.rerere.workspace.WorkspaceRootfsCloneRecovery.ClonePermissionProbe.INVALID_OR_ERROR -> {
+                try {
+                    val report = runBlocking(Dispatchers.IO) {
+                        me.rerere.workspace.WorkspaceRootfsCloneRecovery.recoverIfNeeded(filesDir.canonicalFile)
+                    }
+                    if (report.hadPendingRecords) {
+                        Log.i(
+                            TAG,
+                            "Clone source permission recovery: restored=${report.restoredCount}, quarantineShared=${report.quarantineShared}",
+                        )
+                    }
+                } catch (e: Throwable) {
+                    me.rerere.workspace.WorkspaceRootfsCloneRecovery.markStartupRecoveryError(e)
+                    Log.e(TAG, "Clone source permission recovery failed", e)
+                }
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Clone source permission recovery failed", e)
         }
+
+        // Phase C: Install lightweight fail-closed management fence admission BEFORE startKoin so
+        // ordinary Settings writes are protected without pulling ManagementRuntime or Room on Main.
+        startupFences = ManagementStartupFences.installBeforeKoin(
+            mutationRuntime = MutationRuntime.forContext(this),
+            managementRoot = File(noBackupFilesDir, "management"),
+        )
+
         me.rerere.rikkihub.service.ContextJournal.install(this)
+        // Create notification channels BEFORE startKoin so eager ChatNotificationManager never races channels.
+        this.createNotificationChannel()
+        CrashHandler.install(this)
+        // halt() bypasses crash handlers, so toMutableStateFlow records a marker file first.
+        fatalHaltMarkerFile = File(noBackupFilesDir, "fatal-flow-halt.marker")
+        registerFirstFrameTrigger()
+
         startKoin {
             androidLogger()
             androidContext(this@RikkihubApp)
@@ -148,223 +211,308 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         get<SettingsStore>().onDedicatedAvatarsReleased = { removed ->
             get<FilesManager>().releaseDedicatedAvatarPaths(removed, reason = "settings-avatar-change")
         }
-        startManagementRecovery()
         me.rerere.rikkihub.service.ContextMaintenance.install(this, get<AppScope>())
         ModelRegistry.installCatalog(get<ModelsDevUpdater>()::loadInitial)
-        // Pending restore is installed before Koin or this asynchronous package prewarm.
-        prewarmBuiltinSkills()
-        this.createNotificationChannel()
         get<AssistiveKeepAliveCoordinator>()
-
-        // install crash handler
-        CrashHandler.install(this)
-
-        // halt() bypasses crash handlers, so toMutableStateFlow records a marker file first.
-        fatalHaltMarkerFile = File(noBackupFilesDir, "fatal-flow-halt.marker")
-
-        // delete temp files
-        deleteTempFiles()
-
-        // cleanup stale tool output files
-        cleanupToolOutputs()
-
-        // 子代理日志目录不随启动清空 (重启后仍可阅读历史运行过程),
-        // 只把进程被杀前仍是 running 的日志收尾为 interrupted
-        markStaleSubagentLogs()
-
-        // Sequentially clean workspace temp dirs -> recover runtime transactions & check integrity -> start WebServer
-        // so cleanupAllTempDirs never races against early PRoot launches or Web endpoints.
-        startWorkspaceBootstrapAndWebServer()
-
-        get<me.rerere.rikkihub.data.lansync.LanSyncManager>().start()
-
-        // xdg-open inside workspaces (e.g. agy sign-in) opens links in the browser through this
-        get<me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener>().start()
-
-        // sync upload files to DB
-        syncManagedFiles()
-
-        // board images whose board went with its conversation (database cascade)
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching { get<me.rerere.rikkihub.data.repository.BoardRepository>().sweepOrphanAssets() }
-        }
-
-        // distill covers & crashed temp files not referenced by any live/soft-deleted style, version, or active pin;
-        // also reconcile any in-flight distill jobs left by a dead process or backup restore (never auto-retry).
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                val repository = get<me.rerere.rikkihub.data.distill.DistillRepository>()
-                val backupManager = get<BackupManager>()
-                get<me.rerere.rikkihub.data.distill.DistillCoverStore>().sweepOrphans(
-                    collectReferencedCoverIds = repository::referencedCoverIds,
-                    canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
-                )
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill cover orphan sweep failed", it)
-            }
-            runCatching {
-                val backupManager = get<BackupManager>()
-                get<me.rerere.rikkihub.data.distill.DistillMaterialService>().cleanUp(
-                    canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
-                )
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill material cleanup failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillMarkdownService>().cleanUpExports()
-                val stalePdfTempCutoff = System.currentTimeMillis() - 60L * 60 * 1000
-                File(cacheDir, "distill-pdf").listFiles().orEmpty()
-                    .filter { it.lastModified() < stalePdfTempCutoff }
-                    .forEach { it.deleteRecursively() }
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill export/temp cache cleanup failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillRepository>().reconcilePublications()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill publication recovery failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill job startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillSelectionService>().reconcileOrphanedWorks()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill selection startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillTrialService>().reconcile()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill trial startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillRefineService>().reconcileOrphanedWork()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill refine startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillPdfService>().reconcileInterruptedPages()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill PDF startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillAdjustmentService>().reconcileOrphanedWorks()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill adjustment startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillFurnaceService>().reconcile()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill furnace startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillSessionService>().reconcile()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill session startup reconciliation failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkihub.data.distill.DistillRepository>()
-                    .purgeFurnaceTrash(System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(30))
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Distill furnace trash cleanup failed", it)
-            }
-        }
-
-        // 用量统计：订阅类提供商的额度读数在后台记录，有新用量时自动刷新额度
-        runCatching {
-            val quotaTracker = get<me.rerere.rikkihub.data.ai.QuotaTracker>()
-            get<me.rerere.rikkihub.data.ai.UsageRecorder>().onAccountUsage = quotaTracker::onAccountUsage
-            get<me.rerere.rikkihub.data.ai.UsageRecorder>().onQuotaReadings = quotaTracker::onRequestQuota
-            get<me.rerere.rikkihub.data.ai.UsageRecorder>().spendGuard = me.rerere.rikkihub.data.ai.ProviderSpendGuard(
-                context = this@RikkihubApp,
-                settingsStore = get(),
-                stats = get(),
-                eventBus = get(),
-            )
-            quotaTracker.start()
-        }.onFailure { Log.e(TAG, "Failed to start quota tracking", it) }
-
-        // 酒馆引擎的分词器首次计数要加载编码表（约 1 秒），启动时在后台预热，免得第一次发消息时卡一下
-        get<AppScope>().launch(Dispatchers.Default) { runCatching { get<me.rerere.rikkihub.data.ai.tavern.TavernRuntime>().warmUp() } }
-
-        // 接管上次进程被杀时还没跑完的媒体生成
-        resumeMediaCreations()
-
-        // 记忆库做梦：切到后台时立即整理，启动时补上次没整理完的对话
-        resumeMemoryConsolidation()
-
-        // claudelife：settingsFlow 就绪后订阅全局保活配置与设置变化（关闭即停、
-        // 间隔/上限重算、上下文复核）；幂等。保活任务只在真实请求开始侧建立，进程死即全停。
-        startClaudeLife()
-
-        // Increment launch count
-        incrementLaunchCount()
-
         // 自动本地快照调度（仅在前台窗口延迟触发）
         get<LocalSnapshotScheduler>().start()
+        // Process lifecycle & network signal bridge (does NOT eagerly pull AcpSessionManager/BoardAgyHost/McpManager/CodexSockets).
+        installProcessLifecycleObservers()
+        startClaudeLife()
+        incrementLaunchCount()
+
+        // ---- Immediate async IO stage (tasks with explicit startup readiness / recovery contracts) ----
+        startManagementRecovery()
+        // Pending restore is installed before Koin or this asynchronous package prewarm.
+        prewarmBuiltinSkills()
+        // Sequentially ensure WorkspaceUrlOpener -> BackgroundShellManager -> WorkspaceRepository.checkIntegrity ->
+        // temp cleanup -> DraftHandoffStore -> migrateSubagentDefaults -> WebServer.
+        val workspaceBootstrapJob = startWorkspaceBootstrapAndWebServer()
+        get<me.rerere.rikkihub.data.lansync.LanSyncManager>().start()
+        // Distill Stage 1: strictly serial 9 visible-state recoveries (ALWAYS before the 4 maintenance cleanups).
+        val distillRecoveryJob = startDistillVisibleRecovery()
+        // 接管上次进程被杀时还没跑完的媒体生成
+        resumeMediaCreations()
+        // 启动时补上次没整理完的记忆库对话
+        resumeMemoryConsolidationPending()
+
+        // ---- Post-first-frame stages (with 2s fallback when launched headless without an Activity) ----
+        schedulePostFirstFrameWarmups()
+        scheduleLowPriorityMaintenance(
+            startupWallClockMs = startupWallClockMs,
+            processStartMs = processStartMs,
+            needsBackupStaleCleanup = needsBackupStaleCleanup,
+            workspaceBootstrapJob = workspaceBootstrapJob,
+            distillRecoveryJob = distillRecoveryJob,
+        )
 
         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
     }
 
-    private fun startWorkspaceBootstrapAndWebServer() {
-        get<AppScope>().launch(Dispatchers.IO) {
-            // Cold-start background PRoot orphan recovery MUST run before any temp cleanup or integrity checks
-            // so guest-tmp/rikkihub/background mountpoints and proc checks are never raced.
-            runCatching {
-                get<me.rerere.rikkihub.service.BackgroundShellManager>().recoverOnStartup()
-            }.onFailure {
-                Log.e(TAG, "recoverBackgroundShellOnStartup failed", it)
-            }
-            // Recover runtime transactions & integrity BEFORE temp directory cleanup; checkIntegrity() already
-            // runs recoverTransactionsOnStartup() as step 1. Skip temp cleanup if recovery failed.
-            val integrityRecovered = runCatching {
-                get<WorkspaceRepository>().checkIntegrity()
-            }.onFailure {
-                Log.e(TAG, "checkWorkspaceIntegrity failed", it)
-            }.isSuccess
-            if (integrityRecovered) {
-                val sharedQuarantined = me.rerere.workspace.WorkspaceRootfsCloneRecovery.lastStartupQuarantineShared
-                runCatching {
-                    get<WorkspaceManager>().cleanupAllTempDirs(skipShared = sharedQuarantined)
-                    if (!sharedQuarantined) {
-                        get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>().cleanupSharedCliTempOnStartup()
-                    }
-                }.onFailure {
-                    Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
+    private fun registerFirstFrameTrigger() {
+        val completed = AtomicBoolean(false)
+        val callback = object : ActivityLifecycleCallbacks {
+            private fun markDrawn() {
+                if (completed.compareAndSet(false, true)) {
+                    unregisterActivityLifecycleCallbacks(this)
+                    firstFrameSignal.complete(Unit)
                 }
             }
-            // 等着被接收的草稿要从启动起就占住附件
-            get<me.rerere.rikkihub.data.repository.DraftHandoffStore>()
-            runCatching {
-                get<SettingsStore>().migrateSubagentDefaults(get<WorkspaceRepository>())
-            }.onFailure { Log.e(TAG, "Could not migrate workspace delegation defaults", it) }
-            startWebServerIfEnabled()
+
+            override fun onActivityResumed(activity: Activity) {
+                val decor = activity.window?.decorView
+                if (decor == null) {
+                    markDrawn()
+                    return
+                }
+                val handler = Handler(Looper.getMainLooper())
+                val listener = object : ViewTreeObserver.OnDrawListener {
+                    override fun onDraw() {
+                        handler.post {
+                            runCatching {
+                                val vto = decor.viewTreeObserver
+                                if (vto.isAlive) vto.removeOnDrawListener(this)
+                            }
+                            markDrawn()
+                        }
+                    }
+                }
+                val vto = decor.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.addOnDrawListener(listener)
+                } else {
+                    markDrawn()
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        }
+        registerActivityLifecycleCallbacks(callback)
+    }
+
+    private suspend fun awaitFirstFrameOrFallback() {
+        withTimeoutOrNull(FIRST_FRAME_FALLBACK_MS) {
+            firstFrameSignal.await()
         }
     }
 
-    private fun startManagementRecovery() {
-        val runtime = get<me.rerere.rikkihub.data.management.runtime.ManagementRuntime>()
-        try {
-            kotlinx.coroutines.runBlocking(Dispatchers.IO) { runtime.installStartupProtection() }
-        } catch (failure: Exception) {
-            // Fences that cannot be read keep management writes closed (ensureStarted retries).
-            Log.e(TAG, "Management fence restore failed", failure)
+    private fun startDistillVisibleRecovery(): Job = get<AppScope>().launch(Dispatchers.IO) {
+        // 9 visible-state recoveries in exact relative order; NEVER call purgeExpiredSoftDeletedStyles on startup.
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillRepository>().reconcilePublications()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill publication recovery failed", it)
         }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill job startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillSelectionService>().reconcileOrphanedWorks()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill selection startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillTrialService>().reconcile()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill trial startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillRefineService>().reconcileOrphanedWork()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill refine startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillPdfService>().reconcileInterruptedPages()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill PDF startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillAdjustmentService>().reconcileOrphanedWorks()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill adjustment startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillFurnaceService>().reconcile()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill furnace startup reconciliation failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillSessionService>().reconcile()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill session startup reconciliation failed", it)
+        }
+    }
+
+    private fun schedulePostFirstFrameWarmups() {
+        // Single CPU prewarm after first frame so tokenizer loading does not contend with initial draw.
+        get<AppScope>().launch(Dispatchers.Default) {
+            awaitFirstFrameOrFallback()
+            runCatching { get<me.rerere.rikkihub.data.ai.tavern.TavernRuntime>().warmUp() }
+        }
+        // Deferred feature startup on IO after first frame (first use also works independently).
+        get<AppScope>().launch(Dispatchers.IO) {
+            awaitFirstFrameOrFallback()
+            runCatching { get<me.rerere.rikkihub.data.ai.QuotaTracker>().start() }
+                .onFailure { Log.e(TAG, "Failed to start quota tracking", it) }
+            runCatching { get<me.rerere.rikkihub.data.vault.WorkVault>() }
+                .onFailure { Log.w(TAG, "Deferred WorkVault warmup failed", it) }
+            runCatching {
+                val settings = get<SettingsStore>().settingsFlow.first { !it.init }
+                val cli = settings.cliProvider()
+                val hasLeftoverDirs = File(noBackupFilesDir, "antigravity-provider").isDirectory ||
+                    File(cacheDir, "cli-longtext").isDirectory
+                if (cli.enabled || cli.needsBinding || hasLeftoverDirs) {
+                    get<me.rerere.rikkihub.data.cli.AntigravityCliRuntime>()
+                }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Deferred AntigravityCliRuntime warmup failed", it)
+            }
+        }
+    }
+
+    private fun scheduleLowPriorityMaintenance(
+        startupWallClockMs: Long,
+        processStartMs: Long,
+        needsBackupStaleCleanup: Boolean,
+        workspaceBootstrapJob: Job,
+        distillRecoveryJob: Job,
+    ) {
+        // Strictly serial low-priority IO queue: at most 1 background maintenance write task at a time,
+        // using pre-captured startup timestamps so delayed execution never drifts cutoffs.
+        get<AppScope>().launch(Dispatchers.IO) {
+            awaitFirstFrameOrFallback()
+            delay(LOW_PRIORITY_MAINTENANCE_DELAY_MS)
+
+            if (needsBackupStaleCleanup) {
+                runCatching {
+                    val backupManager = get<BackupManager>()
+                    PendingRestore.cleanupStaleDirectories(
+                        noBackupFilesDir = noBackupFilesDir,
+                        createdBeforeMillis = startupWallClockMs,
+                        canDelete = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+                    )
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "Deferred pending-restore stale cleanup failed", it)
+                }
+            }
+
+            runTempFilesCleanup()
+            runToolOutputsAndSubagentCleanup(startupWallClockMs)
+
+            // Distill Stage 2: 4 maintenance cleanups strictly AFTER the 9 visible-state recoveries.
+            distillRecoveryJob.join()
+            runDistillMaintenanceCleanups()
+
+            runManagedStorageMaintenance(
+                processStartMs = processStartMs,
+                workspaceBootstrapJob = workspaceBootstrapJob,
+            )
+        }
+    }
+
+    private suspend fun runDistillMaintenanceCleanups() {
+        val backupManager = get<BackupManager>()
+        runCatching {
+            val repository = get<me.rerere.rikkihub.data.distill.DistillRepository>()
+            get<me.rerere.rikkihub.data.distill.DistillCoverStore>().sweepOrphans(
+                collectReferencedCoverIds = repository::referencedCoverIds,
+                canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+            )
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill cover orphan sweep failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillMaterialService>().cleanUp(
+                canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+            )
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill material cleanup failed", it)
+        }
+        runCatching {
+            get<me.rerere.rikkihub.data.distill.DistillMarkdownService>().cleanUpExports()
+            val stalePdfTempCutoff = System.currentTimeMillis() - 60L * 60 * 1000
+            File(cacheDir, "distill-pdf").listFiles().orEmpty()
+                .filter { it.lastModified() < stalePdfTempCutoff }
+                .forEach { it.deleteRecursively() }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill export/temp cache cleanup failed", it)
+        }
+        runCatching {
+            if (!backupManager.isBusy && !backupManager.hasPendingRestore()) {
+                get<me.rerere.rikkihub.data.distill.DistillRepository>()
+                    .purgeFurnaceTrash(System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(30))
+            }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Distill furnace trash cleanup failed", it)
+        }
+    }
+
+    private fun startWorkspaceBootstrapAndWebServer(): Job = get<AppScope>().launch(Dispatchers.IO) {
+        // Ensure stale xdg-open URL requests are cleared and FileObserver is watching BEFORE any
+        // PRoot shell, workspace command, or Web endpoint can emit a new URL handoff request.
+        runCatching {
+            get<me.rerere.rikkihub.data.workspace.WorkspaceUrlOpener>().ensureStarted()
+        }.onFailure {
+            Log.e(TAG, "WorkspaceUrlOpener startup failed", it)
+        }
+        // Cold-start background PRoot orphan recovery MUST run before any temp cleanup or integrity checks
+        // so guest-tmp/rikkihub/background mountpoints and proc checks are never raced.
+        runCatching {
+            get<me.rerere.rikkihub.service.BackgroundShellManager>().recoverOnStartup()
+        }.onFailure {
+            Log.e(TAG, "recoverBackgroundShellOnStartup failed", it)
+        }
+        // Recover runtime transactions & integrity BEFORE temp directory cleanup; checkIntegrity() already
+        // runs recoverTransactionsOnStartup() as step 1. Skip temp cleanup if recovery failed.
+        val integrityRecovered = runCatching {
+            get<WorkspaceRepository>().checkIntegrity()
+        }.onFailure {
+            Log.e(TAG, "checkWorkspaceIntegrity failed", it)
+        }.isSuccess
+        if (integrityRecovered) {
+            val sharedQuarantined = me.rerere.workspace.WorkspaceRootfsCloneRecovery.lastStartupQuarantineShared
+            runCatching {
+                get<WorkspaceManager>().cleanupAllTempDirs(skipShared = sharedQuarantined)
+                if (!sharedQuarantined) {
+                    get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>().cleanupSharedCliTempOnStartup()
+                }
+            }.onFailure {
+                Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
+            }
+        }
+        // 等着被接收的草稿要从启动起就占住附件
+        get<me.rerere.rikkihub.data.repository.DraftHandoffStore>()
+        runCatching {
+            get<SettingsStore>().migrateSubagentDefaults(get<WorkspaceRepository>())
+        }.onFailure { Log.e(TAG, "Could not migrate workspace delegation defaults", it) }
+        startWebServerIfEnabled()
+    }
+
+    private fun startManagementRecovery() {
+        // Phase C lightweight fence admission was already installed BEFORE startKoin.
+        // Heavyweight ManagementRuntime (which pulls Room AppDatabase) is resolved off the main thread.
         get<AppScope>().launch(Dispatchers.IO) {
             // 旧专属库及面板均独立于管理链。绝不能清空共享的 management 目录。
             for (name in listOf("creator_skill", "creator_vault")) {
@@ -372,6 +520,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 if (dir.exists() && !dir.deleteRecursively()) Log.w(TAG, "Legacy data cleanup incomplete: $name")
             }
             try {
+                val runtime = get<me.rerere.rikkihub.data.management.runtime.ManagementRuntime>()
                 runtime.ensureStarted()
                 if (File(noBackupFilesDir, "configuration-results").isDirectory) {
                     get<me.rerere.rikkihub.data.creator.CreatorSkillService>().recover()
@@ -443,27 +592,27 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         }
     }
 
-    private fun deleteTempFiles() {
-        get<AppScope>().launch(Dispatchers.IO) {
+    private suspend fun runTempFilesCleanup() {
+        runCatching {
             val dir = appTempFolder
             if (dir.exists()) {
                 dir.deleteRecursively()
             }
             BackupManager.cleanupTempDir(this@RikkihubApp)
-            runCatching { ReadingFiles.sweep(this@RikkihubApp) }
-                .onFailure { Log.w(TAG, "Reading background cleanup failed", it) }
-            runCatching { get<LocalSnapshotStore>().sweepIncomplete() }
-                .onFailure { Log.w(TAG, "sweepIncomplete snapshots failed", it) }
+            ReadingFiles.sweep(this@RikkihubApp)
+            get<LocalSnapshotStore>().sweepIncomplete()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Temp files cleanup failed", it)
         }
     }
 
-    private fun cleanupToolOutputs() {
-        val processStartedAt = System.currentTimeMillis()
-        get<AppScope>().launch(Dispatchers.IO) {
+    private suspend fun runToolOutputsAndSubagentCleanup(processStartedAt: Long) {
+        val work = runCatching { get<me.rerere.rikkihub.service.ChatService>().work }.getOrNull()
+        runCatching { work?.awaitRecovery() }
+        val hasActiveWork = work != null && work.ledger.active().isNotEmpty()
+        if (!hasActiveWork) {
             runCatching {
-                val work = get<me.rerere.rikkihub.service.ChatService>().work
-                work?.awaitRecovery()
-                if (work != null && work.ledger.active().isNotEmpty()) return@runCatching
                 val dir = File(filesDir, FileFolders.TOOL_OUTPUTS)
                 if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     dir.listFiles()?.forEach { file ->
@@ -474,81 +623,109 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                         }
                     }
                 }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "cleanupToolOutputs failed", it)
             }
+        }
+        // 子代理日志目录不随启动清空 (重启后仍可阅读历史运行过程),
+        // 只把进程被杀前仍是 running 的日志收尾为 interrupted
+        runCatching {
+            val dir = File(filesDir, FileFolders.SUBAGENT_RUNS)
+            if (dir.exists()) {
+                markStaleRunningSubagentLogs(dir, nowMillis = processStartedAt)
+                if (!hasActiveWork) {
+                    me.rerere.rikkihub.data.ai.tools.pruneStaleSubagentLogs(dir, nowMillis = processStartedAt)
+                }
+            }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.e(TAG, "markStaleSubagentLogs failed", it)
+        }
+        runCatching {
+            me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore(
+                File(noBackupFilesDir, me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore.DIR_NAME)
+            ).pruneStaleDrafts(nowMillis = processStartedAt)
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "pruneStaleDrafts failed", it)
         }
     }
 
-    private fun markStaleSubagentLogs() {
-        val processStartedAt = System.currentTimeMillis()
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                val work = get<me.rerere.rikkihub.service.ChatService>().work
-                work?.awaitRecovery()
-                val dir = File(filesDir, FileFolders.SUBAGENT_RUNS)
-                if (dir.exists()) {
-                    markStaleRunningSubagentLogs(dir, nowMillis = processStartedAt)
-                    if (work == null || work.ledger.active().isEmpty()) {
-                        me.rerere.rikkihub.data.ai.tools.pruneStaleSubagentLogs(dir, nowMillis = processStartedAt)
-                    }
-                }
-            }.onFailure {
-                Log.e(TAG, "markStaleSubagentLogs failed", it)
-            }
-            runCatching {
-                me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore(
-                    File(noBackupFilesDir, me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorDraftStore.DIR_NAME)
-                ).pruneStaleDrafts(nowMillis = processStartedAt)
-            }.onFailure {
-                Log.w(TAG, "pruneStaleDrafts failed", it)
-            }
+    private suspend fun runManagedStorageMaintenance(
+        processStartMs: Long,
+        workspaceBootstrapJob: Job,
+    ) {
+        runCatching {
+            get<FilesManager>().syncFolder()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.e(TAG, "syncManagedFiles failed", it)
         }
-    }
-
-    private fun syncManagedFiles() {
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                get<FilesManager>().syncFolder()
-            }.onFailure {
-                Log.e(TAG, "syncManagedFiles failed", it)
+        runCatching { MutationRuntime.forContext(this@RikkihubApp).deleteRetiredFiles() }
+            .onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.e(TAG, "deleting retired mutation files failed", it)
             }
-            runCatching { MutationRuntime.forContext(this@RikkihubApp).deleteRetiredFiles() }
-                .onFailure { Log.e(TAG, "deleting retired mutation files failed", it) }
-            // Deleted conversations past their undo window are dropped for good.
-            val processStart = System.currentTimeMillis() - (android.os.SystemClock.elapsedRealtime() -
-                android.os.Process.getStartElapsedRealtime())
-            runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations(cleanBefore = processStart) }
-                .onFailure { Log.e(TAG, "purging deleted conversations failed", it) }
-            runCatching {
-                val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-                me.rerere.rikkihub.service.ContextJournal.sweep { dao.existsByIdIncludingDeleted(it) }
-            }.onFailure { Log.w(TAG, "Context record cleanup failed", it) }
-            // CLI history & agy profile folders of conversations gone for good (deleted-but-restorable ones keep theirs).
-            runCatching {
-                val history = get<me.rerere.rikkihub.data.cli.CliHistory>()
-                history.load()
-                val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-                history.sweep(processStart) { dao.existsByIdIncludingDeleted(it) }
-                get<me.rerere.rikkihub.data.cli.AgyProfileStore>().sweep(processStart) { dao.existsByIdIncludingDeleted(it) }
-            }.onFailure { Log.e(TAG, "CLI history sweep failed", it) }
-            runCatching {
-                me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore.cleanupStaleTempImages(cacheDir)
-            }.onFailure { Log.w(TAG, "cleanupStaleTempImages failed", it) }
-            runCatching {
-                get<ConversationRepository>().sweepOrphanCodemodeLogs()
-            }.onFailure { Log.w(TAG, "sweepOrphanCodemodeLogs failed", it) }
-            // Released attachments whose retention window ended (references re-checked).
-            runCatching {
-                val backupManager = get<BackupManager>()
-                if (!backupManager.isBusy && !backupManager.hasPendingRestore()) {
-                    get<SettingsStore>().settingsSnapshot() // settings references must be loaded first
-                    attachmentRetentionSweeper().sweep()
-                    sweepOrphanDedicatedAvatars(backupManager)
-                    get<me.rerere.rikkihub.data.workspace.WorkspaceSandboxService>().sweepOrphanSecrets {
-                        !backupManager.isBusy && !backupManager.hasPendingRestore()
-                    }
+        // Deleted conversations past their undo window are dropped for good.
+        runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations(cleanBefore = processStartMs) }
+            .onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.e(TAG, "purging deleted conversations failed", it)
+            }
+        runCatching {
+            val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
+            me.rerere.rikkihub.service.ContextJournal.sweep { dao.existsByIdIncludingDeleted(it) }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "Context record cleanup failed", it)
+        }
+        // CLI history & agy profile folders of conversations gone for good (deleted-but-restorable ones keep theirs).
+        runCatching {
+            val history = get<me.rerere.rikkihub.data.cli.CliHistory>()
+            history.load()
+            val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
+            history.sweep(processStartMs) { dao.existsByIdIncludingDeleted(it) }
+            get<me.rerere.rikkihub.data.cli.AgyProfileStore>().sweep(processStartMs) { dao.existsByIdIncludingDeleted(it) }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.e(TAG, "CLI history sweep failed", it)
+        }
+        runCatching {
+            me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore.cleanupStaleTempImages(cacheDir)
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "cleanupStaleTempImages failed", it)
+        }
+        runCatching {
+            get<ConversationRepository>().sweepOrphanCodemodeLogs()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "sweepOrphanCodemodeLogs failed", it)
+        }
+        // board images whose board went with its conversation (database cascade)
+        runCatching {
+            get<me.rerere.rikkihub.data.repository.BoardRepository>().sweepOrphanAssets()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.w(TAG, "sweepOrphanAssets failed", it)
+        }
+        // Released attachments, orphan avatars & sandbox secrets: MUST run after DraftHandoffStore
+        // is initialized, settings are loaded, and no backup/pending restore is active.
+        workspaceBootstrapJob.join()
+        runCatching {
+            val backupManager = get<BackupManager>()
+            if (!backupManager.isBusy && !backupManager.hasPendingRestore()) {
+                get<SettingsStore>().settingsSnapshot() // settings references must be loaded first
+                attachmentRetentionSweeper().sweep()
+                sweepOrphanDedicatedAvatars(backupManager)
+                get<me.rerere.rikkihub.data.workspace.WorkspaceSandboxService>().sweepOrphanSecrets {
+                    !backupManager.isBusy && !backupManager.hasPendingRestore()
                 }
             }
-                .onFailure { Log.e(TAG, "attachment retention sweep failed", it) }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            Log.e(TAG, "attachment retention sweep failed", it)
         }
     }
 
@@ -640,8 +817,8 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         )
     }
 
-    private fun resumeMemoryConsolidation() {
-        val codexSockets = get<me.rerere.rikkihub.data.codex.CodexSockets>()
+    private fun installProcessLifecycleObservers() {
+        val foregroundSignal = get<AppForegroundSignal>()
         val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
             private var hadDefault = false
@@ -649,39 +826,36 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             override fun onAvailable(network: android.net.Network) {
                 if (hadDefault) GenerationDiagnostics.defaultNetworkChanged()
                 hadDefault = true
-                codexSockets.clearIdle()
+                foregroundSignal.onDefaultNetworkChanged()
             }
 
             override fun onLost(network: android.net.Network) {
                 GenerationDiagnostics.defaultNetworkChanged()
-                codexSockets.clearIdle()
+                foregroundSignal.onDefaultNetworkChanged()
             }
         })
         var idleWalCheckpointJob: Job? = null
-        // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理
-        ProcessLifecycleOwner.get().lifecycle.addObserver(
+        val processLifecycle = ProcessLifecycleOwner.get().lifecycle
+        foregroundSignal.onForegroundChanged(processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理；
+        // 前后台状态写入轻量 StateFlow，仅通知已创建资源，避免首次 ON_START 主线程拉起未用重型单例。
+        processLifecycle.addObserver(
             LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_START -> {
-                        codexSockets.foreground(true)
+                        foregroundSignal.onForegroundChanged(true)
                         idleWalCheckpointJob?.cancel()
                         idleWalCheckpointJob = null
-                        get<AppScope>().launch(Dispatchers.IO) { get<ModelsDevUpdater>().refreshIfDue() }
-                        get<MemoryConsolidationScheduler>().onAppShown()
-                        get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
-                            .onAppBackgroundChanged(false)
-                        get<me.rerere.rikkihub.data.board.BoardAgyHost>().onAppBackgroundChanged(false)
-                        get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
-                            .onAppForegroundChanged(true)
+                        get<AppScope>().launch(Dispatchers.IO) {
+                            runCatching { get<ModelsDevUpdater>().refreshIfDue() }
+                            runCatching { get<MemoryConsolidationScheduler>().onAppShown() }
+                        }
                     }
                     Lifecycle.Event.ON_STOP -> {
-                        codexSockets.foreground(false)
-                        get<MemoryConsolidationScheduler>().onAppHidden()
-                        get<me.rerere.rikkihub.data.cli.AcpSessionManager>()
-                            .onAppBackgroundChanged(true)
-                        get<me.rerere.rikkihub.data.board.BoardAgyHost>().onAppBackgroundChanged(true)
-                        get<me.rerere.rikkihub.data.ai.mcp.McpManager>()
-                            .onAppForegroundChanged(false)
+                        foregroundSignal.onForegroundChanged(false)
+                        get<AppScope>().launch(Dispatchers.IO) {
+                            runCatching { get<MemoryConsolidationScheduler>().onAppHidden() }
+                        }
                         idleWalCheckpointJob?.cancel()
                         idleWalCheckpointJob = get<AppScope>().launch(Dispatchers.IO) {
                             delay(10_000L)
@@ -706,6 +880,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 }
             }
         )
+    }
+
+    private fun resumeMemoryConsolidationPending() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 get<MemoryConsolidationScheduler>().resumePending()
@@ -827,7 +1004,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             .components {
                 add(
                     OkHttpNetworkFetcherFactory(
-                        callFactory = { get<OkHttpClient>() },
+                        callFactory = { get<OkHttpClient>().newChildClient() },
                         cacheStrategy = { CacheControlCacheStrategy() },
                     )
                 )
@@ -875,10 +1052,15 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             me.rerere.rikkihub.ui.components.richtext.SettledMarkdownAstCache.clear()
             me.rerere.rikkihub.ui.components.richtext.CodeHighlightCache.clear()
             me.rerere.rikkihub.ui.components.richtext.MermaidSnapshotCache.clear()
+            me.rerere.rikkihub.ui.components.richtext.clearLatexCaches()
+            me.rerere.rikkihub.ui.components.richtext.clearSimpleHtmlCache()
             koin.getOrNull<me.rerere.rikkihub.web.dto.WebDisplayProjector>()?.clearCache()
             koin.getOrNull<me.rerere.rikkihub.data.ocr.PaddleOcrRuntime>()?.onTrimMemory()
             scope.launch(Dispatchers.Default) {
                 val minIdleMs = if (isBackground) 5_000L else 30_000L
+                runCatching {
+                    koin.getOrNull<me.rerere.rikkihub.data.distill.DistillPdfService>()?.onTrimMemory()
+                }
                 runCatching {
                     koin.getOrNull<me.rerere.rikkihub.data.ai.tavern.TavernRuntime>()?.trimMemory(minIdleMs)
                 }
@@ -914,3 +1096,48 @@ class AppScope : CoroutineScope by CoroutineScope(
         Log.e(TAG, "AppScope exception", e)
     }
 )
+
+/**
+ * Lightweight process foreground/network state bridge so ON_START/ON_STOP never eagerly instantiate
+ * unused heavy singletons (AcpSessionManager, BoardAgyHost, McpManager, CodexSockets).
+ * Existing singletons still receive immediate synchronous callbacks on ON_STOP/ON_START, and newly
+ * created singletons apply the current state on first construction.
+ */
+class AppForegroundSignal {
+    private val stateLock = Any()
+    private val _foreground = MutableStateFlow(false)
+    val foreground: StateFlow<Boolean> = _foreground.asStateFlow()
+
+    private val foregroundListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+    private val networkResetListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun onForegroundChanged(inForeground: Boolean) {
+        synchronized(stateLock) {
+            if (_foreground.value == inForeground) return
+            _foreground.value = inForeground
+            for (listener in foregroundListeners) {
+                runCatching { listener(inForeground) }
+                    .onFailure { Log.w(TAG, "Foreground listener failed", it) }
+            }
+        }
+    }
+
+    fun attachForeground(listener: (Boolean) -> Unit) {
+        synchronized(stateLock) {
+            foregroundListeners.add(listener)
+            runCatching { listener(_foreground.value) }
+                .onFailure { Log.w(TAG, "Initial foreground state delivery failed", it) }
+        }
+    }
+
+    fun onDefaultNetworkChanged() {
+        for (listener in networkResetListeners) {
+            runCatching { listener() }
+                .onFailure { Log.w(TAG, "Network reset listener failed", it) }
+        }
+    }
+
+    fun attachNetworkReset(listener: () -> Unit) {
+        networkResetListeners.add(listener)
+    }
+}

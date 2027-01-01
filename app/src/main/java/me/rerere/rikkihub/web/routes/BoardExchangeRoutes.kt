@@ -237,7 +237,9 @@ private suspend fun ApplicationCall.exportPng(
 ) {
     val view = source.requireBoard()
     val names = collectLiveReachableAssetNames(view.snapshot, view.blobs, view.settings.revealHidden)
-    val cache = File.createTempFile("board-", ".png", services.context.cacheDir)
+    val cache = withContext(Dispatchers.IO) {
+        File.createTempFile("board-", ".png", services.context.cacheDir)
+    }
     try {
         val image = services.renderer.renderLongPng(payload, view.board.id, cache, names)
             ?: throw BadRequestException("Could not render this board as an image")
@@ -249,7 +251,9 @@ private suspend fun ApplicationCall.exportPng(
             withContext(Dispatchers.IO) { cache.inputStream().use { it.copyTo(this@respondOutputStream) } }
         }
     } finally {
-        cache.delete()
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+            cache.delete()
+        }
     }
 }
 

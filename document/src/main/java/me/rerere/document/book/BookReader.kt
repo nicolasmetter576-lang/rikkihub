@@ -82,7 +82,7 @@ object BookReader {
                 BookFormat.PDF -> readPdfBook(file)
                 else -> {
                     if (file.length() > MAX_TEXT_FILE_BYTES) throw BookReadException(BookReadFailure.TOO_LARGE)
-                    readPlain(file.readBytes(), format, charset)
+                    readPlain(file, format, charset)
                 }
             }
         } catch (error: ZipException) {
@@ -156,13 +156,13 @@ object BookReader {
         }
     }
 
-    private fun readPlain(bytes: ByteArray, format: BookFormat, requested: String?): BookText {
+    private fun readPlain(file: File, format: BookFormat, requested: String?): BookText {
         val charset = when {
             requested != null -> Charset.forName(requested)
-            format == BookFormat.HTML -> TextDecoding.declared(bytes) ?: TextDecoding.detect(bytes)
-            else -> TextDecoding.detect(bytes)
+            format == BookFormat.HTML -> TextDecoding.declared(file) ?: TextDecoding.detect(file)
+            else -> TextDecoding.detect(file)
         }
-        val decoded = TextDecoding.decode(bytes, charset)
+        val decoded = TextDecoding.decode(file, charset)
         if (format == BookFormat.HTML) return readHtml(decoded, charset.name())
         if (format == BookFormat.MARKDOWN) {
             BookMarkdown.readOrNull(decoded, charset.name())?.let { return it }

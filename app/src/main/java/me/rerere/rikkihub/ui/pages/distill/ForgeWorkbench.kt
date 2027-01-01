@@ -195,6 +195,219 @@ internal fun forgeCmd(
     originalFormat = originalFormat,
 )
 
+internal enum class HydrationState {
+    UNLOADED,
+    LOADING,
+    LOADED,
+    FAILED,
+}
+
+internal data class ForgeHydrationGateStatus(
+    val requiredIds: Set<String> = emptySet(),
+    val unloadedIds: Set<String> = emptySet(),
+    val loadingIds: Set<String> = emptySet(),
+    val failedIds: Set<String> = emptySet(),
+) {
+    val isBlocked: Boolean
+        get() = unloadedIds.isNotEmpty() || loadingIds.isNotEmpty() || failedIds.isNotEmpty()
+
+    val hasFailure: Boolean
+        get() = failedIds.isNotEmpty()
+
+    val isLoading: Boolean
+        get() = unloadedIds.isNotEmpty() || loadingIds.isNotEmpty()
+}
+
+private val RESULT_CANDIDATE_KINDS = setOf("compose", "revise", "revise_and_retest", "apply", "edit")
+
+internal fun Map<String, HydrationState>.isStepIncomplete(step: ForgeStep): Boolean {
+    if (step.isActiveStatus()) return false
+    val state = this[step.id] ?: return false
+    return state != HydrationState.LOADED
+}
+
+/**
+ * Computes the complete required step dependency closure for the given Forge method using
+ * summary-level metadata only (`kind`, `status`, `runId`, `unitKey`, `attempt`, `seq`,
+ * `parentId`, `proseStepIds`).
+ */
+internal fun computeRequiredForgeStepIds(
+    method: String,
+    draft: ForgeDraft,
+    steps: List<ForgeStep>,
+    record: ForgeRecordCopy? = null,
+    selectedStepId: String? = null,
+): Set<String> {
+    if (steps.isEmpty()) return emptySet()
+    val byId = steps.associateBy { it.id }
+    val roots = LinkedHashSet<String>()
+
+    fun addIfPresent(id: String?) {
+        if (!id.isNullOrBlank() && id in byId) roots.add(id)
+    }
+
+    fun latestUnitAttempts(kinds: Set<String>): List<ForgeStep> =
+        steps.asSequence()
+            .filter { it.kind in kinds }
+            .groupBy { it.runId to it.unitKey }
+            .values
+            .map { attempts -> attempts.maxBy { it.attempt } }
+            .sortedBy { it.seq }
+
+    // 1. Explicit selection, draft pointers, work-copy references, and choice/source links.
+    addIfPresent(draft.resultId)
+    addIfPresent(draft.analysisId)
+    addIfPresent(selectedStepId)
+    addIfPresent(record?.activeStepId)
+    record?.byStep?.forEach { (stepId, work) ->
+        if (stepId.isNotBlank() && work.hasMeaningfulData()) addIfPresent(stepId)
+        addIfPresent(work.selectedStepId)
+    }
+    draft.choices.forEach { addIfPresent(it.stepId) }
+    draft.sources.forEach { addIfPresent(it.stepId) }
+
+    // 2. Latest terminal result candidate so resolveActiveResult never falls back to an older loaded step.
+    steps.lastOrNull {
+        it.kind in RESULT_CANDIDATE_KINDS && it.status in setOf("done", "partial")
+    }?.let { roots.add(it.id) }
+
+    // 3. Per-method required review / synthesis closure.
+    when (method) {
+        "extract" -> {
+            latestUnitAttempts(setOf("find_evidence"))
+                .filter { !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+            latestUnitAttempts(setOf("write", "write_original", "rewrite"))
+                .lastOrNull { !it.isActiveStatus() }
+                ?.let { roots.add(it.id) }
+        }
+
+        "heart" -> {
+            steps.filter { it.kind == "explore" && !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+            latestUnitAttempts(setOf("compose")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("write", "write_original", "rewrite"))
+                .lastOrNull { !it.isActiveStatus() }
+                ?.let { roots.add(it.id) }
+        }
+
+        "feedback" -> {
+            latestUnitAttempts(setOf("write", "write_original", "rewrite"))
+                .filter { !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+            latestUnitAttempts(setOf("derive_task")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("revise", "apply", "edit"))
+                .lastOrNull { !it.isActiveStatus() }
+                ?.let { roots.add(it.id) }
+        }
+
+        "condense", "generalize" -> {
+            latestUnitAttempts(setOf("revise")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("apply", "edit")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+        }
+
+        "branch" -> {
+            latestUnitAttempts(setOf("revise")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("apply", "edit")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("write", "write_original", "rewrite"))
+                .lastOrNull { !it.isActiveStatus() }
+                ?.let { roots.add(it.id) }
+        }
+
+        "blend" -> {
+            val analyses = latestUnitAttempts(setOf("analyze_blend"))
+            val activeAnalysis = draft.analysisId?.let { id -> analyses.lastOrNull { it.id == id } }
+                ?: analyses.lastOrNull { it.status in setOf("done", "partial") }
+                ?: analyses.lastOrNull()
+            activeAnalysis?.let { roots.add(it.id) }
+            val proseAttempts = latestUnitAttempts(setOf("extract_prose"))
+            val latestProse = proseAttempts.lastOrNull()
+            val runId = activeAnalysis?.runId ?: latestProse?.runId
+            val currentRunProse = proseAttempts.filter { it.runId == runId }
+            val referenced = (activeAnalysis?.proseStepIds.orEmpty().ifEmpty { currentRunProse.flatMap { it.proseStepIds } }).toSet()
+            proseAttempts.filter { (it.runId == runId || it.id in referenced) && !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+            latestUnitAttempts(setOf("compose")).lastOrNull { !it.isActiveStatus() }?.let { roots.add(it.id) }
+        }
+
+        "compare" -> {
+            val compares = latestUnitAttempts(setOf("compare"))
+            val activeCompare = draft.analysisId?.let { id -> compares.lastOrNull { it.id == id } }
+                ?: compares.lastOrNull { it.status in setOf("done", "partial") }
+                ?: compares.lastOrNull()
+            activeCompare?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("write", "rewrite"))
+                .filter { !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+        }
+
+        "temper" -> {
+            latestUnitAttempts(setOf("generate_tasks"))
+                .lastOrNull { !it.isActiveStatus() }
+                ?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("write", "rewrite"))
+                .filter { !it.isActiveStatus() }
+                .forEach { roots.add(it.id) }
+            val diagnoses = latestUnitAttempts(setOf("diagnose"))
+            val activeDiag = draft.analysisId?.let { id -> diagnoses.lastOrNull { it.id == id } }
+                ?: diagnoses.lastOrNull { it.status in setOf("done", "partial") }
+                ?: diagnoses.lastOrNull()
+            activeDiag?.let { roots.add(it.id) }
+            latestUnitAttempts(setOf("revise_and_retest"))
+                .lastOrNull { it.status in setOf("done", "partial") }
+                ?.let { roots.add(it.id) }
+        }
+    }
+
+    // 4. Transitive closure over parentId & proseStepIds.
+    val closure = LinkedHashSet<String>()
+    val queue = ArrayDeque<String>(roots)
+    while (queue.isNotEmpty()) {
+        val id = queue.removeFirst()
+        val step = byId[id] ?: continue
+        if (step.isActiveStatus()) continue
+        if (!closure.add(id)) continue
+        step.parentId?.takeIf { it.isNotBlank() && it in byId && it !in closure }?.let(queue::addLast)
+        step.proseStepIds.forEach { pid ->
+            if (pid.isNotBlank() && pid in byId && pid !in closure) queue.addLast(pid)
+        }
+    }
+    return closure
+}
+
+/**
+ * Evaluates whether any step required by the current method's dependency closure or latest
+ * result/analysis is still UNLOADED, LOADING, or FAILED (R-Beta S-2 hard gate).
+ */
+internal fun evaluateForgeHydrationGate(
+    method: String,
+    draft: ForgeDraft,
+    steps: List<ForgeStep>,
+    hydrationStates: Map<String, HydrationState>,
+    record: ForgeRecordCopy? = null,
+    selectedStepId: String? = null,
+): ForgeHydrationGateStatus {
+    val required = computeRequiredForgeStepIds(method, draft, steps, record, selectedStepId)
+    if (required.isEmpty()) return ForgeHydrationGateStatus()
+    val unloaded = LinkedHashSet<String>()
+    val loading = LinkedHashSet<String>()
+    val failed = LinkedHashSet<String>()
+    for (id in required) {
+        when (hydrationStates[id] ?: HydrationState.UNLOADED) {
+            HydrationState.LOADED -> Unit
+            HydrationState.LOADING -> loading.add(id)
+            HydrationState.FAILED -> failed.add(id)
+            HydrationState.UNLOADED -> unloaded.add(id)
+        }
+    }
+    return ForgeHydrationGateStatus(
+        requiredIds = required,
+        unloadedIds = unloaded,
+        loadingIds = loading,
+        failedIds = failed,
+    )
+}
+
 internal fun List<ForgeStep>.resultStyleSteps(): List<ForgeStep> =
     filter { step ->
         step.status in setOf("done", "partial") &&
@@ -202,26 +415,68 @@ internal fun List<ForgeStep>.resultStyleSteps(): List<ForgeStep> =
             step.effectiveAssessment().canSave
     }
 
-internal fun List<ForgeStep>.resolveActiveResult(draft: ForgeDraft): ForgeStep? {
+internal fun List<ForgeStep>.resolveActiveResult(
+    draft: ForgeDraft,
+    hydrationStates: Map<String, HydrationState> = emptyMap(),
+): ForgeStep? {
+    // S-2 hard gate: if the explicitly selected result is not yet LOADED, never fall back to an earlier step.
+    val explicitId = draft.resultId
+    if (explicitId != null) {
+        val explicitStep = lastOrNull { it.id == explicitId }
+        if (explicitStep != null && hydrationStates.isStepIncomplete(explicitStep)) {
+            return null
+        }
+    }
     val results = resultStyleSteps()
-    if (results.isEmpty()) return null
-    val selected = draft.resultId?.let { id -> results.lastOrNull { it.id == id } }
-    return selected ?: results.lastOrNull()
+    val selected = explicitId?.let { id -> results.lastOrNull { it.id == id } }
+    if (selected != null) return selected
+
+    // S-2 hard gate: if a newer terminal result-producing step is UNLOADED/LOADING/FAILED,
+    // never silently fall back to an earlier loaded result.
+    val latestLoaded = results.lastOrNull()
+    val latestLoadedSeq = latestLoaded?.seq ?: -1L
+    val hasNewerIncompleteResult = any { step ->
+        step.kind in RESULT_CANDIDATE_KINDS &&
+            step.status in setOf("done", "partial") &&
+            step.seq > latestLoadedSeq &&
+            hydrationStates.isStepIncomplete(step)
+    }
+    if (hasNewerIncompleteResult) return null
+    return latestLoaded
 }
 
 internal fun List<ForgeStep>.resolveActiveAnalysis(
     draft: ForgeDraft,
     kinds: Set<String>,
+    hydrationStates: Map<String, HydrationState> = emptyMap(),
 ): ForgeStep? {
+    // S-2 hard gate: never fall back to an earlier analysis when selected or newer analysis is not LOADED.
+    val explicitId = draft.analysisId
+    if (explicitId != null) {
+        val explicitStep = lastOrNull { it.id == explicitId && it.kind in kinds }
+        if (explicitStep != null && hydrationStates.isStepIncomplete(explicitStep)) {
+            return null
+        }
+    }
     val matching = filter { step ->
         step.kind in kinds &&
             step.status in setOf("done", "partial") &&
             step.output != null &&
             step.effectiveAssessment().canUseAnalysis
     }
-    if (matching.isEmpty()) return null
-    val selected = draft.analysisId?.let { id -> matching.lastOrNull { it.id == id } }
-    return selected ?: matching.lastOrNull()
+    val selected = explicitId?.let { id -> matching.lastOrNull { it.id == id } }
+    if (selected != null) return selected
+
+    val latestLoaded = matching.lastOrNull()
+    val latestLoadedSeq = latestLoaded?.seq ?: -1L
+    val hasNewerIncompleteAnalysis = any { step ->
+        step.kind in kinds &&
+            step.status in setOf("done", "partial") &&
+            step.seq > latestLoadedSeq &&
+            hydrationStates.isStepIncomplete(step)
+    }
+    if (hasNewerIncompleteAnalysis) return null
+    return latestLoaded
 }
 
 @Composable

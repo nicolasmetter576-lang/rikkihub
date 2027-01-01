@@ -117,6 +117,17 @@ class LocalSnapshotServiceConcurrencyTest {
             }
         } as SupportSQLiteOpenHelper
 
+        private val txExec = java.util.concurrent.Executor { it.run() }
+        private var txDepth = 0
+        override val transactionExecutor: java.util.concurrent.Executor get() = txExec
+        @Suppress("OVERRIDE_DEPRECATION")
+        override fun beginTransaction() { txDepth++ }
+        @Suppress("OVERRIDE_DEPRECATION")
+        override fun setTransactionSuccessful() = Unit
+        @Suppress("OVERRIDE_DEPRECATION")
+        override fun endTransaction() { txDepth = (txDepth - 1).coerceAtLeast(0) }
+        override fun inTransaction(): Boolean = txDepth > 0
+
         override fun clearAllTables() = Unit
         override fun close() = Unit
         override fun createInvalidationTracker(): InvalidationTracker =
@@ -143,7 +154,7 @@ class LocalSnapshotServiceConcurrencyTest {
                     "countActiveStyles", "countUserTemplates" -> 0
                     "hasLiveData" -> false
                     "allReferencedCoverIds" -> emptyList<String>()
-                    "pendingPublications", "sessionsToFreeze" -> emptyList<Nothing>()
+                    "pendingPublications", "sessionsToFreeze", "listAllJobPreviews" -> emptyList<Nothing>()
                     else -> error("Unexpected DistillDao.${m.name}")
                 }
             } as DistillDao

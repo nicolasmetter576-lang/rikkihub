@@ -1337,34 +1337,223 @@ internal object BoardMap {
 
     // ---------- Fog of War ----------
 
+    /** Precompiled grid fog for O(1) cell-set + O(R) primitive rect checks across whole-grid sweeps. */
+    internal class CompiledGridFog private constructor(
+        val enabled: Boolean,
+        val defaultHidden: Boolean,
+        private val rects: List<IntArray>,
+        private val cells: HashSet<Cell>,
+    ) {
+        fun isException(cell: Cell): Boolean {
+            if (!enabled) return false
+            if (cell in cells) return true
+            for (i in rects.indices) {
+                val rect = rects[i]
+                if (cell.c in rect[0]..rect[1] && cell.r in rect[2]..rect[3]) return true
+            }
+            return false
+        }
+
+        fun isRevealed(cell: Cell): Boolean {
+            if (!enabled) return true
+            val inException = isException(cell)
+            return if (defaultHidden) inException else !inException
+        }
+
+        companion object {
+            private val DISABLED = CompiledGridFog(
+                enabled = false,
+                defaultHidden = true,
+                rects = emptyList(),
+                cells = HashSet(0),
+            )
+
+            fun compile(fog: JsonObject?): CompiledGridFog {
+                if (fog == null || (fog["enabled"] as? JsonPrimitive)?.booleanOrNull != true) return DISABLED
+                val defaultHidden = (fog["defaultHidden"] as? JsonPrimitive)?.booleanOrNull ?: true
+                val rectKey = if (defaultHidden) "revealedRects" else "hiddenRects"
+                val cellKey = if (defaultHidden) "revealedCells" else "hiddenCells"
+                val rawRects = fog[rectKey] as? JsonArray
+                val rects = if (rawRects.isNullOrEmpty()) {
+                    emptyList()
+                } else {
+                    ArrayList<IntArray>(rawRects.size).apply {
+                        for (el in rawRects) {
+                            val r = el as? JsonObject ?: continue
+                            val from = r["from"]?.let(::parseCell) ?: continue
+                            val to = r["to"]?.let(::parseCell) ?: continue
+                            add(intArrayOf(min(from.c, to.c), max(from.c, to.c), min(from.r, to.r), max(from.r, to.r)))
+                        }
+                    }
+                }
+                val rawCells = fog[cellKey] as? JsonArray
+                val cells = if (rawCells.isNullOrEmpty()) {
+                    HashSet(0)
+                } else {
+                    HashSet<Cell>(rawCells.size * 2).apply {
+                        for (el in rawCells) {
+                            parseCell(el)?.let(::add)
+                        }
+                    }
+                }
+                return CompiledGridFog(
+                    enabled = true,
+                    defaultHidden = defaultHidden,
+                    rects = rects,
+                    cells = cells,
+                )
+            }
+        }
+    }
+
+    private sealed class CompiledFreeShape {
+        abstract fun contains(x: Double, y: Double): Boolean
+
+        class Circle(private val cx: Double, private val cy: Double, private val r: Double) : CompiledFreeShape() {
+            private val tol = r + 1e-6
+            override fun contains(x: Double, y: Double): Boolean =
+                abs(x - cx) <= tol && abs(y - cy) <= tol && hypot(x - cx, y - cy) <= tol
+        }
+
+        class Rect(private val x0: Double, private val y0: Double, private val x1: Double, private val y1: Double) : CompiledFreeShape() {
+            private val minX = x0 - 1e-6
+            private val maxX = x1 + 1e-6
+            private val minY = y0 - 1e-6
+            private val maxY = y1 + 1e-6
+            override fun contains(x: Double, y: Double): Boolean = x in minX..maxX && y in minY..maxY
+        }
+
+        class Poly(
+            private val pts: List<Pair<Double, Double>>,
+            private val minX: Double,
+            private val maxX: Double,
+            private val minY: Double,
+            private val maxY: Double,
+        ) : CompiledFreeShape() {
+            override fun contains(x: Double, y: Double): Boolean =
+                x in minX..maxX && y in minY..maxY && pointInPolygon(pts, x, y)
+        }
+
+        companion object {
+            fun fromPolygon(pts: List<Pair<Double, Double>>): Poly? {
+                if (pts.size < 3) return null
+                val bounds = computePointsBounds(pts)
+                return Poly(pts, bounds[0] - 1e-6, bounds[1] + 1e-6, bounds[2] - 1e-6, bounds[3] + 1e-6)
+            }
+
+            fun fromFogShape(shape: JsonObject): CompiledFreeShape? = when (shape.str("kind")) {
+                "circle" -> parseCircle(shape)?.let { Circle(it[0], it[1], it[2]) }
+                "rect" -> parseRectBounds(shape)?.let { Rect(it[0], it[1], it[2], it[3]) }
+                "polygon" -> fromPolygon(parsePoints(shape["points"] ?: shape["polygon"]))
+                else -> {
+                    val poly = parsePoints(shape["polygon"] ?: shape["points"])
+                    when {
+                        poly.size >= 3 -> fromPolygon(poly)
+                        else -> parseCircle(shape)?.let { Circle(it[0], it[1], it[2]) }
+                            ?: parseRectBounds(shape)?.let { Rect(it[0], it[1], it[2], it[3]) }
+                    }
+                }
+            }
+        }
+    }
+
+    private class CompiledFreeFog private constructor(
+        private val enabled: Boolean,
+        private val defaultHidden: Boolean,
+        private val legacyReveals: List<CompiledFreeShape>,
+        private val shapes: List<Pair<CompiledFreeShape, Boolean>>,
+    ) {
+        fun isRevealed(x: Double, y: Double): Boolean {
+            if (!enabled) return true
+            for (i in shapes.lastIndex downTo 0) {
+                val (shape, reveal) = shapes[i]
+                if (shape.contains(x, y)) return reveal
+            }
+            if (!defaultHidden) return true
+            for (i in legacyReveals.indices) {
+                if (legacyReveals[i].contains(x, y)) return true
+            }
+            return false
+        }
+
+        companion object {
+            private val DISABLED = CompiledFreeFog(false, true, emptyList(), emptyList())
+
+            fun compile(fog: JsonObject?): CompiledFreeFog {
+                if (fog == null || (fog["enabled"] as? JsonPrimitive)?.booleanOrNull != true) return DISABLED
+                val defaultHidden = (fog["defaultHidden"] as? JsonPrimitive)?.booleanOrNull ?: true
+                val legacy = mutableListOf<CompiledFreeShape>()
+                (fog["revealedRects"] as? JsonArray)?.forEach { el ->
+                    (el as? JsonObject)?.let(::parseRectBounds)?.let {
+                        legacy += CompiledFreeShape.Rect(it[0], it[1], it[2], it[3])
+                    }
+                }
+                (fog["revealedPolygons"] as? JsonArray)?.forEach { el ->
+                    val pts = when (el) {
+                        is JsonObject -> parsePoints(el["points"] ?: el["polygon"])
+                        is JsonArray -> parsePoints(el)
+                        else -> emptyList()
+                    }
+                    CompiledFreeShape.fromPolygon(pts)?.let(legacy::add)
+                }
+                (fog["revealedCircles"] as? JsonArray)?.forEach { el ->
+                    (el as? JsonObject)?.let(::parseCircle)?.let {
+                        legacy += CompiledFreeShape.Circle(it[0], it[1], it[2])
+                    }
+                }
+                val compiledShapes = mutableListOf<Pair<CompiledFreeShape, Boolean>>()
+                (fog["shapes"] as? JsonArray)?.take(MAX_FOG_SHAPES)?.forEach { el ->
+                    val s = el as? JsonObject ?: return@forEach
+                    val compiled = CompiledFreeShape.fromFogShape(s) ?: return@forEach
+                    compiledShapes += compiled to (s.str("op") != "cover")
+                }
+                return CompiledFreeFog(true, defaultHidden, legacy, compiledShapes)
+            }
+        }
+    }
+
+    private fun computePointsBounds(pts: List<Pair<Double, Double>>): DoubleArray {
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (i in pts.indices) {
+            val (x, y) = pts[i]
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+        }
+        return doubleArrayOf(minX, maxX, minY, maxY)
+    }
+
     fun isCellRevealed(grid: Grid, fog: JsonObject?, cell: Cell): Boolean {
         if (fog == null || (fog["enabled"] as? JsonPrimitive)?.booleanOrNull != true) return true
         val defaultHidden = (fog["defaultHidden"] as? JsonPrimitive)?.booleanOrNull ?: true
         val rectKey = if (defaultHidden) "revealedRects" else "hiddenRects"
         val cellKey = if (defaultHidden) "revealedCells" else "hiddenCells"
-        var inException = false
-        (fog[rectKey] as? JsonArray)?.forEach { el ->
-            val r = el as? JsonObject ?: return@forEach
-            val from = r["from"]?.let(::parseCell) ?: return@forEach
-            val to = r["to"]?.let(::parseCell) ?: return@forEach
-            val c0 = min(from.c, to.c)
-            val c1 = max(from.c, to.c)
-            val r0 = min(from.r, to.r)
-            val r1 = max(from.r, to.r)
-            if (cell.c in c0..c1 && cell.r in r0..r1) {
-                inException = true
-                return@forEach
-            }
-        }
-        if (!inException) {
-            (fog[cellKey] as? JsonArray)?.forEach { el ->
-                if (parseCell(el) == cell) {
-                    inException = true
-                    return@forEach
+        (fog[rectKey] as? JsonArray)?.let { rects ->
+            for (el in rects) {
+                val r = el as? JsonObject ?: continue
+                val from = r["from"]?.let(::parseCell) ?: continue
+                val to = r["to"]?.let(::parseCell) ?: continue
+                val c0 = min(from.c, to.c)
+                val c1 = max(from.c, to.c)
+                val r0 = min(from.r, to.r)
+                val r1 = max(from.r, to.r)
+                if (cell.c in c0..c1 && cell.r in r0..r1) {
+                    return defaultHidden
                 }
             }
         }
-        return if (defaultHidden) inException else !inException
+        (fog[cellKey] as? JsonArray)?.let { cells ->
+            for (el in cells) {
+                if (parseCell(el) == cell) {
+                    return defaultHidden
+                }
+            }
+        }
+        return !defaultHidden
     }
 
     /**
@@ -1599,11 +1788,12 @@ internal object BoardMap {
         val fog = layer["fog"] as? JsonObject ?: return layer
         if (!grid.free) {
             val raster = rasterize(grid, layer)
+            val compiledFog = CompiledGridFog.compile(fog)
             val revealed = hashSetOf<Cell>()
             for (r in 0 until grid.rows) {
                 for (c in 0 until grid.cols) {
                     val cell = Cell(c, r)
-                    if (isCellRevealed(grid, fog, cell)) revealed += cell
+                    if (compiledFog.isRevealed(cell)) revealed += cell
                 }
             }
             val visibleCells = linkedMapOf<String, JsonElement>()
@@ -1642,16 +1832,17 @@ internal object BoardMap {
         }
 
         // Free canvas projection
-        val fogAnchors = collectFreeFogRevealedAnchors(grid, fog)
+        val compiledFog = CompiledFreeFog.compile(fog)
+        val fogAnchors = collectFreeFogRevealedAnchors(grid, fog, compiledFog)
         val vectors = (layer["vectors"] as? JsonArray).orEmpty().take(MAX_VECTORS).filter { el ->
             val v = el as? JsonObject ?: return@filter false
-            isVectorPartiallyRevealed(v, fog, fogAnchors)
+            isVectorPartiallyRevealed(v, compiledFog, fogAnchors)
         }
         val zones = (layer["zones"] as? JsonArray).orEmpty().take(MAX_ZONES).mapNotNull { el ->
             val z = el as? JsonObject ?: return@mapNotNull null
-            if (!isFreeZonePartiallyRevealed(z, grid, fog, fogAnchors)) return@mapNotNull null
+            if (!isFreeZonePartiallyRevealed(z, grid, compiledFog, fogAnchors)) return@mapNotNull null
             val labelAnchor = zoneInteriorPoint(z, grid)
-            if (labelAnchor != null && !isPointRevealed(fog, labelAnchor.first, labelAnchor.second) && "label" in z) {
+            if (labelAnchor != null && !compiledFog.isRevealed(labelAnchor.first, labelAnchor.second) && "label" in z) {
                 JsonObject(z.toMutableMap().apply { remove("label") })
             } else {
                 z
@@ -1665,7 +1856,11 @@ internal object BoardMap {
     }
 
     /** Sample points known to be revealed under [fog], used to detect large vectors/zones containing a small reveal hole. */
-    private fun collectFreeFogRevealedAnchors(grid: Grid, fog: JsonObject): List<Pair<Double, Double>> {
+    private fun collectFreeFogRevealedAnchors(
+        grid: Grid,
+        fog: JsonObject,
+        compiledFog: CompiledFreeFog,
+    ): List<Pair<Double, Double>> {
         val candidates = mutableListOf<Pair<Double, Double>>()
         // Coarse grid over canvas
         val steps = 8
@@ -1709,88 +1904,178 @@ internal object BoardMap {
             }
         }
         (fog["shapes"] as? JsonArray)?.take(MAX_FOG_SHAPES)?.mapNotNull { it as? JsonObject }?.forEach(::addShapePoints)
-        return candidates.filter { (x, y) -> grid.inWorld(x, y) && isPointRevealed(fog, x, y) }
+        return candidates.filter { (x, y) -> grid.inWorld(x, y) && compiledFog.isRevealed(x, y) }
     }
 
     private fun isVectorPartiallyRevealed(
         vec: JsonObject,
-        fog: JsonObject,
+        compiledFog: CompiledFreeFog,
         revealedAnchors: List<Pair<Double, Double>>,
     ): Boolean {
-        if (revealedAnchors.any { (x, y) -> pointInVector(vec, x, y) }) return true
-        val samples = mutableListOf<Pair<Double, Double>>()
-        when (vec.str("kind")) {
+        val kind = vec.str("kind")
+        when (kind) {
             "polyline", "bezier" -> {
                 val pts = parsePoints(vec["points"])
                 if (pts.size < 2) return false
                 val closed = (vec["closed"] as? JsonPrimitive)?.booleanOrNull == true
-                val flat = if (vec.str("kind") == "bezier") catmullRomFlatten(pts, closed, 16) else pts
-                samples += flat
-                for (i in 0 until flat.size - 1) {
-                    samples += ((flat[i].first + flat[i + 1].first) / 2.0) to ((flat[i].second + flat[i + 1].second) / 2.0)
+                val flat = if (kind == "bezier") catmullRomFlatten(pts, closed, 16) else pts
+                val bounds = computePointsBounds(flat)
+                if (closed && flat.size >= 3) {
+                    val minX = bounds[0] - 1e-6
+                    val maxX = bounds[1] + 1e-6
+                    val minY = bounds[2] - 1e-6
+                    val maxY = bounds[3] + 1e-6
+                    for ((x, y) in revealedAnchors) {
+                        if (x in minX..maxX && y in minY..maxY && pointInPolygon(flat, x, y)) return true
+                    }
+                } else {
+                    val tol = vectorStrokeWidth(vec) / 2.0 + 1e-6
+                    val minX = bounds[0] - tol
+                    val maxX = bounds[1] + tol
+                    val minY = bounds[2] - tol
+                    val maxY = bounds[3] + tol
+                    for ((x, y) in revealedAnchors) {
+                        if (x !in minX..maxX || y !in minY..maxY) continue
+                        for (i in 0 until flat.size - 1) {
+                            val p = flat[i]
+                            val q = flat[i + 1]
+                            if (pointToSegmentDist(x, y, p.first, p.second, q.first, q.second) <= tol) return true
+                        }
+                    }
                 }
-                if (closed && flat.size >= 3) samples += polygonInteriorPoint(flat)
+                for (pt in flat) {
+                    if (compiledFog.isRevealed(pt.first, pt.second)) return true
+                }
+                for (i in 0 until flat.size - 1) {
+                    val mx = (flat[i].first + flat[i + 1].first) / 2.0
+                    val my = (flat[i].second + flat[i + 1].second) / 2.0
+                    if (compiledFog.isRevealed(mx, my)) return true
+                }
+                if (closed && flat.size >= 3) {
+                    val interior = polygonInteriorPoint(flat)
+                    if (compiledFog.isRevealed(interior.first, interior.second)) return true
+                }
+                return false
             }
             "polygon" -> {
                 val pts = parsePoints(vec["points"])
                 if (pts.size < 3) return false
-                samples += pts
-                samples += polygonInteriorPoint(pts)
+                val bounds = computePointsBounds(pts)
+                val minX = bounds[0] - 1e-6
+                val maxX = bounds[1] + 1e-6
+                val minY = bounds[2] - 1e-6
+                val maxY = bounds[3] + 1e-6
+                for ((x, y) in revealedAnchors) {
+                    if (x in minX..maxX && y in minY..maxY && pointInPolygon(pts, x, y)) return true
+                }
+                for (pt in pts) {
+                    if (compiledFog.isRevealed(pt.first, pt.second)) return true
+                }
+                val interior = polygonInteriorPoint(pts)
+                if (compiledFog.isRevealed(interior.first, interior.second)) return true
                 for (i in pts.indices) {
                     val a = pts[i]
                     val b = pts[(i + 1) % pts.size]
-                    samples += ((a.first + b.first) / 2.0) to ((a.second + b.second) / 2.0)
+                    if (compiledFog.isRevealed((a.first + b.first) / 2.0, (a.second + b.second) / 2.0)) return true
                 }
+                return false
             }
             "rect" -> {
                 val r = parseRectBounds(vec) ?: return false
-                for (ix in 0..2) for (iy in 0..2) {
-                    samples += (r[0] + (r[2] - r[0]) * ix / 2.0) to (r[1] + (r[3] - r[1]) * iy / 2.0)
+                val minX = r[0] - 1e-6
+                val maxX = r[2] + 1e-6
+                val minY = r[1] - 1e-6
+                val maxY = r[3] + 1e-6
+                for ((x, y) in revealedAnchors) {
+                    if (x in minX..maxX && y in minY..maxY) return true
                 }
+                for (ix in 0..2) for (iy in 0..2) {
+                    if (compiledFog.isRevealed(r[0] + (r[2] - r[0]) * ix / 2.0, r[1] + (r[3] - r[1]) * iy / 2.0)) return true
+                }
+                return false
             }
             "ellipse" -> {
                 val c = vec["center"]?.let(::parsePoint) ?: return false
                 val rx = (vec.num("rx") ?: vec.num("radius"))?.takeIf { it > 0.0 } ?: return false
                 val ry = (vec.num("ry") ?: vec.num("radius"))?.takeIf { it > 0.0 } ?: return false
-                samples += c
+                val padX = rx * (1.0 + 1e-6)
+                val padY = ry * (1.0 + 1e-6)
+                val minX = c.first - padX
+                val maxX = c.first + padX
+                val minY = c.second - padY
+                val maxY = c.second + padY
+                for ((x, y) in revealedAnchors) {
+                    if (x in minX..maxX && y in minY..maxY &&
+                        hypot((x - c.first) / rx, (y - c.second) / ry) <= 1.0 + 1e-6
+                    ) return true
+                }
+                if (compiledFog.isRevealed(c.first, c.second)) return true
                 for (k in 0 until 8) {
                     val ang = k * Math.PI / 4.0
-                    samples += (c.first + rx * kotlin.math.cos(ang)) to (c.second + ry * kotlin.math.sin(ang))
-                    samples += (c.first + 0.5 * rx * kotlin.math.cos(ang)) to (c.second + 0.5 * ry * kotlin.math.sin(ang))
+                    val cosA = kotlin.math.cos(ang)
+                    val sinA = kotlin.math.sin(ang)
+                    if (compiledFog.isRevealed(c.first + rx * cosA, c.second + ry * sinA)) return true
+                    if (compiledFog.isRevealed(c.first + 0.5 * rx * cosA, c.second + 0.5 * ry * sinA)) return true
                 }
+                return false
             }
+            else -> return false
         }
-        return samples.any { (x, y) -> isPointRevealed(fog, x, y) }
     }
 
     private fun isFreeZonePartiallyRevealed(
         zone: JsonObject,
         grid: Grid,
-        fog: JsonObject,
+        compiledFog: CompiledFreeFog,
         revealedAnchors: List<Pair<Double, Double>>,
     ): Boolean {
-        if (revealedAnchors.any { (x, y) -> pointInFreeZone(zone, x, y) }) return true
-        zoneInteriorPoint(zone, grid)?.let { (x, y) -> if (isPointRevealed(fog, x, y)) return true }
         val poly = parsePoints(zone["polygon"] ?: zone["points"])
         if (poly.size >= 3) {
+            val bounds = computePointsBounds(poly)
+            val minX = bounds[0] - 1e-6
+            val maxX = bounds[1] + 1e-6
+            val minY = bounds[2] - 1e-6
+            val maxY = bounds[3] + 1e-6
+            for ((x, y) in revealedAnchors) {
+                if (x in minX..maxX && y in minY..maxY && pointInPolygon(poly, x, y)) return true
+            }
+            val (ix, iy) = polygonInteriorPoint(poly)
+            val interior = grid.clampWorld(ix, iy)
+            if (compiledFog.isRevealed(interior.first, interior.second)) return true
             for (i in poly.indices) {
                 val a = poly[i]
                 val b = poly[(i + 1) % poly.size]
-                if (isPointRevealed(fog, a.first, a.second)) return true
-                if (isPointRevealed(fog, (a.first + b.first) / 2.0, (a.second + b.second) / 2.0)) return true
+                if (compiledFog.isRevealed(a.first, a.second)) return true
+                if (compiledFog.isRevealed((a.first + b.first) / 2.0, (a.second + b.second) / 2.0)) return true
             }
-        }
-        parseRectBounds(zone)?.let { r ->
-            for (ix in 0..2) for (iy in 0..2) {
-                if (isPointRevealed(fog, r[0] + (r[2] - r[0]) * ix / 2.0, r[1] + (r[3] - r[1]) * iy / 2.0)) return true
-            }
+            return false
         }
         parseCircle(zone)?.let { c ->
-            if (isPointRevealed(fog, c[0], c[1])) return true
+            val tol = c[2] + 1e-6
+            for ((x, y) in revealedAnchors) {
+                if (abs(x - c[0]) <= tol && abs(y - c[1]) <= tol && hypot(x - c[0], y - c[1]) <= tol) return true
+            }
+            val clamped = grid.clampWorld(c[0], c[1])
+            if (compiledFog.isRevealed(clamped.first, clamped.second)) return true
+            if (compiledFog.isRevealed(c[0], c[1])) return true
             for (k in 0 until 8) {
                 val ang = k * Math.PI / 4.0
-                if (isPointRevealed(fog, c[0] + c[2] * kotlin.math.cos(ang), c[1] + c[2] * kotlin.math.sin(ang))) return true
+                if (compiledFog.isRevealed(c[0] + c[2] * kotlin.math.cos(ang), c[1] + c[2] * kotlin.math.sin(ang))) return true
             }
+            return false
+        }
+        parseRectBounds(zone)?.let { r ->
+            val minX = r[0] - 1e-6
+            val maxX = r[2] + 1e-6
+            val minY = r[1] - 1e-6
+            val maxY = r[3] + 1e-6
+            for ((x, y) in revealedAnchors) {
+                if (x in minX..maxX && y in minY..maxY) return true
+            }
+            for (ix in 0..2) for (iy in 0..2) {
+                if (compiledFog.isRevealed(r[0] + (r[2] - r[0]) * ix / 2.0, r[1] + (r[3] - r[1]) * iy / 2.0)) return true
+            }
+            return false
         }
         return false
     }
@@ -1856,6 +2141,9 @@ internal object BoardMap {
             val mapLayers = layers(bm.node)
             val layersById = mapLayers.associateBy { it.str("id") }
             val firstLayerId = mapLayers.firstOrNull()?.str("id")
+            val gridsById = hashMapOf<String?, Grid>()
+            val gridFogsById = hashMapOf<String?, CompiledGridFog>()
+            val freeFogsById = hashMapOf<String?, CompiledFreeFog>()
             val idSet = omittedIdsByMarkersPath.getOrPut(bm.markersPath) { linkedSetOf() }
             val idxSet = omittedIdxByMarkersPath.getOrPut(bm.markersPath) { linkedSetOf() }
 
@@ -1866,14 +2154,14 @@ internal object BoardMap {
                     val lid = m.str("layer") ?: firstLayerId
                     val layer = layersById[lid]
                     if (layer != null && isFogEnabled(layer)) {
-                        val grid = parseGrid(layer)
+                        val grid = gridsById.getOrPut(lid) { parseGrid(layer) }
                         val fog = layer["fog"] as? JsonObject
                         hide = if (grid.free) {
                             val pt = markerWorldPoint(grid, m)
-                            pt == null || !isPointRevealed(fog, pt.first, pt.second)
+                            pt == null || !freeFogsById.getOrPut(lid) { CompiledFreeFog.compile(fog) }.isRevealed(pt.first, pt.second)
                         } else {
                             val cell = markerCell(m)
-                            cell == null || !isCellRevealed(grid, fog, cell)
+                            cell == null || !gridFogsById.getOrPut(lid) { CompiledGridFog.compile(fog) }.isRevealed(cell)
                         }
                     }
                 }
@@ -1959,6 +2247,9 @@ internal object BoardMap {
                 val mapLayers = layers(node)
                 val layersById = mapLayers.associateBy { it.str("id") }
                 val firstLayerId = mapLayers.firstOrNull()?.str("id")
+                val gridsById = hashMapOf<String?, Grid>()
+                val gridFogsById = hashMapOf<String?, CompiledGridFog>()
+                val freeFogsById = hashMapOf<String?, CompiledFreeFog>()
                 val idxSet = omittedIdxByMarkersPath.getOrPut(mPath) { linkedSetOf() }
 
                 rawArr.forEachIndexed { idx, el ->
@@ -1968,14 +2259,14 @@ internal object BoardMap {
                         val lid = m.str("layer") ?: firstLayerId
                         val layer = layersById[lid]
                         if (layer != null && isFogEnabled(layer)) {
-                            val grid = parseGrid(layer)
+                            val grid = gridsById.getOrPut(lid) { parseGrid(layer) }
                             val fog = layer["fog"] as? JsonObject
                             hide = if (grid.free) {
                                 val pt = markerWorldPoint(grid, m)
-                                pt == null || !isPointRevealed(fog, pt.first, pt.second)
+                                pt == null || !freeFogsById.getOrPut(lid) { CompiledFreeFog.compile(fog) }.isRevealed(pt.first, pt.second)
                             } else {
                                 val cell = markerCell(m)
-                                cell == null || !isCellRevealed(grid, fog, cell)
+                                cell == null || !gridFogsById.getOrPut(lid) { CompiledGridFog.compile(fog) }.isRevealed(cell)
                             }
                         }
                     }
@@ -2012,6 +2303,7 @@ internal object BoardMap {
         val fog = layer["fog"] as? JsonObject ?: return false
 
         if (grid.free) {
+            val compiledFog = CompiledFreeFog.compile(fog)
             val pts = mutableListOf<Pair<Double, Double>>()
             pts += markerWorldPoint(grid, fromM) ?: return true
             (path["via"] as? JsonArray)?.take(MAX_VECTOR_POINTS)?.forEach { el ->
@@ -2021,7 +2313,7 @@ internal object BoardMap {
             val smooth = (path["smooth"] as? JsonPrimitive)?.booleanOrNull == true
             val polyline = if (smooth && pts.size >= 2) catmullRomFlatten(pts, closed = false, stepsPerSpan = 16) else pts
             for (pt in polyline) {
-                if (!isPointRevealed(fog, pt.first, pt.second)) return true
+                if (!compiledFog.isRevealed(pt.first, pt.second)) return true
             }
             if (!smooth) {
                 for (i in 0 until polyline.size - 1) {
@@ -2033,13 +2325,14 @@ internal object BoardMap {
                         val t = s.toDouble() / steps
                         val x = a.first + (b.first - a.first) * t
                         val y = a.second + (b.second - a.second) * t
-                        if (!isPointRevealed(fog, x, y)) return true
+                        if (!compiledFog.isRevealed(x, y)) return true
                     }
                 }
             }
             return false
         }
 
+        val compiledFog = CompiledGridFog.compile(fog)
         val cells = mutableListOf<Cell>()
         cells += markerCell(fromM) ?: return true
         (path["via"] as? JsonArray)?.take(MAX_VECTOR_POINTS)?.forEach { el ->
@@ -2047,7 +2340,7 @@ internal object BoardMap {
         }
         cells += markerCell(toM) ?: return true
         for (c in cells) {
-            if (!isCellRevealed(grid, fog, c)) return true
+            if (!compiledFog.isRevealed(c)) return true
         }
         for (i in 0 until cells.size - 1) {
             val a = cells[i]
@@ -2058,7 +2351,7 @@ internal object BoardMap {
             for (s in 1 until steps) {
                 val t = s.toDouble() / steps
                 val sc = pointToCell(grid, ax + (bx - ax) * t, ay + (by - ay) * t)
-                if (grid.inBounds(sc) && !isCellRevealed(grid, fog, sc)) return true
+                if (grid.inBounds(sc) && !compiledFog.isRevealed(sc)) return true
             }
         }
         return false
@@ -3038,16 +3331,15 @@ internal object BoardMap {
             out["rows"] = JsonPrimitive(grid.rows)
             out["grid"] = JsonObject(gridObj + ("type" to JsonPrimitive(if (grid.hex) "hex" else "square")))
             if (repackGridFog && fogObj != null && isFogEnabled(layer)) {
-                val defaultHidden = (fogObj["defaultHidden"] as? JsonPrimitive)?.booleanOrNull ?: true
+                val compiledFog = CompiledGridFog.compile(fogObj)
                 val exceptions = linkedSetOf<Cell>()
                 for (r in 0 until grid.rows) {
                     for (c in 0 until grid.cols) {
                         val cell = Cell(c, r)
-                        val rev = isCellRevealed(grid, fogObj, cell)
-                        if (if (defaultHidden) rev else !rev) exceptions += cell
+                        if (compiledFog.isException(cell)) exceptions += cell
                     }
                 }
-                out["fog"] = packGridFog(grid, exceptions, defaultHidden = defaultHidden, enabled = true)
+                out["fog"] = packGridFog(grid, exceptions, defaultHidden = compiledFog.defaultHidden, enabled = true)
             }
         }
         return JsonObject(out) to null
