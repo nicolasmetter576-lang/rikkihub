@@ -1031,7 +1031,8 @@ fun ChatPage(
         }
     }
 
-    val displayedWorkspace = conversation.workspaceTarget(setting)
+    // The header omits message nodes, so it cannot determine the selected branch.
+    val displayedWorkspace = conversation.workspaceTarget(setting)?.copy(branch = chatRows.selectedBranch)
     val startVoiceMode = rememberVoiceModeStarter(vm, setting, displayedWorkspace)
 
     val inputState = vm.inputState
@@ -1935,6 +1936,7 @@ fun ChatPage(
                     ) {
                         ChatPageContent(
                             onStartVoiceMode = startVoiceMode,
+                            workspaceTarget = displayedWorkspace,
                             inputState = inputState,
                             loadingJob = loadingJob,
                             replyMessageId = replyMessageId,
@@ -2061,6 +2063,7 @@ private fun rememberSendAction(action: () -> Unit): () -> Unit {
 @Composable
 private fun ChatPageContent(
     onStartVoiceMode: (() -> Unit)?,
+    workspaceTarget: WorkspaceTarget?,
     inputState: ChatInputState,
     loadingJob: Job?,
     replyMessageId: Uuid? = null,
@@ -2132,7 +2135,6 @@ private fun ChatPageContent(
     }
     val recoverable = errors.lastOrNull { it.conversationId == conversation.id && it.recoverableCause() != null }
     val conversationAssistant = assistant.takeIf { it.id == conversation.assistantId }
-    val workspaceTarget = conversation.workspaceTarget(setting)
     val library by rememberSpecialistLibrary()
     val route = remember(conversation, assistant, board.view?.board, library, setting) {
         CompanionRoute(conversation, assistant, board.view?.board, library?.presets.orEmpty(), setting)
