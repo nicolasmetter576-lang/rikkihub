@@ -45,8 +45,8 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 앱 시작 시 새 채팅 생성
   - 어시스턴트 전환 시 새 채팅 생성
   - Enter 키로 전송 [switch]
-  - 메시지 점프 버튼 표시 [switch]
-  - 메시지 점퍼 위치 [switch]
+  - 메시지 탐색 [switch]
+  - 왼쪽에 표시 [switch]
   - 전송 후 스크롤
   - 앱 아이콘 스타일 로딩 표시기 사용 [switch]
   - 흐림 효과 활성화 [switch]

@@ -2266,6 +2266,7 @@ fun ChatPage(
         }
         CompositionLocalProvider(
             LocalChatReadingPosition provides reading,
+            LocalChatDrawerCoordinator provides drawerCoordinator,
             LocalChatWait provides chatWait,
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,

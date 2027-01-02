@@ -45,8 +45,8 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - New chat on launch
   - New chat on assistant switch
   - Send on Enter [switch]
-  - Show Message Jumper [switch]
-  - Message Jumper Position [switch]
+  - Message navigation [switch]
+  - Show on left [switch]
   - After sending
   - Use App Icon-Style Loading Indicator [switch]
   - Enable Blur Effect [switch]

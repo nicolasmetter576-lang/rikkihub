@@ -45,8 +45,8 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 啟動時新建對話
   - 切換助手時新建對話
   - 按 Enter 鍵傳送 [switch]
-  - 消息導航按鈕 [switch]
-  - 訊息跳轉位置 [switch]
+  - 訊息導覽 [switch]
+  - 在左側顯示 [switch]
   - 傳送後捲動
   - 使用 APP 圖示風格的載入指示器 [switch]
   - 啟用模糊效果 [switch]

@@ -45,8 +45,8 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 起動時に新しいチャット
   - アシスタント切替時に新しいチャット
   - Enterキーで送信 [switch]
-  - メッセージナビゲーションボタン [switch]
-  - メッセージジャンパーの位置 [switch]
+  - メッセージナビゲーション [switch]
+  - 左側に表示 [switch]
   - 送信後のスクロール
   - アプリアイコン風の読み込みインジケーターを使用 [switch]
   - ぼかし効果を有効にする [switch]

@@ -45,8 +45,8 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 启动时新建对话
   - 切换助手时新建对话
   - 按Enter发送 [switch]
-  - 消息导航按钮 [switch]
-  - 消息导航按钮位置 [switch]
+  - 消息导航 [switch]
+  - 在左侧显示 [switch]
   - 发送后滚动
   - 使用APP图标风格的加载指示器 [switch]
   - 启用模糊效果 [switch]

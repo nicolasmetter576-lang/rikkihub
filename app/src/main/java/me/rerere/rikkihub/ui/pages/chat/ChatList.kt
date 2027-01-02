@@ -15,12 +15,9 @@ import me.rerere.rikkihub.ui.components.richtext.FindHighlight
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableIntStateOf
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
-import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.ArrowDownDouble
-import me.rerere.hugeicons.stroke.ArrowUpDouble
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Search01
@@ -33,16 +30,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -64,7 +58,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -73,7 +66,6 @@ import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -117,17 +109,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -287,6 +275,25 @@ internal class ChatReadingPosition(
     var hasTextSelection by mutableStateOf(false)
         private set
 
+    var navigatorDragging by mutableStateOf(false)
+        private set
+
+    var navigatorTakeoverToken by mutableIntStateOf(0)
+        private set
+
+    fun updateNavigatorDragging(active: Boolean) {
+        if (navigatorDragging != active) {
+            navigatorDragging = active
+            if (active) {
+                navigatorTakeoverToken++
+            }
+        }
+    }
+
+    fun notifyNavigatorTakeover() {
+        navigatorTakeoverToken++
+    }
+
     // 置顶我的消息（PIN_MESSAGE）状态：pinActive 与补白（pinLastNodeMinHeight）分离释放
     var pinAnchorNodeId by mutableStateOf<Uuid?>(null)
         private set
@@ -387,10 +394,10 @@ internal class ChatReadingPosition(
     }
 
     fun allowsImeScroll(delta: Int): Boolean =
-        !pinScrollPending && !isProgrammaticScrolling && !(hasActiveMessagePin && delta < 0)
+        !navigatorDragging && !pinScrollPending && !isProgrammaticScrolling && !(hasActiveMessagePin && delta < 0)
 
     internal fun computeImeScrollDelta(delta: Int, lastNodeIndex: Int): Int {
-        if (delta == 0 || pinScrollPending || isProgrammaticScrolling) return 0
+        if (delta == 0 || navigatorDragging || pinScrollPending || isProgrammaticScrolling) return 0
         if (!hasActiveMessagePin) return delta
         if (delta < 0) return 0
         // 置顶态弹起键盘时，仅当当前末回复底端确实会被缩小后的视口遮挡，才让位被遮挡的最小像素
@@ -736,7 +743,7 @@ internal class ChatReadingPosition(
     fun saved(position: ChatDraft.Position): ChatDraft.Position {
         val target = pending ?: last ?: return position
         val saved = target.position
-        if (position.node != saved.node || position.message != saved.message || state.isScrollInProgress) return position
+        if (position.node != saved.node || position.message != saved.message || state.isScrollInProgress || navigatorDragging) return position
         val pin = if (hasPinOrPadding) (position.pinAnchorNodeId ?: saved.pinAnchorNodeId) else null
         val pinMsg = if (hasPinOrPadding) (position.pinAnchorMessageId ?: saved.pinAnchorMessageId) else null
         // A temporary Markdown layout can clamp the restored offset before the real paragraph is measured.
@@ -758,7 +765,7 @@ internal class ChatReadingPosition(
         if (timeline != null && timeline != current) cancel()
         timeline = current
         snapshotFlow {
-            if (state.isScrollInProgress || isProgrammaticScrolling || pendingPaddingRestore != null) null else {
+            if (state.isScrollInProgress || isProgrammaticScrolling || pendingPaddingRestore != null || navigatorDragging) null else {
                 val idx = state.firstVisibleItemIndex
                 val rowNode = if (nodeAtRow != null) nodeAtRow(idx) else nodes().getOrNull(idx)
                 val row = rowNode?.id?.let { rows[it] }
@@ -766,10 +773,10 @@ internal class ChatReadingPosition(
             }
         }.collect { frame ->
             if (frame == null) {
-                if (state.isScrollInProgress && !isProgrammaticScrolling && pendingPaddingRestore == null) {
+                if ((state.isScrollInProgress || navigatorDragging) && !isProgrammaticScrolling && pendingPaddingRestore == null) {
                     cancel()
                 }
-            } else if (!state.isScrollInProgress) {
+            } else if (!state.isScrollInProgress && !navigatorDragging) {
                 update(nodes(), density(), nodeAtRow)
             }
         }
@@ -1025,7 +1032,7 @@ internal fun FollowChatTail(
                 atBottom = state.isAtChatBottom(),
                 canScrollForward = state.canScrollForward,
                 scrolling = state.isScrollInProgress,
-                canFollow = canFollow() && r?.hasTextSelection != true,
+                canFollow = canFollow() && r?.hasTextSelection != true && r?.navigatorDragging != true,
                 viewportWidth = layout.viewportSize.width,
                 viewportHeight = layout.viewportSize.height,
                 imeBottom = currentImeBottomProvider?.invoke() ?: ime.getBottom(density),
@@ -1557,8 +1564,13 @@ private fun isUserScrollInterrupted(
     state: LazyListState,
     anchorIndex: Int,
     anchorOffset: Int,
+    reading: ChatReadingPosition? = null,
+    startNavToken: Int = reading?.navigatorTakeoverToken ?: 0,
 ): Boolean {
     if (state.isScrollInProgress) return true
+    if (reading != null && (reading.navigatorDragging || reading.navigatorTakeoverToken != startNavToken)) {
+        return true
+    }
     val currentIndex = state.firstVisibleItemIndex
     val currentOffset = state.firstVisibleItemScrollOffset
     return currentIndex != anchorIndex ||
@@ -1577,10 +1589,11 @@ private fun probeMeasuredHitScrollOffset(
     query: String,
     anchorIndex: Int,
     anchorOffset: Int,
+    startNavToken: Int,
     astResolved: Boolean,
     targetSpan: TargetParagraphSpan?,
 ): LocateProbe {
-    if (isUserScrollInterrupted(state, anchorIndex, anchorOffset)) return LocateProbe.Aborted
+    if (isUserScrollInterrupted(state, anchorIndex, anchorOffset, reading, startNavToken)) return LocateProbe.Aborted
     val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == nodeIndex }
         ?: return LocateProbe.Pending
     val row = reading.rows[nodeId]?.takeIf { it.message == messageId }
@@ -1636,6 +1649,7 @@ private suspend fun resolveMeasuredHitScrollOffset(
     query: String,
     anchorIndex: Int,
     anchorOffset: Int,
+    startNavToken: Int,
 ): LocateResult {
     if (reading == null || partIndex < 0 || partText == null) return LocateResult.NotMeasured
     val partTextHash = partText.hashCode()
@@ -1656,6 +1670,7 @@ private suspend fun resolveMeasuredHitScrollOffset(
                     query = query,
                     anchorIndex = anchorIndex,
                     anchorOffset = anchorOffset,
+                    startNavToken = startNavToken,
                     astResolved = astResolved,
                     targetSpan = targetSpan,
                 )
@@ -1676,7 +1691,7 @@ private suspend fun resolveMeasuredHitScrollOffset(
         }
         @Suppress("UNREACHABLE_CODE")
         LocateResult.NotMeasured
-    } ?: if (isUserScrollInterrupted(state, anchorIndex, anchorOffset)) LocateResult.Aborted else LocateResult.NotMeasured
+    } ?: if (isUserScrollInterrupted(state, anchorIndex, anchorOffset, reading, startNavToken)) LocateResult.Aborted else LocateResult.NotMeasured
 }
 
 @Composable
@@ -1737,7 +1752,6 @@ private fun ChatListNormal(
     onFindStep: (Int) -> Unit = {},
     onFindClose: () -> Unit = {},
 ) {
-    val scope = rememberCoroutineScope()
     val progress = LocalQubaguActions.current?.progress
     // Keep the reader's latest position when the final edit changes the height of the reply.
     val refiningId = progress?.takeIf { it.active }?.messageId
@@ -1821,7 +1835,11 @@ private fun ChatListNormal(
         }
         reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
         reading?.clearPinPadding()
+        val startNavToken = reading?.navigatorTakeoverToken ?: 0
         if (hadOverlay) withFrameNanos { }
+        if (reading != null && (reading.navigatorDragging || reading.navigatorTakeoverToken != startNavToken)) {
+            return@LaunchedEffect
+        }
         state.scrollToItem(targetIndex)
         val anchorIndex = state.firstVisibleItemIndex
         val anchorOffset = state.firstVisibleItemScrollOffset
@@ -1843,17 +1861,20 @@ private fun ChatListNormal(
                 query = query,
                 anchorIndex = anchorIndex,
                 anchorOffset = anchorOffset,
+                startNavToken = startNavToken,
             )
         ) {
             LocateResult.Aborted -> return@LaunchedEffect
             is LocateResult.Found -> {
-                if (!state.isScrollInProgress && result.offset > 0) {
+                if (!state.isScrollInProgress && result.offset > 0 &&
+                    (reading == null || (!reading.navigatorDragging && reading.navigatorTakeoverToken == startNavToken))
+                ) {
                     state.scrollToItem(targetIndex, result.offset)
                 }
                 return@LaunchedEffect
             }
             LocateResult.NotMeasured -> {
-                if (findFromSearch || isUserScrollInterrupted(state, anchorIndex, anchorOffset)) return@LaunchedEffect
+                if (findFromSearch || isUserScrollInterrupted(state, anchorIndex, anchorOffset, reading, startNavToken)) return@LaunchedEffect
             }
         }
 
@@ -2398,12 +2419,30 @@ private fun ChatListNormal(
                 )
             }
 
-            // 消息快速跳转（独立作用域观察滚动，消除滚动期间 ChatList 重组）
-            RecentMessageJumper(
+            // 侧边刻度导航（独立作用域观察滚动与手势，拖动时不触发 ChatList 或历史消息重组）
+            ChatMessageNavigator(
                 state = state,
                 enabled = settings.displaySetting.showMessageJumper && !captureProgress,
                 onLeft = settings.displaySetting.messageJumperOnLeft,
-                scope = scope,
+                conversationId = conversation.id,
+                conversationGeneration = conversation.generation,
+                replyPathKey = chatRows?.replyPathKey ?: conversation.replyPathKey,
+                visibleHistory = visibleHistory,
+                activeLiveRow = activeLiveRow,
+                displayProjection = displayProjection,
+                totalRowCount = totalRowCount,
+                chatRows = chatRows,
+                assistant = assistant,
+                loading = loading,
+                replyMessageId = replyMessageId,
+                hasTopOverlay = findQuery != null,
+                bottomOverlayAvoidance = when {
+                    selecting && exportMessages.isEmpty() -> 96.dp
+                    errors.isNotEmpty() || (conversation.chatSuggestions.isNotEmpty() && !captureProgress) -> 72.dp
+                    else -> 8.dp
+                },
+                scrollActive = scrollActive,
+                findScrollToken = findScrollToken,
             )
 
             // Suggestion
@@ -3205,171 +3244,6 @@ private fun ChatSuggestionsRow(
 }
 
 @Composable
-private fun BoxScope.RecentMessageJumper(
-    state: LazyListState,
-    enabled: Boolean,
-    onLeft: Boolean,
-    scope: CoroutineScope,
-) {
-    var show by remember { mutableStateOf(false) }
-    LaunchedEffect(state, enabled) {
-        if (!enabled) {
-            show = false
-            return@LaunchedEffect
-        }
-        var isRecentScroll = false
-        snapshotFlow { state.isScrollInProgress }
-            .distinctUntilChanged()
-            .collectLatest { scrolling ->
-                if (scrolling) {
-                    isRecentScroll = true
-                    show = false
-                    delay(1500)
-                    isRecentScroll = false
-                } else {
-                    show = isRecentScroll
-                    delay(1500)
-                    isRecentScroll = false
-                    show = false
-                }
-            }
-    }
-    MessageJumper(
-        show = enabled && show,
-        onLeft = onLeft,
-        scope = scope,
-        state = state,
-    )
-}
-
-@Composable
-private fun BoxScope.MessageJumper(
-    show: Boolean,
-    onLeft: Boolean,
-    scope: CoroutineScope,
-    state: LazyListState
-) {
-    val reading = LocalChatReadingPosition.current
-    AnimatedVisibility(
-        visible = show,
-        modifier = Modifier.align(if (onLeft) Alignment.CenterStart else Alignment.CenterEnd),
-        enter = slideInHorizontally(
-            initialOffsetX = { if (onLeft) -it * 2 else it * 2 },
-        ),
-        exit = slideOutHorizontally(
-            targetOffsetX = { if (onLeft) -it * 2 else it * 2 },
-        )
-    ) {
-        // AMOLED 强劲模式下按钮不叠色调，纯黑加细描边
-        val jumperColor = if (LocalAmoledStrong.current) {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
-        } else {
-            MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp).copy(alpha = 0.65f)
-        }
-        Column(
-            modifier = Modifier.padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Surface(
-                onClick = {
-                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
-                    reading?.clearPinPadding()
-                    scope.launch {
-                        state.scrollToItem(0)
-                    }
-                },
-                shape = CircleShape,
-                tonalElevation = 4.dp,
-                color = jumperColor,
-                border = amoledOutlineBorder()
-            ) {
-                Icon(
-                    imageVector = HugeIcons.ArrowUpDouble,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .padding(4.dp)
-                )
-            }
-            Surface(
-                onClick = {
-                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
-                    scope.launch {
-                        state.animateScrollToItem(
-                            (state.firstVisibleItemIndex - 1).fastCoerceAtLeast(
-                                0
-                            )
-                        )
-                    }
-                },
-                shape = CircleShape,
-                tonalElevation = 4.dp,
-                color = jumperColor,
-                border = amoledOutlineBorder()
-            ) {
-                Icon(
-                    imageVector = HugeIcons.ArrowUp01,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .padding(4.dp)
-                )
-            }
-            Surface(
-                onClick = {
-                    reading?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
-                    scope.launch {
-                        state.animateScrollToItem(state.firstVisibleItemIndex + 1)
-                    }
-                },
-                shape = CircleShape,
-                color = jumperColor,
-                border = amoledOutlineBorder()
-            ) {
-                Icon(
-                    imageVector = HugeIcons.ArrowDown01,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .padding(4.dp)
-                )
-            }
-            Surface(
-                onClick = {
-                    val lastIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                    if (reading != null) {
-                        val hadPadding = reading.hasPinPadding
-                        reading.onUserTakeover?.invoke()
-                        reading.releaseActiveMessagePin()
-                        reading.clearPinPadding()
-                        if (hadPadding) {
-                            scope.launch {
-                                withFrameNanos {}
-                                val target = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                                reading.requestScrollToBottom(target)
-                            }
-                        } else {
-                            reading.requestScrollToBottom(lastIndex)
-                        }
-                    } else {
-                        scope.launch {
-                            state.scrollToItem(lastIndex)
-                        }
-                    }
-                },
-                shape = CircleShape,
-                color = jumperColor,
-                border = amoledOutlineBorder(),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.ArrowDownDouble,
-                    contentDescription = stringResource(R.string.chat_page_scroll_to_bottom),
-                    modifier = Modifier
-                        .padding(4.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ShareAction(label: Int, enabled: Boolean = true, onClick: () -> Unit) {
     Text(
         stringResource(label),
@@ -3440,6 +3314,7 @@ private data class PinAnchorLayoutSnapshot(
     val pinHandoverPending: Boolean,
     val pinScrollRequest: Int,
     val isScrolling: Boolean,
+    val navigatorDragging: Boolean,
     val lastNodeRealHeight: Int,
     val imeShiftPx: Int,
 )
@@ -3727,6 +3602,7 @@ private fun ChatMessagePinEffect(
                 pinHandoverPending = reading.pinHandoverPending,
                 pinScrollRequest = reading.pinScrollRequest,
                 isScrolling = state.isScrollInProgress,
+                navigatorDragging = reading.navigatorDragging,
                 lastNodeRealHeight = reading.pinLastNodeRealHeight,
                 imeShiftPx = reading.pinImeShiftPx,
             )
@@ -3786,7 +3662,7 @@ private fun ChatMessagePinEffect(
             if (calculated != null) {
                 reading.pinLastNodeMinHeight.intValue = calculated
             }
-            if (snap.pinActive && !snap.pinScrollPending && !snap.isScrolling && snap.imeShiftPx == 0) {
+            if (snap.pinActive && !snap.pinScrollPending && !snap.isScrolling && !snap.navigatorDragging && snap.imeShiftPx == 0) {
                 val anchorItem = visibleItems.firstOrNull { it.key == snap.anchorNodeId }
                 if (anchorItem != null && abs(anchorItem.offset + snap.anchorOffset) > 1) {
                     val key = PinCorrectionKey(

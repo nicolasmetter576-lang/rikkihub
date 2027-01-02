@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -120,12 +121,29 @@ private val OpenStripTopInset = 56.dp
 private val ConversationDrawerMaxWidth = 300.dp
 private const val AnimationMs = 240
 
+internal val LocalChatDrawerCoordinator = compositionLocalOf<ChatDrawerCoordinator?> { null }
+
 /**
  * Synchronous ownership arbitrator shared by the left conversation drawer and the right workspace
  * files panel from initial gesture claim through animation settlement.
  */
 @Stable
 class ChatDrawerCoordinator {
+    /**
+     * Live screen-coordinate hit regions published by the active chat message navigator.
+     *
+     * - [railBounds]: full touch region of the currently visible compact grip or expanded rail.
+     * - [gripBounds]: resting handle or expanded center-line grab zone where inward drag zooms directly.
+     * - [onLeft]: physical edge where the navigator is placed.
+     * - [outerEdgeReservePx]: outermost strip (~8 dp) preserved for system back and edge drawers on horizontal drag.
+     */
+    data class NavigatorTouchRegion(
+        val railBounds: Rect,
+        val gripBounds: Rect,
+        val onLeft: Boolean,
+        val outerEdgeReservePx: Float,
+    )
+
     var activeOwner: DrawerOwner by mutableStateOf(DrawerOwner.None)
         private set
 
@@ -141,8 +159,30 @@ class ChatDrawerCoordinator {
      */
     var conversationSwipeArea: Rect? = null
 
+    /** Live screen-coordinate hit regions of the side message navigator, cleared on hide or dispose. */
+    var navigatorRegion: NavigatorTouchRegion? = null
+
+    /** True while the side message navigator owns an active drag gesture. */
+    var navigatorDragActive: Boolean = false
+
     /** True while any board overlay (focus, pull-up tray, or float) is active; guards edge drags and Back. */
     var boardOverlayActive: Boolean by mutableStateOf(false)
+
+    private fun NavigatorTouchRegion.isInOuterEdgeReserve(screenPoint: Offset): Boolean =
+        if (onLeft) screenPoint.x <= railBounds.left + outerEdgeReservePx
+        else screenPoint.x >= railBounds.right - outerEdgeReservePx
+
+    /** True when a press lands on the navigator's center/compact grip (inset from the outermost edge strip). */
+    fun shouldYieldToNavigatorOnDown(screenDown: Offset): Boolean {
+        val region = navigatorRegion ?: return false
+        return region.gripBounds.contains(screenDown) && !region.isInOuterEdgeReserve(screenDown)
+    }
+
+    /** True when a press lands on the expanded navigator rail outside the outermost edge strip. */
+    fun isInNavigatorNonEdgeRail(screenDown: Offset): Boolean {
+        val region = navigatorRegion ?: return false
+        return region.railBounds.contains(screenDown) && !region.isInOuterEdgeReserve(screenDown)
+    }
 
     fun tryClaim(owner: DrawerOwner): Boolean {
         val current = activeOwner
@@ -409,6 +449,12 @@ fun ChatConversationDrawerHost(
                                 if (floatBounds != null && floatBounds.contains(screenDown)) {
                                     return@awaitEachGesture
                                 }
+                                if (coordinator.shouldYieldToNavigatorOnDown(screenDown)) {
+                                    return@awaitEachGesture
+                                }
+                                if (coordinator.isInNavigatorNonEdgeRail(screenDown)) {
+                                    strictAngle = true
+                                }
                                 requireRightward = true
                                 requireLeftward = false
                             }
@@ -448,7 +494,7 @@ fun ChatConversationDrawerHost(
                                 }
 
                                 if (!draggingThisGesture) {
-                                    if (active.isConsumed) break
+                                    if (active.isConsumed || coordinator.navigatorDragActive) break
                                     val fromDown = active.position - downOrigin
                                     if (abs(fromDown.y) > touchSlop && (strictAngle || abs(fromDown.y) > abs(fromDown.x))) {
                                         break
@@ -749,6 +795,7 @@ fun ChatWorkspaceFilesHost(
                             pass = PointerEventPass.Initial,
                         )
                         val open = latestIsOpen.value || latestDragging.value
+                        var strictAngle = false
                         if (!open) {
                             if (!latestGesturesEnabled.value || coordinator.activeOwner != DrawerOwner.None || coordinator.boardOverlayActive) {
                                 return@awaitEachGesture
@@ -774,6 +821,10 @@ fun ChatWorkspaceFilesHost(
                             if (floatBounds != null && floatBounds.contains(screenDown)) {
                                 return@awaitEachGesture
                             }
+                            if (coordinator.shouldYieldToNavigatorOnDown(screenDown)) {
+                                return@awaitEachGesture
+                            }
+                            strictAngle = coordinator.isInNavigatorNonEdgeRail(screenDown)
                         }
                         var draggingThisGesture = false
                         var completedNormally = false
@@ -786,7 +837,12 @@ fun ChatWorkspaceFilesHost(
                                 pointerId = down.id,
                                 touchSlop = touchSlop,
                                 requireLeftwardStart = !open,
-                                canStartDrag = { coordinator.tryClaim(DrawerOwner.Files) },
+                                strictHorizontalAngle = strictAngle,
+                                shouldAbort = { !open && coordinator.navigatorDragActive },
+                                canStartDrag = {
+                                    (open || !coordinator.navigatorDragActive) &&
+                                        coordinator.tryClaim(DrawerOwner.Files)
+                                },
                                 onDragStarted = {
                                     animJob?.cancel()
                                     animTargetOpen = null
@@ -1017,6 +1073,8 @@ private suspend fun AwaitPointerEventScope.trackHorizontalDrag(
     pointerId: PointerId,
     touchSlop: Float,
     requireLeftwardStart: Boolean,
+    strictHorizontalAngle: Boolean = false,
+    shouldAbort: () -> Boolean = { false },
     canStartDrag: () -> Boolean,
     onDragStarted: () -> Unit,
     onDelta: (Float) -> Unit,
@@ -1052,13 +1110,15 @@ private suspend fun AwaitPointerEventScope.trackHorizontalDrag(
         lastPosition = change.position
         velocityTracker.addPosition(change.uptimeMillis, change.position)
         if (!draggingPanel) {
+            if (shouldAbort()) break
             val fromDown = change.position - downOrigin
-            if (abs(fromDown.y) > touchSlop && abs(fromDown.y) > abs(fromDown.x)) {
+            if (abs(fromDown.y) > touchSlop && (strictHorizontalAngle || abs(fromDown.y) > abs(fromDown.x))) {
                 break
             }
             val isHorizontal = abs(fromDown.x) > touchSlop && abs(fromDown.x) > abs(fromDown.y)
             val isLeftward = fromDown.x < 0f
             if (isHorizontal) {
+                if (strictHorizontalAngle && !ChatWorkspaceSwipe.isLevelEnoughForConversationDrawer(fromDown.x, fromDown.y)) break
                 if (requireLeftwardStart && !isLeftward) break
                 if (!canStartDrag()) break
                 draggingPanel = true
