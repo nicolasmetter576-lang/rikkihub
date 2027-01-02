@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -375,5 +376,112 @@ class AntigravityCliHandoffTest {
         queuedSameChat.await()
         assertEquals(listOf("screen", "later", "chat-next"), order)
         assertTrue(queue.states.value.isEmpty())
+    }
+
+    @Test fun noToolStopEarlyLateTimeoutAndCapabilityBehavior() = runTest {
+        // 1. Early arrival before finish returns immediately with stopOutcome and hasCalls=false
+        val early = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        early.hook("PreInvocation", obj("""{"invocationNum":0}"""), 1)
+        early.hook(
+            "Stop",
+            obj("""{"terminationReason":"ERROR","error":"generating and executing: A response attempt was blocked by content safety filters: PROHIBITED_CONTENT\nOutput retries exhausted"}"""),
+            2,
+        )
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), early.finish(end))
+        assertFalse(early.hasCalls)
+        assertEquals(AgyStop("ERROR", AgyCause.FILTER), early.stopOutcome)
+
+        // 2. Late arrival at virtual 249ms is captured before 250ms grace expires
+        val at249 = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        val deferred249 = async(start = CoroutineStart.UNDISPATCHED) { at249.finish(end) }
+        assertFalse(deferred249.isCompleted)
+        advanceTimeBy(249)
+        runCurrent()
+        assertFalse(deferred249.isCompleted)
+        at249.hook(
+            "Stop",
+            obj("""{"terminationReason":"ERROR","error":"generating and executing: A response attempt was discarded because its combined reasoning and output exceeded the output token limit"}"""),
+            3,
+        )
+        runCurrent()
+        assertTrue(deferred249.isCompleted)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), deferred249.await())
+        assertEquals(AgyStop("ERROR", AgyCause.OUTPUT), at249.stopOutcome)
+        assertFalse(at249.hasCalls)
+
+        // 3. Timeout at 250ms leaves stopOutcome null, and Stop arriving at 251ms is ignored after seal
+        val at251 = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        val deferred251 = async(start = CoroutineStart.UNDISPATCHED) { at251.finish(end) }
+        advanceTimeBy(251)
+        runCurrent()
+        assertTrue(deferred251.isCompleted)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), deferred251.await())
+        assertNull(at251.stopOutcome)
+        at251.hook("Stop", obj("""{"terminationReason":"ERROR","error":"late after seal"}"""), 4)
+        assertNull(at251.stopOutcome)
+        assertFalse(at251.hasCalls)
+
+        // 4. Without Stop capability (expectStop=false): finish does NOT wait, yet genuine prior Stop is still recorded
+        val noCap = AntigravityCliHandoff("none", emptyList()).apply { expectStop(false) }
+        val immediate = async(start = CoroutineStart.UNDISPATCHED) { noCap.finish(end) }
+        assertTrue(immediate.isCompleted)
+        assertNull(noCap.stopOutcome)
+
+        val noCapArrived = AntigravityCliHandoff("none", emptyList()).apply { expectStop(false) }
+        noCapArrived.hook("Stop", obj("""{"terminationReason":"NO_TOOL_CALL","error":""}"""), 1)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), noCapArrived.finish(end))
+        assertEquals(AgyStop("NO_TOOL_CALL", null), noCapArrived.stopOutcome)
+
+        // 5. Explicit cancelled stopReason does not wait for Stop grace
+        val cancelled = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        val cancelFinish = async(start = CoroutineStart.UNDISPATCHED) { cancelled.finish(AcpPromptResult("cancelled", null)) }
+        assertTrue(cancelFinish.isCompleted)
+        assertNull(cancelled.stopOutcome)
+    }
+
+    @Test fun noToolStopHandlesDuplicatesObjectErrorsEmptyErrorsAndNeverInvalidates() = runTest {
+        // Duplicate: non-failure followed by failure -> failure wins
+        val upgrade = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        upgrade.hook("Stop", obj("""{"terminationReason":"NO_TOOL_CALL","error":""}"""), 1)
+        upgrade.hook("Stop", obj("""{"terminationReason":"ERROR","error":{"reason":"PROHIBITED_CONTENT"}}"""), 2)
+        assertFalse(upgrade.hasCalls)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), upgrade.finish(end))
+        assertEquals(AgyStop("ERROR", AgyCause.FILTER), upgrade.stopOutcome)
+
+        // Duplicate: specific failure followed by non-failure -> earlier failure kept
+        val keepFailure = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        keepFailure.hook("Stop", obj("""{"terminationReason":"ERROR","error":{"code":"CONTEXT_BUDGET_EXCEEDED"}}"""), 1)
+        keepFailure.hook("Stop", obj("""{"terminationReason":"NO_TOOL_CALL","error":null}"""), 2)
+        assertFalse(keepFailure.hasCalls)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), keepFailure.finish(end))
+        assertEquals(AgyStop("ERROR", AgyCause.INPUT), keepFailure.stopOutcome)
+
+        // Duplicate: generic OTHER followed by specific FILTER -> refines to FILTER
+        val refine = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        refine.hook("Stop", obj("""{"terminationReason":"ERROR","error":{"code":1}}"""), 1)
+        refine.hook("Stop", obj("""{"terminationReason":"ERROR","error":{"reason":"SAFETY"}}"""), 2)
+        assertFalse(refine.hasCalls)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), refine.finish(end))
+        assertEquals(AgyStop("ERROR", AgyCause.FILTER), refine.stopOutcome)
+
+        // Object error {"code":1} -> OTHER without invalidating or setting hasCalls
+        val objErr = AntigravityCliHandoff("none", emptyList()).apply { expectStop(true) }
+        objErr.hook("Stop", obj("""{"terminationReason":"NO_TOOL_CALL","error":{"code":1}}"""), 1)
+        assertFalse(objErr.hasCalls)
+        assertEquals(emptyList<AntigravityCliHandoff.Intent>(), objErr.finish(end))
+        assertEquals(AgyStop("NO_TOOL_CALL", AgyCause.OTHER), objErr.stopOutcome)
+
+        // Empty/null errors with normal reason -> null failure
+        for (payload in listOf(
+            """{"terminationReason":"NO_TOOL_CALL"}""",
+            """{"terminationReason":"NO_TOOL_CALL","error":null}""",
+            """{"terminationReason":"NO_TOOL_CALL","error":""}""",
+        )) {
+            val clean = AntigravityCliHandoff("none", emptyList())
+            clean.hook("Stop", obj(payload), 1)
+            assertEquals(emptyList<AntigravityCliHandoff.Intent>(), clean.finish(end))
+            assertEquals(payload, AgyStop("NO_TOOL_CALL", null), clean.stopOutcome)
+            assertFalse(clean.hasCalls)
+        }
     }
 }

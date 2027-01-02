@@ -15,7 +15,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.ui.stripMessageTitle
+import me.rerere.rikkihub.data.cli.AGY_EXECUTOR_ERROR
 import me.rerere.rikkihub.data.cli.CliInput
+import me.rerere.rikkihub.data.cli.isAgyErrorCandidate
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.service.isCancelledUnsent
@@ -49,7 +51,14 @@ internal fun selectCliTitleMessages(
             skipReply = true
             continue
         }
-        if (!user && internalErrorMarker != null && message.parts.any { it is UIMessagePart.Text && internalErrorMarker in it.text }) continue
+        if (!user && internalErrorMarker != null) {
+            val skipAssistant = if (internalErrorMarker == AGY_EXECUTOR_ERROR) {
+                message.stopReason != null || message.parts.any { it is UIMessagePart.Text && it.text.isAgyErrorCandidate() }
+            } else {
+                message.parts.any { it is UIMessagePart.Text && internalErrorMarker in it.text }
+            }
+            if (skipAssistant) continue
+        }
         if (user && firstUser == null) firstUser = message
         if (recent.size == MAX_TITLE_MESSAGE_WINDOW) recent.removeFirst()
         recent.addLast(message)

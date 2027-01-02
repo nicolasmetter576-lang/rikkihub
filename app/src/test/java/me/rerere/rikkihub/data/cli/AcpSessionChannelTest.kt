@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.data.cli
 
+import androidx.room.InvalidationTracker
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -28,24 +32,46 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.dice.DiceResult
+import me.rerere.rikkihub.data.board.WorkAttempt
+import me.rerere.rikkihub.data.board.WorkBlock
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkVersion
+import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.db.dao.WorkDAO
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.DicePosition
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.WorkTarget
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.uuid.Uuid
 
 /** Several sessions in one [AcpSession]: routing by session id, and a cancel one session's agent ignores. */
 class AcpSessionChannelTest {
+    @get:Rule val temp = TemporaryFolder()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @After fun cleanup() { scope.cancel() }
@@ -94,18 +120,28 @@ class AcpSessionChannelTest {
             }
         })
 
-        fun update(sessionId: String, text: String) = send(buildJsonObject {
+        fun update(sessionId: String, text: String, messageId: String? = null) = send(buildJsonObject {
             put("jsonrpc", "2.0")
             put("method", "session/update")
             putJsonObject("params") {
                 put("sessionId", sessionId)
                 putJsonObject("update") {
                     put("sessionUpdate", "agent_message_chunk")
+                    messageId?.let { put("messageId", it) }
                     putJsonObject("content") {
                         put("type", "text")
                         put("text", text)
                     }
                 }
+            }
+        })
+
+        fun rawUpdate(sessionId: String, update: JsonObject) = send(buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "session/update")
+            putJsonObject("params") {
+                put("sessionId", sessionId)
+                put("update", update)
             }
         })
 
@@ -378,6 +414,654 @@ class AcpSessionChannelTest {
             assertEquals(null, session.channel("s1"))
             agent.update("s1", "after close")
             delay(100)
+        }
+    }
+
+    @Test fun builtInAgyNativePromptsProduceAgyEndWhileThirdPartyStaysNull() = runBlocking {
+        withTimeout(TIMEOUT) {
+            // Third-party ACP: agyEnd remains null
+            val thirdParty = FakeAgent()
+            val thirdSession = thirdParty.session(scope)
+            thirdSession.initialize(isBuiltInAgy = false)
+            val thirdCh = thirdSession.open(null, "/w", null).channel
+            val thirdTurn = scope.async {
+                thirdCh.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val thirdReq = thirdParty.next { it.method() == "session/prompt" }
+            thirdParty.update(thirdCh.sessionId, "$AGY_CONTENT_SAFETY_ERROR.")
+            thirdParty.reply(thirdReq["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(null, thirdTurn.await().agyEnd)
+
+            // Built-in AGY: unified AgyEnd across retry safety, output limit, max_tokens, missing stopReason, and late ask_question
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agent = FakeAgent(agyInit)
+            val session = agent.session(scope)
+            session.initialize(isBuiltInAgy = true)
+            val channel = session.open(null, "/w", null).channel
+
+            // 1. Retry segment switches from prose to bare safety warning -> CONTENT_FILTER
+            val safetyTurn = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req1 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "第一版正文", messageId = "step-1")
+            agent.update(channel.sessionId, "\n\n$AGY_CONTENT_SAFETY_ERROR.\n", messageId = "step-10")
+            agent.reply(req1["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER), safetyTurn.await().agyEnd)
+
+            // 2. Late unknown ask_question tool_call_update must NOT reset current candidate error
+            val lateQTurn = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req2 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "\n$AGY_CONTENT_SAFETY_ERROR.\n", messageId = "step-2")
+            agent.rawUpdate(channel.sessionId, buildJsonObject {
+                put("sessionUpdate", "tool_call_update")
+                put("toolCallId", "stale-ask-q-from-previous-turn")
+                put("status", "completed")
+            })
+            agent.reply(req2["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER), lateQTurn.await().agyEnd)
+
+            // 3. Known tool_call resets earlier segment so subsequent clean prose completes
+            val toolTurn = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req3 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "$AGY_EXECUTOR_ERROR pre-tool noise", messageId = "step-3")
+            agent.rawUpdate(channel.sessionId, buildJsonObject {
+                put("sessionUpdate", "tool_call")
+                put("toolCallId", "known-call-1")
+                put("status", "in_progress")
+            })
+            agent.rawUpdate(channel.sessionId, buildJsonObject {
+                put("sessionUpdate", "tool_call_update")
+                put("toolCallId", "known-call-1")
+                put("status", "completed")
+            })
+            agent.update(channel.sessionId, "工具后正常回答。", messageId = "step-4")
+            agent.reply(req3["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE), toolTurn.await().agyEnd)
+
+            // 4. Explicit max_tokens -> MAX_TOKENS; omitted stopReason -> INCOMPLETE
+            val maxTurn = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req4 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "截断正文", messageId = "step-5")
+            agent.reply(req4["id"]!!, buildJsonObject { put("stopReason", "max_tokens") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.MAX_TOKENS), maxTurn.await().agyEnd)
+
+            val implicitTurn = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req5 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "正常字但无stopReason", messageId = "step-6")
+            agent.reply(req5["id"]!!, buildJsonObject {})
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.INCOMPLETE), implicitTurn.await().agyEnd)
+        }
+    }
+
+    @Test fun nativeRevisionConfirmQuoteVerifiesStrippedAndPayloadAndHandlesFailureSafely() = runBlocking {
+        withTimeout(TIMEOUT) {
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agent = FakeAgent(agyInit)
+            val session = agent.session(scope)
+            session.initialize(isBuiltInAgy = true)
+            val channel = session.open(null, "/w", null).channel
+
+            val quoted = "$AGY_CONTENT_SAFETY_ERROR."
+            val revOk = AgyRevisionSend(channel.sessionId).apply {
+                confirmQuote = { tail ->
+                    assertEquals(quoted, tail.candidate)
+                    assertEquals("\n\n", tail.stripped)
+                    CliPrompts.hash("\n\n$quoted")
+                }
+            }
+            val t1 = scope.async {
+                withContext(revOk) {
+                    channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+                }
+            }
+            val req1 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "前段", messageId = "step-1")
+            agent.update(channel.sessionId, "\n\n$quoted", messageId = "step-2")
+            agent.reply(req1["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(
+                AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE, verifiedQuote = true),
+                t1.await().agyEnd,
+            )
+
+            // Callback throwing non-cancellation IOException safely falls back to unverified CONTENT_FILTER
+            val revFail = AgyRevisionSend(channel.sessionId).apply {
+                confirmQuote = { throw java.io.IOException("disk busy") }
+            }
+            val t2 = scope.async {
+                withContext(revFail) {
+                    channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+                }
+            }
+            val req2 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, quoted, messageId = "step-3")
+            agent.reply(req2["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(
+                AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER, verifiedQuote = false),
+                t2.await().agyEnd,
+            )
+        }
+    }
+
+    @Test fun trailingThoughtOnNewMessageIdPreservesPriorSafetyCandidateAndDoesNotWashOutToComplete() = runBlocking {
+        withTimeout(TIMEOUT) {
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agent = FakeAgent(agyInit)
+            val session = agent.session(scope)
+            session.initialize(isBuiltInAgy = true)
+            val channel = session.open(null, "/w", null).channel
+
+            fun thought(sid: String, text: String, messageId: String) = agent.rawUpdate(
+                sid,
+                buildJsonObject {
+                    put("sessionUpdate", "agent_thought_chunk")
+                    put("messageId", messageId)
+                    putJsonObject("content") {
+                        put("type", "text")
+                        put("text", text)
+                    }
+                },
+            )
+
+            // 1. m1(safety warning) -> m2(thought only) -> end_turn MUST remain CONTENT_FILTER.
+            val t1 = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req1 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "m1")
+            thought(channel.sessionId, "retrying", messageId = "m2")
+            agent.reply(req1["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER), t1.await().agyEnd)
+
+            // 2. m1(prose) -> m2(safety warning) -> m3(thought) -> m4(thought) -> end_turn MUST remain CONTENT_FILTER.
+            val t2 = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req2 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "前段草稿", messageId = "m1")
+            agent.update(channel.sessionId, "\n\n$AGY_CONTENT_SAFETY_ERROR.", messageId = "m2")
+            thought(channel.sessionId, "retrying-1", messageId = "m3")
+            thought(channel.sessionId, "retrying-2", messageId = "m4")
+            agent.reply(req2["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER), t2.await().agyEnd)
+
+            // 3. m1(safety warning) -> m2(thought) -> m2(clean prose) -> end_turn recovers cleanly to COMPLETE.
+            val t3 = scope.async {
+                channel.prompt(emptyList(), onUpdate = {}, onPermission = { AcpPermissionOutcome.Cancelled })
+            }
+            val req3 = agent.next { it.method() == "session/prompt" }
+            agent.update(channel.sessionId, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "m1")
+            thought(channel.sessionId, "retrying", messageId = "m2")
+            agent.update(channel.sessionId, "恢复后的正常正文", messageId = "m2")
+            agent.reply(req3["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE), t3.await().agyEnd)
+        }
+    }
+
+    @Test fun trailingThoughtAfterNormalVisibleBodyPreventsStaleTerminalCauseVeto() = runBlocking {
+        withTimeout(TIMEOUT) {
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agent = FakeAgent(agyInit)
+            val session = agent.session(scope)
+            session.initialize(isBuiltInAgy = true)
+            val channel = session.open(null, "/w", null).channel
+
+            fun thought(sid: String, text: String, messageId: String) = agent.rawUpdate(
+                sid,
+                buildJsonObject {
+                    put("sessionUpdate", "agent_thought_chunk")
+                    put("messageId", messageId)
+                    putJsonObject("content") {
+                        put("type", "text")
+                        put("text", text)
+                    }
+                },
+            )
+
+            val root = temp.newFolder("trailing-thought-visible-veto")
+            val dataDir = File(root, "profile/antigravity-cli").apply { mkdirs() }
+            val scratch = File(root, "scratch").apply { mkdirs() }
+            val staleDbScan = AgyGenerationEvidence.Scan(
+                execution = "exec-stale",
+                input = 0,
+                answer = null,
+                checkpoints = emptyList(),
+                summaryAt = emptyMap(),
+                current = emptySet(),
+                terminalError = 1,
+                noAnswerRequest = false,
+                continuations = emptyMap(),
+                tools = emptyList(),
+                finalModelStep = null,
+                terminalCause = AgyCause.FILTER,
+                lastStepIndex = 1,
+            )
+            val inspectCount = AtomicInteger()
+            fun makeSource() = AgyPromptSource(
+                root = root,
+                dataDir = dataDir,
+                scratch = scratch,
+                fresh = true,
+                cursor = null,
+                conversationId = Uuid.random(),
+                currentArchiveEpoch = { 10L },
+                inspectDelivery = { _, _, _, _, _, _, _, _, _, _ ->
+                    inspectCount.incrementAndGet()
+                    staleDbScan
+                },
+            )
+
+            // 1. Normal visible body on m1 followed by trailing thought on m2 MUST NOT be vetoed by stale sid.db FILTER error
+            //    when JSONL hasn't flushed (finalModelStep == null), across COMPLETE / MAX_TOKENS / STEP_LIMIT.
+            for ((stopReason, expectedKind) in listOf(
+                "end_turn" to AcpPromptResult.AgyEnd.Kind.COMPLETE,
+                "max_tokens" to AcpPromptResult.AgyEnd.Kind.MAX_TOKENS,
+                "max_turn_requests" to AcpPromptResult.AgyEnd.Kind.STEP_LIMIT,
+            )) {
+                val turn = scope.async {
+                    withContext(makeSource()) {
+                        channel.prompt(
+                            blocks = listOf(buildJsonObject { put("type", "text"); put("text", "normal reply $stopReason") }),
+                            onUpdate = {},
+                            onPermission = { AcpPermissionOutcome.Cancelled },
+                        )
+                    }
+                }
+                val req = agent.next { it.method() == "session/prompt" }
+                agent.update(channel.sessionId, "Visible normal body for $stopReason", messageId = "m1-$stopReason")
+                thought(channel.sessionId, "trailing thought", messageId = "m2-$stopReason")
+                agent.reply(req["id"]!!, buildJsonObject { put("stopReason", stopReason) })
+                assertEquals(
+                    "Stale sid.db terminalCause must not veto visible m1 body on $stopReason",
+                    AcpPromptResult.AgyEnd(expectedKind),
+                    turn.await().agyEnd,
+                )
+            }
+
+            // 2. Contrast: pure thought on m1 + thought on m2 (no visible body) STILL lets terminalCause=FILTER classify as CONTENT_FILTER.
+            val emptyTurn = scope.async {
+                withContext(makeSource()) {
+                    channel.prompt(
+                        blocks = listOf(buildJsonObject { put("type", "text"); put("text", "empty thought only") }),
+                        onUpdate = {},
+                        onPermission = { AcpPermissionOutcome.Cancelled },
+                    )
+                }
+            }
+            val emptyReq = agent.next { it.method() == "session/prompt" }
+            thought(channel.sessionId, "only thought 1", messageId = "e1")
+            thought(channel.sessionId, "only thought 2", messageId = "e2")
+            agent.reply(emptyReq["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            assertEquals(
+                AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER),
+                emptyTurn.await().agyEnd,
+            )
+            assertTrue("inspectDelivery must have run for all turns, count=${inspectCount.get()}", inspectCount.get() >= 4)
+        }
+    }
+
+    @Test fun revokingArchiveAuthorizationMidTurnClearsEarlyScanAndProof() = runBlocking {
+        withTimeout(TIMEOUT) {
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agent = FakeAgent(agyInit)
+            val session = agent.session(scope)
+            session.initialize(isBuiltInAgy = true)
+            val channel = session.open(null, "/w", null).channel
+
+            val root = temp.newFolder("revoke-root")
+            val dataDir = File(root, "profile/antigravity-cli").apply { mkdirs() }
+            val scratch = File(root, "scratch").apply { mkdirs() }
+            val epoch = AtomicReference<Long?>(10L)
+            val earlyDone = CompletableDeferred<Unit>()
+            val inspectCount = AtomicInteger()
+            val earlyScan = AgyGenerationEvidence.Scan(
+                execution = "exec-revoke",
+                input = 0,
+                answer = AgyGenerationEvidence.Observation(1, retained = 4, answerHash = null),
+                checkpoints = listOf(2),
+                summaryAt = emptyMap(),
+                current = emptySet(),
+                terminalError = 3,
+                noAnswerRequest = false,
+                continuations = emptyMap(),
+                tools = emptyList(),
+                finalModelStep = null,
+                terminalCause = AgyCause.FILTER,
+                lastStepIndex = 3,
+            )
+            val source = AgyPromptSource(
+                root = root,
+                dataDir = dataDir,
+                scratch = scratch,
+                fresh = true,
+                cursor = null,
+                conversationId = Uuid.random(),
+                currentArchiveEpoch = { epoch.get() },
+                inspectDelivery = { _, _, _, _, _, _, _, _, _, active ->
+                    inspectCount.incrementAndGet()
+                    if (!active()) null else earlyScan.also { earlyDone.complete(Unit) }
+                },
+            )
+
+            val turn = scope.async {
+                withContext(source) {
+                    channel.prompt(
+                        blocks = listOf(buildJsonObject { put("type", "text"); put("text", "test") }),
+                        onUpdate = {},
+                        onPermission = { AcpPermissionOutcome.Cancelled },
+                    )
+                }
+            }
+            val req = agent.next { it.method() == "session/prompt" }
+            // Trigger early observeBoundary() via tool_call so Turn.scan is populated before revocation.
+            agent.rawUpdate(channel.sessionId, buildJsonObject {
+                put("sessionUpdate", "tool_call")
+                put("toolCallId", "c1")
+                put("status", "in_progress")
+            })
+            earlyDone.await()
+            assertEquals(1, inspectCount.get())
+
+            // Revoke archive authorization BEFORE end_turn -> early scan must be cleared and NOT published!
+            epoch.set(null)
+            agent.rawUpdate(channel.sessionId, buildJsonObject {
+                put("sessionUpdate", "tool_call_update")
+                put("toolCallId", "c1")
+                put("status", "completed")
+            })
+            agent.reply(req["id"]!!, buildJsonObject { put("stopReason", "end_turn") })
+            val result = turn.await()
+
+            assertEquals("Revocation must stop further disk inspection", 1, inspectCount.get())
+            assertTrue("Revoked early scan checkpoints must not publish notices: ${result.cliNotices}", result.cliNotices.isEmpty())
+            assertTrue("Revoked early scan must not leak retained receipts: ${result.cliInput}", result.cliInput.all { it.step == null && it.retainedBytes == null })
+            assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE), result.agyEnd)
+        }
+    }
+
+    @Test fun multiMessageIdAutoContinueRestrictionAppliesOnlyToAgyAndNotThirdPartyAcp() = runBlocking {
+        withTimeout(TIMEOUT) {
+            fun createWorkRun(taskId: String): Pair<WorkRun, () -> Unit> {
+                val txPool = Executors.newSingleThreadExecutor()
+                val tasks = ConcurrentHashMap<String, WorkTask>()
+                val attempts = ConcurrentHashMap<Pair<String, Int>, WorkAttempt>()
+                val versions = ConcurrentHashMap<String, WorkVersion>()
+                val blocks = ConcurrentHashMap<Pair<String, Int>, WorkBlock>()
+                val task = WorkTask(
+                    id = taskId, conversationId = "conv-1", operationKey = taskId, requestHash = taskId,
+                    anchor = "a1", role = "main", label = "main", backend = "CLI", contextKey = "",
+                    payload = "", autoWake = true, independent = false, parentId = null, controlParentId = null,
+                    inputId = "in-1", createdAt = 1L, status = WorkStatus.RUNNING, attempt = 1, lease = "lease-1",
+                )
+                tasks[task.id] = task
+                attempts[task.id to 1] = WorkAttempt(task.id, 1, "lease-1", 1L)
+
+                val workDao = Proxy.newProxyInstance(
+                    WorkDAO::class.java.classLoader,
+                    arrayOf(WorkDAO::class.java),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "get" -> tasks[args[0] as String]
+                        "attempt" -> attempts[(args[0] as String) to (args[1] as Int)]
+                        "version" -> versions[args[0] as String]
+                        "update" -> {
+                            when (val arg = args[0]) {
+                                is WorkTask -> {
+                                    tasks[arg.id] = arg
+                                    Unit
+                                }
+                                is WorkAttempt -> {
+                                    attempts[arg.taskId to arg.attempt] = arg
+                                    Unit
+                                }
+                                is WorkVersion -> {
+                                    versions[arg.id] = arg
+                                    1
+                                }
+                                else -> Unit
+                            }
+                        }
+                        "insert" -> {
+                            when (val arg = args[0]) {
+                                is WorkVersion -> versions[arg.id] = arg
+                                is WorkBlock -> blocks[arg.sha256 to arg.position] = arg
+                            }
+                            Unit
+                        }
+                        "insertBlocks" -> {
+                            @Suppress("UNCHECKED_CAST")
+                            val list = args[0] as List<WorkBlock>
+                            list.forEach { blocks[it.sha256 to it.position] = it }
+                            list.indices.map { it.toLong() + 1L }
+                        }
+                        "removeVersion" -> {
+                            versions.remove(args[0] as String)
+                            Unit
+                        }
+                        "release", "deleteVersion", "deleteUnreferencedBlocks" -> Unit
+                        "hashCode" -> System.identityHashCode(proxy)
+                        "equals" -> proxy === args?.firstOrNull()
+                        "toString" -> "FakeWorkDAO"
+                        else -> error("Unexpected WorkDAO.${method.name}")
+                    }
+                } as WorkDAO
+
+                val dummySqlite = Proxy.newProxyInstance(
+                    SupportSQLiteDatabase::class.java.classLoader,
+                    arrayOf(SupportSQLiteDatabase::class.java),
+                ) { _, _, _ -> null } as SupportSQLiteDatabase
+                val dummyHelper = object : SupportSQLiteOpenHelper {
+                    override val databaseName = "fake-acp-work"
+                    override fun setWriteAheadLoggingEnabled(enabled: Boolean) = Unit
+                    override val writableDatabase = dummySqlite
+                    override val readableDatabase = dummySqlite
+                    override fun close() = Unit
+                }
+                val db = object : AppDatabase() {
+                    override val transactionExecutor: Executor get() = txPool
+                    @Volatile private var depth = 0
+                    @Suppress("OVERRIDE_DEPRECATION") override fun beginTransaction() { depth++ }
+                    @Suppress("OVERRIDE_DEPRECATION") override fun setTransactionSuccessful() = Unit
+                    @Suppress("OVERRIDE_DEPRECATION") override fun endTransaction() { depth = (depth - 1).coerceAtLeast(0) }
+                    override fun inTransaction() = depth > 0
+                    override fun clearAllTables() = Unit
+                    override fun createInvalidationTracker() = InvalidationTracker(this, emptyMap(), emptyMap(), "work_task")
+                    override val openHelper = dummyHelper
+                    override fun codexDialogDao() = error("unused")
+                    override fun conversationDao() = error("unused")
+                    override fun memoryDao() = error("unused")
+                    override fun memoryConsolidationDao() = error("unused")
+                    override fun genMediaDao() = error("unused")
+                    override fun messageNodeDao() = error("unused")
+                    override fun managedFileDao() = error("unused")
+                    override fun noteDao() = error("unused")
+                    override fun favoriteDao() = error("unused")
+                    override fun workspaceDao() = error("unused")
+                    override fun workspaceDeviceMountDao() = error("unused")
+                    override fun workspaceRemoteConfigDao() = error("unused")
+                    override fun workspaceSandboxConfigDao() = error("unused")
+                    override fun subagentPresetLibraryDao() = error("unused")
+                    override fun folderDao() = error("unused")
+                    override fun operationReceiptDao() = error("unused")
+                    override fun attachmentRetentionDao() = error("unused")
+                    override fun translationHistoryDao() = error("unused")
+                    override fun mediaCreationDao() = error("unused")
+                    override fun characterDao() = error("unused")
+                    override fun usageRecordDao() = error("unused")
+                    override fun lanSyncDao() = error("unused")
+                    override fun boardDao() = error("unused")
+                    override fun boardStewardDao() = error("unused")
+                    override fun workDao() = workDao
+                    override fun distillDao() = error("unused")
+                }
+                val work = WorkRun(
+                    ledger = WorkLedger(db),
+                    task = task,
+                    target = WorkTarget(branch = "main", authorization = "auth"),
+                    config = CollaborationConfig(autoContinue = true),
+                    events = emptyList(),
+                    delivery = null,
+                    resuming = false,
+                    current = { true },
+                )
+                return work to { txPool.shutdownNow() }
+            }
+
+            // 1. Third-party ACP with embeddedContext=true and multiple distinct messageIds MUST still auto-continue!
+            val thirdInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "ThirdPartyAcp"); put("version", "1.0.0") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("promptCapabilities") { put("embeddedContext", true) }
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                }
+            }
+            val thirdAgent = FakeAgent(thirdInit)
+            val thirdSession = thirdAgent.session(scope)
+            thirdSession.initialize(isBuiltInAgy = false)
+            val thirdChannel = thirdSession.open(null, "/w", null).channel
+            val (thirdWork, closeThirdDb) = createWorkRun("third-party-continue")
+            try {
+                val collected = CopyOnWriteArrayList<String>()
+                val turn = scope.async {
+                    withContext(thirdWork) {
+                        thirdChannel.prompt(
+                            blocks = listOf(buildJsonObject { put("type", "text"); put("text", "write long") }),
+                            onUpdate = { u ->
+                                if (u.str("sessionUpdate") == "agent_message_chunk") {
+                                    u.obj("content")?.str("text")?.let(collected::add)
+                                }
+                            },
+                            onPermission = { AcpPermissionOutcome.Cancelled },
+                        )
+                    }
+                }
+                val req1 = thirdAgent.next { it.method() == "session/prompt" }
+                thirdAgent.rawUpdate(thirdChannel.sessionId, buildJsonObject {
+                    put("sessionUpdate", "usage_update")
+                    put("used", 200)
+                    put("size", 100_000)
+                })
+                thirdAgent.update(thirdChannel.sessionId, "First part with unique text ", messageId = "chunk-1")
+                thirdAgent.update(thirdChannel.sessionId, "and second chunk anchor-end-42", messageId = "chunk-2")
+                thirdAgent.reply(req1["id"]!!, buildJsonObject {
+                    put("stopReason", "max_tokens")
+                    putJsonObject("usage") {
+                        put("inputTokens", 200)
+                        put("outputTokens", 40)
+                        put("totalTokens", 240)
+                    }
+                })
+
+                // Third-party ACP MUST send the continuation prompt!
+                val req2 = thirdAgent.next { it.method() == "session/prompt" }
+                val promptJson = req2["params"]!!.jsonObject["prompt"]!!.toString()
+                assertTrue("Expected continuation resource prompt: $promptJson", "continue_truncated_text" in promptJson)
+                val anchor = "First part with unique text and second chunk anchor-end-42".takeLast(32)
+                thirdAgent.update(thirdChannel.sessionId, anchor, messageId = "cont-1")
+                thirdAgent.update(thirdChannel.sessionId, " — continued smoothly!", messageId = "cont-2")
+                thirdAgent.reply(req2["id"]!!, buildJsonObject {
+                    put("stopReason", "end_turn")
+                    putJsonObject("usage") {
+                        put("inputTokens", 250)
+                        put("outputTokens", 15)
+                        put("totalTokens", 265)
+                    }
+                })
+
+                val res = turn.await()
+                assertEquals("end_turn", res.stopReason)
+                assertEquals(
+                    "First part with unique text and second chunk anchor-end-42 — continued smoothly!",
+                    collected.joinToString(""),
+                )
+            } finally {
+                closeThirdDb()
+            }
+
+            // 2. Built-in AGY with multiple distinct messageIds MUST still block auto-continuation (unsafe=true).
+            val agyInit = buildJsonObject {
+                putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                putJsonObject("agentCapabilities") {
+                    putJsonObject("promptCapabilities") { put("embeddedContext", true) }
+                    putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                    putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                }
+            }
+            val agyAgent = FakeAgent(agyInit)
+            val agySession = agyAgent.session(scope)
+            agySession.initialize(isBuiltInAgy = true)
+            val agyChannel = agySession.open(null, "/w", null).channel
+            val (agyWork, closeAgyDb) = createWorkRun("agy-no-continue")
+            try {
+                val turn = scope.async {
+                    withContext(agyWork) {
+                        agyChannel.prompt(
+                            blocks = listOf(buildJsonObject { put("type", "text"); put("text", "write long") }),
+                            onUpdate = {},
+                            onPermission = { AcpPermissionOutcome.Cancelled },
+                        )
+                    }
+                }
+                val req1 = agyAgent.next { it.method() == "session/prompt" }
+                agyAgent.rawUpdate(agyChannel.sessionId, buildJsonObject {
+                    put("sessionUpdate", "usage_update")
+                    put("used", 200)
+                    put("size", 100_000)
+                })
+                agyAgent.update(agyChannel.sessionId, "AGY attempt 1 ", messageId = "step-1")
+                agyAgent.update(agyChannel.sessionId, "AGY attempt 2 anchor-99", messageId = "step-2")
+                agyAgent.reply(req1["id"]!!, buildJsonObject {
+                    put("stopReason", "max_tokens")
+                    putJsonObject("usage") {
+                        put("inputTokens", 200)
+                        put("outputTokens", 40)
+                        put("totalTokens", 240)
+                    }
+                })
+                val res = turn.await()
+                assertEquals("max_tokens", res.stopReason)
+                assertEquals(AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.MAX_TOKENS), res.agyEnd)
+            } finally {
+                closeAgyDb()
+            }
         }
     }
 

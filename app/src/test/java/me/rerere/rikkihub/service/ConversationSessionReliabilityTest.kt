@@ -7,7 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -1713,4 +1715,182 @@ class ConversationSessionReliabilityTest {
         assertTrue("Non-empty queue must stay paused on ABORT_STALE_REGENERATE", nonEmptyQueue.state.value.paused)
         assertEquals(1, nonEmptyQueue.state.value.messages.size)
     }
+
+    @Test
+    fun `managedAgyRun defers persistStopped, projects provisional and deferred stop cleanly, and preserves successor ownership`() =
+        runBlocking {
+            val scope = newScope()
+            val convId = Uuid.random()
+            val userMsg = UIMessage.user("hello")
+            val msgA = UIMessage(
+                id = Uuid.random(),
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text("draft A")),
+            )
+            val msgB = UIMessage(
+                id = Uuid.random(),
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text("draft B")),
+            )
+            val initial = Conversation.ofId(
+                id = convId,
+                messages = listOf(MessageNode.of(userMsg), MessageNode.of(msgA)),
+            )
+            val session = ConversationSession(convId, initial, scope, {})
+            try {
+                val job1 = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job1)
+                session.noteReply(job1, msgA)
+
+                val token1 = session.beginManagedAgyRun(job1)
+                assertTrue(session.isManagedAgyOwner(token1))
+                assertTrue(session.shouldDeferPersistStopped(job1))
+                assertEquals(null to null, session.managedAgyProjectionIds())
+
+                // Provisional streaming reply marks INCOMPLETE only on persistence projection.
+                session.setManagedAgyProvisional(token1, msgA.id)
+                val (prov1, defer1) = session.managedAgyProjectionIds()
+                assertEquals(msgA.id, prov1)
+                assertNull(defer1)
+                val projectedProvisional = session.state.value.projectForPersistence(
+                    transientReplyId = msgA.id,
+                    provisionalReplyId = prov1,
+                    deferStoppedReplyId = defer1,
+                )
+                assertEquals(
+                    MessageStopReason.INCOMPLETE,
+                    projectedProvisional.messageNodes[1].currentMessage.stopReason,
+                )
+                assertNull(session.state.value.messageNodes[1].currentMessage.stopReason)
+
+                // markStopped freezes msgA in memory, but persistence projection strips stopped=null until final release.
+                assertTrue(session.markStopped(msgA.id))
+                assertNotNull(session.state.value.messageNodes[1].currentMessage.stopped)
+                val (prov2, defer2) = session.managedAgyProjectionIds()
+                assertEquals(msgA.id, prov2)
+                assertEquals(msgA.id, defer2)
+                val projectedDeferred = session.state.value.projectForPersistence(
+                    transientReplyId = msgA.id,
+                    provisionalReplyId = prov2,
+                    deferStoppedReplyId = defer2,
+                )
+                assertNull(projectedDeferred.messageNodes[1].currentMessage.stopped)
+                assertEquals(
+                    MessageStopReason.INCOMPLETE,
+                    projectedDeferred.messageNodes[1].currentMessage.stopReason,
+                )
+
+                // Execute REAL ChatService placeInBoundNodeLocked replacement during stop-freeze:
+                // When A is frozen by user stop and B arrives as forward replacement via Pending/CANCELLED,
+                // real ChatService unfreezes A to INCOMPLETE, appends and freezes B, selects B, and persists both!
+                val aPublished = CompletableDeferred<Unit>()
+                val allowResetAndB = CompletableDeferred<Unit>()
+                val harnessDir = java.nio.file.Files.createTempDirectory("conv-session-real-replace").toFile()
+                val provider = object : me.rerere.ai.provider.Provider<me.rerere.ai.provider.ProviderSetting.AntigravityCli> {
+                    override suspend fun listModels(providerSetting: me.rerere.ai.provider.ProviderSetting.AntigravityCli) =
+                        providerSetting.models
+                    override suspend fun generateText(
+                        providerSetting: me.rerere.ai.provider.ProviderSetting.AntigravityCli,
+                        messages: List<UIMessage>,
+                        params: me.rerere.ai.provider.TextGenerationParams,
+                    ) = error("unused")
+                    override suspend fun streamText(
+                        providerSetting: me.rerere.ai.provider.ProviderSetting.AntigravityCli,
+                        messages: List<UIMessage>,
+                        params: me.rerere.ai.provider.TextGenerationParams,
+                    ) = me.rerere.rikkihub.data.ai.channelFlowDeliveringFailure<me.rerere.ai.ui.StreamChunk> {
+                        val attempt = kotlin.coroutines.coroutineContext[me.rerere.rikkihub.data.cli.AgyProviderAttempt]
+                        attempt?.beginRequest()
+                        attempt?.writing()
+                        fun emitTracked(chunk: me.rerere.ai.ui.StreamChunk) {
+                            attempt?.pending?.offered(chunk)
+                            trySend(chunk)
+                        }
+                        emitTracked(me.rerere.ai.ui.StreamChunk.TextStart("1"))
+                        emitTracked(me.rerere.ai.ui.StreamChunk.TextDelta("1", "draft A"))
+                        emitTracked(me.rerere.ai.ui.StreamChunk.TextEnd("1"))
+                        aPublished.await()
+                        allowResetAndB.await()
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            // Offer Reset + B into Pending right as user stop cancels the stream!
+                            attempt?.pending?.offered(me.rerere.ai.ui.StreamChunk.Reset)
+                            attempt?.pending?.offered(me.rerere.ai.ui.StreamChunk.TextStart("2"))
+                            attempt?.pending?.offered(me.rerere.ai.ui.StreamChunk.TextDelta("2", "draft B"))
+                            attempt?.pending?.offered(me.rerere.ai.ui.StreamChunk.TextEnd("2"))
+                        }
+                    }.buffer(kotlinx.coroutines.channels.Channel.UNLIMITED).flowOn(Dispatchers.IO)
+                }
+                val harness = RealChatServiceTestHarness(
+                    rootDir = harnessDir,
+                    streamOutput = true,
+                    customAgyProvider = provider,
+                )
+                try {
+                    harness.start()
+                    val realConv = harness.createAndOpenConversation()
+                    harness.chatService.sendMessage(realConv.id, listOf(UIMessagePart.Text("replace me")))
+                    harness.awaitCondition("draft A published on disk") {
+                        harness.repo.getConversationById(realConv.id)?.messageNodes?.getOrNull(1)
+                            ?.currentMessage?.toText() == "draft A"
+                    }
+                    aPublished.complete(Unit)
+                    allowResetAndB.complete(Unit)
+                    kotlinx.coroutines.delay(50L)
+                    // User stops while A is selected -> markStopped freezes A, then Pending tail delivers Reset + B!
+                    harness.chatService.stopGeneration(realConv.id)
+                    harness.awaitIdle(realConv.id)
+
+                    val savedAfterReplace = checkNotNull(harness.repo.getConversationById(realConv.id))
+                    val realNode = savedAfterReplace.messageNodes[1]
+                    assertEquals("Real placeInBoundNodeLocked must retain both A and B", 2, realNode.messages.size)
+                    assertEquals(1, realNode.selectIndex)
+                    assertEquals("draft A", realNode.messages[0].toText())
+                    assertNull("Real placeInBoundNodeLocked must unfreeze prior A when B replaces it", realNode.messages[0].stopped)
+                    assertEquals(MessageStopReason.INCOMPLETE, realNode.messages[0].stopReason)
+                    assertEquals("draft B", realNode.messages[1].toText())
+                    assertNotNull("Real placeInBoundNodeLocked + final save must freeze replacing B", realNode.messages[1].stopped)
+                    assertEquals(MessageStopReason.INCOMPLETE, realNode.messages[1].stopReason)
+                } finally {
+                    harness.close()
+                    harnessDir.deleteRecursively()
+                }
+
+                // Release for final stop write on standalone session: shouldDeferPersistStopped becomes false and stopped is preserved.
+                session.releaseManagedAgyFinalStop(token1)
+                assertFalse(session.shouldDeferPersistStopped(job1))
+                assertEquals(null to null, session.managedAgyProjectionIds())
+                val projectedFinal = session.state.value.projectForPersistence(
+                    transientReplyId = msgA.id,
+                    provisionalReplyId = null,
+                    deferStoppedReplyId = null,
+                )
+                assertNotNull(projectedFinal.messageNodes[1].messages[0].stopped)
+
+                // Successor job handoff: predecessor token/job completion must not clear successor token.
+                val job2 = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job2, cancelPrevious = false)
+                val token2 = session.beginManagedAgyRun(job2)
+                assertFalse(session.isManagedAgyOwner(token1))
+                assertTrue(session.isManagedAgyOwner(token2))
+                assertFalse(session.shouldDeferPersistStopped(job1))
+                assertTrue(session.shouldDeferPersistStopped(job2))
+
+                session.endManagedAgyRun(token1)
+                job1.cancel()
+                job1.join()
+                assertTrue("predecessor end/completion must not clear successor managedAgyRun", session.isManagedAgyOwner(token2))
+                assertTrue(session.shouldDeferPersistStopped(job2))
+
+                session.endManagedAgyRun(token2)
+                assertFalse(session.isManagedAgyOwner(token2))
+                assertFalse(session.shouldDeferPersistStopped(job2))
+                job2.cancel()
+                job2.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
 }

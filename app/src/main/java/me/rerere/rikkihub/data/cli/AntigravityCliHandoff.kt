@@ -58,8 +58,27 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
     private var emptyRetryTerminated = false
     private var pending = 0
     private var sealed = false
+    private var expectStop = false
+    private var observedStop: AgyStop? = null
     val hasCalls: Boolean
         get() = synchronized(this) { entries.isNotEmpty() || order.isNotEmpty() || failedCalls.isNotEmpty() || problem != null }
+
+    @Synchronized
+    fun expectStop(available: Boolean) {
+        expectStop = available
+    }
+
+    val stopOutcome: AgyStop?
+        get() = synchronized(this) { observedStop }
+
+    private fun mergeStop(previous: AgyStop?, next: AgyStop): AgyStop = when {
+        previous == null -> next
+        previous.failure != null -> if (
+            previous.failure == AgyCause.OTHER && next.failure != null && next.failure != AgyCause.OTHER
+        ) next else previous
+        next.failure != null -> next
+        else -> previous
+    }
 
     private fun validEntries(): Map<String, Entry> = entries.filterKeys { it !in failedCalls }
     private fun validOrder(): List<String> = order.filter { it !in failedCalls }
@@ -86,10 +105,7 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
     fun hook(event: String, payload: JsonObject, arrival: Long): JsonObject = buildJsonObject {
         val call = payload.obj("toolCall")
         val id = call?.str("id")
-        val failed = when (payload["error"]) {
-            null, JsonNull, JsonPrimitive("") -> false
-            else -> true
-        }
+        val failed = payload["error"].isPresentAgyError()
         when (event) {
             "PreToolUse" -> {
                 val input = call?.obj("args")
@@ -160,12 +176,20 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
                 }
             }
             "Stop" -> {
-                if (validEntries().isNotEmpty() && (terminating?.let { arrival > it } != true || pending != 0 ||
-                    payload.str("terminationReason") != "TERMINAL_CUSTOM_HOOK" ||
-                    payload["fullyIdle"] != JsonPrimitive(true) || payload["continuationActive"] != JsonPrimitive(false) ||
-                    failed)
-                ) invalidate("Stop mismatch")
-                if (!stopped.complete(Unit)) invalidate("Duplicate Stop")
+                if (sealed) return@buildJsonObject
+                val reason = payload.str("terminationReason")
+                val snapshot = AgyStop(reason, stopCause(payload["error"], reason))
+                observedStop = mergeStop(observedStop, snapshot)
+                if (validEntries().isNotEmpty()) {
+                    if (terminating?.let { arrival > it } != true || pending != 0 ||
+                        reason != "TERMINAL_CUSTOM_HOOK" ||
+                        payload["fullyIdle"] != JsonPrimitive(true) || payload["continuationActive"] != JsonPrimitive(false) ||
+                        failed
+                    ) invalidate("Stop mismatch")
+                    if (!stopped.complete(Unit)) invalidate("Duplicate Stop")
+                } else {
+                    stopped.complete(Unit)
+                }
             }
         }
     }
@@ -206,12 +230,21 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
     suspend fun finish(result: AcpPromptResult): List<Intent> {
         val waitMs = synchronized(this) {
             val valid = validEntries()
-            if (terminating == null || problem != null || valid.isEmpty() || stopped.isCompleted) 0L
-            else {
-                val settled = result.hasExplicitStopReason && result.stopReason == "end_turn" &&
-                    pending == 0 && valid.values.all { it.request != null && it.posted } &&
-                    valid.keys == validOrder().toSet()
-                if (settled) SETTLED_STOP_GRACE_MS else INFLIGHT_STOP_TIMEOUT_MS
+            when {
+                problem != null || stopped.isCompleted -> 0L
+                valid.isNotEmpty() -> {
+                    if (terminating == null) 0L
+                    else {
+                        val settled = result.hasExplicitStopReason && result.stopReason == "end_turn" &&
+                            pending == 0 && valid.values.all { it.request != null && it.posted } &&
+                            valid.keys == validOrder().toSet()
+                        if (settled) SETTLED_STOP_GRACE_MS else INFLIGHT_STOP_TIMEOUT_MS
+                    }
+                }
+                expectStop && !emptyRetryTerminated && result.stopReason.trim().lowercase() != "cancelled" &&
+                    terminating == null && entries.isEmpty() && order.isEmpty() && failedCalls.isEmpty() ->
+                    SETTLED_STOP_GRACE_MS
+                else -> 0L
             }
         }
         if (waitMs > 0L) withTimeoutOrNull(waitMs) { stopped.await() }

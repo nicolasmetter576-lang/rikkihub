@@ -2108,7 +2108,10 @@ internal class WorkRun(
 
     /** Legacy non-AgyDelivery acknowledgement kept for direct callers that used [beforeSend]. */
     suspend fun acknowledgeAgy(result: AcpPromptResult, retainedUserText: String? = null) {
-        if (!result.hasExplicitStopReason || result.stopReason != "end_turn" || !sent || received) return
+        if (!result.hasExplicitStopReason || result.stopReason != "end_turn" ||
+            (result.agyEnd != null && result.agyEnd.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE) ||
+            !sent || received
+        ) return
         if (receivingParts || preparedAgy != null) return
         val reads = mutableListOf<WorkLedger.DeliveryEvidence>()
         if (deliveryParts.isNotEmpty()) {
@@ -2201,7 +2204,9 @@ internal class WorkRun(
 
     fun checkAgy(result: AcpPromptResult) {
         check(!awaitingOriginal) { "尚未核实原文已完整读取。已保留原稿，未确认本次交付。" }
-        if (waiting && !result.parked || result.handoffUncertain) {
+        if (waiting && (!result.parked || (result.agyEnd != null && result.agyEnd.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE)) ||
+            result.handoffUncertain
+        ) {
             uncertain = true
             error("已受理下游任务，但未核实本轮停止信号。请核对原会话与任务进度，勿重复派发。")
         }

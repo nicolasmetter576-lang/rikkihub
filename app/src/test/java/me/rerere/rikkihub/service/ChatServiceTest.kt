@@ -10,17 +10,39 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.MessageStopReason
+import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.GenerationChunk
+import me.rerere.rikkihub.data.ai.UsageRecorder
+import me.rerere.rikkihub.data.ai.UsageTestDAO
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
+import me.rerere.rikkihub.data.ai.transformers.OcrFailureException
 import me.rerere.rikkihub.data.board.BoardSettings
+import me.rerere.rikkihub.data.cli.AGY_CONTENT_SAFETY_ERROR
+import me.rerere.rikkihub.data.cli.AGY_EXECUTOR_ERROR
+import me.rerere.rikkihub.data.cli.AcpPromptResult
+import me.rerere.rikkihub.data.cli.AgyPendingTurn
+import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyTail
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliContentSafetyException
+import me.rerere.rikkihub.data.cli.CliContextBudgetException
+import me.rerere.rikkihub.data.cli.CliHandoffException
+import me.rerere.rikkihub.data.cli.CliInputTooLargeException
+import me.rerere.rikkihub.data.cli.CliOutputTruncatedException
+import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.CliSourceException
+import me.rerere.rikkihub.data.cli.CliStepLimitException
+import me.rerere.rikkihub.data.cli.CliToolsUnavailableException
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationConfig
@@ -32,15 +54,23 @@ import me.rerere.rikkihub.data.model.mergeCollaborationEdit
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.toMessageNode
+import me.rerere.rikkihub.ui.pages.chat.recoverableCause
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import kotlin.uuid.Uuid
 
 class ChatServiceTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
     @Test
     fun `legacy Trine snapshots keep the expert selection but discard the old parallel limit`() {
         val json = Json { encodeDefaults = true }
@@ -263,6 +293,301 @@ class ChatServiceTest {
         assertNull(classifyCliStopReason("end_turn"))
         assertNull(classifyCliStopReason("cancelled"))
         assertNull(classifyCliStopReason(null))
+        assertNull(classifyCliStopReason("custom_gateway_done"))
+    }
+
+    @Test
+    fun `resolveNativeCliStopReason maps AGY AgyEnd precisely while keeping third-party whitelist intact`() {
+        // Third-party ACP (agy = false) strictly preserves classifyCliStopReason whitelist.
+        assertEquals(MessageStopReason.CONTENT_FILTER, resolveNativeCliStopReason(false, AcpPromptResult("refusal", null)))
+        assertEquals(MessageStopReason.MAX_TOKENS, resolveNativeCliStopReason(false, AcpPromptResult("max_tokens", null)))
+        assertEquals(MessageStopReason.STEP_LIMIT, resolveNativeCliStopReason(false, AcpPromptResult("max_turn_requests", null)))
+        assertNull(resolveNativeCliStopReason(false, AcpPromptResult("safety", null)))
+        assertNull(resolveNativeCliStopReason(false, AcpPromptResult("unknown_third_party", null)))
+
+        // Built-in AGY (agy = true) consumes AgyEnd.kind directly.
+        fun agyResult(kind: AcpPromptResult.AgyEnd.Kind) =
+            AcpPromptResult("end_turn", null, agyEnd = AcpPromptResult.AgyEnd(kind))
+        assertNull(resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.COMPLETE)))
+        assertNull(resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.CANCELLED)))
+        assertEquals(MessageStopReason.CONTENT_FILTER, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER)))
+        assertEquals(MessageStopReason.MAX_TOKENS, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.MAX_TOKENS)))
+        assertEquals(MessageStopReason.MAX_TOKENS, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.OUTPUT_LIMIT)))
+        assertEquals(MessageStopReason.STEP_LIMIT, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.STEP_LIMIT)))
+        assertEquals(MessageStopReason.INCOMPLETE, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.INTERNAL_ERROR)))
+        assertEquals(MessageStopReason.INCOMPLETE, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.INPUT_BUDGET)))
+        assertEquals(MessageStopReason.INCOMPLETE, resolveNativeCliStopReason(true, agyResult(AcpPromptResult.AgyEnd.Kind.INCOMPLETE)))
+    }
+
+    @Test
+    fun `CliChatStatus recoverableCause preserves priority and unwraps inner specific CliSourceException subclasses`() {
+        val convId = Uuid.random()
+        fun err(t: Throwable, affectsReply: Boolean = true) = ChatError(error = t, conversationId = convId, affectsReply = affectsReply)
+
+        // affectsReply = false always yields null.
+        assertNull(err(CliContentSafetyException(), affectsReply = false).recoverableCause())
+
+        // High-priority dedicated exceptions win even if wrapping another cause.
+        val toolsErr = CliToolsUnavailableException(2, true).apply { initCause(CliContentSafetyException()) }
+        assertSame(toolsErr, err(toolsErr).recoverableCause())
+        val largeErr = CliInputTooLargeException(90_000, 40_000).apply { initCause(CliOutputTruncatedException()) }
+        assertSame(largeErr, err(largeErr).recoverableCause())
+        val handoffErr = CliHandoffException("bad").apply { initCause(CliStepLimitException()) }
+        assertSame(handoffErr, err(handoffErr).recoverableCause())
+        val ocrErr = OcrFailureException(emptyList(), Uuid.random(), "quota")
+        assertSame(ocrErr, err(ocrErr).recoverableCause())
+
+        // Generic CliSourceException wrapping a specific subclass unwraps to the inner specific subclass (<= 8 layers).
+        for (specific in listOf(
+            CliContentSafetyException(),
+            CliOutputTruncatedException(),
+            CliContextBudgetException(),
+            CliStepLimitException(),
+        )) {
+            val wrapped = CliSourceException("generic outer").apply {
+                initCause(IllegalStateException("mid", specific))
+            }
+            assertSame(specific::class.simpleName, specific, err(wrapped).recoverableCause())
+        }
+
+        // Generic CliSourceException with no specific inner subclass falls back to itself.
+        val generic = CliSourceException("plain cli error").apply { initCause(RuntimeException("io")) }
+        assertSame(generic, err(generic).recoverableCause())
+    }
+
+    @Test
+    fun `confirmedAgyQuote requires exact match, single occurrence, clean user binding, and no media or truncation`() = runBlocking {
+        val sid = "sid-quote-test"
+        val linux = tempFolder.newFolder("linux-quote")
+        val dataDir = AgyProfileStore.cliDataDir(linux)
+        val logsDir = File(dataDir, "brain/$sid/.system_generated/logs").apply { mkdirs() }
+        val logFile = File(logsDir, "transcript_full.jsonl")
+        val userPrompt = "请原样输出告警示例"
+        val candidate = "$AGY_EXECUTOR_ERROR exact quote"
+        val escapedCandidate = candidate.replace("\"", "\\\"")
+
+        fun writeLines(vararg lines: String) {
+            logFile.writeText(lines.joinToString("\n") + "\n")
+        }
+
+        val emptyCursor = AgyProfileStore.Companion.TranscriptCursor(sid, "", 0L, -1, 0, "")
+        fun pending(
+            media: List<String> = emptyList(),
+            promptHash: String? = CliPrompts.hash(userPrompt),
+        ) = AgyPendingTurn(
+            question = Uuid.random(),
+            reply = Uuid.random(),
+            originalHistory = "fp",
+            promptHash = promptHash,
+            cursor = emptyCursor,
+            candidate = ConversationCliSession(agentId = CliAgent.AGY, acpSessionId = sid),
+            media = media,
+        )
+
+        // 1. Exact match with intermediate SYSTEM retry USER_INPUT and next USER_EXPLICIT truncation succeeds.
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n$userPrompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta"}""",
+            """{"step_index":1,"source":"SYSTEM","type":"USER_INPUT","status":"DONE","content":"internal retry"}""",
+            """{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"\n\n$escapedCandidate"}""",
+            """{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"next turn"}""",
+            """{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"later answer"}""",
+        )
+        assertEquals(
+            CliPrompts.hash("\n\n$candidate"),
+            confirmedAgyQuote(AgyTail(candidate, stripped = "\n\n"), pending(), linux),
+        )
+        // Whitespace-only trim mismatch must NOT pass (strict equality).
+        assertNull(confirmedAgyQuote(AgyTail("$candidate ", stripped = "\n\n"), pending(), linux))
+        // Non-empty media must skip quote confirmation.
+        assertNull(confirmedAgyQuote(AgyTail(candidate, stripped = "\n\n"), pending(media = listOf("sha-img")), linux))
+        // Wrong promptHash must fail.
+        assertNull(confirmedAgyQuote(AgyTail(candidate, stripped = "\n\n"), pending(promptHash = CliPrompts.hash("other")), linux))
+
+        // 2. Truncated model step or non-empty tool_calls must fail.
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"$userPrompt"}""",
+            """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate","truncated_fields":["content"]}""",
+        )
+        assertNull(confirmedAgyQuote(AgyTail(candidate), pending(), linux))
+
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"$userPrompt"}""",
+            """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate","tool_calls":[{"name":"read_file"}]}""",
+        )
+        assertNull(confirmedAgyQuote(AgyTail(candidate), pending(), linux))
+
+        // 3. Duplicate candidate occurrences in the same delta are ambiguous -> must return null.
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"$userPrompt"}""",
+            """{"step_index":1,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","content":"$escapedCandidate"}""",
+            """{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate"}""",
+        )
+        assertNull(confirmedAgyQuote(AgyTail(candidate), pending(), linux))
+
+        // 4. Clean single exact safety quote succeeds and returns content hash.
+        val safetyText = "$AGY_CONTENT_SAFETY_ERROR."
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"$userPrompt"}""",
+            """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$safetyText"}""",
+        )
+        assertEquals(
+            CliPrompts.hash(safetyText),
+            confirmedAgyQuote(AgyTail(safetyText), pending(), linux),
+        )
+
+        // 5. P1-9: Quote repeated in a LATER USER_EXPLICIT turn must NOT reject turn 1's single valid occurrence.
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n$userPrompt\n</USER_REQUEST>"}""",
+            """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate"}""",
+            """{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nrepeat again\n</USER_REQUEST>"}""",
+            """{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate"}""",
+        )
+        assertEquals(
+            CliPrompts.hash(candidate),
+            confirmedAgyQuote(AgyTail(candidate), pending(), linux),
+        )
+
+        // 6. P1-9: toolCalls and plannerResponse.toolCalls / plannerResponse.tool_calls must be rejected.
+        for (toolJson in listOf(
+            """"toolCalls":[{"name":"read_file"}]""",
+            """"plannerResponse":{"toolCalls":[{"name":"read_file"}]}""",
+            """"plannerResponse":{"tool_calls":[{"name":"read_file"}]}""",
+        )) {
+            writeLines(
+                """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n$userPrompt\n</USER_REQUEST>"}""",
+                """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$escapedCandidate",$toolJson}""",
+            )
+            assertNull("Must reject model step carrying $toolJson", confirmedAgyQuote(AgyTail(candidate), pending(), linux))
+        }
+
+        // 7. P1-9: stripAgyUserWrapper handles </USER_REQUEST> with or without <ADDITIONAL_METADATA>, preserving exact whitespace (no trim).
+        assertEquals("  padded prompt  ", stripAgyUserWrapper("<USER_REQUEST>\n  padded prompt  \n</USER_REQUEST>"))
+        assertEquals("  padded prompt  ", stripAgyUserWrapper("<USER_REQUEST>\n  padded prompt  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta"))
+        assertEquals("  padded prompt  ", stripAgyUserWrapper("<USER_REQUEST>  padded prompt  </USER_REQUEST>"))
+        assertEquals("  padded prompt  ", stripAgyUserWrapper("<USER_REQUEST>  padded prompt  </USER_REQUEST>\n<ADDITIONAL_METADATA>meta"))
+        val paddedPrompt = "  keep spaces  "
+        writeLines(
+            """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n$paddedPrompt\n</USER_REQUEST>"}""",
+            """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"$safetyText"}""",
+        )
+        assertEquals(
+            CliPrompts.hash(safetyText),
+            confirmedAgyQuote(AgyTail(safetyText), pending(promptHash = CliPrompts.hash(paddedPrompt)), linux),
+        )
+        assertNull(
+            "Trimmed prompt hash must NOT match padded logged user prompt",
+            confirmedAgyQuote(AgyTail(safetyText), pending(promptHash = CliPrompts.hash(paddedPrompt.trim())), linux),
+        )
+    }
+
+    @Test
+    fun `P1-12 waiting native AGY CONTENT_FILTER with usage projects stopReason and records usage once before checkAgy throws`() =
+        runBlocking {
+            val unsafeField = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+            val unsafe = unsafeField.get(null) as sun.misc.Unsafe
+            val waitingRun = (unsafe.allocateInstance(WorkRun::class.java) as WorkRun).apply {
+                WorkRun::class.java.getDeclaredField("waiting").apply { isAccessible = true }.setBoolean(this, true)
+                WorkRun::class.java.getDeclaredField("sent").apply { isAccessible = true }.setBoolean(this, true)
+                WorkRun::class.java.getDeclaredField("received").apply { isAccessible = true }.setBoolean(this, false)
+                WorkRun::class.java.getDeclaredField("uncertain").apply { isAccessible = true }.setBoolean(this, false)
+            }
+            val usageDao = UsageTestDAO()
+            val scope = CoroutineScope(Job())
+            val usageRecorder = UsageRecorder(usageDao, scope)
+            val agent = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }
+            var reply = UIMessage.assistant("Partial native reply")
+            val result = AcpPromptResult(
+                stopReason = "end_turn",
+                usage = kotlinx.serialization.json.buildJsonObject {
+                    put("inputTokens", JsonPrimitive(120))
+                    put("outputTokens", JsonPrimitive(30))
+                    put("totalTokens", JsonPrimitive(150))
+                },
+                parked = true,
+                agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER),
+            )
+            val thrown = runCatching {
+                projectNativeCliTurnResultAndCheckHandoff(
+                    agy = true,
+                    result = result,
+                    agent = agent,
+                    modelName = "agy-model-1",
+                    conversationId = Uuid.random(),
+                    modelSnapshot = ModelSnapshot(modelId = "agy-model-1", displayName = "AGY"),
+                    contextLength = 128_000,
+                    contextUsed = 120,
+                    generationTimeMs = 500L,
+                    usageRecorder = usageRecorder,
+                    workRun = waitingRun,
+                    publish = { transform -> reply = transform(reply) },
+                )
+            }.exceptionOrNull()
+
+            assertTrue("checkAgy must still throw on waiting + CONTENT_FILTER, got $thrown", thrown is IllegalStateException)
+            assertTrue("workRun.uncertain must be preserved", waitingRun.uncertain)
+            assertEquals(
+                "Concrete stopReason must be projected before checkAgy throws",
+                MessageStopReason.CONTENT_FILTER,
+                reply.stopReason,
+            )
+            assertEquals(TokenUsage(120, 30, 0, 150), reply.usage)
+            assertEquals("CLI usage must be recorded exactly once even when checkAgy throws", 1, usageDao.records.size)
+            assertEquals(120L, usageDao.records.single().promptTokens)
+            assertEquals(30L, usageDao.records.single().completionTokens)
+            assertEquals(150L, usageDao.records.single().totalTokens)
+            scope.coroutineContext[Job]?.cancel()
+            Unit
+        }
+
+    @Test
+    fun `WorkRun checkAgy and acknowledgeAgy reject non-COMPLETE AgyEnd even with end_turn and parked`() = runBlocking {
+        val unsafeField = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null) as sun.misc.Unsafe
+        fun newRun(waiting: Boolean, sent: Boolean): WorkRun {
+            val run = unsafe.allocateInstance(WorkRun::class.java) as WorkRun
+            WorkRun::class.java.getDeclaredField("waiting").apply { isAccessible = true }.setBoolean(run, waiting)
+            WorkRun::class.java.getDeclaredField("sent").apply { isAccessible = true }.setBoolean(run, sent)
+            WorkRun::class.java.getDeclaredField("received").apply { isAccessible = true }.setBoolean(run, false)
+            WorkRun::class.java.getDeclaredField("uncertain").apply { isAccessible = true }.setBoolean(run, false)
+            return run
+        }
+
+        // checkAgy marks uncertain and throws when waiting + parked + non-COMPLETE AgyEnd.
+        val waitingRun = newRun(waiting = true, sent = true)
+        assertThrows(IllegalStateException::class.java) {
+            waitingRun.checkAgy(
+                AcpPromptResult(
+                    stopReason = "end_turn",
+                    usage = null,
+                    parked = true,
+                    agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER),
+                ),
+            )
+        }
+        assertTrue(waitingRun.uncertain)
+
+        // checkAgy passes when waiting + parked + COMPLETE AgyEnd.
+        val okWaiting = newRun(waiting = true, sent = true)
+        okWaiting.checkAgy(
+            AcpPromptResult(
+                stopReason = "end_turn",
+                usage = null,
+                parked = true,
+                agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE),
+            ),
+        )
+        assertFalse(okWaiting.uncertain)
+
+        // acknowledgeAgy returns early without acknowledging delivery (ledger is null -> would throw NPE if it tried).
+        val ackRun = newRun(waiting = false, sent = true)
+        ackRun.acknowledgeAgy(
+            AcpPromptResult(
+                stopReason = "end_turn",
+                usage = null,
+                agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER),
+            ),
+        )
+        assertFalse(ackRun.received)
     }
 
     @Test

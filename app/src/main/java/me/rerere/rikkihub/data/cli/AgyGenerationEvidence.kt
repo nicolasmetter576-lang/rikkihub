@@ -136,6 +136,9 @@ internal object AgyGenerationEvidence {
         val noAnswerRequest: Boolean,
         val continuations: Map<Int, Int>,
         val tools: List<ToolReceipt>,
+        val finalModelStep: Int? = null,
+        val terminalCause: AgyCause? = null,
+        val lastStepIndex: Int? = null,
     )
 
     fun merge(early: Scan?, late: Scan?): Scan? {
@@ -161,6 +164,7 @@ internal object AgyGenerationEvidence {
                 (early.terminalError == null || early.terminalError == late.terminalError),
             continuations = (early.continuations + late.continuations).toSortedMap(),
             tools = (early.tools + late.tools).distinct(),
+            lastStepIndex = listOfNotNull(early.lastStepIndex, late.lastStepIndex).maxOrNull(),
         )
     }
 
@@ -182,7 +186,7 @@ internal object AgyGenerationEvidence {
                 add(UIMessage.CliNotice(attempt, prompt, kind, answer))
             }
         }
-        if (budgetError && scan?.answer?.answerHash == null) {
+        if (budgetError) {
             add(UIMessage.CliNotice(attempt, prompt, "budget_error", scan?.terminalError))
             if (!compacted && scan?.noAnswerRequest == true) {
                 add(UIMessage.CliNotice(attempt, prompt, "no_answer_request", scan.terminalError))
@@ -239,6 +243,16 @@ internal object AgyGenerationEvidence {
     ): Scan {
         val user = steps.first()
         val execution = checkNotNull(user.payload.message(5)?.text(12))
+        val hasForeignExecution = steps.drop(1).any { step ->
+            if (step.kind != 15 && step.kind != 17) return@any false
+            val meta = runCatching { step.payload.message(5) }.getOrNull() ?: return@any false
+            val hasField12 = runCatching { 12 in meta.fields() }.getOrElse { return@any true }
+            if (!hasField12) return@any false
+            val values = runCatching { meta.messages(12) }.getOrElse { return@any true }
+            if (values.size != 1) return@any true
+            val stepExecution = runCatching { meta.text(12) }.getOrElse { return@any true }
+            !stepExecution.isNullOrEmpty() && stepExecution != execution
+        }
         val answers = steps.filter { it.kind == 15 && it.payload.message(5)?.text(12) == execution }
         val checkpoints = steps.filter { checkpoint(it, execution) }
         val rendered = mutableMapOf<Int, JsonObject>()
@@ -295,9 +309,18 @@ internal object AgyGenerationEvidence {
             }
         }
         val last = answers.lastOrNull()
-        val answerHash = last?.takeIf { it.isModelAnswer() }?.payload?.message(20)
-            ?.takeIf { it.messages(7).isEmpty() }?.text(1)?.takeIf { it.hasAgyExecutorError() }?.let(CliPrompts::hash)
-        val error = steps.last().takeIf { step ->
+        val finalModel = if (hasForeignExecution) null else last?.takeIf {
+            steps.lastOrNull() === it &&
+                it.isModelAnswer() &&
+                it.payload.message(20)?.messages(7)?.isEmpty() == true
+        }
+        val answerHash = finalModel?.payload?.message(20)?.text(1)
+            ?.takeIf { it.isAgyErrorCandidate() }
+            ?.let(CliPrompts::hash)
+        val finalModelStep = finalModel?.index?.takeIf { answerHash != null }
+
+        val lastStep = steps.last()
+        val systemError = lastStep.takeIf { step ->
             if (step.kind != 17 || step.payload.number(4) != 3L) return@takeIf false
             val meta = step.payload.message(5) ?: return@takeIf false
             meta.number(3) == 5L &&
@@ -305,13 +328,59 @@ internal object AgyGenerationEvidence {
                     step.row.str("source") == "SYSTEM" && step.row.str("status") == "DONE")
         }
         // The bounded generation query returns -1 for an empty interval and null for an unreadable one.
-        val noRequest = error != null && steps.size == 2 && latestGeneration == -1 && records.isEmpty() &&
-            runCatching { error.isBudgetRejection(user, sessionId, execution) }.getOrDefault(false)
-        val terminal = error?.takeIf { noRequest || it.payload.message(5)?.text(12) == execution }
+        val noRequest = !hasForeignExecution && systemError != null && steps.size == 2 && latestGeneration == -1 && records.isEmpty() &&
+            runCatching { systemError.isBudgetRejection(user, sessionId, execution) }.getOrDefault(false)
+        val terminalSystem = systemError?.takeIf { !hasForeignExecution && (noRequest || it.payload.message(5)?.text(12) == execution) }
+        val terminalPair: Pair<Int, AgyCause>? = when {
+            hasForeignExecution -> null
+            terminalSystem != null -> {
+                val cause = if (noRequest) {
+                    AgyCause.INPUT
+                } else {
+                    val msg = runCatching { terminalSystem.payload.message(24)?.message(3)?.text(2) }.getOrNull()
+                    msg?.let(::diagnosticLineCause) ?: AgyCause.OTHER
+                }
+                terminalSystem.index to cause
+            }
+            else -> lastStep.plannerErrorCause(execution)?.let { lastStep.index to it }
+        }
         return Scan(
             execution, user.index, first?.let { Observation(it.index, retained.remove(it.index), answerHash) },
-            checkpoints.map { it.index }, summaryAt, current, terminal?.index, noRequest, retained, tools,
+            checkpoints.map { it.index }, summaryAt, current, terminalPair?.first, noRequest, retained, tools,
+            finalModelStep = finalModelStep,
+            terminalCause = terminalPair?.second,
+            lastStepIndex = lastStep.index,
         )
+    }
+
+    private fun Step.plannerErrorCause(execution: String): AgyCause? {
+        if (kind != 15 || execution.isBlank() || payload.number(4) != 7L) return null
+        val meta = payload.message(5) ?: return null
+        if (meta.number(3) != 2L || meta.text(12) != execution) return null
+        if (row.isNotEmpty() && (row.str("type") != "PLANNER_RESPONSE" ||
+                row.str("source") != "MODEL" || row.str("status") != "ERROR")
+        ) return null
+        val hasField31 = runCatching { 31 in payload.fields() }.getOrElse { return null }
+        val protoErr = if (hasField31) {
+            val errorMsgs = runCatching { payload.messages(31) }.getOrElse { return null }
+            if (errorMsgs.size != 1) return null
+            val errorMsg = errorMsgs.single()
+            runCatching {
+                errorMsg.fields()
+                if (errorMsg.messages(2).size > 1) return null
+                errorMsg.text(2)
+            }.getOrElse { return null }?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val rowErr = row.str("error")?.takeIf { it.isNotEmpty() }
+        if ((protoErr != null && isUserCancellationError(protoErr)) ||
+            (rowErr != null && isUserCancellationError(rowErr))
+        ) return null
+        if (protoErr != null && rowErr != null && protoErr != rowErr) return null
+        val errText = protoErr ?: rowErr ?: return null
+        val firstLine = errText.firstNonBlankLine() ?: return null
+        return diagnosticLineCause(firstLine) ?: AgyCause.OTHER
     }
 
     private fun Step.isBudgetRejection(user: Step, sessionId: String, execution: String): Boolean {
@@ -339,8 +408,16 @@ internal object AgyGenerationEvidence {
     }
 
     private fun Step.isModelAnswer(): Boolean =
-        payload.number(4) == 3L && payload.message(5)?.number(3) == 2L && payload.message(20) != null &&
+        payload.number(4) == 3L && payload.message(5)?.number(3) == 2L &&
+            payload.message(20) != null && runCatching { 31 !in payload.fields() }.getOrDefault(false) &&
             (row.isEmpty() || row.str("type") == "PLANNER_RESPONSE" && row.str("source") == "MODEL" && row.str("status") == "DONE")
+
+    private const val USER_CANCELLED_PHRASE = "context canceled by user"
+    private val USER_CANCELLED_PATTERN = Regex("""\bcancell?ed\b(?:\s+|[^\n]*)\bby\s+user\b""", RegexOption.IGNORE_CASE)
+
+    private fun isUserCancellationError(text: String): Boolean =
+        text.contains(USER_CANCELLED_PHRASE, ignoreCase = true) ||
+            USER_CANCELLED_PATTERN.containsMatchIn(text)
 
     private fun inputs(
         sessionId: String,

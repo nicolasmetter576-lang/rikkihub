@@ -29,6 +29,7 @@ import me.rerere.rikkihub.data.board.completedAgyTurn
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpOpenResult
+import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliPrompts
@@ -256,23 +257,27 @@ internal suspend fun runAgySpecialist(
                     } else run.requireCurrent()
                 }
                 val result = pending.await()
-                work?.checkAgy(result)
-                if (work != null) work.ledger.recordSteps(work.task, steps.get() + if (work.waiting) 0 else 1)
                 model = session.channel.runtime.value.effectiveModelId ?: model
                 result.tokenUsage()?.let { usage ->
                     totalTokens = usage.totalTokens.toLong()
-                    usageRecorder?.recordCliUsage(
-                        agentId = target.agent.id,
-                        agentName = target.agent.name,
-                        modelName = model,
-                        conversationId = route.conversation.id,
-                        usage = usage,
-                        source = UsageSource.SUBAGENT,
-                        assistantId = route.assistant.id,
-                    )
+                    withContext(NonCancellable) {
+                        usageRecorder?.recordCliUsage(
+                            agentId = target.agent.id,
+                            agentName = target.agent.name,
+                            modelName = model,
+                            conversationId = route.conversation.id,
+                            usage = usage,
+                            source = UsageSource.SUBAGENT,
+                            assistantId = route.assistant.id,
+                        )
+                    }
                 }
+                work?.checkAgy(result)
+                if (work != null) work.ledger.recordSteps(work.task, steps.get() + if (work.waiting) 0 else 1)
                 run.requireCurrent()
-                if (work?.waiting == true) return@supervisorScope
+                if (work?.waiting == true && result.parked &&
+                    (result.agyEnd == null || result.agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE)
+                ) return@supervisorScope
                 synchronized(lock) {
                     val snapshot = reply.snapshot()
                     check(steps.get() < remaining && completedAgyTurn(result, snapshot))

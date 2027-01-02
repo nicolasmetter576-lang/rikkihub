@@ -30,7 +30,7 @@ import me.rerere.rikkihub.data.ai.tools.stripWorkerAssistant
 import me.rerere.rikkihub.data.board.modules.BuiltinMapModule
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPromptResult
-import me.rerere.rikkihub.data.cli.hasAgyExecutorError
+import me.rerere.rikkihub.data.cli.isAgyErrorCandidate
 import me.rerere.rikkihub.data.cli.hasVisibleAgyText
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
@@ -69,17 +69,30 @@ internal fun completedApiTurn(
 }
 
 /** Evaluate the live transcript before AcpParts.finishTools adds display-only output. */
-internal fun completedAgyTurn(result: AcpPromptResult, reply: UIMessage): Boolean =
-    result.hasExplicitStopReason && result.stopReason == "end_turn" && reply.hasCompleteAgyReply()
+internal fun completedAgyTurn(result: AcpPromptResult, reply: UIMessage): Boolean {
+    if (!result.hasExplicitStopReason || result.handoffUncertain) return false
+    val ok = result.agyEnd?.let { it.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE }
+        ?: (result.stopReason == "end_turn")
+    return ok && reply.hasCompleteAgyReply(result.agyEnd)
+}
 
-internal fun UIMessage.hasCompleteAgyReply(): Boolean = hasTerminalAgyReply { AcpParts.status(it) == "completed" }
+internal fun UIMessage.hasCompleteAgyReply(end: AcpPromptResult.AgyEnd? = null): Boolean =
+    hasTerminalAgyReply(end) { AcpParts.status(it) == "completed" }
 
-internal fun UIMessage.hasTerminalAgyReply(accept: (UIMessagePart.Tool) -> Boolean): Boolean {
+internal fun UIMessage.hasTerminalAgyReply(
+    end: AcpPromptResult.AgyEnd? = null,
+    accept: (UIMessagePart.Tool) -> Boolean,
+): Boolean {
     if (stopReason != null || role != MessageRole.ASSISTANT || !hasCompleteToolResults()) return false
-    val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
     val boundary = parts.indexOfLast { it is UIMessagePart.Tool && it.toolName != AcpParts.PLAN_TOOL || it is UIMessagePart.ServerTool }
     val tailText = parts.subList(boundary + 1, parts.size).filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-    if (text.hasAgyExecutorError() || tailText.hasAgyExecutorError()) return false
+    if (end != null) {
+        if (end.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE) return false
+        if (!end.verifiedQuote && tailText.isAgyErrorCandidate()) return false
+    } else {
+        val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        if (text.isAgyErrorCandidate() || tailText.isAgyErrorCandidate()) return false
+    }
     val calls = getTools().filterNot { it.toolName == AcpParts.PLAN_TOOL }
     return (toText().hasVisibleAgyText() || calls.isNotEmpty()) && calls.all {
         !AcpParts.hasPlaceholderOutput(it) && accept(it)

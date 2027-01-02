@@ -486,18 +486,20 @@ class BoardWorker(
                 } else {
                     session.prompt(prompt, collaborationStatus.agyLimit) { update -> synchronized(lock) { reply.ingest(update) } }
                 }
-                work?.checkAgy(result)
                 result.tokenUsage()?.let { usage ->
-                    usageRecorder?.recordCliUsage(
-                        agentId = target.agent.id,
-                        agentName = target.agent.name,
-                        modelName = session.channel.runtime.value.effectiveModelId ?: target.cli.modelId,
-                        conversationId = Uuid.parse(job.conversationId),
-                        usage = usage,
-                        source = UsageSource.BOARD,
-                        assistantId = job.assistantId,
-                    )
+                    withContext(NonCancellable) {
+                        usageRecorder?.recordCliUsage(
+                            agentId = target.agent.id,
+                            agentName = target.agent.name,
+                            modelName = session.channel.runtime.value.effectiveModelId ?: target.cli.modelId,
+                            conversationId = Uuid.parse(job.conversationId),
+                            usage = usage,
+                            source = UsageSource.BOARD,
+                            assistantId = job.assistantId,
+                        )
+                    }
                 }
+                work?.checkAgy(result)
                 synchronized(lock) {
                     check(completedAgyTurn(result, reply.snapshot())) { collaborationStatus.agyIncomplete }
                     listOf(reply.finish("[${result.stopReason}]"))

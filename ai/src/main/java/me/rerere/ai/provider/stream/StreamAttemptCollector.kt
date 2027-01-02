@@ -8,7 +8,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,6 +82,31 @@ class StreamAttemptCollector(
 
     private class CallbackFailure(override val cause: Throwable) : RuntimeException(cause)
 
+    class Pending {
+        private val frames = ArrayDeque<StreamChunk>()
+
+        fun tracks(frame: StreamChunk): Boolean = when (frame) {
+            is StreamChunk.TextStart, is StreamChunk.TextDelta, is StreamChunk.TextEnd,
+            is StreamChunk.ReasoningStart, is StreamChunk.ReasoningDelta, is StreamChunk.ReasoningEnd,
+            is StreamChunk.Reset, is StreamChunk.Usage -> true
+            else -> false
+        }
+
+        @Synchronized
+        fun offered(frame: StreamChunk) {
+            if (tracks(frame)) frames.addLast(frame)
+        }
+
+        @Synchronized
+        internal fun ingested(frame: StreamChunk) {
+            if (tracks(frame) && frames.isNotEmpty()) frames.removeFirst()
+        }
+
+        @Synchronized
+        internal fun takeTail(): List<StreamChunk> =
+            frames.toList().also { frames.clear() }
+    }
+
     suspend fun collectAttempt(
         stream: Flow<StreamChunk>,
         model: Model,
@@ -105,10 +132,13 @@ class StreamAttemptCollector(
             imageFailureCount: Int,
         ) -> Boolean)? = null,
         ignoreLeadingNonVisibleChunks: Boolean = false,
+        onReset: (suspend (List<UIMessage>) -> UIMessage?)? = null,
+        pending: Pending? = null,
         onFailure: ((StreamAttemptFailure) -> Unit)? = null,
     ): StreamAttemptOutcome {
         val streamChunkHandler = StreamChunkHandler(model)
-        var attemptMessages = listOf(responseBase)
+        var versionBase = responseBase
+        var attemptMessages = listOf(versionBase)
         var attemptFinishReason: String? = null
         var attemptConversationTitle: String? = null
         val started = timeSource.markNow()
@@ -123,9 +153,53 @@ class StreamAttemptCollector(
         var trailingFlushJob: Job? = null
         var settleJob: Job? = null
         var handlingError: Throwable? = null
+        var callbackFailed = false
         var imageFailureCount = 0
         var lastImageFailure: Throwable? = null
         val seenImageSlots = mutableSetOf<String>()
+
+        suspend fun restartLocked(
+            retain: suspend (List<UIMessage>) -> UIMessage?,
+            ackPending: Boolean,
+        ) {
+            withContext(NonCancellable) {
+                trailingFlushJob?.cancel()
+                settleJob?.cancel()
+                trailingFlushJob = null
+                settleJob = null
+                val next = if (hasIngested) {
+                    val raw = streamChunkHandler.snapshot()
+                    attemptMessages = raw
+                    val clean = raw.last().withoutTemporaryImagePreviews()
+                    val partial = formatSnapshot(
+                        raw.replaceLastMessage(clean),
+                        firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
+                        streamChunkHandler.hasCompleteUsage,
+                        StreamSnapshotMode.INTERRUPTED_FAILURE,
+                    )
+                    try {
+                        retain(partial)
+                    } catch (error: Throwable) {
+                        callbackFailed = true
+                        throw error
+                    }
+                } else {
+                    null
+                }
+                if (next != null) versionBase = next
+                attemptMessages = streamChunkHandler.restartVersion(versionBase)
+                attemptFinishReason = null
+                attemptConversationTitle = null
+                seenImageSlots.clear()
+                imageFailureCount = 0
+                lastImageFailure = null
+                hasIngested = false
+                hasFlushedVisibleDelta = false
+                dirty = false
+                lastFlushMark = null
+                if (ackPending) pending?.ingested(StreamChunk.Reset)
+            }
+        }
 
         suspend fun flushPreviewLocked() {
             if (!publishPreview || !dirty) return
@@ -156,6 +230,74 @@ class StreamAttemptCollector(
             }
         }
 
+        suspend fun finishCancellationProtected() {
+            withContext(NonCancellable) {
+                previewScopeJob.cancel()
+                previewScopeJob.join()
+                var drainFailed = false
+                if (pending != null && handlingError == null && !callbackFailed) {
+                    flushMutex.withLock {
+                        val tail = pending.takeTail()
+                        for (frame in tail) {
+                            if (!pending.tracks(frame)) continue
+                            if (firstChunk == null) firstChunk = timeSource.markNow()
+                            if (frame is StreamChunk.Reset) {
+                                if (onReset != null) {
+                                    try {
+                                        restartLocked(onReset, ackPending = false)
+                                    } catch (resetError: Throwable) {
+                                        drainFailed = true
+                                        logger.warn("collectAttempt: onReset failed while draining cancelled tail", resetError)
+                                        break
+                                    }
+                                    continue
+                                } else {
+                                    seenImageSlots.clear()
+                                    imageFailureCount = 0
+                                    lastImageFailure = null
+                                }
+                            }
+                            streamChunkHandler.ingest(attemptMessages, frame)
+                            val isVisibleDelta = frame.hasNonEmptyDelta()
+                            if (ignoreLeadingNonVisibleChunks && !hasIngested && !isVisibleDelta) {
+                                continue
+                            }
+                            hasIngested = true
+                        }
+                    }
+                }
+                val shouldAttemptRetain = !drainFailed && !callbackFailed && hasIngested && when (cancelRetention) {
+                    CancelledRetentionPolicy.WHEN_NO_LIVE_PREVIEW -> !publishPreview
+                    CancelledRetentionPolicy.ALWAYS_VISIBLE_OR_REASONING -> true
+                }
+                if (shouldAttemptRetain) {
+                    val retained = flushMutex.withLock {
+                        val snap = streamChunkHandler.snapshot()
+                        val cleaned = snap.last().withoutTemporaryImagePreviews()
+                        if (hasRetainableContent(cleaned)) {
+                            val elapsedMs = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                            formatSnapshot(
+                                snap.replaceLastMessage(cleaned.finishReasoning()),
+                                elapsedMs,
+                                streamChunkHandler.hasCompleteUsage,
+                                StreamSnapshotMode.CANCELLED_RETAINED,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                    if (retained != null) {
+                        try {
+                            onCancelledRetained(retained)
+                        } catch (publishError: Throwable) {
+                            logger.warn("collectAttempt: publishing cancelled retained snapshot failed", publishError)
+                        }
+                    }
+                }
+                dirty = false
+            }
+        }
+
         try {
             stream.collect { chunk ->
                 if (chunk is StreamChunk.ImageSnapshot && !chunk.isTemporaryPreview && onImageSnapshot != null) {
@@ -180,6 +322,7 @@ class StreamAttemptCollector(
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Throwable) {
+                        callbackFailed = true
                         throw CallbackFailure(error)
                     }
 
@@ -225,6 +368,7 @@ class StreamAttemptCollector(
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Throwable) {
+                        callbackFailed = true
                         throw CallbackFailure(error)
                     }
                     return@collect
@@ -235,6 +379,10 @@ class StreamAttemptCollector(
                         handlingError?.let { throw it }
                         if (firstChunk == null) firstChunk = timeSource.markNow()
                         onChunkReceived()
+                        if (chunk is StreamChunk.Reset && onReset != null) {
+                            restartLocked(onReset, ackPending = true)
+                            return@withLock
+                        }
                         when (chunk) {
                             is StreamChunk.Reset -> {
                                 seenImageSlots.clear()
@@ -273,6 +421,7 @@ class StreamAttemptCollector(
                         }
 
                         streamChunkHandler.ingest(attemptMessages, chunk)
+                        pending?.ingested(chunk)
                         val isVisibleDelta = chunk.hasNonEmptyDelta()
                         if (ignoreLeadingNonVisibleChunks && !hasIngested && !isVisibleDelta) {
                             return@withLock
@@ -314,6 +463,7 @@ class StreamAttemptCollector(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
+                    callbackFailed = true
                     throw CallbackFailure(error)
                 }
             }
@@ -323,9 +473,21 @@ class StreamAttemptCollector(
             previewScopeJob.cancel()
             previewScopeJob.join()
             flushMutex.withLock {
-                handlingError?.let { throw CallbackFailure(it) }
-                if (hasIngested) {
-                    attemptMessages = streamChunkHandler.snapshot()
+                handlingError?.let {
+                    callbackFailed = true
+                    throw CallbackFailure(it)
+                }
+                attemptMessages = if (hasIngested) {
+                    streamChunkHandler.snapshot()
+                } else {
+                    val latestUsage = streamChunkHandler.usage
+                    if (latestUsage != null) {
+                        attemptMessages.replaceLastMessage(
+                            attemptMessages.last().copy(usage = latestUsage)
+                        )
+                    } else {
+                        attemptMessages
+                    }
                 }
                 dirty = false
             }
@@ -345,44 +507,15 @@ class StreamAttemptCollector(
                 lastImageFailure = lastImageFailure,
             )
         } catch (error: CancellationException) {
-            withContext(NonCancellable) {
-                previewScopeJob.cancel()
-                previewScopeJob.join()
-                val shouldAttemptRetain = hasIngested && when (cancelRetention) {
-                    CancelledRetentionPolicy.WHEN_NO_LIVE_PREVIEW -> !publishPreview
-                    CancelledRetentionPolicy.ALWAYS_VISIBLE_OR_REASONING -> true
-                }
-                if (shouldAttemptRetain) {
-                    val retained = flushMutex.withLock {
-                        val snap = streamChunkHandler.snapshot()
-                        val cleaned = snap.last().withoutTemporaryImagePreviews()
-                        if (hasRetainableContent(cleaned)) {
-                            val elapsedMs = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
-                            formatSnapshot(
-                                snap.replaceLastMessage(cleaned.finishReasoning()),
-                                elapsedMs,
-                                streamChunkHandler.hasCompleteUsage,
-                                StreamSnapshotMode.CANCELLED_RETAINED,
-                            )
-                        } else {
-                            null
-                        }
-                    }
-                    if (retained != null) {
-                        try {
-                            onCancelledRetained(retained)
-                        } catch (publishError: Throwable) {
-                            logger.warn("collectAttempt: publishing cancelled retained snapshot failed", publishError)
-                        }
-                    }
-                }
-            }
+            finishCancellationProtected()
             throw error
         } catch (error: Throwable) {
             val requestElapsedMs = started.elapsedNow().inWholeMilliseconds
             val firstChunkElapsedMs = firstChunk?.elapsedNow()?.inWholeMilliseconds
-            previewScopeJob.cancel()
-            previewScopeJob.join()
+            withContext(NonCancellable) {
+                previewScopeJob.cancel()
+                previewScopeJob.join()
+            }
 
             val isCallbackError: Boolean
             val effectiveError: Throwable
@@ -404,33 +537,45 @@ class StreamAttemptCollector(
                 }
             }
 
-            val partialMessages = if (!isCallbackError && hasIngested) {
-                val snap = streamChunkHandler.snapshot()
-                val cleaned = snap.replaceLastMessage(snap.last().withoutTemporaryImagePreviews())
-                formatSnapshot(
-                    cleaned,
-                    firstChunkElapsedMs ?: 0L,
-                    streamChunkHandler.hasCompleteUsage,
-                    StreamSnapshotMode.INTERRUPTED_FAILURE,
-                )
-            } else {
-                null
+            if (!currentCoroutineContext().isActive && !isCallbackError) {
+                finishCancellationProtected()
+                currentCoroutineContext().ensureActive()
+                throw CancellationException("Stream attempt cancelled during failure cleanup").apply {
+                    initCause(effectiveError)
+                }
             }
-            dirty = false
-            onFailure?.invoke(
-                StreamAttemptFailure(
-                    error = effectiveError,
-                    isCallbackError = isCallbackError,
-                    hasIngested = hasIngested,
-                    partialMessages = partialMessages,
-                    usage = streamChunkHandler.usage,
-                    hasCompleteUsage = streamChunkHandler.hasCompleteUsage,
-                    firstChunkElapsedMs = firstChunkElapsedMs,
-                    requestElapsedMs = requestElapsedMs,
-                    imageFailureCount = imageFailureCount,
-                    lastImageFailure = lastImageFailure,
+
+            withContext(NonCancellable) {
+                val partialMessages = if (!isCallbackError && hasIngested) {
+                    flushMutex.withLock {
+                        val snap = streamChunkHandler.snapshot()
+                        val cleaned = snap.replaceLastMessage(snap.last().withoutTemporaryImagePreviews())
+                        formatSnapshot(
+                            cleaned,
+                            firstChunkElapsedMs ?: 0L,
+                            streamChunkHandler.hasCompleteUsage,
+                            StreamSnapshotMode.INTERRUPTED_FAILURE,
+                        )
+                    }
+                } else {
+                    null
+                }
+                dirty = false
+                onFailure?.invoke(
+                    StreamAttemptFailure(
+                        error = effectiveError,
+                        isCallbackError = isCallbackError,
+                        hasIngested = hasIngested,
+                        partialMessages = partialMessages,
+                        usage = streamChunkHandler.usage,
+                        hasCompleteUsage = streamChunkHandler.hasCompleteUsage,
+                        firstChunkElapsedMs = firstChunkElapsedMs,
+                        requestElapsedMs = requestElapsedMs,
+                        imageFailureCount = imageFailureCount,
+                        lastImageFailure = lastImageFailure,
+                    )
                 )
-            )
+            }
             throw effectiveError
         }
     }

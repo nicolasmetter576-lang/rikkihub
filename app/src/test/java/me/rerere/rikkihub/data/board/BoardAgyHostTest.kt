@@ -1,8 +1,12 @@
 package me.rerere.rikkihub.data.board
 
+import androidx.room.InvalidationTracker
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,23 +14,34 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.FakeContext
 import me.rerere.rikkihub.data.ai.ScriptedProvider
+import me.rerere.rikkihub.data.ai.UsageRecorder
+import me.rerere.rikkihub.data.ai.UsageTestDAO
 import me.rerere.rikkihub.data.ai.testChatModel
 import me.rerere.rikkihub.data.ai.testGenerationLoop
 import me.rerere.rikkihub.data.ai.testSettings
+import me.rerere.rikkihub.data.cli.AGY_CONTENT_SAFETY_ERROR
+import me.rerere.rikkihub.data.cli.AGY_EXECUTOR_ERROR
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
+import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.AcpSession
+import me.rerere.rikkihub.data.cli.AcpSessionChannelTest.FakeAgent
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
 import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
@@ -36,12 +51,18 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.db.dao.WorkDAO
 import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.toSnapshot
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.WorkTarget
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.service.CompressRequest
 import org.junit.After
@@ -56,6 +77,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import kotlin.uuid.Uuid
 
 class BoardAgyHostTest {
@@ -390,6 +415,469 @@ class BoardAgyHostTest {
                 if (agent.authMethods.any { it.id == "gemini-api-key" }) session.authenticate("gemini-api-key")
                 return HostAgy(process, session, bridge)
             }
+        }
+    }
+
+    @Test fun completedAgyTurnAndTerminalReplyEnforceOnlineAgyEndAndOfflineSafetyChecks() {
+        val okTool = UIMessagePart.Tool(
+            toolCallId = "t1",
+            toolName = AcpParts.TOOL_PREFIX + "read_file",
+            input = "{}",
+            output = listOf(UIMessagePart.Text("ok")),
+            metadata = buildJsonObject { putJsonObject(AcpParts.META_KEY) { put("status", "completed") } },
+        )
+        val failedReadTool = UIMessagePart.Tool(
+            toolCallId = "t2",
+            toolName = AcpParts.TOOL_PREFIX + "read_file",
+            input = "{}",
+            output = listOf(UIMessagePart.Text("not found")),
+            metadata = buildJsonObject { putJsonObject(AcpParts.META_KEY) { put("status", "failed") } },
+        )
+        val normalReply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(okTool, UIMessagePart.Text("总结完成")))
+        val completeEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE)
+
+        assertTrue(completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = completeEnd), normalReply))
+
+        // Online verified quote containing an error marker is allowed when AgyEnd.kind == COMPLETE (no full-history re-scan).
+        val verifiedQuoteReply = UIMessage.assistant("$AGY_EXECUTOR_ERROR demo")
+        val verifiedEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE, verifiedQuote = true)
+        assertTrue(completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = verifiedEnd), verifiedQuoteReply))
+
+        // Online unverified COMPLETE with error candidate in tail MUST still be rejected (P0-4 double guard).
+        assertFalse(completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = completeEnd), verifiedQuoteReply))
+        assertFalse(completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = completeEnd), UIMessage.assistant("$AGY_CONTENT_SAFETY_ERROR.")))
+
+        // Every non-COMPLETE AgyEnd must be rejected even if stopReason == "end_turn" and text looks normal.
+        for (kind in AcpPromptResult.AgyEnd.Kind.entries.filter { it != AcpPromptResult.AgyEnd.Kind.COMPLETE }) {
+            val end = AcpPromptResult.AgyEnd(kind)
+            assertFalse(
+                "kind=$kind must fail completedAgyTurn",
+                completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = end), normalReply),
+            )
+            val readFailReply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(failedReadTool, UIMessagePart.Text("可读部分")))
+            assertFalse(
+                "kind=$kind must block read-only failure downgrade",
+                readFailReply.hasTerminalAgyReply(end) { AcpParts.status(it) in setOf("completed", "failed") },
+            )
+        }
+
+        // handoffUncertain and non-explicit stopReason always fail even with COMPLETE AgyEnd.
+        assertFalse(completedAgyTurn(AcpPromptResult("end_turn", null, handoffUncertain = true, agyEnd = completeEnd), normalReply))
+        assertFalse(completedAgyTurn(AcpPromptResult("end_turn", null, hasExplicitStopReason = false, agyEnd = completeEnd), normalReply))
+
+        // Read-only failure downgrade is allowed ONLY when AgyEnd.kind == COMPLETE (or offline null).
+        val readFailReply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(failedReadTool, UIMessagePart.Text("可读部分")))
+        assertTrue(readFailReply.hasTerminalAgyReply(completeEnd) { AcpParts.status(it) in setOf("completed", "failed") })
+
+        // Offline (end == null) rejects bare content safety error and executor error via isAgyErrorCandidate().
+        val safetyReply = UIMessage.assistant("$AGY_CONTENT_SAFETY_ERROR.")
+        assertFalse(completedAgyTurn(AcpPromptResult("end_turn", null, agyEnd = null), safetyReply))
+        assertFalse(safetyReply.hasCompleteAgyReply())
+        assertFalse(UIMessage.assistant("$AGY_EXECUTOR_ERROR boom").hasCompleteAgyReply())
+    }
+
+    @Test fun companionAgyTurnBlocksLegacyBoardAndReadFailuresOnSafetyAndResetsOnlyFinalTextOnMessageIdSwitch() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val model = testChatModel()
+            val assistant = Assistant(chatModelId = model.id)
+            val cli = ConversationCliSession(agentId = CliAgent.AGY)
+            val target = BoardAgyHost.Target(
+                workspaceId = "host",
+                generation = "1",
+                localBinding = "fixture",
+                agent = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY },
+                cli = cli,
+            )
+
+            suspend fun runStewardScenario(
+                legacyBoard: Boolean,
+                onPrompt: (FakeAgent, String) -> JsonObject,
+            ): Pair<List<BoardStewardMessageEntity>, String?> = withTimeout(30_000L) {
+                val agent = FakeAgent()
+                val acp = agent.session(scope)
+                val local = AcpLocalBridge().start()
+                val stewardDao = InMemoryBoardStewardDAO()
+                val boardRoot = tempFolder.newFolder()
+                val host = BoardAgyHost(boardRoot, stewardDao, scope) { _, _ ->
+                    object : BoardAgyHost.Process {
+                        override val session = acp
+                        override val bridge = local
+                        override val isAlive = true
+                        override suspend fun <T> operation(block: suspend () -> T): T = block()
+                        override suspend fun close() { session.close() }
+                    }
+                }
+                val conversationId = Uuid.random()
+                val key = conversationId.toString()
+                val path = listOf(UIMessage.user("记录当前状态"), UIMessage.assistant("好的"))
+                val boards = BoardRepository(InMemoryBoardDAO(), tempFolder.newFolder())
+                val activeAssistant = if (legacyBoard) {
+                    boards.createBoard("旧看板", BoardKind.CONVERSATION, key, BoardSettings(mainAware = true))
+                    assistant
+                } else {
+                    assistant.copy(collaboration = CollaborationConfig(mode = CollaborationMode.TRINE))
+                }
+                val context = FakeContext(tempFolder.newFolder())
+                val settingsStore = detachedSettingsStore(
+                    testSettings(model).copy(assistants = listOf(activeAssistant), chatModelId = model.id),
+                )
+                val loop = testGenerationLoop(ScriptedProvider(ArrayDeque()), context)
+                val templates = BoardTemplates(context)
+                val steward = CompanionEngine(
+                    filesDir = tempFolder.newFolder(),
+                    settingsStore = settingsStore,
+                    dao = stewardDao,
+                    boards = boards,
+                    generationLoop = loop,
+                    worker = BoardWorker({ "" }, settingsStore, boards, templates, BoardAgent(loop), agyHost = host),
+                    templates = templates,
+                    appScope = AppScope(),
+                    mainChat = { id ->
+                        Conversation(
+                            id = id,
+                            assistantId = activeAssistant.id,
+                            cliSession = cli,
+                            messageNodes = path.map { it.toMessageNode() },
+                        )
+                    },
+                    agyHost = host,
+                    agyTarget = { target },
+                )
+                try {
+                    acp.initialize(isBuiltInAgy = true)
+                    steward.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "检查一下")
+                    val call = agent.next { it["method"] == JsonPrimitive("session/prompt") }
+                    val sid = call.getValue("params").jsonObject.getValue("sessionId").jsonPrimitive.content
+                    val result = onPrompt(agent, sid)
+                    agent.reply(call.getValue("id"), result)
+                    steward.running.first { key !in it }
+                    val rows = stewardDao.messages.values.filter { it.kind == CompanionEngine.KIND_STEWARD }.sortedBy { it.seq }
+                    rows to steward.problems.value[key]
+                } finally {
+                    acp.close()
+                    local.close()
+                }
+            }
+
+            try {
+                // 1. Legacy board + read_file failure + bare safety error -> MUST be STATUS_FAILED (not STATUS_DONE or STATUS_PARTIAL).
+                val (failedRows, _) = runStewardScenario(legacyBoard = true) { agent, sid ->
+                    agent.send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "session/update")
+                        putJsonObject("params") {
+                            put("sessionId", sid)
+                            putJsonObject("update") {
+                                put("sessionUpdate", "tool_call")
+                                put("toolCallId", "read-1")
+                                put("title", "read_file")
+                                put("kind", "read")
+                                put("status", "in_progress")
+                                putJsonObject("rawInput") { put("AbsolutePath", "/tmp/a.txt") }
+                            }
+                        }
+                    })
+                    agent.send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "session/update")
+                        putJsonObject("params") {
+                            put("sessionId", sid)
+                            putJsonObject("update") {
+                                put("sessionUpdate", "tool_call_update")
+                                put("toolCallId", "read-1")
+                                put("status", "failed")
+                            }
+                        }
+                    })
+                    agent.update(sid, "先读到了部分文字", messageId = "step-1")
+                    agent.update(sid, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "step-2")
+                    buildJsonObject { put("stopReason", "end_turn") }
+                }
+                assertEquals(CompanionEngine.STATUS_FAILED, failedRows.single().status)
+                val failedMessage = JsonInstant.decodeFromString(UIMessage.serializer(), failedRows.single().message)
+                assertTrue("AcpParts timeline must keep tool cards intact", failedMessage.getTools().any { it.toolCallId == "read-1" })
+
+                // 2. Non-legacy board + read_file failure + bare safety error -> MUST be STATUS_FAILED (not STATUS_PARTIAL).
+                val (nonLegacyFailedRows, _) = runStewardScenario(legacyBoard = false) { agent, sid ->
+                    agent.send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "session/update")
+                        putJsonObject("params") {
+                            put("sessionId", sid)
+                            putJsonObject("update") {
+                                put("sessionUpdate", "tool_call")
+                                put("toolCallId", "read-2")
+                                put("title", "read_file")
+                                put("kind", "read")
+                                put("status", "in_progress")
+                                putJsonObject("rawInput") { put("AbsolutePath", "/tmp/a.txt") }
+                            }
+                        }
+                    })
+                    agent.send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "session/update")
+                        putJsonObject("params") {
+                            put("sessionId", sid)
+                            putJsonObject("update") {
+                                put("sessionUpdate", "tool_call_update")
+                                put("toolCallId", "read-2")
+                                put("status", "failed")
+                            }
+                        }
+                    })
+                    agent.update(sid, "读失败后的可见说明", messageId = "step-1")
+                    agent.update(sid, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "step-2")
+                    buildJsonObject { put("stopReason", "end_turn") }
+                }
+                assertEquals(CompanionEngine.STATUS_FAILED, nonLegacyFailedRows.single().status)
+
+                // 3. Multi-segment messageId switch with tool card preserves timeline while completing cleanly.
+                val (okRows, _) = runStewardScenario(legacyBoard = false) { agent, sid ->
+                    agent.send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "session/update")
+                        putJsonObject("params") {
+                            put("sessionId", sid)
+                            putJsonObject("update") {
+                                put("sessionUpdate", "tool_call")
+                                put("toolCallId", "read-ok")
+                                put("title", "read_file")
+                                put("kind", "read")
+                                put("status", "completed")
+                                putJsonObject("rawInput") { put("AbsolutePath", "/tmp/b.txt") }
+                                put("rawOutput", "file contents")
+                            }
+                        }
+                    })
+                    agent.update(sid, "第一段草稿", messageId = "m1")
+                    agent.update(sid, "最终答复", messageId = "m2")
+                    buildJsonObject { put("stopReason", "end_turn") }
+                }
+                assertEquals(CompanionEngine.STATUS_DONE, okRows.single().status)
+                val okMessage = JsonInstant.decodeFromString(UIMessage.serializer(), okRows.single().message)
+                assertTrue("Card timeline remains intact across messageId switches", okMessage.getTools().any { it.toolCallId == "read-ok" })
+                assertTrue("Final segment text is present", okMessage.toText().contains("最终答复"))
+
+                // 4. Safety warning followed by thought on new messageId MUST fail (not wash out to STATUS_DONE).
+                val (thoughtWashedRows, _) = runStewardScenario(legacyBoard = false) { agent, sid ->
+                    agent.update(sid, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "m1")
+                    agent.rawUpdate(
+                        sid,
+                        buildJsonObject {
+                            put("sessionUpdate", "agent_thought_chunk")
+                            put("messageId", "m2")
+                            putJsonObject("content") {
+                                put("type", "text")
+                                put("text", "retrying")
+                            }
+                        },
+                    )
+                    buildJsonObject { put("stopReason", "end_turn") }
+                }
+                assertEquals(CompanionEngine.STATUS_FAILED, thoughtWashedRows.single().status)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test fun boardWorkerRecordsUsageBeforeCheckAgyThrowsOnWaitingFailure() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val recorderScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val txPool = Executors.newSingleThreadExecutor()
+        try {
+            withTimeout(30_000L) {
+                val model = testChatModel()
+                val assistant = Assistant(chatModelId = model.id)
+                val cli = ConversationCliSession(agentId = CliAgent.AGY)
+                val target = BoardAgyHost.Target(
+                    workspaceId = "host",
+                    generation = "1",
+                    localBinding = "fixture",
+                    agent = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY },
+                    cli = cli,
+                )
+                val agyInit = buildJsonObject {
+                    putJsonObject("agentInfo") { put("name", "Antigravity"); put("version", "1.6.7") }
+                    putJsonObject("agentCapabilities") {
+                        putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
+                        putJsonObject("_meta") { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", true) } } }
+                    }
+                }
+                val agent = FakeAgent(agyInit)
+                val acp = agent.session(scope)
+                val local = AcpLocalBridge().start()
+                val stewardDao = InMemoryBoardStewardDAO()
+                val host = BoardAgyHost(tempFolder.newFolder(), stewardDao, scope) { _, _ ->
+                    object : BoardAgyHost.Process {
+                        override val session = acp
+                        override val bridge = local
+                        override val isAlive = true
+                        override suspend fun <T> operation(block: suspend () -> T): T = block()
+                        override suspend fun close() { session.close() }
+                    }
+                }
+                val conversationId = Uuid.random()
+                val key = conversationId.toString()
+                val boards = BoardRepository(InMemoryBoardDAO(), tempFolder.newFolder())
+                val boardId = boards.createBoard("看板", BoardKind.CONVERSATION, key, BoardSettings()).id
+                val context = FakeContext(tempFolder.newFolder())
+                val settingsStore = detachedSettingsStore(
+                    testSettings(model).copy(assistants = listOf(assistant), chatModelId = model.id),
+                )
+                val loop = testGenerationLoop(ScriptedProvider(ArrayDeque()), context)
+                val usageDao = UsageTestDAO()
+                val usageRecorder = UsageRecorder(usageDao, recorderScope)
+                val worker = BoardWorker(
+                    readGuide = { "" },
+                    settingsStore = settingsStore,
+                    repository = boards,
+                    templates = BoardTemplates(context),
+                    agent = BoardAgent(loop),
+                    agyHost = host,
+                    usageRecorder = usageRecorder,
+                )
+
+                val tasks = ConcurrentHashMap<String, WorkTask>()
+                val attempts = ConcurrentHashMap<Pair<String, Int>, WorkAttempt>()
+                val task = WorkTask(
+                    id = "board-work-1", conversationId = key, operationKey = "board-work-1", requestHash = "h",
+                    anchor = "a", role = "board", label = "board", backend = "AGY", contextKey = "",
+                    payload = "", autoWake = true, independent = false, parentId = null, controlParentId = null,
+                    inputId = "in", createdAt = 1L, status = WorkStatus.RUNNING, attempt = 1, lease = "lease-b",
+                )
+                tasks[task.id] = task
+                attempts[task.id to 1] = WorkAttempt(task.id, 1, "lease-b", 1L)
+                val workDao = Proxy.newProxyInstance(
+                    WorkDAO::class.java.classLoader,
+                    arrayOf(WorkDAO::class.java),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "get" -> tasks[args[0] as String]
+                        "attempt" -> attempts[(args[0] as String) to (args[1] as Int)]
+                        "update" -> {
+                            when (val arg = args[0]) {
+                                is WorkTask -> tasks[arg.id] = arg
+                                is WorkAttempt -> attempts[arg.taskId to arg.attempt] = arg
+                            }
+                            Unit
+                        }
+                        "hashCode" -> System.identityHashCode(proxy)
+                        "equals" -> proxy === args?.firstOrNull()
+                        "toString" -> "FakeWorkDAO"
+                        else -> error("Unexpected WorkDAO.${method.name}")
+                    }
+                } as WorkDAO
+                val dummySqlite = Proxy.newProxyInstance(
+                    SupportSQLiteDatabase::class.java.classLoader,
+                    arrayOf(SupportSQLiteDatabase::class.java),
+                ) { _, _, _ -> null } as SupportSQLiteDatabase
+                val dummyHelper = object : SupportSQLiteOpenHelper {
+                    override val databaseName = "fake-board-work"
+                    override fun setWriteAheadLoggingEnabled(enabled: Boolean) = Unit
+                    override val writableDatabase = dummySqlite
+                    override val readableDatabase = dummySqlite
+                    override fun close() = Unit
+                }
+                val db = object : AppDatabase() {
+                    override val transactionExecutor: Executor get() = txPool
+                    @Volatile private var depth = 0
+                    @Suppress("OVERRIDE_DEPRECATION") override fun beginTransaction() { depth++ }
+                    @Suppress("OVERRIDE_DEPRECATION") override fun setTransactionSuccessful() = Unit
+                    @Suppress("OVERRIDE_DEPRECATION") override fun endTransaction() { depth = (depth - 1).coerceAtLeast(0) }
+                    override fun inTransaction() = depth > 0
+                    override fun clearAllTables() = Unit
+                    override fun createInvalidationTracker() = InvalidationTracker(this, emptyMap(), emptyMap(), "work_task")
+                    override val openHelper = dummyHelper
+                    override fun codexDialogDao() = error("unused")
+                    override fun conversationDao() = error("unused")
+                    override fun memoryDao() = error("unused")
+                    override fun memoryConsolidationDao() = error("unused")
+                    override fun genMediaDao() = error("unused")
+                    override fun messageNodeDao() = error("unused")
+                    override fun managedFileDao() = error("unused")
+                    override fun noteDao() = error("unused")
+                    override fun favoriteDao() = error("unused")
+                    override fun workspaceDao() = error("unused")
+                    override fun workspaceDeviceMountDao() = error("unused")
+                    override fun workspaceRemoteConfigDao() = error("unused")
+                    override fun workspaceSandboxConfigDao() = error("unused")
+                    override fun subagentPresetLibraryDao() = error("unused")
+                    override fun folderDao() = error("unused")
+                    override fun operationReceiptDao() = error("unused")
+                    override fun attachmentRetentionDao() = error("unused")
+                    override fun translationHistoryDao() = error("unused")
+                    override fun mediaCreationDao() = error("unused")
+                    override fun characterDao() = error("unused")
+                    override fun usageRecordDao() = error("unused")
+                    override fun lanSyncDao() = error("unused")
+                    override fun boardDao() = error("unused")
+                    override fun boardStewardDao() = error("unused")
+                    override fun workDao() = workDao
+                    override fun distillDao() = error("unused")
+                }
+                val workRun = WorkRun(
+                    ledger = WorkLedger(db),
+                    task = task,
+                    target = WorkTarget(branch = "b", authorization = "auth"),
+                    config = CollaborationConfig(),
+                    events = emptyList(),
+                    delivery = null,
+                    resuming = false,
+                    current = { true },
+                )
+                WorkRun::class.java.getDeclaredField("waiting").apply { isAccessible = true }.setBoolean(workRun, true)
+
+                try {
+                    acp.initialize(isBuiltInAgy = true)
+                    val job = BoardWorker.Job(
+                        runId = Uuid.random().toString(),
+                        conversationId = key,
+                        assistantId = assistant.id,
+                        boardId = boardId,
+                        pathMessageIds = emptyList(),
+                        baseRevisionId = null,
+                        task = "更新状态",
+                        withdrawn = { false },
+                        agyTarget = target,
+                    )
+                    val deferred = scope.async {
+                        withContext(workRun) { worker.run(job) }
+                    }
+                    val call = agent.next { it["method"] == JsonPrimitive("session/prompt") }
+                    val sid = call.getValue("params").jsonObject.getValue("sessionId").jsonPrimitive.content
+                    agent.update(sid, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "step-1")
+                    agent.reply(
+                        call.getValue("id"),
+                        buildJsonObject {
+                            put("stopReason", "end_turn")
+                            putJsonObject("usage") {
+                                put("inputTokens", 40)
+                                put("outputTokens", 10)
+                                put("totalTokens", 50)
+                            }
+                        },
+                    )
+                    val closeReq = agent.next { it["method"] == JsonPrimitive("session/close") }
+                    agent.reply(closeReq.getValue("id"))
+
+                    val result = deferred.await()
+                    assertEquals(BoardWorker.WorkerResult.Status.FAILED, result.status)
+                    assertTrue("work.uncertain must be set when waiting + CONTENT_FILTER", workRun.uncertain)
+                    assertEquals("CLI usage must be recorded BEFORE checkAgy throws", 1, usageDao.records.size)
+                    assertEquals(40L, usageDao.records.single().promptTokens)
+                    assertEquals(10L, usageDao.records.single().completionTokens)
+                    assertEquals(50L, attempts[task.id to 1]?.tokens)
+                } finally {
+                    acp.close()
+                    local.close()
+                }
+            }
+        } finally {
+            txPool.shutdownNow()
+            recorderScope.cancel()
+            scope.cancel()
         }
     }
 

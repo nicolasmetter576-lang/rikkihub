@@ -1,19 +1,32 @@
 package me.rerere.rikkihub.data.ai
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.UsageUpdate
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.AgyProviderAttempt
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.utils.JsonInstant
+import okhttp3.OkHttpClient
 import me.rerere.rikkihub.data.ai.tavern.TavernRegexOutputTransformer
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.datastore.NetworkSetting
@@ -233,5 +246,171 @@ class GenerationLoopStreamTailTest {
         generation.cancelAndJoin()
 
         assertEquals("y1 y2 ", emitted.last())
+    }
+
+    @Test
+    fun `onAgyReply delivers tail and Reset before upstream failure across buffer capacities 0 default and 64`() =
+        runBlocking {
+            val agyModel = testChatModel()
+            val agyProviderSetting = ProviderSetting.AntigravityCli(
+                id = ProviderSetting.AntigravityCli.ID,
+                models = listOf(agyModel),
+                hostId = "local",
+                sourceRevision = "rev-1",
+            )
+            val agySettings = Settings(
+                providers = listOf(agyProviderSetting),
+                networkSetting = NetworkSetting(enableAutoRetry = false),
+            )
+            for (capacity in listOf(0, Channel.BUFFERED, 64)) {
+                val firstPreviewSeen = CompletableDeferred<Unit>()
+                val producerEnqueuedAll = CompletableDeferred<Unit>()
+                val releaseConsumer = CompletableDeferred<Unit>()
+                val provider = object : Provider<ProviderSetting> by ScriptedProvider(ArrayDeque()) {
+                    override suspend fun streamText(
+                        providerSetting: ProviderSetting,
+                        messages: List<UIMessage>,
+                        params: TextGenerationParams,
+                    ): Flow<StreamChunk> = channelFlowDeliveringFailure<StreamChunk> {
+                        val attempt = currentCoroutineContext()[AgyProviderAttempt]
+                        attempt?.beginRequest()
+                        attempt?.writing()
+                        trySend(StreamChunk.TextStart("1"))
+                        trySend(StreamChunk.TextDelta("1", "first "))
+                        firstPreviewSeen.await()
+                        trySend(StreamChunk.TextDelta("1", "tail"))
+                        trySend(StreamChunk.TextEnd("1"))
+                        trySend(StreamChunk.Reset)
+                        producerEnqueuedAll.complete(Unit)
+                        throw IOException("upstream failure after reset ($capacity)")
+                    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
+                }
+                val context = FakeContext(tempFolder.newFolder())
+                val loop = GenerationLoop(
+                    context = context,
+                    providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
+                        registerProvider("antigravity_cli", provider)
+                    },
+                    json = JsonInstant,
+                ).apply {
+                    statusStrings = StatusStringResolver { resId, args -> "status:$resId:" + args.joinToString(",") }
+                }
+
+                val events = mutableListOf<AgyReplyFrame>()
+                val controller = launch(Dispatchers.Default) {
+                    producerEnqueuedAll.await()
+                    releaseConsumer.complete(Unit)
+                }
+                val failure = runCatching {
+                    val flow = loop.generateTextObserved(
+                        settings = agySettings,
+                        model = agyModel,
+                        messages = listOf(UIMessage.user("hi")),
+                        assistant = testAssistant(),
+                        onAgyReply = { frame ->
+                            events += frame
+                            if (frame is AgyReplyFrame.Update &&
+                                frame.phase == AgyReplyFrame.Phase.PREVIEW &&
+                                firstPreviewSeen.complete(Unit)
+                            ) {
+                                releaseConsumer.await()
+                            }
+                        },
+                    )
+                    val buffered = if (capacity == Channel.BUFFERED) flow else flow.buffer(capacity)
+                    buffered.collect {}
+                }.exceptionOrNull()
+                controller.join()
+
+                assertTrue("buffer=$capacity expected IOException, got $failure", failure is IOException)
+                val interrupted = events.filterIsInstance<AgyReplyFrame.Interrupted>()
+                assertEquals("buffer=$capacity must deliver Reset once", 1, interrupted.size)
+                assertEquals(
+                    "buffer=$capacity must retain full tail before Reset",
+                    "first tail",
+                    interrupted.single().attempt.frame.messages.last().toText(),
+                )
+                assertEquals(
+                    MessageStopReason.INCOMPLETE,
+                    interrupted.single().attempt.frame.messages.last().stopReason,
+                )
+                assertTrue(
+                    "buffer=$capacity must not emit FAILED for empty B",
+                    events.none { it is AgyReplyFrame.Update && it.phase == AgyReplyFrame.Phase.FAILED },
+                )
+                val closed = events.filterIsInstance<AgyReplyFrame.Closed>().single()
+                assertTrue(closed.failure is IOException)
+            }
+        }
+
+    @Test
+    fun `onAgyReply non-stream cancel drains Pending tail and publishes CANCELLED with finalUsage`() = runBlocking {
+        val agyModel = testChatModel()
+        val agyProviderSetting = ProviderSetting.AntigravityCli(
+            id = ProviderSetting.AntigravityCli.ID,
+            models = listOf(agyModel),
+            hostId = "local",
+            sourceRevision = "rev-1",
+        )
+        val agySettings = Settings(
+            providers = listOf(agyProviderSetting),
+            networkSetting = NetworkSetting(enableAutoRetry = false),
+        )
+        val offeredTail = CompletableDeferred<Unit>()
+        val provider = object : Provider<ProviderSetting> by ScriptedProvider(ArrayDeque()) {
+            override suspend fun streamText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): Flow<StreamChunk> = channelFlowDeliveringFailure<StreamChunk> {
+                val attempt = currentCoroutineContext()[AgyProviderAttempt]
+                attempt?.beginRequest()
+                attempt?.writing()
+                fun sendTracked(chunk: StreamChunk) {
+                    attempt?.pending?.offered(chunk)
+                    trySend(chunk)
+                }
+                try {
+                    sendTracked(StreamChunk.TextStart("1"))
+                    sendTracked(StreamChunk.TextDelta("1", "non-stream "))
+                    sendTracked(StreamChunk.TextDelta("1", "pending tail"))
+                    sendTracked(StreamChunk.Usage(UsageUpdate(promptTokens = 50, completionTokens = 9)))
+                    offeredTail.complete(Unit)
+                    delay(10_000L)
+                } finally {
+                    attempt?.finalUsage = TokenUsage(promptTokens = 50, completionTokens = 9, totalTokens = 59)
+                }
+            }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
+        }
+        val context = FakeContext(tempFolder.newFolder())
+        val loop = GenerationLoop(
+            context = context,
+            providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
+                registerProvider("antigravity_cli", provider)
+            },
+            json = JsonInstant,
+        ).apply {
+            statusStrings = StatusStringResolver { resId, args -> "status:$resId:" + args.joinToString(",") }
+        }
+
+        val events = mutableListOf<AgyReplyFrame>()
+        val job = launch {
+            loop.generateTextObserved(
+                settings = agySettings,
+                model = agyModel,
+                messages = listOf(UIMessage.user("hi")),
+                assistant = testAssistant().copy(streamOutput = false),
+                onAgyReply = { events += it },
+            ).buffer(0).collect {}
+        }
+        offeredTail.await()
+        delay(30L)
+        job.cancelAndJoin()
+
+        assertTrue("non-stream must emit zero previews", events.none { it is AgyReplyFrame.Update && it.phase == AgyReplyFrame.Phase.PREVIEW })
+        val cancelled = events.filterIsInstance<AgyReplyFrame.Update>().single { it.phase == AgyReplyFrame.Phase.CANCELLED }
+        assertEquals("non-stream pending tail", cancelled.frame.messages.last().toText())
+        val closed = events.filterIsInstance<AgyReplyFrame.Closed>().single()
+        assertEquals(TokenUsage(promptTokens = 50, completionTokens = 9, totalTokens = 59), closed.facts.finalUsage)
     }
 }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -367,7 +368,9 @@ class ConversationSession(
                         updateAt = Instant.now(),
                     )
                 }
-                save(finished)
+                coroutineScope {
+                    save(finished)
+                }
                 finished
             }
         }
@@ -462,11 +465,72 @@ class ConversationSession(
         val beforeStop: () -> Unit,
     )
 
+    private class ManagedAgyRun(
+        val token: Any,
+        val job: Job,
+        var provisionalReplyId: Uuid? = null,
+        var deferStoppedWrite: Boolean = true,
+    )
+
     private var publishedBy: Job? = null
     private var stoppedJob: Job? = null
     private var completedJob: Job? = null
     private var stoppedReply: UIMessage? = null
     private var cliDrain: CliDrainRegistration? = null
+    private var managedAgyRun: ManagedAgyRun? = null
+
+    @Synchronized
+    internal fun beginManagedAgyRun(job: Job): Any {
+        val token = Any()
+        managedAgyRun = ManagedAgyRun(token = token, job = job)
+        return token
+    }
+
+    @Synchronized
+    internal fun isManagedAgyOwner(token: Any): Boolean =
+        !cleanedUp && managedAgyRun?.token === token
+
+    @Synchronized
+    internal fun setManagedAgyProvisional(token: Any, replyId: Uuid?) {
+        val active = managedAgyRun ?: return
+        if (active.token === token) {
+            active.provisionalReplyId = replyId
+        }
+    }
+
+    @Synchronized
+    internal fun shouldDeferPersistStopped(job: Job): Boolean {
+        val active = managedAgyRun ?: return false
+        return active.job === job && active.deferStoppedWrite
+    }
+
+    @Synchronized
+    internal fun managedAgyProjectionIds(): Pair<Uuid?, Uuid?> {
+        val active = managedAgyRun ?: return null to null
+        val provisional = active.provisionalReplyId
+        val deferredStopped = if (active.deferStoppedWrite && stoppedJob === active.job) {
+            stoppedReply?.id
+        } else {
+            null
+        }
+        return provisional to deferredStopped
+    }
+
+    @Synchronized
+    internal fun releaseManagedAgyFinalStop(token: Any) {
+        val active = managedAgyRun ?: return
+        if (active.token === token) {
+            active.provisionalReplyId = null
+            active.deferStoppedWrite = false
+        }
+    }
+
+    @Synchronized
+    internal fun endManagedAgyRun(token: Any) {
+        if (managedAgyRun?.token === token) {
+            managedAgyRun = null
+        }
+    }
 
     /**
      * Registers a synchronous pre-stop drain hook for the active CLI prompt segment.
@@ -616,7 +680,7 @@ class ConversationSession(
     }
 
     @Synchronized
-    internal fun noteReply(job: Job?, message: UIMessage) {
+    internal fun noteReply(job: Job?, message: UIMessage, publishTurnOutcome: Boolean = true) {
         val plan = replyPlan
         if (plan != null && plan.current.cliSession == null && message.id !in plan.attempts &&
             message.role == MessageRole.ASSISTANT && message.parts.isNotEmpty() &&
@@ -627,7 +691,39 @@ class ConversationSession(
         }
         publishedBy = job
         replyMessageId.value = message.id
-        maybePublishRegenerateTurnLocked(job, message)
+        if (publishTurnOutcome) {
+            maybePublishRegenerateTurnLocked(job, message)
+        }
+    }
+
+    @Synchronized
+    internal fun rollbackProvisionalReply(
+        job: Job?,
+        withdrawnId: Uuid,
+        restoreReplyId: Uuid?,
+        withdrawFromPlan: Boolean,
+    ) {
+        if (replyMessageId.value == withdrawnId) {
+            replyMessageId.value = restoreReplyId
+            if (restoreReplyId == null && publishedBy === job) {
+                publishedBy = null
+            }
+        }
+        if (stopped(job) && stoppedReply?.id == withdrawnId) {
+            stoppedReply = restoreReplyId?.let { id ->
+                state.value.messageNodes.firstNotNullOfOrNull { node ->
+                    node.messages.firstOrNull { it.id == id }
+                }?.takeIf { it.stopped != null }
+            }
+        }
+        if (withdrawFromPlan) {
+            val plan = replyPlan
+            if (plan != null && plan.current.cliSession == null &&
+                plan.attempts.size > 1 && plan.attempts.last() == withdrawnId
+            ) {
+                replyPlan = plan.copy(attempts = plan.attempts.dropLast(1))
+            }
+        }
     }
 
     @Synchronized
@@ -893,6 +989,7 @@ class ConversationSession(
                 if (publishedBy === job) publishedBy = null
                 if (completedJob === job) completedJob = null
                 if (cliDrain?.owner === job) cliDrain = null
+                if (managedAgyRun?.job === job) managedAgyRun = null
                 if (tavernContinuation === job) tavernContinuation = null
                 clearBoundRegenerateTurn(job, markEndedIfUnpublished = true)
                 // Also propagate cancellation when a queued coroutine never entered its body.
@@ -986,6 +1083,7 @@ class ConversationSession(
         activeTranslations.values.forEach { it.job.cancel() }
         activeTranslations.clear()
         cliDrain = null
+        managedAgyRun = null
         tavernChat?.close()
         tavernChat = null
         if (lastPendingApproval) {

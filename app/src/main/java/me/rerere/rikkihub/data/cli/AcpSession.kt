@@ -210,7 +210,14 @@ data class AcpPromptResult(
     val handoffUncertain: Boolean = false,
     val cliInput: List<UIMessage.CliInput> = emptyList(),
     val cliNotices: List<UIMessage.CliNotice> = emptyList(),
+    val agyEnd: AgyEnd? = null,
 ) {
+    data class AgyEnd(val kind: Kind, val verifiedQuote: Boolean = false) {
+        enum class Kind {
+            COMPLETE, MAX_TOKENS, OUTPUT_LIMIT, CONTENT_FILTER,
+            INPUT_BUDGET, STEP_LIMIT, INTERNAL_ERROR, INCOMPLETE, CANCELLED,
+        }
+    }
     /** The turn's token counts as the agent reported them; null when it reported none. */
     fun tokenUsage(): TokenUsage? = usage?.let { usage ->
         fun count(key: String) = (usage[key] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
@@ -274,6 +281,7 @@ class AcpSession(
         val owner: Job?,
         val requireEvidence: Boolean = false,
         val delivering: Boolean = false,
+        val tailOverride: (() -> AgyTail?)? = null,
     ) {
         val job = SupervisorJob()
         val scope = CoroutineScope(job)
@@ -288,6 +296,33 @@ class AcpSession(
         @Volatile var scan: AgyGenerationEvidence.Scan? = null
         @Volatile var inspection: Deferred<Unit>? = null
         @Volatile var hasOutput = false
+        @Volatile var finalProof: AgyProof = AgyProof()
+        @Volatile private var proofFromSource = false
+
+        private val textLock = Any()
+        private var head = AgyTextHead()
+        private var lastMessageId: String? = null
+        private var prevEmittedText = false
+        private var segmentEmittedText = false
+        private var separatorLeft = 0
+        private val stripped = StringBuilder()
+        private var segmentVisible = false
+        private var pendingVisible = false
+        private var trailingHighSurrogate = '\u0000'
+        private var lastCommittedTail: AgyTail = AgyTail(null)
+        private var lastCommittedHasVisible = false
+
+        fun authorizedScan(): AgyGenerationEvidence.Scan? {
+            if (source != null && !source.isAuthorizedFor(sessionId, providerRequest)) {
+                scan = null
+                if (proofFromSource) {
+                    finalProof = AgyProof()
+                    proofFromSource = false
+                }
+                return null
+            }
+            return scan
+        }
 
         fun observeBoundary() {
             if (source == null || input == null || inspection?.isCompleted == false) return
@@ -296,69 +331,210 @@ class AcpSession(
             }
         }
 
-        suspend fun inspect(required: Boolean) {
+        private fun isCompatibleProofScan(
+            early: AgyGenerationEvidence.Scan?,
+            late: AgyGenerationEvidence.Scan,
+        ): Boolean {
+            if (early == null) return true
+            if (early.execution != late.execution || early.input != late.input) return false
+            val first = early.answer
+            val last = late.answer
+            if (first != null && last == null) return false
+            return first == null || first.step == last!!.step
+        }
+
+        suspend fun inspect(required: Boolean, finalRead: Boolean = false) {
             if (source == null || input == null) return
-            val observed = source.observe(
+            if (!source.isAuthorizedFor(sessionId, providerRequest)) {
+                scan = null
+                finalProof = AgyProof()
+                proofFromSource = false
+                return
+            }
+            val early = scan
+            val late = source.observe(
                 input.text, requireEvidence = required, sessionId = sessionId,
-                providerRequest = providerRequest, media = input.media,
+                providerRequest = providerRequest, media = input.media, finalRead = finalRead,
             )
-            scan = AgyGenerationEvidence.merge(scan, observed)
-        }
-
-        @Volatile var internalError = false
-        private var sawErrorLine = false
-        private var sawOtherLine = false
-        private var lineBuf = ""
-        private var budgetLine = false
-        private var lastMessageId: String? = null
-
-        val budgetError: Boolean
-            get() = internalError && if (sawErrorLine) {
-                lineBuf.isBlank() && budgetLine
-            } else lineBuf.isAgyInputBudgetError()
-
-        fun resetMessageSegment() {
-            sawErrorLine = false
-            sawOtherLine = false
-            lineBuf = ""
-            budgetLine = false
-            internalError = false
-            lastMessageId = null
-        }
-
-        fun observeMessage(text: String, messageId: String? = null) {
-            if (messageId != null && lastMessageId != null && messageId != lastMessageId) {
-                resetMessageSegment()
+            if (!source.isAuthorizedFor(sessionId, providerRequest)) {
+                scan = null
+                finalProof = AgyProof()
+                proofFromSource = false
+                return
             }
-            if (messageId != null) lastMessageId = messageId
-            if (text.isEmpty()) return
-            if (text.hasVisibleAgyText()) hasOutput = true
-            if (sawOtherLine) return
-            lineBuf += text
-            var nl = lineBuf.indexOf('\n')
-            while (nl >= 0) {
-                val line = lineBuf.substring(0, nl)
-                lineBuf = lineBuf.substring(nl + 1)
-                if (line.isNotBlank()) {
-                    budgetLine = !sawErrorLine && !sawOtherLine && line.isAgyInputBudgetError()
-                    if (line.hasAgyExecutorError()) sawErrorLine = true
-                    else if (!sawErrorLine) sawOtherLine = true
+            scan = AgyGenerationEvidence.merge(early, late)
+            if (!finalRead) return
+            finalProof = if (late != null && isCompatibleProofScan(early, late)) {
+                val currentTail = effectiveTail()
+                val modelHash = late.answer?.answerHash?.takeIf {
+                    late.finalModelStep != null && currentTail.matches(it)
                 }
-                nl = lineBuf.indexOf('\n')
+                val terminal = late.terminalCause?.takeIf {
+                    currentTail.candidate != null || !hasEffectiveSegmentVisible
+                }
+                AgyProof(modelHash = modelHash, terminal = terminal)
+            } else {
+                AgyProof()
             }
-            val tail = lineBuf
-            if (tail.isNotBlank()) {
-                when {
-                    sawErrorLine && !sawOtherLine -> internalError = true
-                    tail.hasAgyExecutorError() -> internalError = !sawOtherLine
-                    tail.endingAgyErrorPrefix().isNotEmpty() -> internalError = sawErrorLine && !sawOtherLine
-                    else -> {
-                        sawOtherLine = true
-                        internalError = false
+            proofFromSource = true
+        }
+
+        private fun currentSegmentTailLocked(): AgyTail =
+            if (head.state == AgyTextHead.State.CANDIDATE && head.pending.isNotEmpty()) {
+                AgyTail(head.pending.toString(), stripped.toString())
+            } else {
+                AgyTail(candidate = null)
+            }
+
+        private fun currentSegmentHasVisibleLocked(): Boolean =
+            segmentVisible || (head.state != AgyTextHead.State.CANDIDATE && pendingVisible)
+
+        private fun effectiveSegmentHasVisibleLocked(): Boolean =
+            currentSegmentHasVisibleLocked() ||
+                (head.pending.isEmpty() && currentSegmentTailLocked().candidate == null && lastCommittedTail.candidate == null && lastCommittedHasVisible)
+
+        fun tail(): AgyTail = synchronized(textLock) {
+            val current = currentSegmentTailLocked()
+            if (current.candidate != null) return current
+            if (currentSegmentHasVisibleLocked()) return AgyTail(candidate = null)
+            lastCommittedTail
+        }
+
+        fun effectiveTail(): AgyTail = tailOverride?.invoke() ?: tail()
+
+        val hasSegmentVisible: Boolean
+            get() = synchronized(textLock) {
+                currentSegmentHasVisibleLocked()
+            }
+
+        val hasEffectiveSegmentVisible: Boolean
+            get() = synchronized(textLock) { effectiveSegmentHasVisibleLocked() }
+
+        val hasAnyOutput: Boolean
+            get() = hasOutput || hasSegmentVisible || synchronized(textLock) { lastCommittedHasVisible }
+
+        val internalError: Boolean
+            get() = effectiveTail().candidate != null
+
+        private fun observeVisibleLocked(text: String) {
+            if (pendingVisible || text.isEmpty()) return
+            var start = 0
+            if (trailingHighSurrogate != '\u0000') {
+                val lead = trailingHighSurrogate
+                trailingHighSurrogate = '\u0000'
+                if (Character.isLowSurrogate(text[0])) {
+                    if (Character.toCodePoint(lead, text[0]).isVisibleAgyCodePoint()) {
+                        pendingVisible = true
+                        return
+                    }
+                    start = 1
+                }
+            }
+            if (start < text.length) {
+                if (text.hasVisibleAgyText(start)) {
+                    pendingVisible = true
+                    return
+                }
+                val last = text[text.lastIndex]
+                if (Character.isHighSurrogate(last)) {
+                    trailingHighSurrogate = last
+                }
+            }
+        }
+
+        private fun stripRetrySeparatorLocked(raw: String): String {
+            if (separatorLeft <= 0 || raw.isEmpty()) return raw
+            var index = 0
+            while (index < raw.length && separatorLeft > 0 && raw[index] == '\n') {
+                index++
+                separatorLeft--
+            }
+            if (index > 0) stripped.append(raw, 0, index)
+            if (index < raw.length) separatorLeft = 0
+            return if (index == 0) raw else raw.substring(index)
+        }
+
+        private fun finishSegmentLocked() {
+            val currentTail = currentSegmentTailLocked()
+            if (head.state != AgyTextHead.State.CANDIDATE && pendingVisible) {
+                segmentEmittedText = true
+                segmentVisible = true
+                hasOutput = true
+            }
+            if (currentTail.candidate != null) {
+                lastCommittedTail = currentTail
+                lastCommittedHasVisible = false
+            } else if (segmentVisible) {
+                lastCommittedTail = AgyTail(null)
+                lastCommittedHasVisible = true
+            }
+            head.pending.clear()
+            stripped.clear()
+            pendingVisible = false
+            trailingHighSurrogate = '\u0000'
+        }
+
+        private fun startSegmentLocked(messageId: String?, retry: Boolean) {
+            head = AgyTextHead()
+            lastMessageId = messageId
+            segmentEmittedText = false
+            separatorLeft = if (retry) 2 else 0
+            stripped.clear()
+            segmentVisible = false
+            pendingVisible = false
+            trailingHighSurrogate = '\u0000'
+        }
+
+        private fun switchMessageIdLocked(messageId: String?) {
+            val id = messageId?.takeIf { it.isNotEmpty() } ?: return
+            val currentId = lastMessageId
+            if (currentId == null) {
+                lastMessageId = id
+            } else if (id != currentId) {
+                finishSegmentLocked()
+                prevEmittedText = prevEmittedText || segmentEmittedText
+                startSegmentLocked(messageId = id, retry = prevEmittedText)
+            }
+        }
+
+        fun resetMessageSegment() = synchronized(textLock) {
+            prevEmittedText = false
+            lastCommittedTail = AgyTail(null)
+            lastCommittedHasVisible = false
+            startSegmentLocked(messageId = null, retry = false)
+        }
+
+        fun observeThought(messageId: String?) = synchronized(textLock) {
+            switchMessageIdLocked(messageId)
+        }
+
+        fun observeMessage(text: String, messageId: String? = null) = synchronized(textLock) {
+            switchMessageIdLocked(messageId)
+            val payload = stripRetrySeparatorLocked(text)
+            if (payload.isEmpty()) return
+            if (segmentEmittedText) {
+                if (!segmentVisible) {
+                    observeVisibleLocked(payload)
+                    if (pendingVisible) {
+                        segmentVisible = true
+                        hasOutput = true
+                        lastCommittedTail = AgyTail(null)
+                        lastCommittedHasVisible = true
                     }
                 }
-            } else {
-                internalError = sawErrorLine && !sawOtherLine
+                return
+            }
+            head.accept(payload)
+            observeVisibleLocked(payload)
+            if (head.state == AgyTextHead.State.PROSE && pendingVisible) {
+                segmentEmittedText = true
+                segmentVisible = true
+                hasOutput = true
+                lastCommittedTail = AgyTail(null)
+                lastCommittedHasVisible = true
+                head.pending.clear()
+                pendingVisible = false
+                trailingHighSurrogate = '\u0000'
             }
         }
     }
@@ -966,7 +1142,10 @@ class AcpSession(
                         val result = promptTurn(listOf(part), {}, onCancel, onCancelSettled = onCancelSettled, primary = false) {
                             AcpPermissionOutcome.Cancelled
                         }
-                        check(result.hasExplicitStopReason && result.stopReason == "end_turn") {
+                        check(
+                            result.hasExplicitStopReason && result.stopReason == "end_turn" &&
+                                (result.agyEnd == null || result.agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE),
+                        ) {
                             "资料尚未全部送达，原稿已保留。"
                         }
                         currentCoroutineContext()[FreehandPrompt]?.nextPart(sessionId)
@@ -980,22 +1159,39 @@ class AcpSession(
                 return@runPrompt promptTurn(blocks, onUpdate, onCancel, onCancelSettled = onCancelSettled, onPermission = onPermission)
             }
 
-            val draft = StringBuilder()
             val unsafe = AtomicBoolean()
-            fun collect(update: JsonObject, target: StringBuilder) {
-                when (update.str("sessionUpdate")) {
-                    "agent_message_chunk" -> {
-                        val block = update.obj("content")
-                        val text = block?.str("text")
-                        if (block?.str("type") == "text" && text != null) target.append(text) else unsafe.set(true)
+            val restrictMultiMessageId = agent.isBuiltInAgy || currentCoroutineContext()[AgyRevisionSend] != null
+            class PromptDraft {
+                val text = StringBuilder()
+                private var messageId: String? = null
+                fun collect(update: JsonObject) {
+                    when (update.str("sessionUpdate")) {
+                        "agent_message_chunk" -> {
+                            val block = update.obj("content")
+                            val chunk = block?.str("text")
+                            if (block?.str("type") == "text" && chunk != null) {
+                                if (restrictMultiMessageId) {
+                                    val id = update.str("messageId")?.takeIf { it.isNotEmpty() }
+                                    if (id != null) {
+                                        val current = messageId
+                                        if (current == null) messageId = id
+                                        else if (id != current) unsafe.set(true)
+                                    }
+                                }
+                                text.append(chunk)
+                            } else {
+                                unsafe.set(true)
+                            }
+                        }
+                        "agent_thought_chunk" -> Unit
+                        else -> unsafe.set(true)
                     }
-                    "agent_thought_chunk" -> Unit
-                    else -> unsafe.set(true)
                 }
             }
+            val draft = PromptDraft()
             var pendingDelivery: Pair<WorkLedger.AgyDelivery, Boolean>? = null
             var last = promptTurn(blocks, { update ->
-                collect(update, draft)
+                draft.collect(update)
                 onUpdate(update)
             }, onCancel, onCancelSettled = onCancelSettled, onPendingDelivery = { delivery, historyClipped ->
                 pendingDelivery = delivery to historyClipped
@@ -1005,8 +1201,11 @@ class AcpSession(
             }
             var total = last.usage
             val record = currentCoroutineContext()[ContextRun]
-            while (last.hasExplicitStopReason && last.stopReason == "max_tokens" && !unsafe.get() && !work.waiting) {
-                val original = draft.toString()
+            fun AcpPromptResult.canContinue(): Boolean =
+                hasExplicitStopReason && stopReason == "max_tokens" &&
+                    (agyEnd == null || agyEnd.kind == AcpPromptResult.AgyEnd.Kind.MAX_TOKENS)
+            while (last.canContinue() && !unsafe.get() && !work.waiting) {
+                val original = draft.text.toString()
                 val boundary = TextContinuation.forAgy(
                     original, last.stopReason, last.tokenUsage(), null, runtime.value.contextTokens, lastPromptUsed,
                 ) ?: break
@@ -1028,18 +1227,18 @@ class AcpSession(
                         put("text", material.toString())
                     }
                 }
-                val candidate = StringBuilder()
+                val candidate = PromptDraft()
                 val next = try {
                     work.continuingText = true
                     currentCoroutineContext()[AgyRevisionSend]?.continueText(sessionId, boundary.anchor)
                     currentCoroutineContext()[FreehandPrompt]?.nextPart(sessionId)
-                    promptTurn(listOf(resource), { collect(it, candidate) }, onCancel, onCancelSettled = onCancelSettled, primary = false) {
+                    promptTurn(listOf(resource), { candidate.collect(it) }, onCancel, onCancelSettled = onCancelSettled, primary = false) {
                         unsafe.set(true)
                         AcpPermissionOutcome.Cancelled
                     }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
-                        if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
+                        if (candidate.text.isNotBlank()) work.keepContinuation(candidate.text.toString())
                         pendingDelivery?.let { (delivery, _) ->
                             runCatching { work.supplementAgyEvidence(delivery) }
                         }
@@ -1057,22 +1256,30 @@ class AcpSession(
                         }
                     })
                 } ?: total
-                if (next.stopReason == "cancelled") {
-                    if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
+                if (next.stopReason == "cancelled" || next.agyEnd?.kind == AcpPromptResult.AgyEnd.Kind.CANCELLED) {
+                    if (candidate.text.isNotBlank()) work.keepContinuation(candidate.text.toString())
                     pendingDelivery?.let { (delivery, _) ->
                         withContext(NonCancellable) { runCatching { work.supplementAgyEvidence(delivery) } }
                     }
                     return@runPrompt next.copy(usage = total)
                 }
+                val nextEnd = next.agyEnd
+                if (nextEnd != null &&
+                    nextEnd.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE &&
+                    nextEnd.kind != AcpPromptResult.AgyEnd.Kind.MAX_TOKENS
+                ) {
+                    last = next
+                    break
+                }
                 val suffix = if (unsafe.get() || !next.hasExplicitStopReason) null
-                    else boundary.continuedText(candidate.toString(), next.stopReason)
+                    else boundary.continuedText(candidate.text.toString(), next.stopReason)
                 if (suffix == null) {
-                    if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
+                    if (candidate.text.isNotBlank()) work.keepContinuation(candidate.text.toString())
                     record?.add("status", "续写衔接待核实", "保留原稿，未合并本次输出。", "continuation", failed = true)
                     break
                 }
                 currentCoroutineContext().ensureActive()
-                draft.append(suffix)
+                draft.text.append(suffix)
                 onUpdate(buildJsonObject {
                     put("sessionUpdate", "agent_message_chunk")
                     putJsonObject("content") { put("type", "text"); put("text", suffix) }
@@ -1080,7 +1287,9 @@ class AcpSession(
                 last = next
             }
             pendingDelivery?.let { (delivery, historyClipped) ->
-                if (last.hasExplicitStopReason && last.stopReason == "end_turn") {
+                val completed = last.hasExplicitStopReason && last.stopReason == "end_turn" &&
+                    (last.agyEnd == null || last.agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE)
+                if (completed) {
                     work.settleAgyDelivery(delivery, historyClipped)
                 } else {
                     work.supplementAgyEvidence(delivery)
@@ -1144,26 +1353,32 @@ class AcpSession(
             val current = Turn(
                 onUpdate, onPermission, record?.takeIf { it.source == "agy" }, providerUsage, source, input,
                 sessionId, providerRequest, owner[Job], requireEvidence, delivering,
+                tailOverride = provider?.let { { it.tailProvider?.invoke() } },
             )
             val dispatch = if (provider != null) provider.dispatch else revision?.dispatch
             var recorded = false
             fun publishEvidence() {
                 if (recorded || !current.writing) return
                 recorded = true
-                val scan = current.scan
+                val scan = current.authorizedScan()
+                val proof = current.finalProof
+                val tail = current.effectiveTail()
                 val protocolCompact = current.compactions.containsValue("completed")
                 if (protocolCompact || !scan?.checkpoints.isNullOrEmpty()) compacted = true
+                val verifiedQuote = tail.matches(proof.modelHash)
+                val budgetHit = (agent.isBuiltInAgy || revision != null || provider != null) &&
+                    ((tail.candidate?.isAgyInputBudgetError() == true && !verifiedQuote) ||
+                        proof.terminal == AgyCause.INPUT)
                 val notices = AgyGenerationEvidence.notices(
                     attemptId, index, scan, compacted = protocolCompact,
-                    budgetError = (agent.isBuiltInAgy || revision != null || provider != null) &&
-                        current.budgetError && scan?.answer?.answerHash == null,
+                    budgetError = budgetHit,
                 )
                 cliNotices = UIMessage.CliNotice.merge(cliNotices, notices)
                 if (primary) cliInput = input?.receipts(attemptId, scan).orEmpty()
                 if (provider != null) {
                     provider.input = cliInput
                     provider.cliNotices = cliNotices
-                    provider.answerHash = scan?.answer?.answerHash
+                    provider.proof = proof
                 } else {
                     dispatch?.recordNotices(notices)
                 }
@@ -1253,16 +1468,39 @@ class AcpSession(
                         if (providerUsage != null) result?.obj("usage")?.let(providerUsage)
                     }
                 }
-                suspend fun recordEvidence(interrupted: Boolean, inspect: Boolean = true) {
+                suspend fun recordEvidence(
+                    interrupted: Boolean,
+                    inspect: Boolean = true,
+                    allowQuoteConfirm: Boolean = false,
+                ) {
                     if (recorded || !current.writing) return
                     if (inspect) {
                         suspend fun finish() {
                             current.inspection?.join()
-                            current.inspect(current.internalError || requireEvidence || delivering)
+                            val needsFinal = current.internalError || !current.hasEffectiveSegmentVisible ||
+                                current.authorizedScan()?.terminalError != null || requireEvidence || delivering
+                            current.inspect(needsFinal, finalRead = true)
                         }
                         if (interrupted) {
                             withTimeoutOrNull(1_500L) { finish() }
                         } else finish()
+                    }
+                    if (allowQuoteConfirm && provider == null && revision != null && primary && index == 0 &&
+                        current.finalProof.modelHash == null
+                    ) {
+                        val tail = current.tail()
+                        if (tail.candidate != null) {
+                            val confirmed = try {
+                                revision.confirmQuote?.invoke(tail)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (tail.matches(confirmed)) {
+                                current.finalProof = current.finalProof.copy(modelHash = confirmed)
+                            }
+                        }
                     }
                     publishEvidence()
                 }
@@ -1279,33 +1517,59 @@ class AcpSession(
                         reason?.let { put("stopReason", it) }
                         result?.obj("usage")?.let { put("usage", it) }
                     }.toString(), "session/prompt")
-                    recordEvidence(interrupted = cancelled)
-                    val observation = current.scan?.answer
-                    val failedInternal = current.internalError && observation?.answerHash == null
+                    recordEvidence(interrupted = cancelled, allowQuoteConfirm = true)
+                    val observation = current.authorizedScan()?.answer
                     if (provider != null && delivering) {
                         val evaluated = checkNotNull(work).evaluateAgyDelivery(observation)
                         provider.delivery = evaluated
                         provider.historyOnlyClipped = work.isHistoryOnlyClipped(observation, evaluated)
                     }
-                    val prompt = AcpPromptResult(
+                    val rawPrompt = AcpPromptResult(
                         reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null,
                         cliInput = cliInput, cliNotices = cliNotices,
                     )
-                    if ((delivering || work?.receivingParts == true) && work?.deliveryParts?.isNotEmpty() == true) {
-                        check(!failedInternal) { "本段资料未确认送达，原稿已保留。" }
+                    val agyEnd = if (provider == null && (agent.isBuiltInAgy || revision != null)) {
+                        decideAgyEnd(
+                            result = rawPrompt,
+                            tail = current.tail(),
+                            stop = null,
+                            proof = current.finalProof,
+                            handedOff = false,
+                        )
+                    } else null
+                    val prompt = if (agyEnd != null) rawPrompt.copy(agyEnd = agyEnd) else rawPrompt
+                    if (provider == null) work?.usage(prompt.tokenUsage()?.totalTokens)
+                    if (provider == null && (delivering || work?.receivingParts == true) &&
+                        work?.deliveryParts?.isNotEmpty() == true
+                    ) {
+                        val deliveryOk = if (agyEnd != null) {
+                            agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE
+                        } else {
+                            !current.internalError || current.tail().matches(current.finalProof.modelHash)
+                        }
+                        check(deliveryOk) { "本段资料未确认送达，原稿已保留。" }
                     }
                     if (provider == null && delivering && work != null && !work.receivingParts) {
                         val evaluated = work.evaluateAgyDelivery(observation)
                         val historyOnlyClipped = work.isHistoryOnlyClipped(observation, evaluated)
-                        if (!failedInternal && reason == "end_turn" && (current.hasOutput || work.waiting)) {
+                        val settleOk = if (agyEnd != null) {
+                            agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE
+                        } else {
+                            !current.internalError && reason == "end_turn"
+                        }
+                        val pendingOk = if (agyEnd != null) {
+                            agyEnd.kind == AcpPromptResult.AgyEnd.Kind.MAX_TOKENS
+                        } else {
+                            !current.internalError && reason == "max_tokens"
+                        }
+                        if (settleOk && (current.hasAnyOutput || agyEnd?.verifiedQuote == true || work.waiting)) {
                             work.settleAgyDelivery(evaluated, historyOnlyClipped)
-                        } else if (!failedInternal && reason == "max_tokens" && evaluated != null && onPendingDelivery != null) {
+                        } else if (pendingOk && evaluated != null && onPendingDelivery != null) {
                             onPendingDelivery.invoke(evaluated, historyOnlyClipped)
                         } else {
                             work.supplementAgyEvidence(evaluated)
                         }
                     }
-                    if (provider == null) work?.usage(prompt.tokenUsage()?.totalTokens)
                     return prompt
                 } catch (cancel: CancellationException) {
                     withContext(NonCancellable) {
@@ -1322,7 +1586,7 @@ class AcpSession(
                         if (cancelStopReason !in setOf("cancelled", "end_turn")) work?.cancellationUnconfirmed = true
                         recordEvidence(interrupted = true, inspect = ended != null)
                         if (delivering && work != null) {
-                            runCatching { work.supplementAgyEvidence(work.evaluateAgyDelivery(current.scan?.answer)) }
+                            runCatching { work.supplementAgyEvidence(work.evaluateAgyDelivery(current.authorizedScan()?.answer)) }
                         }
                         if (ended == null) {
                             response.cancel()
@@ -1340,7 +1604,7 @@ class AcpSession(
                     withContext(NonCancellable) {
                         recordEvidence(interrupted = true)
                         if (delivering && work != null) {
-                            val observation = current.scan?.answer
+                            val observation = current.authorizedScan()?.answer
                             val evaluated = work.evaluateAgyDelivery(observation)
                             if (provider != null) {
                                 provider.delivery = evaluated
@@ -1825,7 +2089,15 @@ class AcpSession(
                         if (update.str("status") in setOf("completed", "failed")) current.toolFinished = true
                     }
                     if (kind == "agent_message_chunk") {
-                        update.obj("content")?.str("text")?.let { current.observeMessage(it, update.str("messageId")) }
+                        val content = update.obj("content")
+                        if (content?.str("type") == "text") {
+                            content.str("text")?.let { current.observeMessage(it, update.str("messageId")) }
+                        }
+                    } else if (kind == "agent_thought_chunk") {
+                        val content = update.obj("content")
+                        if (content?.str("type") == "text" && content.str("text") != null) {
+                            current.observeThought(update.str("messageId"))
+                        }
                     }
                     current.onUpdate(update)
                 }

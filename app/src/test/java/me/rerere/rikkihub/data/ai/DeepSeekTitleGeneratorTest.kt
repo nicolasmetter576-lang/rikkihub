@@ -10,12 +10,17 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.deepseek.DEEPSEEK_TITLE_BUILTIN_PROVIDER_ID
 import me.rerere.ai.provider.providers.deepseek.DeepSeekTitleCredentialSource
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.AGY_CONTENT_SAFETY_ERROR
+import me.rerere.rikkihub.data.cli.AGY_CONSTRUCTION_ERROR
+import me.rerere.rikkihub.data.cli.AGY_EXECUTOR_ERROR
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.dao.UsageGroupRow
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.service.ConversationSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -230,5 +235,41 @@ class DeepSeekTitleGeneratorTest {
         val afterCleanup = launch(start = CoroutineStart.LAZY) {}
         assertFalse(session.registerTitleJob(afterCleanup, replaceExisting = true))
         assertTrue(afterCleanup.isCancelled)
+    }
+
+    // ---------- CLI 标题筛选（AGY 与自定义 CLI 兼容） ----------
+
+    @Test
+    fun `selectCliTitleMessages filters AGY stopReason and error candidates while preserving custom CLI marker semantics`() {
+        val agyConversation = Conversation.ofId(
+            id = Uuid.random(),
+            messages = listOf(
+                UIMessage.user("请解释错误原因").toMessageNode(),
+                UIMessage.assistant("$AGY_CONTENT_SAFETY_ERROR.").toMessageNode(),
+                UIMessage.assistant("$AGY_CONSTRUCTION_ERROR bad config").toMessageNode(),
+                UIMessage.assistant("被拦截但带有正文的草稿").copy(stopReason = MessageStopReason.CONTENT_FILTER).toMessageNode(),
+                UIMessage.assistant("输出截断草稿").copy(stopReason = MessageStopReason.MAX_TOKENS).toMessageNode(),
+                UIMessage.assistant("正常回答：\n原文引用 $AGY_EXECUTOR_ERROR 示例").toMessageNode(),
+            ),
+        )
+        val agySelected = selectCliTitleMessages(agyConversation, emptySet(), AGY_EXECUTOR_ERROR)
+        assertEquals(2, agySelected.size)
+        assertEquals("请解释错误原因", agySelected[0].toText())
+        assertEquals("正常回答：\n原文引用 $AGY_EXECUTOR_ERROR 示例", agySelected[1].toText())
+
+        // Non-AGY custom CLI keeps substring internalErrorMarker check and does not alter stopReason filtering.
+        val customMarker = "CUSTOM_CLI_ERR:"
+        val customConversation = Conversation.ofId(
+            id = Uuid.random(),
+            messages = listOf(
+                UIMessage.user("帮我分析日志").toMessageNode(),
+                UIMessage.assistant("前文\n$customMarker timeout").toMessageNode(),
+                UIMessage.assistant("部分回答").copy(stopReason = MessageStopReason.MAX_TOKENS).toMessageNode(),
+            ),
+        )
+        val customSelected = selectCliTitleMessages(customConversation, emptySet(), customMarker)
+        assertEquals(2, customSelected.size)
+        assertEquals("帮我分析日志", customSelected[0].toText())
+        assertEquals("部分回答", customSelected[1].toText())
     }
 }

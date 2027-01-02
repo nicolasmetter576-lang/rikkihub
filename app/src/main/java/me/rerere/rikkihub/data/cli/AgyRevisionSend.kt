@@ -269,6 +269,7 @@ internal class AgyRevisionSend(
     val attemptId = Uuid.random().toString()
     var dispatch: AgyDispatch? = null
     var source: AgyPromptSource? = null
+    @Volatile var confirmQuote: (suspend (AgyTail) -> String?)? = null
     private val origins = java.util.IdentityHashMap<JsonObject, AgyPromptInput.Part>()
     private val orderedOrigins = mutableListOf<Pair<JsonObject, AgyPromptInput.Part>>()
     private var plannedFragments = emptyList<AgyPendingTurn.Carry>()

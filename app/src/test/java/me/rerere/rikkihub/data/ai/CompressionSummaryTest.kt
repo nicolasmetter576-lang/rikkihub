@@ -39,6 +39,10 @@ import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
 import me.rerere.rikkihub.data.ai.tools.applyBuiltinOverrides
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.rikkihub.data.ai.tools.local.buildPseudoIoTools
+import me.rerere.rikkihub.data.cli.CliContentSafetyException
+import me.rerere.rikkihub.data.cli.CliContextBudgetException
+import me.rerere.rikkihub.data.cli.CliOutputTruncatedException
+import me.rerere.rikkihub.data.cli.CliStepLimitException
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.Assistant
@@ -642,6 +646,69 @@ class CompressionSummaryTest {
         val error = assertChunkedSummaryRejected(atFinalStage = false, "incomplete:maximum context length")
         assertTrue(error.isContextLengthError())
         assertEquals(MessageStopReason.INCOMPLETE, error.stopReason)
+    }
+
+    @Test
+    fun `compressionReply maps AGY safety output and step exceptions without context-length chunk retry`() = runBlocking {
+        val model = testChatModel()
+        val cases = listOf(
+            Triple(CliContentSafetyException(), MessageStopReason.CONTENT_FILTER, "content_filter"),
+            Triple(CliOutputTruncatedException(), MessageStopReason.MAX_TOKENS, "max_tokens"),
+            Triple(CliStepLimitException(), MessageStopReason.STEP_LIMIT, "max_turn_requests"),
+        )
+        for ((err, expectedReason, expectedRaw) in cases) {
+            var calls = 0
+            val provider = HandlerProvider { _, _, _ ->
+                calls++
+                throw err
+            }
+            val caught = assertThrows(expectedRaw, CompressionSummaryTruncatedException::class.java) {
+                runBlocking {
+                    standaloneLoop(provider).generateStandaloneCompressionSummary(
+                        settings = testSettings(model),
+                        model = model,
+                        assistant = testAssistant(),
+                        conversationId = Uuid.random(),
+                        materials = (1..4).map { "Chunk $it " + "alpha beta ".repeat(20) },
+                        initialPreviousSummary = "",
+                        inputBudgetTokens = 400,
+                        summaryTokens = 80,
+                        maxRequests = 6,
+                        timeoutSeconds = null,
+                        renderStage = { prev, seg, t -> buildChunkStagePrompt(prev, seg, "", t, "English") },
+                        renderFinal = { prev, seg, t -> buildChunkFinalPrompt("## Result", prev, seg, "", t, "English") },
+                    )
+                }
+            }
+            assertEquals(expectedReason, caught.stopReason)
+            assertEquals(expectedRaw, caught.rawFinishReason)
+            assertEquals("Must not shrink/retry on $expectedRaw", 1, calls)
+        }
+
+        // CliContextBudgetException passes through without turning into CompressionSummaryTruncatedException.
+        val budgetProvider = object : Provider<ProviderSetting> by ScriptedProvider(ArrayDeque()) {
+            override suspend fun generateText(
+                providerSetting: ProviderSetting,
+                messages: List<UIMessage>,
+                params: TextGenerationParams,
+            ): TextGenerationResult = throw CliContextBudgetException()
+        }
+        val budgetErr = runCatching {
+            testGenerationLoop(budgetProvider, FakeContext(tempFolder.newFolder())).generateCompressionSummary(
+                settings = testSettings(model),
+                model = model,
+                messages = listOf(UIMessage.user("hi")),
+                inputTransformers = emptyList(),
+                assistant = testAssistant(),
+                memories = emptyList(),
+                toolSnapshotProvider = { fixedToolsSnapshot(emptyList()) },
+                compressPrompt = "SUMMARIZE",
+                conversationSystemPrompt = null,
+                turn = null,
+                conversationId = Uuid.random(),
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected CliContextBudgetException, got $budgetErr", budgetErr is CliContextBudgetException)
     }
 
     private val rejectedReasons = listOf(

@@ -15,9 +15,13 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.CompressionConfig
+import me.rerere.rikkihub.data.ai.CompressionSummaryTruncatedException
 import me.rerere.rikkihub.data.ai.CompressionToolCallException
+import me.rerere.rikkihub.data.cli.AGY_CONTENT_SAFETY_ERROR
+import me.rerere.rikkihub.data.cli.AGY_EXECUTOR_ERROR
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpSessionChannelTest.FakeAgent
 import me.rerere.rikkihub.data.cli.CliAgent
@@ -109,6 +113,75 @@ class AgySummaryTest {
         assertEquals("摘要", summary.summary)
     }
 
+    @Test fun switchingMessageIdKeepsOnlyFinalSegmentSummary() = runBlocking {
+        val summary = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "第一版中断草稿", messageId = "step-1")
+            agent.update(id, "最终干净摘要", messageId = "step-3")
+            stop()
+        }.getOrThrow()
+        assertEquals("最终干净摘要", summary.summary)
+    }
+
+    @Test fun safetyOutputLimitAndStepLimitThrowCompressionSummaryTruncatedException() = runBlocking {
+        val safety = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "前段草稿", messageId = "step-1")
+            agent.update(id, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "step-2")
+            stop()
+        }.exceptionOrNull() as CompressionSummaryTruncatedException
+        assertEquals(MessageStopReason.CONTENT_FILTER, safety.stopReason)
+        assertEquals("content_filter", safety.rawFinishReason)
+
+        val outputLimit = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "$AGY_EXECUTOR_ERROR exceeded the output token limit", messageId = "step-1")
+            stop()
+        }.exceptionOrNull() as CompressionSummaryTruncatedException
+        assertEquals(MessageStopReason.MAX_TOKENS, outputLimit.stopReason)
+        assertEquals("max_tokens", outputLimit.rawFinishReason)
+
+        val stepLimit = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "未完摘要", messageId = "step-1")
+            buildJsonObject {
+                put("stopReason", "max_turn_requests")
+                putJsonObject("usage") { put("totalTokens", 12) }
+            }
+        }.exceptionOrNull() as CompressionSummaryTruncatedException
+        assertEquals(MessageStopReason.STEP_LIMIT, stepLimit.stopReason)
+        assertEquals("max_turn_requests", stepLimit.rawFinishReason)
+
+        val internalError = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "$AGY_EXECUTOR_ERROR unexpected internal failure", messageId = "step-1")
+            stop()
+        }.exceptionOrNull() as CompressRejectedException
+        assertEquals(CompressErrorCodes.SUMMARY_INCOMPLETE, internalError.code)
+    }
+
+    @Test fun safetyWarningFollowedByNewMessageIdThoughtIsRejectedAndBlankSegmentDoesNotEraseSummary() = runBlocking {
+        val safetyThenThought = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "$AGY_CONTENT_SAFETY_ERROR.", messageId = "m1")
+            agent.rawUpdate(
+                id,
+                buildJsonObject {
+                    put("sessionUpdate", "agent_thought_chunk")
+                    put("messageId", "m2")
+                    putJsonObject("content") {
+                        put("type", "text")
+                        put("text", "retrying")
+                    }
+                },
+            )
+            stop()
+        }.exceptionOrNull() as CompressionSummaryTruncatedException
+        assertEquals(MessageStopReason.CONTENT_FILTER, safetyThenThought.stopReason)
+        assertEquals("content_filter", safetyThenThought.rawFinishReason)
+
+        val validThenBlank = runAgent(plan(shortConversation)) { agent, _, id ->
+            agent.update(id, "保留摘要", messageId = "m1")
+            agent.update(id, "   \n", messageId = "m2")
+            stop()
+        }.getOrThrow()
+        assertEquals("保留摘要", validThenBlank.summary)
+    }
+
     private fun stop() = buildJsonObject {
         put("stopReason", "end_turn")
         putJsonObject("usage") { put("totalTokens", 12) }
@@ -132,7 +205,7 @@ class AgySummaryTest {
             }
         }
         try {
-            acp.initialize()
+            acp.initialize(isBuiltInAgy = true)
             val result = async(Dispatchers.Default) {
                 runCatching { plan.generate(conversation, host, null, true, { target }) { _, _, _, _ -> } }
             }

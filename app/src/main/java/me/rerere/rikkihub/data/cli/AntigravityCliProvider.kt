@@ -10,7 +10,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
-import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -21,6 +20,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.UsageAccumulator
 import me.rerere.ai.core.UsageUpdate
 import me.rerere.ai.provider.Model
@@ -28,16 +28,19 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting.AntigravityCli
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.stream.StreamAttemptCollector
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.UsageAccountSlot
+import me.rerere.rikkihub.data.ai.channelFlowDeliveringFailure
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.service.withProviderQueue
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
 /** Installed only around the provider call, never around title generation or a tool invocation. */
@@ -59,7 +62,13 @@ internal class AgyProviderAttempt(
     companion object Key : kotlin.coroutines.CoroutineContext.Key<AgyProviderAttempt>
 
     private val requestedEvidence = requireEvidence
+    @Volatile private var prepared = false
     @Volatile var origins: AntigravityCliInput.Origins? = null
+    @Volatile var requestId: String? = null
+        private set
+    @Volatile var pending: StreamAttemptCollector.Pending? = null
+    @Volatile var finalUsage: TokenUsage? = null
+    @Volatile var finalUsageComplete: Boolean = false
     @Volatile var requireEvidence = requestedEvidence
         private set
     @Volatile var attempted = false
@@ -69,7 +78,8 @@ internal class AgyProviderAttempt(
     @Volatile var verifyChoices: (() -> Unit)? = null
     @Volatile var source: AgyPromptSource? = null
     @Volatile var material: List<AgyPromptInput.Part> = emptyList()
-    @Volatile var answerHash: String? = null
+    @Volatile var proof: AgyProof = AgyProof()
+    @Volatile var tailProvider: (() -> AgyTail)? = null
     @Volatile var delivery: WorkLedger.AgyDelivery? = null
     @Volatile var historyOnlyClipped: Boolean = false
 
@@ -89,9 +99,34 @@ internal class AgyProviderAttempt(
         verifyChoices = null
         source = null
         material = emptyList()
-        answerHash = null
+        proof = AgyProof()
+        tailProvider = null
         delivery = null
         historyOnlyClipped = false
+        finalUsage = null
+        finalUsageComplete = false
+    }
+
+    @Synchronized
+    fun prepareRequest(id: String, pending: StreamAttemptCollector.Pending? = null) {
+        resetBeforeRetry()
+        requestId = id
+        this.pending = pending
+        prepared = true
+    }
+
+    @Synchronized
+    fun beginRequest(): String {
+        check(!attempted) { "本次请求已经开始发送，请核对原操作。" }
+        if (prepared) {
+            prepared = false
+            return checkNotNull(requestId)
+        }
+        resetBeforeRetry()
+        val id = Uuid.random().toHexString()
+        requestId = id
+        pending = null
+        return id
     }
 
     fun prepared(input: AntigravityCliInput) {
@@ -154,18 +189,27 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
 
     override suspend fun streamText(
         providerSetting: AntigravityCli, messages: List<UIMessage>, params: TextGenerationParams,
-    ): Flow<StreamChunk> = channelFlow {
+    ): Flow<StreamChunk> = channelFlowDeliveringFailure<StreamChunk> {
         val model = params.model
         val id = model.modelId
         require(providerSetting.id == AntigravityCli.ID && providerSetting.models.any { it.id == model.id && it.modelId == id })
         if (providerSetting.hostId == null) throw CliSourceException("请绑定本机 CLI 环境")
         val agent = runtime.requireCurrent(providerSetting)
         val received = UsageAccumulator()
-        val request = Uuid.random().toHexString()
         val attempt = currentCoroutineContext()[AgyProviderAttempt] ?: AgyProviderAttempt()
-        attempt.resetBeforeRetry()
+        val request = attempt.beginRequest()
         val server = "rk_$request"
-        val events = CliResponse { trySend(it) }
+        val firstSendFailure = AtomicReference<Throwable?>(null)
+        fun emitTracked(chunk: StreamChunk) {
+            attempt.pending?.offered(chunk)
+            val sent = trySend(chunk)
+            if (sent.isFailure) {
+                val failure = sent.exceptionOrNull()
+                    ?: IllegalStateException("Stream channel rejected ${chunk::class.simpleName}")
+                firstSendFailure.compareAndSet(null, failure)
+            }
+        }
+        val events = CliResponse(::emitTracked)
         val guard = currentCoroutineContext()[CliDeliveryGuard]
         suspend fun runRequest(started: () -> Unit): Pair<List<AntigravityCliHandoff.Intent>, String> {
             guard?.verify()
@@ -176,8 +220,10 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
             return try {
                 runtime.process(providerSetting, agent, params.sensitiveContent) { session, bridge, hooks ->
                     if (input.images > 0 && !session.agent.imagePrompts) throw CliImageException()
-                    val effective = cliTools(params, params.tools.isNotEmpty() && session.agent.canHandoff(hooks()))
+                    val available = hooks()
+                    val effective = cliTools(params, params.tools.isNotEmpty() && session.agent.canHandoff(available))
                     val turn = if (effective.size == params.tools.size) handoff else AntigravityCliHandoff(server, effective)
+                    turn.expectStop("Stop" in available)
                     activeTurn = turn
                     val material = if (turn === handoff) input else
                         prepared.prepare(server, turn.exposed, params.cliRecentOnly)
@@ -188,7 +234,9 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                     try {
                         val servers = if (effective.isEmpty()) emptyList() else listOf(route.toAcpMcpServerJson())
                         val channel = open(meta, JsonArray(servers))
+                        var completedEnd = false
                         try {
+                            attempt.tailProvider = events::currentTail
                             channel.selectCliModel(id, params.cliEffort)
                             attempt.verifyChoices = {
                                 runtime.verifySource(providerSetting, agent)
@@ -215,23 +263,54 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                                 turn.observe(it)
                                 events.update(it)
                             }, onUsage = { raw ->
-                                raw.cliUsage()?.let {
-                                    received.update(it)
-                                    trySend(StreamChunk.Usage(it))
+                                raw.cliUsage()?.let { usage ->
+                                    received.update(usage)
+                                    events.emitUsage(usage)
                                 }
                             }) { permission ->
                                 val own = turn.owns(permission.toolCall)
                                 permission.options.firstOrNull { it.kind == if (own) "allow_once" else "reject_once" }
                                     ?.let { AcpPermissionOutcome.Selected(it.optionId) } ?: AcpPermissionOutcome.Cancelled
                             }
+                            currentCoroutineContext().ensureActive()
+                            firstSendFailure.get()?.let { throw it }
                             val calls = turn.finish(result)
-                            events.checkEnd(result, calls.isNotEmpty(), attempt.answerHash)
-                            calls to result.stopReason
+                            val end = events.checkEnd(
+                                result,
+                                calls.isNotEmpty(),
+                                answerHash = attempt.proof.modelHash,
+                                stop = turn.stopOutcome,
+                                terminal = attempt.proof.terminal,
+                            )
+                            completedEnd = true
+                            val work = attempt.work
+                            if (work != null && work.deliveryParts.isNotEmpty() &&
+                                (attempt.delivery != null || work.receivingParts) &&
+                                end.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE
+                            ) {
+                                throw CliSourceException("本段资料未确认送达，原稿已保留。")
+                            }
+                            currentCoroutineContext().ensureActive()
+                            firstSendFailure.get()?.let { throw it }
+                            val finishReason = when (end.kind) {
+                                AcpPromptResult.AgyEnd.Kind.MAX_TOKENS -> "max_tokens"
+                                AcpPromptResult.AgyEnd.Kind.STEP_LIMIT -> "max_turn_requests"
+                                AcpPromptResult.AgyEnd.Kind.COMPLETE -> "end_turn"
+                                else -> throw CliSourceException("本机 CLI 未返回完整答复")
+                            }
+                            calls to finishReason
                         } finally {
+                            if (!completedEnd) {
+                                events.abortAndFlushPending(attempt.proof.modelHash)
+                            }
+                            events.close()
                             if (attempt.attempted) {
+                                attempt.finalUsage = received.snapshot
+                                attempt.finalUsageComplete = received.hasCompleteUsage
                                 attempt.dispatch?.recordProviderInput(attempt.input)
                                 attempt.dispatch?.recordNotices(attempt.cliNotices)
                             }
+                            attempt.tailProvider = null
                             attempt.verifyChoices = null
                             attempt.source = null
                             withContext(NonCancellable) {
@@ -245,7 +324,12 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (error is CliInputTooLargeException) throw error
+                if (error is CliInputTooLargeException ||
+                    error is CliContentSafetyException ||
+                    error is CliOutputTruncatedException ||
+                    error is CliContextBudgetException ||
+                    error is CliStepLimitException
+                ) throw error
                 if (error is CliHandoffException || activeTurn.hasCalls) {
                     val failure = error as? CliHandoffException ?: CliHandoffException("ACP interrupted")
                     Log.w("AntigravityCliProvider", failure.diagnostic)
@@ -290,99 +374,312 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
 }
 
 class CliOutputTruncatedException(message: String = "本段输出已截断") : CliSourceException(message)
+class CliContentSafetyException(message: String = "回复受到内容安全限制") : CliSourceException(message)
+class CliContextBudgetException(message: String = "本次内容无法放入模型的上下文，未收到答复。请精简前文或减少本次材料后再试。") : CliSourceException(message)
+class CliStepLimitException(message: String = "已达到本轮步骤上限") : CliSourceException(message)
 
 internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
+    private data class HeldThought(
+        val strippedOffset: Int,
+        val pendingOffset: Int,
+        val text: String,
+    )
+
+    private class Segment(var messageId: String?, retry: Boolean) {
+        val head = AgyTextHead()
+        var started = false
+        var visible = false
+        var emittedText = false
+        var receivedMessagePayload = false
+        var separatorLeft = if (retry) 2 else 0
+        val stripped = StringBuilder()
+        val heldThoughts = ArrayList<HeldThought>()
+        var pendingVisible = false
+        var trailingHighSurrogate = '\u0000'
+
+        fun observeVisible(text: String) {
+            if (pendingVisible || text.isEmpty()) return
+            var start = 0
+            if (trailingHighSurrogate != '\u0000') {
+                val lead = trailingHighSurrogate
+                trailingHighSurrogate = '\u0000'
+                if (Character.isLowSurrogate(text[0])) {
+                    if (Character.toCodePoint(lead, text[0]).isVisibleAgyCodePoint()) {
+                        pendingVisible = true
+                        return
+                    }
+                    start = 1
+                }
+            }
+            if (start < text.length) {
+                if (text.hasVisibleAgyText(start)) {
+                    pendingVisible = true
+                    return
+                }
+                val last = text[text.lastIndex]
+                if (Character.isHighSurrogate(last)) {
+                    trailingHighSurrogate = last
+                }
+            }
+        }
+    }
+
+    private data class CommittedCandidate(
+        val tail: AgyTail,
+        val heldThoughts: List<HeldThought>,
+        val needsResetBeforeCandidate: Boolean,
+    )
+
+    private val lock = Any()
+    private var closed = false
     private var part = 0
     private var reasoning: Boolean? = null
-    private var visible = false
-    private var emittedAny = false
-    private var emittedMessageText = false
-    private var currentMessageId: String? = null
-    private var pendingRetryNewlines = 0
-    private val body = StringBuilder()
-    private val pendingPrefix = StringBuilder()
-    private var prose = false
-    private var executorError = false
+    private var needsReset = false
+    private var prevEmittedText = false
+    private var segment = Segment(messageId = null, retry = false)
+    private var lastCommittedCandidate: CommittedCandidate? = null
+    private var activeVersionVisible = false
 
-    fun update(update: JsonObject) {
+    fun update(update: JsonObject) = synchronized(lock) {
+        if (closed) return
         val thought = when (update.str("sessionUpdate")) {
             "agent_message_chunk" -> false
             "agent_thought_chunk" -> true
             else -> return
         }
-        val rawText = update.obj("content")?.str("text") ?: return
-        val messageId = update.str("messageId")
-        if (messageId != null && currentMessageId != null && messageId != currentMessageId) {
-            closePart()
-            if (emittedAny) emit(StreamChunk.Reset)
-            pendingRetryNewlines = if (emittedMessageText) 2 else 0
-            visible = false
-            emittedAny = false
-            emittedMessageText = false
-            prose = false
-            executorError = false
-            body.clear()
-            pendingPrefix.clear()
+        val content = update.obj("content") ?: return
+        val rawText = content.takeIf { it.str("type") == "text" }?.str("text") ?: return
+        val messageId = update.str("messageId")?.takeIf { it.isNotEmpty() }
+        if (messageId != null) {
+            val currentId = segment.messageId
+            if (currentId == null) {
+                segment.messageId = messageId
+            } else if (messageId != currentId) {
+                val switchingCandidate = currentSegmentTailLocked()
+                val switchingThoughts = if (switchingCandidate.candidate != null && segment.heldThoughts.isNotEmpty()) {
+                    ArrayList(segment.heldThoughts)
+                } else {
+                    emptyList()
+                }
+                val needsResetBeforeCandidate = needsReset
+                finishSegment()
+                if (switchingCandidate.candidate != null) {
+                    lastCommittedCandidate = CommittedCandidate(
+                        tail = switchingCandidate,
+                        heldThoughts = switchingThoughts,
+                        needsResetBeforeCandidate = needsResetBeforeCandidate,
+                    )
+                } else if (segment.visible) {
+                    lastCommittedCandidate = null
+                }
+                closePart()
+                needsReset = needsReset || segment.started
+                prevEmittedText = prevEmittedText || segment.emittedText
+                segment = Segment(messageId = messageId, retry = prevEmittedText)
+            }
         }
-        if (messageId != null) currentMessageId = messageId
 
         if (thought) {
-            emitChunk(thought = true, text = rawText)
+            if (rawText.isEmpty()) return
+            if (!needsReset && segment.stripped.isEmpty() && segment.head.pending.isEmpty()) {
+                emitChunk(thought = true, text = rawText)
+            } else {
+                segment.heldThoughts.add(
+                    HeldThought(
+                        strippedOffset = segment.stripped.length,
+                        pendingOffset = segment.head.pending.length,
+                        text = rawText,
+                    ),
+                )
+            }
             return
         }
 
         val text = stripRetrySeparator(rawText)
         if (text.isEmpty()) return
+        segment.receivedMessagePayload = true
 
-        if (prose) {
+        if (segment.emittedText) {
             emitChunk(thought = false, text = text)
             return
         }
-        if (executorError) {
-            appendBounded(body, text)
-            return
+
+        segment.head.accept(text)
+        segment.observeVisible(text)
+        if (segment.head.state == AgyTextHead.State.PROSE && segment.pendingVisible) {
+            flushPending()
+        }
+    }
+
+    fun emitUsage(usage: UsageUpdate) = synchronized(lock) {
+        if (closed) return
+        emit(StreamChunk.Usage(usage))
+    }
+
+    private fun currentSegmentTailLocked(): AgyTail =
+        if (segment.head.state == AgyTextHead.State.CANDIDATE && segment.head.pending.isNotEmpty()) {
+            AgyTail(segment.head.pending.toString(), segment.stripped.toString())
+        } else {
+            AgyTail(candidate = null)
         }
 
-        appendBounded(body, text)
-        pendingPrefix.append(text)
-        val trimmed = body.toString().trimStart()
-        when {
-            trimmed.hasAgyExecutorError() -> {
-                executorError = true
-                pendingPrefix.clear()
-            }
-            trimmed.isNotEmpty() && !couldBeBareExecutorError(trimmed) || body.length >= MAX_ERROR_BUFFER -> {
-                prose = true
-                val flushed = pendingPrefix.toString()
-                pendingPrefix.clear()
-                body.clear()
-                emitChunk(thought = false, text = flushed)
-            }
+    private fun currentTailLocked(): AgyTail {
+        val current = currentSegmentTailLocked()
+        if (current.candidate != null) return current
+        if (segment.visible || (segment.head.state != AgyTextHead.State.CANDIDATE && segment.pendingVisible)) {
+            return AgyTail(candidate = null)
         }
+        return lastCommittedCandidate?.tail ?: AgyTail(candidate = null)
+    }
+
+    fun currentTail(): AgyTail = synchronized(lock) {
+        currentTailLocked()
+    }
+
+    fun close() = synchronized(lock) {
+        closed = true
+    }
+
+    fun abortAndFlushPending(answerHash: String? = null): Unit = synchronized(lock) {
+        if (closed) return
+        closed = true
+        val verifiedQuote = currentTailLocked().matches(answerHash)
+        consumeCandidateOrPendingLocked(verifiedQuote = verifiedQuote, answerHash = answerHash)
+        closePart()
     }
 
     private fun stripRetrySeparator(raw: String): String {
-        if (pendingRetryNewlines <= 0) return raw
+        if (segment.separatorLeft <= 0 || raw.isEmpty()) return raw
         var index = 0
-        while (index < raw.length && pendingRetryNewlines > 0 && raw[index] == '\n') {
+        while (index < raw.length && segment.separatorLeft > 0 && raw[index] == '\n') {
             index++
-            pendingRetryNewlines--
+            segment.separatorLeft--
         }
-        if (index < raw.length) pendingRetryNewlines = 0
+        if (index > 0) segment.stripped.append(raw, 0, index)
+        if (index < raw.length) segment.separatorLeft = 0
         return if (index == 0) raw else raw.substring(index)
     }
 
-    private fun appendBounded(target: StringBuilder, text: String) {
-        val room = MAX_ERROR_BUFFER - target.length
-        if (room > 0) target.append(text, 0, minOf(text.length, room))
+    private fun beginSegment() {
+        if (needsReset) {
+            closePart()
+            emit(StreamChunk.Reset)
+            activeVersionVisible = false
+            needsReset = false
+        }
+        segment.started = true
+    }
+
+    private fun flushPending() {
+        val text = segment.head.pending.toString()
+        val thoughts = if (segment.heldThoughts.isEmpty()) emptyList() else ArrayList(segment.heldThoughts)
+        segment.head.pending.clear()
+        segment.heldThoughts.clear()
+        segment.stripped.clear()
+        segment.trailingHighSurrogate = '\u0000'
+        segment.pendingVisible = false
+        if (text.isEmpty()) return
+        beginSegment()
+        emitInterleaved(text, thoughts, restoreStripped = false)
+        segment.visible = true
+        activeVersionVisible = true
+        lastCommittedCandidate = null
+    }
+
+    private fun finishSegment() {
+        if (segment.head.state != AgyTextHead.State.CANDIDATE && segment.pendingVisible) {
+            flushPending()
+        } else {
+            segment.head.pending.clear()
+            segment.heldThoughts.clear()
+            segment.stripped.clear()
+            segment.trailingHighSurrogate = '\u0000'
+            segment.pendingVisible = false
+        }
+    }
+
+    private fun consumeCandidateOrPendingLocked(verifiedQuote: Boolean, answerHash: String?) {
+        val isCandidate = segment.head.state == AgyTextHead.State.CANDIDATE && segment.head.pending.isNotEmpty()
+        if (isCandidate) {
+            lastCommittedCandidate = null
+            val candidate = segment.head.pending.toString()
+            val stripped = segment.stripped.toString()
+            val thoughts = if (segment.heldThoughts.isEmpty()) emptyList() else ArrayList(segment.heldThoughts)
+            segment.head.pending.clear()
+            segment.heldThoughts.clear()
+            segment.stripped.clear()
+            segment.trailingHighSurrogate = '\u0000'
+            segment.pendingVisible = false
+            if (verifiedQuote) {
+                val matchesPayload = answerHash != null && CliPrompts.hash(candidate) == answerHash
+                val restoreStripped = !matchesPayload
+                val releaseText = if (restoreStripped) stripped + candidate else candidate
+                beginSegment()
+                emitInterleaved(releaseText, thoughts, restoreStripped = restoreStripped)
+                segment.visible = true
+                activeVersionVisible = true
+            }
+        } else if (segment.head.state != AgyTextHead.State.CANDIDATE && segment.pendingVisible) {
+            lastCommittedCandidate = null
+            finishSegment()
+        } else {
+            val committed = lastCommittedCandidate
+            lastCommittedCandidate = null
+            finishSegment()
+            if (committed != null && verifiedQuote) {
+                val candidateText = committed.tail.candidate!!
+                val matchesPayload = answerHash != null && CliPrompts.hash(candidateText) == answerHash
+                val restoreStripped = !matchesPayload
+                val releaseText = if (restoreStripped) committed.tail.stripped + candidateText else candidateText
+                if (committed.needsResetBeforeCandidate) {
+                    closePart()
+                    emit(StreamChunk.Reset)
+                    activeVersionVisible = false
+                }
+                needsReset = false
+                prevEmittedText = true
+                emitInterleaved(releaseText, committed.heldThoughts, restoreStripped = restoreStripped)
+                segment.visible = true
+                activeVersionVisible = true
+            }
+        }
+    }
+
+    private fun emitInterleaved(text: String, thoughts: List<HeldThought>, restoreStripped: Boolean) {
+        var cursor = 0
+        for (held in thoughts) {
+            val rawOffset = if (restoreStripped) held.strippedOffset + held.pendingOffset else held.pendingOffset
+            var offset = rawOffset.coerceIn(cursor, text.length)
+            if (offset in 1 until text.length &&
+                Character.isHighSurrogate(text[offset - 1]) &&
+                Character.isLowSurrogate(text[offset])
+            ) {
+                offset++
+            }
+            if (offset > cursor) {
+                emitChunk(thought = false, text = text.substring(cursor, offset))
+                cursor = offset
+            }
+            if (held.text.isNotEmpty()) {
+                emitChunk(thought = true, text = held.text)
+            }
+        }
+        if (cursor < text.length) {
+            emitChunk(thought = false, text = text.substring(cursor))
+        }
     }
 
     private fun emitChunk(thought: Boolean, text: String) {
         if (!thought) {
-            visible = visible || text.hasVisibleAgyText()
-            emittedMessageText = true
+            val becameVisible = text.hasVisibleAgyText()
+            segment.visible = segment.visible || becameVisible
+            if (becameVisible) {
+                activeVersionVisible = true
+                lastCommittedCandidate = null
+            }
+            segment.emittedText = true
         }
-        emittedAny = true
+        segment.started = true
         if (thought != reasoning) {
             closePart()
             reasoning = thought
@@ -397,37 +694,50 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
         reasoning = null
     }
 
-    fun checkEnd(result: AcpPromptResult, tools: Boolean, answerHash: String? = null) {
-        if (executorError) {
-            val errorText = body.toString()
-            val verifiedQuote = answerHash != null && CliPrompts.hash(errorText) == answerHash
-            if (verifiedQuote) {
-                emitChunk(thought = false, text = errorText)
-            } else if (errorText.isAgyInputBudgetError()) {
-                closePart()
-                throw CliSourceException("本次内容无法放入模型的上下文，未收到答复。请精简前文或减少本次材料后再试。")
-            } else if (!tools) {
-                closePart()
-                if (errorText.isAgyOutputLimitError()) throw CliOutputTruncatedException()
-                throw CliSourceException("本机 CLI 未返回完整答复")
-            }
-        } else if (pendingPrefix.isNotEmpty()) {
-            val flushed = pendingPrefix.toString()
-            pendingPrefix.clear()
-            emitChunk(thought = false, text = flushed)
+    fun checkEnd(
+        result: AcpPromptResult,
+        tools: Boolean,
+        answerHash: String? = null,
+        stop: AgyStop? = null,
+        terminal: AgyCause? = null,
+    ): AcpPromptResult.AgyEnd = synchronized(lock) {
+        val tail = currentTailLocked()
+        val end = decideAgyEnd(
+            result = result,
+            tail = tail,
+            stop = stop,
+            proof = AgyProof(modelHash = answerHash, terminal = terminal),
+            handedOff = tools,
+        )
+
+        consumeCandidateOrPendingLocked(verifiedQuote = end.verifiedQuote, answerHash = answerHash)
+        lastCommittedCandidate = null
+
+        if (end.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE && tools && needsReset) {
+            beginSegment()
         }
         closePart()
-        if (!result.hasExplicitStopReason || result.stopReason !in setOf("end_turn", "max_tokens") ||
-            !visible && !tools
-        ) throw CliSourceException("本机 CLI 未返回完整答复")
-    }
+        val hasVisible = if (segment.receivedMessagePayload) segment.visible else activeVersionVisible
 
-    private companion object {
-        const val MAX_ERROR_BUFFER = 4096
-        const val AGY_CONSTRUCTION_ERROR = "⚠ failed to construct executor:"
-        val MARKERS = listOf(AGY_EXECUTOR_ERROR, AGY_CONSTRUCTION_ERROR)
-
-        fun couldBeBareExecutorError(trimmedStart: String): Boolean =
-            MARKERS.any { marker -> trimmedStart.startsWith(marker) || marker.startsWith(trimmedStart) }
+        when (end.kind) {
+            AcpPromptResult.AgyEnd.Kind.COMPLETE -> {
+                if (!hasVisible && !tools) throw CliSourceException("本机 CLI 未返回完整答复")
+                end
+            }
+            AcpPromptResult.AgyEnd.Kind.MAX_TOKENS -> {
+                if (!hasVisible) throw CliOutputTruncatedException()
+                end
+            }
+            AcpPromptResult.AgyEnd.Kind.OUTPUT_LIMIT -> throw CliOutputTruncatedException()
+            AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER -> throw CliContentSafetyException()
+            AcpPromptResult.AgyEnd.Kind.INPUT_BUDGET -> throw CliContextBudgetException()
+            AcpPromptResult.AgyEnd.Kind.STEP_LIMIT -> {
+                if (!hasVisible) throw CliStepLimitException()
+                end
+            }
+            AcpPromptResult.AgyEnd.Kind.INTERNAL_ERROR,
+            AcpPromptResult.AgyEnd.Kind.INCOMPLETE,
+            AcpPromptResult.AgyEnd.Kind.CANCELLED -> throw CliSourceException("本机 CLI 未返回完整答复")
+        }
     }
 }

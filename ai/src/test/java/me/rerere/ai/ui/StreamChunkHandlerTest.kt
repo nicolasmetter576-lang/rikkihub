@@ -903,4 +903,131 @@ class StreamChunkHandlerTest {
         )
         assertSame(cleanMessage, cleanMessage.withoutTemporaryImagePreviews())
     }
+
+    @Test
+    fun `restartVersion switches id clears all indexes buffers and protocol keys and resets base counts`() {
+        val priorTool = UIMessagePart.Tool(
+            toolCallId = "prior-call",
+            toolName = "list_files",
+            input = "{}",
+            output = listOf(UIMessagePart.Text("files")),
+        )
+        val baseA = UIMessage(
+            role = MessageRole.ASSISTANT,
+            modelId = model.id,
+            parts = listOf(priorTool),
+            annotations = listOf(UIMessageAnnotation.UrlCitation("Prior", "https://prior.example")),
+        )
+        val handler = StreamChunkHandler(model)
+
+        val baseListA = listOf(baseA)
+        handler.ingest(baseListA, StreamChunk.TextStart("t1"))
+        handler.ingest(baseListA, StreamChunk.TextDelta("t1", "old-text"))
+        handler.ingest(baseListA, StreamChunk.ReasoningStart("r1"))
+        handler.ingest(baseListA, StreamChunk.ReasoningDelta("r1", "old-reasoning"))
+        handler.ingest(baseListA, StreamChunk.ImageStart("im1"))
+        handler.ingest(baseListA, StreamChunk.ImageSnapshot("im1", "UklGRg=="))
+        handler.ingest(baseListA, StreamChunk.ImageEnd("im1"))
+        handler.ingest(baseListA, StreamChunk.ToolCallStart(id = "strict-1", toolName = "read_file", toolCallId = "call-1"))
+        handler.ingest(baseListA, StreamChunk.ToolCallDelta(id = "strict-1", inputDelta = "{\"a\":1}"))
+        handler.ingest(baseListA, StreamChunk.ToolCallEnd("strict-1"))
+        handler.ingest(baseListA, StreamChunk.ServerToolStart(id = "srv-1", toolName = "web_search"))
+        handler.ingest(baseListA, StreamChunk.ServerToolInputDelta(id = "srv-1", inputDelta = "{\"old\":true}"))
+        handler.ingest(baseListA, StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation("Old", "https://old.example"))))
+
+        val baseB = UIMessage(
+            role = MessageRole.ASSISTANT,
+            modelId = model.id,
+            parts = emptyList(),
+            annotations = emptyList(),
+        )
+        val restarted = handler.restartVersion(baseB)
+        assertEquals(1, restarted.size)
+        assertEquals(baseB.id, restarted.single().id)
+        assertTrue(restarted.single().parts.isEmpty())
+        assertTrue(restarted.single().annotations.isEmpty())
+        assertNull(restarted.single().finishedAt)
+
+        // Ended image index from previous version must be cleared.
+        assertFalse(handler.replaceImagePart("im1", UIMessagePart.Image("file:///tmp/replaced.png")))
+        assertFalse(handler.removeImagePart("im1"))
+
+        // Reusing previous strict streamKey, text/reasoning/server-tool IDs must start completely clean.
+        var msgs = restarted
+        msgs = handler.handle(msgs, StreamChunk.TextStart("t1"))
+        msgs = handler.handle(msgs, StreamChunk.TextDelta("t1", "new-text"))
+        msgs = handler.handle(msgs, StreamChunk.ReasoningStart("r1"))
+        msgs = handler.handle(msgs, StreamChunk.ReasoningDelta("r1", "new-reasoning"))
+        msgs = handler.handle(msgs, StreamChunk.ToolCallStart(id = "strict-1", toolName = "write_file", toolCallId = "call-2"))
+        msgs = handler.handle(msgs, StreamChunk.ToolCallDelta(id = "strict-1", inputDelta = "{\"b\":2}"))
+        msgs = handler.handle(msgs, StreamChunk.ToolCallEnd("strict-1"))
+        msgs = handler.handle(msgs, StreamChunk.ServerToolStart(id = "srv-1", toolName = "web_search"))
+        msgs = handler.handle(msgs, StreamChunk.ServerToolInputDelta(id = "srv-1", inputDelta = "{\"fresh\":true}"))
+        msgs = handler.handle(msgs, StreamChunk.ServerToolInputEnd("srv-1"))
+
+        val assistant = msgs.single()
+        assertEquals(baseB.id, assistant.id)
+        assertEquals("new-text", (assistant.parts[0] as UIMessagePart.Text).text)
+        assertEquals("new-reasoning", (assistant.parts[1] as UIMessagePart.Reasoning).reasoning)
+        val tool = assistant.parts[2] as UIMessagePart.Tool
+        assertEquals("call-2", tool.toolCallId)
+        assertEquals("write_file", tool.toolName)
+        assertEquals("{\"b\":2}", tool.input)
+        val serverTool = assistant.parts[3] as UIMessagePart.ServerTool
+        assertEquals("true", serverTool.input?.jsonObject?.get("fresh")?.jsonPrimitive?.content)
+        assertNull(serverTool.input?.jsonObject?.get("old"))
+
+        // Subsequent Reset truncates back to baseB's counts (0 parts, 0 annotations), not baseA's.
+        msgs = handler.handle(msgs, StreamChunk.Reset)
+        assertTrue(msgs.single().parts.isEmpty())
+        assertTrue(msgs.single().annotations.isEmpty())
+    }
+
+    @Test
+    fun `restartVersion preserves request-level usage accumulator with explicit zero and unreported fields`() {
+        val baseA = UIMessage(role = MessageRole.ASSISTANT, modelId = model.id, parts = emptyList())
+        val baseB = UIMessage(role = MessageRole.ASSISTANT, modelId = model.id, parts = emptyList())
+
+        // Case 1: promptTokens + cachedTokens arrive before restartVersion, completionTokens after.
+        val handler1 = StreamChunkHandler(model)
+        handler1.ingest(listOf(baseA), StreamChunk.Usage(UsageUpdate(promptTokens = 100, cachedTokens = 20)))
+        handler1.ingest(listOf(baseA), StreamChunk.TextDelta("t1", "attempt-1"))
+        val restarted1 = handler1.restartVersion(baseB)
+
+        val midUsage = restarted1.single().usage
+        assertEquals(TokenUsage(promptTokens = 100, completionTokens = 0, cachedTokens = 20, totalTokens = 100), midUsage)
+        assertEquals(true, midUsage?.cacheReadReported)
+        assertEquals(20, midUsage?.reportedCacheRead)
+        assertFalse(handler1.hasCompleteUsage)
+
+        val after1 = handler1.handle(restarted1, StreamChunk.Usage(UsageUpdate(completionTokens = 7)))
+        val finalUsage1 = after1.single().usage
+        assertEquals(TokenUsage(promptTokens = 100, completionTokens = 7, cachedTokens = 20, totalTokens = 107), finalUsage1)
+        assertEquals(true, finalUsage1?.cacheReadReported)
+        assertEquals(20, finalUsage1?.reportedCacheRead)
+        assertTrue(handler1.hasCompleteUsage)
+
+        // Case 2: unreported cachedTokens stays unreported across restartVersion, then explicit 0 sets reported.
+        val handler2 = StreamChunkHandler(model)
+        handler2.ingest(listOf(baseA), StreamChunk.Usage(UsageUpdate(promptTokens = 50)))
+        val restarted2 = handler2.restartVersion(baseB)
+        assertEquals(false, restarted2.single().usage?.cacheReadReported)
+        assertNull(restarted2.single().usage?.reportedCacheRead)
+
+        val after2 = handler2.handle(
+            restarted2,
+            StreamChunk.Usage(UsageUpdate(completionTokens = 12, cachedTokens = 0)),
+        )
+        assertEquals(TokenUsage(promptTokens = 50, completionTokens = 12, cachedTokens = 0, totalTokens = 62), after2.single().usage)
+        assertEquals(true, after2.single().usage?.cacheReadReported)
+        assertEquals(0, after2.single().usage?.reportedCacheRead)
+        assertTrue(handler2.hasCompleteUsage)
+
+        // Case 3: empty UsageUpdate leaves usage null across restartVersion.
+        val handler3 = StreamChunkHandler(model)
+        handler3.ingest(listOf(baseA), StreamChunk.Usage(UsageUpdate()))
+        val restarted3 = handler3.restartVersion(baseB)
+        assertNull(restarted3.single().usage)
+        assertNull(handler3.usage)
+    }
 }

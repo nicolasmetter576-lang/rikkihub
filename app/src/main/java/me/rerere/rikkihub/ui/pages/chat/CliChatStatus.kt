@@ -14,6 +14,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.qubagu.QubaguProgress
 import me.rerere.rikkihub.data.ai.supportsScreenshotVision
@@ -44,11 +45,28 @@ internal class ChatWait(val state: ChatService.Wait, val cancel: (() -> Unit)?) 
 
 internal val LocalChatWait = compositionLocalOf<ChatWait?> { null }
 
-internal fun ChatError.recoverableCause(): Throwable? = if (!affectsReply) null else
-    generateSequence(error) { it.cause }.firstOrNull {
-        it is CliToolsUnavailableException || it is CliInputTooLargeException || it is OcrFailureException ||
-            it is CliHandoffException || it is CliSourceException
+private fun Throwable.isSpecificCliSourceFailure(): Boolean =
+    this is CliContentSafetyException ||
+        this is CliOutputTruncatedException ||
+        this is CliContextBudgetException ||
+        this is CliStepLimitException
+
+internal fun ChatError.recoverableCause(): Throwable? {
+    if (!affectsReply) return null
+    val first = generateSequence(error) { current -> current.cause?.takeUnless { it === current } }
+        .take(8)
+        .firstOrNull {
+            it is CliToolsUnavailableException || it is CliInputTooLargeException || it is OcrFailureException ||
+                it is CliHandoffException || it is CliSourceException
+        } ?: return null
+    if (first is CliSourceException && !first.isSpecificCliSourceFailure()) {
+        val specific = generateSequence(first.cause) { current -> current.cause?.takeUnless { it === current } }
+            .take(8)
+            .firstOrNull { it.isSpecificCliSourceFailure() }
+        if (specific != null) return specific
     }
+    return first
+}
 
 internal fun List<AntigravityCliQueue.State>.waitingFor(owner: String) =
     firstOrNull { it.owner == owner && !it.background && it.stage != Stage.RUNNING }
@@ -102,16 +120,18 @@ internal fun CliRecoveryBar(
     val picker = rememberModelListState(model?.id, settings.providers, ModelType.CHAT)
     var details by remember(failure) { mutableStateOf(false) }
     val cli = settings.providers.cliFor(model?.id)
-    val reset = model != null && effort != null && cli != null &&
+    val stopReason = failure.agyFailureStopReason()
+    val isSpecificFailure = stopReason != null || failure is CliContextBudgetException
+    val reset = !isSpecificFailure && model != null && effort != null && cli != null &&
         (cli.resetUnavailableEffort(model.modelId, effort) == null || failure.message?.contains("档位已下架") == true)
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val title = when (failure) {
-                is CliToolsUnavailableException -> stringResource(R.string.agy_tools_error, failure.toolCount)
-                is CliInputTooLargeException -> stringResource(R.string.agy_large,
+            val title = when {
+                failure is CliToolsUnavailableException -> stringResource(R.string.agy_tools_error, failure.toolCount)
+                failure is CliInputTooLargeException -> stringResource(R.string.agy_large,
                     (failure.actualBytes + 999) / 1000, failure.limitBytes / 1000)
-                is CliHandoffException -> stringResource(R.string.agy_handoff)
-                is OcrFailureException -> {
+                failure is CliHandoffException -> stringResource(R.string.agy_handoff)
+                failure is OcrFailureException -> {
                     val reason = failure.message.orEmpty()
                     val label = when {
                         "429" in reason || "额度" in reason || "quota" in reason.lowercase() -> R.string.agy_quota
@@ -120,6 +140,14 @@ internal fun CliRecoveryBar(
                     }
                     stringResource(R.string.agy_ocr, stringResource(label))
                 }
+                stopReason == MessageStopReason.CONTENT_FILTER ->
+                    stringResource(R.string.chat_message_stop_reason_content_filter)
+                stopReason == MessageStopReason.MAX_TOKENS ->
+                    stringResource(R.string.chat_message_stop_reason_max_tokens)
+                stopReason == MessageStopReason.STEP_LIMIT ->
+                    stringResource(R.string.chat_message_stop_reason_step_limit)
+                failure is CliContextBudgetException ->
+                    failure.message?.takeIf { it.isNotBlank() } ?: stringResource(R.string.agy_check)
                 else -> stringResource(if (reset) R.string.agy_effort_removed
                     else model?.let { cli?.issue(it.modelId, effort) } ?: R.string.agy_check)
             }

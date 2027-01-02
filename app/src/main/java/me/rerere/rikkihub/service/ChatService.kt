@@ -110,6 +110,7 @@ import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPermissionOutcome
 import me.rerere.rikkihub.data.cli.AcpPermissionRequest
+import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.AcpSession
 import me.rerere.rikkihub.data.cli.AgyTextRange
 import me.rerere.rikkihub.data.cli.cliRequestModel
@@ -125,9 +126,12 @@ import me.rerere.rikkihub.data.cli.ActiveTurnContext
 import me.rerere.rikkihub.data.cli.AgyContextPreview
 import me.rerere.rikkihub.data.cli.AgyContextSection
 import me.rerere.rikkihub.data.cli.AgyDelivery
+import me.rerere.rikkihub.data.cli.AgyTail
 import me.rerere.rikkihub.data.cli.agyDelivery
+import me.rerere.rikkihub.data.cli.agyFailureStopReason
 import me.rerere.rikkihub.data.cli.agyNotificationPreview
-import me.rerere.rikkihub.data.cli.hasAgyExecutorError
+import me.rerere.rikkihub.data.cli.arr
+import me.rerere.rikkihub.data.cli.toStopReason
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
@@ -174,9 +178,11 @@ import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.sum
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -205,6 +211,7 @@ import me.rerere.ai.ui.canResumeToolExecution
 import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.finishPendingTools
 import me.rerere.ai.ui.isEmptyInputMessage
+import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.ai.provider.WorkspaceToolWirePolicy
@@ -230,12 +237,15 @@ import me.rerere.rikkihub.data.board.BoardTransformer
 import me.rerere.rikkihub.data.board.BoardAgyHost
 import me.rerere.rikkihub.data.board.StewardRecord
 import me.rerere.rikkihub.data.repository.BoardAwarenessSnapshot
+import me.rerere.rikkihub.data.ai.AgyFacts
+import me.rerere.rikkihub.data.ai.AgyReplyFrame
 import me.rerere.rikkihub.data.ai.CancelledRetainedReply
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
 import me.rerere.rikkihub.data.ai.ImageGenerationFailedException
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
+import me.rerere.rikkihub.data.ai.withoutNewUnexecutedTools
 import me.rerere.rikkihub.utils.JsonInstant
 import okio.ByteString.Companion.decodeBase64
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
@@ -405,6 +415,7 @@ import me.rerere.rikkihub.data.model.ReplyPoint
 import me.rerere.rikkihub.data.repository.ReplyPlan
 import me.rerere.rikkihub.data.ai.tools.ConversationToolHistory
 import me.rerere.rikkihub.data.repository.Deletion
+import me.rerere.rikkihub.data.cli.hasVisibleAgyText
 import me.rerere.rikkihub.data.cli.withAgyFacts
 import me.rerere.rikkihub.data.repository.FolderRepository
 import me.rerere.rikkihub.data.repository.matchesDrawerSelection
@@ -1113,7 +1124,7 @@ class ChatService(
                                 next.copy(cliSession = cli.copy(historyFingerprint = fingerprint(next)))
                             } else next
                             val saved = conversationRepo.updateConversation(
-                                updated.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                                updated.projectForPersistence(session),
                             )
                             session.updateState { it.copy(messageNodes = updated.messageNodes,
                                 cliSession = updated.cliSession, revision = saved.revision) }
@@ -2101,7 +2112,7 @@ class ChatService(
         val originalMetadata: String,
     )
 
-    private fun replyFile(id: Uuid) = android.util.AtomicFile(
+    private fun replyFile(id: Uuid) = androidx.core.util.AtomicFile(
         File(context.noBackupFilesDir, "received-replies/$id"),
     )
 
@@ -2910,7 +2921,7 @@ class ChatService(
                         val committedTargetJson = JsonInstant.encodeToString(WorkspaceTarget.serializer(), nextTarget)
                         val version = if (!exists) {
                             val clean = nextConversation.fillModelSnapshots(activeSettings)
-                                .projectForPersistence(transientReplyId = session.replyMessageId.value)
+                                .projectForPersistence(session)
                             conversationRepo.insertConversationWithWorkspaceBinding(
                                 conversation = clean,
                                 binding = ConversationRepository.WorkspaceBinding(
@@ -3066,7 +3077,7 @@ class ChatService(
         })
         if (closed != saved) {
             val revision = conversationRepo.updateConversation(
-                closed.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                closed.projectForPersistence(session),
             )
             session.updateState { closed.copy(revision = revision.revision) }
         }
@@ -3431,7 +3442,7 @@ class ChatService(
                     adoptDurableVersion(
                         chat.id,
                         conversationRepo.insertConversation(
-                            current.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                            current.projectForPersistence(session),
                         ),
                     )
                 }
@@ -4025,9 +4036,10 @@ class ChatService(
                     }
                 }
             } catch (failure: Exception) {
+                Log.w(TAG, "settleAttachedDispatch failed (${session.id}, target=${target.id})", failure)
                 // 这条问题的去向还没核清，后队不能越过它先发。
                 synchronized(session) { session.messageQueue.holdForChoice { true } }
-                addError(failure, session.id, title = context.getString(R.string.cli_history_status_uncertain))
+                addError(failure, session.id, title = context.resources.getString(R.string.cli_history_status_uncertain))
                 runCatching { refreshAttachedSend(session) }
             } finally {
                 session.dispatch.compareAndSet(activeDispatch, null)
@@ -4693,7 +4705,7 @@ class ChatService(
             recoverChatSends(session)
         } catch (failure: Exception) {
             if (storageUnavailable(failure)) throw failure
-            addError(failure, session.id, title = context.getString(R.string.error_title_send_message))
+            addError(failure, session.id, title = context.resources.getString(R.string.error_title_send_message))
         }
     }
 
@@ -6248,8 +6260,6 @@ class ChatService(
     // 的前任快照语义。
     private fun sendQueuedMessage(session: ConversationSession, queued: QueuedMessage, preview: PreviewTicket?): Job {
         val conversationId = session.id
-        val content = queued.parts
-        val answer = queued.answer
         // 排序不变量: 后继生成必须在前任完整结束 (含其 NonCancellable 协议失败
         // 清理) 之后才能读取会话态。dispatchNextQueuedMessage 已保证此处
         // previousJob 为 null (有 job 在槽位时不派发), 这里仍统一走
@@ -6259,940 +6269,1132 @@ class ChatService(
         val previousJob = session.getJob()
         // Keep the exact admission even when its failure removes the optimistic queue row.
         val saving = session.queuedSends[queued.id]
-        var slotJob: Job? = null
-        val sendWithdrawn = AtomicBoolean(false)
+        val run = QueuedSendRun(
+            session = session,
+            queued = queued,
+            preview = preview,
+            previousJob = previousJob,
+            saving = saving,
+        )
         val job = launchGenerationJob(
             conversationId = conversationId,
-            keepAliveInBackground = answer,
+            keepAliveInBackground = queued.answer,
             scriptVisit = queued.scriptVisit,
         ) {
-            var preparingFreehand = false
-            var admitted: ChatSendStore.Target? = null
-            var activeDispatch: AgyDispatch? = null
-            var sendTargetIdentity: Pair<Uuid, Long>? = null
-            var persistedSend = false
-            var attachedTarget: ChatSendStore.Target? = null
-            var dispatchedAttached = false
-            var sendWriteUncertain = false
-            var lastCommittedResult: SendWriteResult.Committed? = null
-            var lastAttempt: PendingSendWrite? = null
-            fun ownsActiveSlot(): Boolean {
-                val owner = slotJob ?: return false
-                return owner.isActive &&
-                    sessions[conversationId] === session &&
-                    session.getJob() === owner &&
-                    !session.stopped(owner)
-            }
             try {
-                previousJob?.join()
-                val target = saving?.await()
-                admitted = target
-                if (saving != null && target == null) return@launchGenerationJob
-                reconcileWorkspaceBinding(session)
-                val acceptedSettings = settingsStore.settingsSnapshot()
-                requireWorkspace(session.state.value, acceptedSettings, queued.workspace)
-                if (!queued.matchesPermissions(session.state.value, acceptedSettings, runtimeGate::queuedCommandEpoch)) {
-                    throw MutationConflictException("WORKSPACE_CHANGED")
-                }
-                if (session.state.value.cliSession?.agentId == CliAgent.AGY &&
-                    queued.agyAuthGeneration != acceptedSettings.agyAuthGeneration
-                ) throw MutationConflictException("WORKSPACE_CHANGED")
-                if (target == null && queued.webOperation != null) {
-                    val store = conversationRepo.chatSends
-                    if (store.receipt(store.key(conversationId, queued.webOperation))?.phase == "CANCELLED") {
-                        session.discardMessageRun(queued.runId)
-                        return@launchGenerationJob
-                    }
-                }
-                if (target != null) {
-                    requireSendTarget(session, target, content)
-                    conversationRepo.chatSends.advance(conversationId, target, listOf("QUEUED", "HELD"), "PREPARING")
-                }
-                if (answer) clearConversationErrors(conversationId)
-                // 新消息开始处理前就清掉上一轮的回复，处理失败也不能留着旧预览
-                session.replyMessageId.value = null
-                // 遗留工作区 pending 先按真实绑定/启用态精确复核
-                // （unavailable 非空输出），再收尾失联 CLI 残卡，最后交旧的兜底 cancelled 清理。
-                reconcileWorkspacePendingTools(conversationId)
-                finishStaleCliTools(conversationId)
-                finishInterruptedPendingTools(conversationId)
+                run.execute()
+            } catch (e: Exception) {
+                run.handleFailure(e)
+            } finally {
+                run.settleFinally()
+            }
+        }
+        run.slotJob = job
+        job.invokeOnCompletion { cause -> run.onJobCompleted(cause) }
+        session.setJob(job)
+        return job
+    }
 
-                val currentConversation = session.state.value
-                sendTargetIdentity = currentConversation.assistantId to currentConversation.generation
-                if (!queued.matchesBranch(currentConversation)) {
+    private inner class QueuedSendRun(
+        private val session: ConversationSession,
+        private val queued: QueuedMessage,
+        private val preview: PreviewTicket?,
+        private val previousJob: Job?,
+        private val saving: Deferred<ChatSendStore.Target?>?,
+    ) {
+        private val conversationId = session.id
+        private val content = queued.parts
+        private val answer = queued.answer
+        @Volatile
+        var slotJob: Job? = null
+        private val sendWithdrawn = AtomicBoolean(false)
+        private var preparingFreehand = false
+        private var initialTarget: ChatSendStore.Target? = null
+        private var admitted: ChatSendStore.Target? = null
+        private var activeDispatch: AgyDispatch? = null
+        private var sendTargetIdentity: Pair<Uuid, Long>? = null
+        private var persistedSend = false
+        private var attachedTarget: ChatSendStore.Target? = null
+        private var dispatchedAttached = false
+        private var sendWriteUncertain = false
+        private var lastCommittedResult: SendWriteResult.Committed? = null
+        private var lastAttempt: PendingSendWrite? = null
+
+        private lateinit var currentConversation: Conversation
+        private lateinit var settings: Settings
+        private lateinit var policy: ContextPolicy
+        private lateinit var sClean: Conversation
+        private lateinit var sWorkspaceSelection: ChatWorkspaceSelection
+        private lateinit var sWorkspaceIds: List<Uuid>
+        private var sWorkspaceBindingId: String? = null
+        private var sWorkspaceCwd: String? = null
+        private var sWorkspaceCwdScoped: Boolean = false
+        private var cli: Boolean = false
+        private var freehand: Boolean = false
+        private var prepared: PreparedTurn? = preview?.turn
+        private var executor: FreehandBashExecutor? = null
+        private var letters: me.rerere.rikkihub.data.board.StewardLetters? = null
+        private lateinit var preparedUserNode: MessageNode
+        private lateinit var submittedTavernMetadata: JsonObject
+        private var preparedAttachmentUrls: Set<String> = emptySet()
+        private var preparedAttachedDigest: String? = null
+        private var preparedAttachedFiles: Map<String, String>? = null
+        private var sendLandedWithLaterBranch: Boolean = false
+        private var canDispatchModel: Boolean = false
+
+        private fun ownsActiveSlot(): Boolean {
+            val owner = slotJob ?: return false
+            return owner.isActive &&
+                sessions[conversationId] === session &&
+                session.getJob() === owner &&
+                !session.stopped(owner)
+        }
+
+        private fun requirePreparedPrefix(
+            current: Conversation,
+            liveSettings: Settings,
+            attemptBase: Conversation? = null,
+        ) {
+            requireWorkspace(current, liveSettings, queued.workspace)
+            if (!queued.matchesBranch(current) ||
+                !queued.matchesPermissions(current, liveSettings, runtimeGate::queuedCommandEpoch) ||
+                ContextJournal.cliPolicy(conversationId, current.cliSession?.agentId) != policy
+            ) {
+                throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
+            }
+            val currentClean = current.projectForPersistence(transientReplyId = null)
+            if (!isHarmlessMetadataOnlyDiff(
+                    base = sClean,
+                    durable = currentClean,
+                    settings = liveSettings,
+                    expectedWorkspaceIds = sWorkspaceIds,
+                    expectedWorkspaceBindingId = sWorkspaceBindingId,
+                    hasExpectedWorkspaceBinding = true,
+                    expectedWorkspaceCwd = sWorkspaceCwd,
+                    expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+                    expectedWorkspaceSelection = sWorkspaceSelection,
+                )
+            ) {
+                throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
+            }
+            if (attemptBase != null && attemptBase !== currentConversation) {
+                val baseClean = attemptBase.projectForPersistence(transientReplyId = null)
+                if (!isHarmlessMetadataOnlyDiff(
+                        base = baseClean,
+                        durable = currentClean,
+                        settings = liveSettings,
+                        expectedWorkspaceIds = sWorkspaceIds,
+                        expectedWorkspaceBindingId = sWorkspaceBindingId,
+                        hasExpectedWorkspaceBinding = true,
+                        expectedWorkspaceCwd = sWorkspaceCwd,
+                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+                        expectedWorkspaceSelection = sWorkspaceSelection,
+                    )
+                ) {
                     throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
                 }
-                val settings = settingsStore.settingsFlow.first()
-                val policy = ContextJournal.cliPolicy(conversationId, currentConversation.cliSession?.agentId)
-                val sClean = currentConversation.projectForPersistence(transientReplyId = null)
-                val sWorkspaceSelection = currentConversation.workspaceSelection
-                val sWorkspaceIds = currentConversation.effectiveWorkspaceIds(settings)
-                val sWorkspaceBindingId = currentConversation.effectiveWorkspaceBindingId(settings)
-                val sWorkspaceCwd = currentConversation.workspaceCwd
-                val sWorkspaceCwdScoped = currentConversation.workspaceCwdScoped
-                fun requirePreparedPrefix(
-                    current: Conversation,
-                    liveSettings: Settings,
-                    attemptBase: Conversation? = null,
-                ) {
-                    requireWorkspace(current, liveSettings, queued.workspace)
-                    if (!queued.matchesBranch(current) ||
-                        !queued.matchesPermissions(current, liveSettings, runtimeGate::queuedCommandEpoch) ||
-                        ContextJournal.cliPolicy(conversationId, current.cliSession?.agentId) != policy
-                    ) {
-                        throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
-                    }
-                    val currentClean = current.projectForPersistence(transientReplyId = null)
-                    if (!isHarmlessMetadataOnlyDiff(
-                            base = sClean,
-                            durable = currentClean,
-                            settings = liveSettings,
-                            expectedWorkspaceIds = sWorkspaceIds,
-                            expectedWorkspaceBindingId = sWorkspaceBindingId,
-                            hasExpectedWorkspaceBinding = true,
-                            expectedWorkspaceCwd = sWorkspaceCwd,
-                            expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                            expectedWorkspaceSelection = sWorkspaceSelection,
-                        )
-                    ) {
-                        throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
-                    }
-                    if (attemptBase != null && attemptBase !== currentConversation) {
-                        val baseClean = attemptBase.projectForPersistence(transientReplyId = null)
-                        if (!isHarmlessMetadataOnlyDiff(
-                                base = baseClean,
-                                durable = currentClean,
-                                settings = liveSettings,
-                                expectedWorkspaceIds = sWorkspaceIds,
-                                expectedWorkspaceBindingId = sWorkspaceBindingId,
-                                hasExpectedWorkspaceBinding = true,
-                                expectedWorkspaceCwd = sWorkspaceCwd,
-                                expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                                expectedWorkspaceSelection = sWorkspaceSelection,
-                            )
-                        ) {
-                            throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
-                        }
-                    }
+            }
+        }
+
+        suspend fun execute() {
+            if (!prepareAdmission()) return
+            prepareConversationForSend()
+            persistSendWithNotices()
+            publishSendOutcomeAndComplete()
+        }
+
+        private suspend fun prepareAdmission(): Boolean {
+            previousJob?.join()
+            val target = saving?.await()
+            initialTarget = target
+            admitted = target
+            if (saving != null && target == null) return false
+            reconcileWorkspaceBinding(session)
+            val acceptedSettings = settingsStore.settingsSnapshot()
+            requireWorkspace(session.state.value, acceptedSettings, queued.workspace)
+            if (!queued.matchesPermissions(session.state.value, acceptedSettings, runtimeGate::queuedCommandEpoch)) {
+                throw MutationConflictException("WORKSPACE_CHANGED")
+            }
+            if (session.state.value.cliSession?.agentId == CliAgent.AGY &&
+                queued.agyAuthGeneration != acceptedSettings.agyAuthGeneration
+            ) throw MutationConflictException("WORKSPACE_CHANGED")
+            if (target == null && queued.webOperation != null) {
+                val store = conversationRepo.chatSends
+                if (store.receipt(store.key(conversationId, queued.webOperation))?.phase == "CANCELLED") {
+                    session.discardMessageRun(queued.runId)
+                    return false
                 }
-                val projected = policy.project(currentConversation)
-                val assistant = if (queued.literalInput) {
-                    settings.assistiveAssistant(currentConversation.assistantId.toString())
-                        ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_assistant_missing))
-                } else {
-                    settings.getAssistantById(currentConversation.assistantId) ?: settings.getCurrentAssistant()
-                }
-                val overrideModel = queued.modelOverrideId?.let { requireOverrideModel(settings, it) }
-                val cli = currentConversation.cliSession != null && !queued.literalInput
-                // 快捷指令原样发送，不带总管的信
-                val freehandWorkspace = if (cli || queued.literalInput) null else freehandWorkspace(currentConversation, settings)
-                val freehandAgy = currentConversation.cliSession?.isFreehandAgy == true
-                val freehand = freehandWorkspace != null || freehandAgy
-                preparingFreehand = freehand || queued.freehandBinding != null
-                val binding = currentConversation.queuedFreehandBinding(runtimeGate::queuedCommandEpoch)
-                check(queued.freehandBinding?.copy(
-                    policyEpoch = binding?.policyEpoch,
-                    permissionMode = binding?.permissionMode ?: queued.freehandBinding.permissionMode,
-                ) == binding && !(queued.literalInput && freehandAgy)) {
-                    FREEHAND_AGY_UNAVAILABLE
-                }
-                if (!freehand && !queued.literalInput) projects?.userActivity(conversationId, stopped = false)
-                val letters = if (queued.literalInput) null else boardSteward?.lettersFor(currentConversation)
-                var prepared = preview?.turn
-                var executor: FreehandBashExecutor? = null
-                if (preview != null) {
-                    val stamp = preview.historyStamp?.let { withContext(Dispatchers.IO) {
-                        acpSessionManager?.history?.previewStamp(conversationId)
-                    } }
-                    require(preview.historyStamp == stamp && preview.conversation.cliSession == currentConversation.cliSession &&
-                        preview.settings == settings && preview.policy == policy &&
-                        preview.conversation.currentMessages == currentConversation.currentMessages &&
-                        StewardRecord.of(preview.message) == letters &&
-                        preview.turn.freehandMode == freehand &&
-                        (freehand || activeCharacterOf(currentConversation, settings)?.record?.revision == preview.turn.characterRevision)
-                    ) { context.getString(R.string.context_preview_stale) }
-                }
-                val userMessageId = queued.id
-                val newConversation = if (freehandWorkspace != null) {
-                    val resolved = policy.assistant(assistant)
-                    val message = preview?.message ?: UIMessage(
-                        id = userMessageId, role = MessageRole.USER, parts = StewardRecord.attach(DiceRecord.strip(content), letters),
-                        chatModelOverrideId = queued.modelOverrideId,
+            }
+            if (target != null) {
+                requireSendTarget(session, target, content)
+                conversationRepo.chatSends.advance(conversationId, target, listOf("QUEUED", "HELD"), "PREPARING")
+            }
+            if (answer) clearConversationErrors(conversationId)
+            // 新消息开始处理前就清掉上一轮的回复，处理失败也不能留着旧预览
+            session.replyMessageId.value = null
+            // 遗留工作区 pending 先按真实绑定/启用态精确复核
+            // （unavailable 非空输出），再收尾失联 CLI 残卡，最后交旧的兜底 cancelled 清理。
+            reconcileWorkspacePendingTools(conversationId)
+            finishStaleCliTools(conversationId)
+            finishInterruptedPendingTools(conversationId)
+            return true
+        }
+
+        private suspend fun prepareConversationForSend() {
+            currentConversation = session.state.value
+            sendTargetIdentity = currentConversation.assistantId to currentConversation.generation
+            if (!queued.matchesBranch(currentConversation)) {
+                throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
+            }
+            settings = settingsStore.settingsFlow.first()
+            policy = ContextJournal.cliPolicy(conversationId, currentConversation.cliSession?.agentId)
+            sClean = currentConversation.projectForPersistence(transientReplyId = null)
+            sWorkspaceSelection = currentConversation.workspaceSelection
+            sWorkspaceIds = currentConversation.effectiveWorkspaceIds(settings)
+            sWorkspaceBindingId = currentConversation.effectiveWorkspaceBindingId(settings)
+            sWorkspaceCwd = currentConversation.workspaceCwd
+            sWorkspaceCwdScoped = currentConversation.workspaceCwdScoped
+            val projected = policy.project(currentConversation)
+            val assistant = if (queued.literalInput) {
+                settings.assistiveAssistant(currentConversation.assistantId.toString())
+                    ?: throw AssistiveBindingException(context.getString(R.string.assistive_instruction_assistant_missing))
+            } else {
+                settings.getAssistantById(currentConversation.assistantId) ?: settings.getCurrentAssistant()
+            }
+            val overrideModel = queued.modelOverrideId?.let { requireOverrideModel(settings, it) }
+            cli = currentConversation.cliSession != null && !queued.literalInput
+            // 快捷指令原样发送，不带总管的信
+            val freehandWorkspace = if (cli || queued.literalInput) null else freehandWorkspace(currentConversation, settings)
+            val freehandAgy = currentConversation.cliSession?.isFreehandAgy == true
+            freehand = freehandWorkspace != null || freehandAgy
+            preparingFreehand = freehand || queued.freehandBinding != null
+            val binding = currentConversation.queuedFreehandBinding(runtimeGate::queuedCommandEpoch)
+            check(queued.freehandBinding?.copy(
+                policyEpoch = binding?.policyEpoch,
+                permissionMode = binding?.permissionMode ?: queued.freehandBinding.permissionMode,
+            ) == binding && !(queued.literalInput && freehandAgy)) {
+                FREEHAND_AGY_UNAVAILABLE
+            }
+            if (!freehand && !queued.literalInput) projects?.userActivity(conversationId, stopped = false)
+            letters = if (queued.literalInput) null else boardSteward?.lettersFor(currentConversation)
+            if (preview != null) {
+                val stamp = preview.historyStamp?.let { withContext(Dispatchers.IO) {
+                    acpSessionManager?.history?.previewStamp(conversationId)
+                } }
+                require(preview.historyStamp == stamp && preview.conversation.cliSession == currentConversation.cliSession &&
+                    preview.settings == settings && preview.policy == policy &&
+                    preview.conversation.currentMessages == currentConversation.currentMessages &&
+                    StewardRecord.of(preview.message) == letters &&
+                    preview.turn.freehandMode == freehand &&
+                    (freehand || activeCharacterOf(currentConversation, settings)?.record?.revision == preview.turn.characterRevision)
+                ) { context.getString(R.string.context_preview_stale) }
+            }
+            val userMessageId = queued.id
+            val newConversation = when {
+                freehandWorkspace != null -> buildFreehandWorkspaceConversation(
+                    freehandWorkspace = freehandWorkspace,
+                    projected = projected,
+                    assistant = assistant,
+                    overrideModel = overrideModel,
+                    userMessageId = userMessageId,
+                )
+                freehandAgy -> buildFreehandAgyConversation(
+                    projected = projected,
+                    assistant = assistant,
+                    binding = binding,
+                    userMessageId = userMessageId,
+                )
+                cli -> buildCliConversation(
+                    projected = projected,
+                    assistant = assistant,
+                    userMessageId = userMessageId,
+                )
+                else -> buildStandardConversation(
+                    projected = projected,
+                    assistant = assistant,
+                    overrideModel = overrideModel,
+                    userMessageId = userMessageId,
+                )
+            }
+            val submittedBase = if (currentConversation.cliSession?.agentId == CliAgent.AGY) {
+                val node = newConversation.messageNodes.last()
+                val stamped = node.currentMessage.copy(
+                    parts = readAgyAttachments(newConversation, node.currentMessage),
+                    cliHistoryStatus = if (answer) node.currentMessage.cliHistoryStatus else "unsent",
+                )
+                newConversation.copy(messageNodes = newConversation.messageNodes.dropLast(1) +
+                    node.copy(messages = listOf(stamped)))
+            } else newConversation
+            preparedUserNode = submittedBase.messageNodes.last()
+            submittedTavernMetadata = submittedBase.tavernMetadata
+            preparedAttachmentUrls = preparedUserNode.currentMessage.parts.localFileUrls()
+            preparedAttachedDigest = if (initialTarget != null) messageContentDigest(preparedUserNode.currentMessage) else null
+            preparedAttachedFiles = if (initialTarget != null) inputFiles(preparedUserNode.currentMessage.parts) else null
+        }
+
+        private suspend fun buildFreehandWorkspaceConversation(
+            freehandWorkspace: WorkspaceEntity,
+            projected: Conversation,
+            assistant: Assistant,
+            overrideModel: Model?,
+            userMessageId: Uuid,
+        ): Conversation {
+            val message = preview?.message ?: UIMessage(
+                id = userMessageId, role = MessageRole.USER, parts = StewardRecord.attach(DiceRecord.strip(content), letters),
+                chatModelOverrideId = queued.modelOverrideId,
+            )
+            if (answer) {
+                val effectiveForRun = currentConversation.effectiveAssistant(settings) ?: assistant
+                val resolvedForRun = policy.assistant(effectiveForRun)
+                val model = overrideModel ?: settings.findModelById(resolvedForRun.chatModelId ?: settings.chatModelId)
+                    ?: error("请选择支持工具调用的模型。")
+                val runtime = freehandExecutor(freehandWorkspace, currentConversation, resolvedForRun, model)
+                val snapshot = toolSnapshotProviderFor(
+                    conversationId = conversationId,
+                    assistantId = assistant.id,
+                    workspaceIds = currentConversation.effectiveWorkspaceIds(settings),
+                    model = model,
+                    modelOverrideId = queued.modelOverrideId,
+                    texts = settings.promptTexts(resolvedForRun),
+                    globalTexts = settings.promptTexts(null),
+                    requestAssistant = resolvedForRun,
+                    preview = currentConversation,
+                )().withProviderWireToolRenames(
+                    checkNotNull(model.findProvider(settings.providers)) { "模型服务不可用。" }, settings.toolOverrides,
+                )
+                val wire = snapshot.wirePolicy?.freehandCommandName
+                val history = projected.currentMessages + message
+                val turn = prepared ?: prepareTurn(currentConversation, resolvedForRun, model, history,
+                    GenerationType.NORMAL, commit = false, freehandMode = true)
+                turn.build(
+                    runtime.project(history, wire, readOnly = true),
+                    runtime.prompt(wire, snapshot.tools, snapshot.texts, snapshot.workspaceCapabilities?.boundWorkspaces.orEmpty()),
+                )
+                prepared = turn
+                executor = runtime
+            }
+            return currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
+        }
+
+        private suspend fun buildFreehandAgyConversation(
+            projected: Conversation,
+            assistant: Assistant,
+            binding: QueuedMessage.FreehandBinding?,
+            userMessageId: Uuid,
+        ): Conversation {
+            val stripped = if (answer) CliInput.markAgyCommand(content, DiceRecord.strip(content)) else DiceRecord.strip(content)
+            val parts = if (answer) prepareFreehandAgyAttachments(
+                currentConversation, requireFreehandAgy(currentConversation), stripped,
+            ) else stripped
+            val message = UIMessage(id = userMessageId, role = MessageRole.USER, parts = StewardRecord.attach(parts, letters))
+            if (answer && prepared == null) {
+                val resolved = policy.assistant(assistant)
+                prepared = prepareTurn(currentConversation, resolved, cliVirtualModel(checkNotNull(currentConversation.cliSession)),
+                    (projected.activeHistory() + message).limitContext(resolved.contextMessageLimit),
+                    GenerationType.NORMAL, commit = false, freehandMode = true)
+            }
+            if (answer) CliTavernAdapter.buildFreehandStablePromptDetailed(checkNotNull(prepared))
+            check(binding == session.state.value.queuedFreehandBinding(runtimeGate::queuedCommandEpoch)) {
+                FREEHAND_AGY_UNAVAILABLE
+            }
+            if (answer) requireFreehandAgy(currentConversation)
+            return currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
+        }
+
+        private suspend fun buildCliConversation(
+            projected: Conversation,
+            assistant: Assistant,
+            userMessageId: Uuid,
+        ): Conversation {
+            if (answer) {
+                val (wsId, _) = resolveCliWorkspace(currentConversation, settings)
+                if (workspaceRepository.getById(wsId)?.remoteEnabled == true) {
+                    throw CliRemoteWorkspaceUnsupportedException(
+                        context.getString(R.string.cli_error_remote_workspace),
                     )
-                    if (answer) {
-                        val effectiveForRun = currentConversation.effectiveAssistant(settings) ?: assistant
-                        val resolvedForRun = policy.assistant(effectiveForRun)
-                        val model = overrideModel ?: settings.findModelById(resolvedForRun.chatModelId ?: settings.chatModelId)
-                            ?: error("请选择支持工具调用的模型。")
-                        val runtime = freehandExecutor(freehandWorkspace, currentConversation, resolvedForRun, model)
-                        val snapshot = toolSnapshotProviderFor(
-                            conversationId = conversationId,
-                            assistantId = assistant.id,
-                            workspaceIds = currentConversation.effectiveWorkspaceIds(settings),
-                            model = model,
-                            modelOverrideId = queued.modelOverrideId,
-                            texts = settings.promptTexts(resolvedForRun),
-                            globalTexts = settings.promptTexts(null),
-                            requestAssistant = resolvedForRun,
-                            preview = currentConversation,
-                        )().withProviderWireToolRenames(
-                            checkNotNull(model.findProvider(settings.providers)) { "模型服务不可用。" }, settings.toolOverrides,
-                        )
-                        val wire = snapshot.wirePolicy?.freehandCommandName
-                        val history = projected.currentMessages + message
-                        val turn = prepared ?: prepareTurn(currentConversation, resolvedForRun, model, history,
-                            GenerationType.NORMAL, commit = false, freehandMode = true)
-                        turn.build(
-                            runtime.project(history, wire, readOnly = true),
-                            runtime.prompt(wire, snapshot.tools, snapshot.texts, snapshot.workspaceCapabilities?.boundWorkspaces.orEmpty()),
-                        )
-                        prepared = turn
-                        executor = runtime
-                    }
-                    currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
-                } else if (freehandAgy) {
-                    val stripped = if (answer) CliInput.markAgyCommand(content, DiceRecord.strip(content)) else DiceRecord.strip(content)
-                    val parts = if (answer) prepareFreehandAgyAttachments(
-                        currentConversation, requireFreehandAgy(currentConversation), stripped,
-                    ) else stripped
-                    val message = UIMessage(id = userMessageId, role = MessageRole.USER, parts = StewardRecord.attach(parts, letters))
-                    if (answer && prepared == null) {
-                        val resolved = policy.assistant(assistant)
-                        prepared = prepareTurn(currentConversation, resolved, cliVirtualModel(currentConversation.cliSession),
-                            (projected.activeHistory() + message).limitContext(resolved.contextMessageLimit),
-                            GenerationType.NORMAL, commit = false, freehandMode = true)
-                    }
-                    if (answer) CliTavernAdapter.buildFreehandStablePromptDetailed(checkNotNull(prepared))
-                    check(binding == session.state.value.queuedFreehandBinding(runtimeGate::queuedCommandEpoch)) {
-                        FREEHAND_AGY_UNAVAILABLE
-                    }
-                    if (answer) requireFreehandAgy(currentConversation)
-                    currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
-                } else if (cli) {
-                    if (answer) {
-                        val (wsId, _) = resolveCliWorkspace(currentConversation, settings)
-                        if (workspaceRepository.getById(wsId)?.remoteEnabled == true) {
-                            throw CliRemoteWorkspaceUnsupportedException(
-                                context.getString(R.string.cli_error_remote_workspace),
-                            )
-                        }
-                    }
-                    val cliModel = cliVirtualModel(currentConversation.cliSession)
-                    val sent = preview?.sent ?: queued.processInput {
-                        tavernInput.processSend(
-                            parts = content,
-                            assistant = assistant,
-                            settings = settings,
-                            model = cliModel,
-                            conversationId = conversationId,
-                            metadata = currentConversation.tavernMetadata,
-                            variableOverrides = policy.variables,
-                            history = projected.currentMessages.afterContextClear(),
-                            ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
-                            character = activeCharacterOf(currentConversation, settings),
-                            dice = DiceRecord.selected(assistant, settings, currentConversation.diceIds),
-                        )
-                    }
-                    // Evaluate macros exactly once. Never promote a quotation to a command after input processing.
-                    if (queued.containsQuote && CliInput.promotedCommand(content, sent.parts)) {
-                        throw QuotedCommandException(context.getString(R.string.tablet_quote_command))
-                    }
-                    sent.globalVariables?.let { updated ->
-                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
-                    }
-                    currentConversation.copy(
-                        messageNodes = currentConversation.messageNodes + UIMessage(
-                            id = userMessageId,
-                            createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
-                            role = MessageRole.USER,
-                            parts = StewardRecord.attach(
-                                importAttachmentsIntoScope(
-                                    if (answer && currentConversation.cliSession.agentId == CliAgent.AGY) {
-                                        CliInput.markAgyCommand(content, sent.parts)
-                                    } else sent.parts,
-                                    currentConversation, assistant,
-                                ),
-                                letters,
-                            ),
-                        ).toMessageNode(),
-                        tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
-                    )
-                } else {
-                    // 用户输入先过 USER_INPUT 正则再求宏，结果存进消息（宏求值有副作用：变量写进会话/设置）
-                    val sent = preview?.sent ?: queued.processInput {
-                        val model = overrideModel
-                            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-                            ?: Model()
-                        tavernInput.processSend(
-                            parts = content,
-                            assistant = assistant,
-                            settings = settings,
-                            model = model,
-                            conversationId = conversationId,
-                            metadata = currentConversation.tavernMetadata,
-                            variableOverrides = policy.variables,
-                            history = projected.currentMessages.afterContextClear(),
-                            ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
-                            character = activeCharacterOf(currentConversation, settings),
-                            // 快捷指令原样发送，不掷骰
-                            dice = if (queued.literalInput) emptyList()
-                            else DiceRecord.selected(assistant, settings, currentConversation.diceIds),
-                        )
-                    }
-                    sent.globalVariables?.let { updated ->
-                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
-                    }
-                    val processedContent = StewardRecord.attach(
-                        attachFirstMessageFileSnapshot(
-                            importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
+                }
+            }
+            val cliModel = cliVirtualModel(checkNotNull(currentConversation.cliSession))
+            val sent = preview?.sent ?: queued.processInput {
+                tavernInput.processSend(
+                    parts = content,
+                    assistant = assistant,
+                    settings = settings,
+                    model = cliModel,
+                    conversationId = conversationId,
+                    metadata = currentConversation.tavernMetadata,
+                    variableOverrides = policy.variables,
+                    history = projected.currentMessages.afterContextClear(),
+                    ownMacros = RikkihubMacros.resolvers(context, settings, cliModel, assistant),
+                    character = activeCharacterOf(currentConversation, settings),
+                    dice = DiceRecord.selected(assistant, settings, currentConversation.diceIds),
+                )
+            }
+            // Evaluate macros exactly once. Never promote a quotation to a command after input processing.
+            if (queued.containsQuote && CliInput.promotedCommand(content, sent.parts)) {
+                throw QuotedCommandException(context.getString(R.string.tablet_quote_command))
+            }
+            sent.globalVariables?.let { updated ->
+                settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
+            }
+            return currentConversation.copy(
+                messageNodes = currentConversation.messageNodes + UIMessage(
+                    id = userMessageId,
+                    createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                    role = MessageRole.USER,
+                    parts = StewardRecord.attach(
+                        importAttachmentsIntoScope(
+                            if (answer && currentConversation.cliSession?.agentId == CliAgent.AGY) {
+                                CliInput.markAgyCommand(content, sent.parts)
+                            } else sent.parts,
                             currentConversation, assistant,
                         ),
                         letters,
-                    )
-                    currentConversation.copy(
-                        messageNodes = currentConversation.messageNodes + UIMessage(
-                            id = userMessageId,
-                            createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
-                            role = MessageRole.USER,
-                            parts = processedContent,
-                            literalInput = queued.literalInput,
-                            chatModelOverrideId = queued.modelOverrideId,
-                        ).toMessageNode(),
-                        tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
-                    )
-                }
-                val submittedBase = if (currentConversation.cliSession?.agentId == CliAgent.AGY) {
-                    val node = newConversation.messageNodes.last()
-                    val stamped = node.currentMessage.copy(
-                        parts = readAgyAttachments(newConversation, node.currentMessage),
-                        cliHistoryStatus = if (answer) node.currentMessage.cliHistoryStatus else "unsent",
-                    )
-                    newConversation.copy(messageNodes = newConversation.messageNodes.dropLast(1) +
-                        node.copy(messages = listOf(stamped)))
-                } else newConversation
-                val preparedUserNode = submittedBase.messageNodes.last()
-                val submittedTavernMetadata = submittedBase.tavernMetadata
-                val preparedAttachmentUrls = preparedUserNode.currentMessage.parts.localFileUrls()
-                val preparedAttachedDigest = if (target != null) messageContentDigest(preparedUserNode.currentMessage) else null
-                val preparedAttachedFiles = if (target != null) inputFiles(preparedUserNode.currentMessage.parts) else null
-                var sendLandedWithLaterBranch = false
-                var canDispatchModel = false
-                for (noticeAttempt in 0..2) {
-                    val baseForAttempt = if (noticeAttempt == 0) currentConversation else session.state.value
-                    val liveSettings = if (noticeAttempt == 0) settings else settingsStore.settingsFlow.value
-                    requirePreparedPrefix(baseForAttempt, liveSettings)
-                    val noticeDelivery = if (noticeAttempt < 2 && !cli && !freehand && !queued.literalInput) {
-                        backgroundShellManager?.let { manager ->
-                            try {
-                                val allowedIds = baseForAttempt.effectiveWorkspaceIds(liveSettings).mapTo(hashSetOf()) { it.toString() }
-                                val currentScope = if (baseForAttempt.workspaceCwdScoped) {
-                                    runCatching { me.rerere.workspace.WorkspaceFilesScope.normalize(baseForAttempt.workspaceCwd) }.getOrNull()
-                                } else null
-                                manager.preparePendingNoticesForDelivery(
-                                    conversation = baseForAttempt,
-                                    allowedWorkspaceIds = allowedIds,
-                                    currentFilesScope = currentScope,
-                                ).takeIf { it.hasChanges }?.let { batch -> manager to batch }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (prepErr: Exception) {
-                                Log.w(TAG, "Pre-send background notice preparation failed; sending user message without notices ($conversationId)", prepErr)
-                                addError(
-                                    IllegalStateException("后台任务通知暂未合入，已继续发送消息。"),
-                                    conversationId = conversationId,
-                                    affectsReply = false,
-                                )
-                                null
-                            }
-                        }
-                    } else null
-                    val deliveredNoticeNodeId = if (noticeDelivery?.second?.hasDeliverable == true) Uuid.random() else null
-                    val deliveredNoticeMessage = noticeDelivery?.second?.takeIf { it.hasDeliverable }?.let { batch ->
-                        UIMessage(
-                            role = MessageRole.USER,
-                            parts = batch.deliverable.map { it.part },
+                    ),
+                ).toMessageNode(),
+                tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
+            )
+        }
+
+        private suspend fun buildStandardConversation(
+            projected: Conversation,
+            assistant: Assistant,
+            overrideModel: Model?,
+            userMessageId: Uuid,
+        ): Conversation {
+            // 用户输入先过 USER_INPUT 正则再求宏，结果存进消息（宏求值有副作用：变量写进会话/设置）
+            val sent = preview?.sent ?: queued.processInput {
+                val model = overrideModel
+                    ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+                    ?: Model()
+                tavernInput.processSend(
+                    parts = content,
+                    assistant = assistant,
+                    settings = settings,
+                    model = model,
+                    conversationId = conversationId,
+                    metadata = currentConversation.tavernMetadata,
+                    variableOverrides = policy.variables,
+                    history = projected.currentMessages.afterContextClear(),
+                    ownMacros = RikkihubMacros.resolvers(context, settings, model, assistant),
+                    character = activeCharacterOf(currentConversation, settings),
+                    // 快捷指令原样发送，不掷骰
+                    dice = if (queued.literalInput) emptyList()
+                    else DiceRecord.selected(assistant, settings, currentConversation.diceIds),
+                )
+            }
+            sent.globalVariables?.let { updated ->
+                settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updated)) }
+            }
+            val processedContent = StewardRecord.attach(
+                attachFirstMessageFileSnapshot(
+                    importAttachmentsIntoScope(sent.parts, currentConversation, assistant),
+                    currentConversation, assistant,
+                ),
+                letters,
+            )
+            return currentConversation.copy(
+                messageNodes = currentConversation.messageNodes + UIMessage(
+                    id = userMessageId,
+                    createdAt = preview?.message?.createdAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                    role = MessageRole.USER,
+                    parts = processedContent,
+                    literalInput = queued.literalInput,
+                    chatModelOverrideId = queued.modelOverrideId,
+                ).toMessageNode(),
+                tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
+            )
+        }
+
+        private suspend fun prepareNoticeDelivery(
+            noticeAttempt: Int,
+            baseForAttempt: Conversation,
+            liveSettings: Settings,
+        ): Pair<BackgroundShellManager, PendingBackgroundNoticeBatch>? {
+            if (noticeAttempt >= 2 || cli || freehand || queued.literalInput) return null
+            val manager = backgroundShellManager ?: return null
+            return try {
+                val allowedIds = baseForAttempt.effectiveWorkspaceIds(liveSettings).mapTo(hashSetOf()) { it.toString() }
+                val currentScope = if (baseForAttempt.workspaceCwdScoped) {
+                    runCatching { me.rerere.workspace.WorkspaceFilesScope.normalize(baseForAttempt.workspaceCwd) }.getOrNull()
+                } else null
+                manager.preparePendingNoticesForDelivery(
+                    conversation = baseForAttempt,
+                    allowedWorkspaceIds = allowedIds,
+                    currentFilesScope = currentScope,
+                ).takeIf { it.hasChanges }?.let { batch -> manager to batch }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (prepErr: Exception) {
+                Log.w(TAG, "Pre-send background notice preparation failed; sending user message without notices ($conversationId)", prepErr)
+                addError(
+                    IllegalStateException("后台任务通知暂未合入，已继续发送消息。"),
+                    conversationId = conversationId,
+                    affectsReply = false,
+                )
+                null
+            }
+        }
+
+        private suspend fun buildCandidateAndTarget(
+            baseForWrite: Conversation,
+            appendedNodes: List<MessageNode>,
+            lockSettings: Settings,
+        ): Pair<Conversation, ChatSendStore.Target?> {
+            val target = initialTarget
+            val candidateW = baseForWrite
+                .copy(
+                    messageNodes = baseForWrite.messageNodes + appendedNodes,
+                    tavernMetadata = submittedTavernMetadata,
+                )
+                .fillModelSnapshots(lockSettings)
+                .projectForPersistence(transientReplyId = null)
+            val attached = if (target != null) {
+                requireSendTarget(session, target, null)
+                val attachedPrefixLen = (candidateW.messageNodes.size - 1).coerceAtLeast(0)
+                target.copy(
+                    attached = true,
+                    prefixLength = attachedPrefixLen,
+                    prefix = sendPrefix(candidateW, attachedPrefixLen),
+                    branch = candidateW.selectedBranch,
+                    attachedDigest = preparedAttachedDigest,
+                    attachedFiles = preparedAttachedFiles,
+                ).freezeSelection(candidateW)
+            } else null
+            return candidateW to attached
+        }
+
+        private suspend fun executePersistWrite(
+            candidateW: Conversation,
+            attached: ChatSendStore.Target?,
+            expectedExisting: Boolean,
+            freeze: Boolean,
+            txCommit: (suspend () -> Unit)?,
+        ): Conversation = when {
+            attached != null -> {
+                val revision = conversationRepo.attachQueuedMessage(
+                    candidateW,
+                    attached,
+                    expectedExisting = true,
+                    onTransactionCommit = txCommit,
+                )
+                candidateW.copy(revision = revision, newConversation = false)
+            }
+            queued.webOperation != null -> {
+                val revision = conversationRepo.persistConversationCas(
+                    candidateW,
+                    "web-send:${candidateW.id}:${queued.webOperation}",
+                    operationBeforeToken = queued.id.toString(),
+                    freezeUnwrittenSends = freeze,
+                    expectedExisting = expectedExisting,
+                    onTransactionCommit = txCommit,
+                )
+                candidateW.copy(revision = revision, newConversation = false)
+            }
+            expectedExisting -> conversationRepo.updateConversationWithSendReturning(
+                candidateW,
+                freezeUnwrittenSends = freeze,
+                expectedExisting = true,
+                onTransactionCommit = txCommit,
+            )
+            else -> conversationRepo.insertConversationReturning(
+                candidateW,
+                expectedExisting = false,
+                onTransactionCommit = txCommit,
+            )
+        }
+
+        private suspend fun verifyAfterPersistFailure(
+            currentAttempt: PendingSendWrite,
+            failure: Throwable,
+            lockSettings: Settings,
+        ): Pair<SendWriteResult.Committed, PendingSendWrite> {
+            val verified = withContext(NonCancellable) {
+                verifySendWrite(
+                    attempt = currentAttempt,
+                    failure = failure,
+                    canContinueInOriginalJob = ownsActiveSlot(),
+                )
+            }
+            return when (verified) {
+                is SendWriteResult.Committed -> {
+                    withContext(NonCancellable) {
+                        adoptCommittedSend(
+                            session = session,
+                            attempt = currentAttempt,
+                            result = verified,
+                            isOriginalJob = true,
+                            liveSettings = lockSettings,
                         )
                     }
-                    val deliveredNoticeNode = if (deliveredNoticeNodeId != null && deliveredNoticeMessage != null) {
-                        MessageNode(id = deliveredNoticeNodeId, messages = listOf(deliveredNoticeMessage), selectIndex = 0)
-                    } else null
-                    val appendedNodes = listOfNotNull(deliveredNoticeNode, preparedUserNode)
-                    var appliedExpiredTaskIds: Set<String> = emptySet()
-                    try {
-                        val (committedResult, committedAttempt) = session.withPersistence {
-                            val (livePair, metaPair) = synchronized(session) {
-                                val current = session.state.value
-                                // Strip active previews in the same monitor lock as capturing `liveBefore`
-                                // so concurrent preview updates or `clearTranslationField` cannot slip in between.
-                                (current to current.withoutInFlightTranslations(session)) to
-                                    (settingsStore.settingsFlow.value to session.translatingMessageIds.toSet())
-                            }
-                            val (liveBefore, liveStripped) = livePair
-                            val (lockSettings, liveTranslating) = metaPair
-                            requirePreparedPrefix(liveBefore, lockSettings, attemptBase = baseForAttempt)
-                            // Strip active previews ONCE from L before extracting candidate (never re-strip durable D).
-                            val liveClean = liveStripped.projectForPersistence(transientReplyId = null)
-                            val durableBefore = conversationRepo.managedTree(conversationId)
-                            val isNewRow: Boolean
-                            val writeBase: Conversation?
-                            if (durableBefore == null) {
-                                if (!currentConversation.newConversation || !liveBefore.newConversation || target != null) {
-                                    throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
-                                }
-                                isNewRow = true
-                                writeBase = null
-                            } else {
-                                if (durableBefore.deletedAt != null ||
-                                    !isHarmlessMetadataOnlyDiff(
-                                        base = sClean,
-                                        durable = durableBefore,
-                                        settings = lockSettings,
-                                        expectedWorkspaceIds = sWorkspaceIds,
-                                        expectedWorkspaceBindingId = sWorkspaceBindingId,
-                                        hasExpectedWorkspaceBinding = true,
-                                        expectedWorkspaceCwd = sWorkspaceCwd,
-                                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                                        expectedWorkspaceSelection = sWorkspaceSelection,
-                                    ) ||
-                                    !isHarmlessMetadataOnlyDiff(
-                                        base = liveClean,
-                                        durable = durableBefore,
-                                        settings = lockSettings,
-                                        expectedWorkspaceIds = sWorkspaceIds,
-                                        expectedWorkspaceBindingId = sWorkspaceBindingId,
-                                        hasExpectedWorkspaceBinding = true,
-                                        expectedWorkspaceCwd = sWorkspaceCwd,
-                                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                                        expectedWorkspaceSelection = sWorkspaceSelection,
-                                    )
-                                ) {
-                                    throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
-                                }
-                                isNewRow = false
-                                writeBase = durableBefore.projectForPersistence(transientReplyId = null)
-                            }
-
-                            suspend fun buildCandidateAndTarget(
-                                baseForWrite: Conversation,
-                            ): Pair<Conversation, ChatSendStore.Target?> {
-                                val candidateW = baseForWrite
-                                    .copy(
-                                        messageNodes = baseForWrite.messageNodes + appendedNodes,
-                                        tavernMetadata = submittedTavernMetadata,
-                                    )
-                                    .fillModelSnapshots(lockSettings)
-                                    .projectForPersistence(transientReplyId = null)
-                                val attached = if (target != null) {
-                                    requireSendTarget(session, target, null)
-                                    val attachedPrefixLen = (candidateW.messageNodes.size - 1).coerceAtLeast(0)
-                                    target.copy(
-                                        attached = true,
-                                        prefixLength = attachedPrefixLen,
-                                        prefix = sendPrefix(candidateW, attachedPrefixLen),
-                                        branch = candidateW.selectedBranch,
-                                        attachedDigest = preparedAttachedDigest,
-                                        attachedFiles = preparedAttachedFiles,
-                                    ).freezeSelection(candidateW)
-                                } else null
-                                return candidateW to attached
-                            }
-
-                            val initialWriteBaseConv = if (durableBefore != null) {
-                                mergeHarmlessMetadata(
-                                    base = liveClean,
-                                    candidate = liveClean,
-                                    durable = durableBefore,
-                                    translatingIds = liveTranslating,
-                                    preferDurableOnTranslationConflict = true,
-                                ).copy(revision = durableBefore.revision, newConversation = false)
-                            } else {
-                                liveClean
-                            }
-                            val (firstW, firstAttached) = buildCandidateAndTarget(initialWriteBaseConv)
-                            val freeze = target == null && conflictsQueuedSends(liveBefore, firstW)
-                            val txCommit: (suspend () -> Unit)? = noticeDelivery?.let { (manager, batch) ->
-                                {
-                                    appliedExpiredTaskIds = manager.commitNoticeDeliveryInTransaction(
-                                        batch,
-                                        deliveredNoticeMessage?.id,
-                                    )
-                                }
-                            }
-                            suspend fun executePersist(
-                                candidateW: Conversation,
-                                attached: ChatSendStore.Target?,
-                                expectedExisting: Boolean,
-                            ): Conversation = when {
-                                attached != null -> {
-                                    val revision = conversationRepo.attachQueuedMessage(
-                                        candidateW,
-                                        attached,
-                                        expectedExisting = true,
-                                        onTransactionCommit = txCommit,
-                                    )
-                                    candidateW.copy(revision = revision, newConversation = false)
-                                }
-                                queued.webOperation != null -> {
-                                    val revision = conversationRepo.persistConversationCas(
-                                        candidateW,
-                                        "web-send:${candidateW.id}:${queued.webOperation}",
-                                        operationBeforeToken = queued.id.toString(),
-                                        freezeUnwrittenSends = freeze,
-                                        expectedExisting = expectedExisting,
-                                        onTransactionCommit = txCommit,
-                                    )
-                                    candidateW.copy(revision = revision, newConversation = false)
-                                }
-                                expectedExisting -> conversationRepo.updateConversationWithSendReturning(
-                                    candidateW,
-                                    freezeUnwrittenSends = freeze,
-                                    expectedExisting = true,
-                                    onTransactionCommit = txCommit,
-                                )
-                                else -> conversationRepo.insertConversationReturning(
-                                    candidateW,
-                                    expectedExisting = false,
-                                    onTransactionCommit = txCommit,
-                                )
-                            }
-
-                            var currentAttempt = PendingSendWrite(
-                                queued = queued,
-                                isNewConversation = isNewRow,
-                                writeBase = writeBase,
-                                liveBeforeClean = liveClean,
-                                expectedCandidate = firstW,
-                                preparedUserNode = preparedUserNode,
-                                deliveredNoticeNode = deliveredNoticeNode,
-                                deliveredNoticeMessage = deliveredNoticeMessage,
-                                noticeDelivery = noticeDelivery,
-                                admittedTarget = target,
-                                candidateAttachedTarget = firstAttached,
-                                capturedSaving = saving,
-                                letters = letters,
-                                targetIdentity = currentConversation.assistantId to currentConversation.generation,
-                                preparedAttachmentUrls = preparedAttachmentUrls,
-                                expectedWorkspaceSelection = sWorkspaceSelection,
-                                expectedWorkspaceIds = sWorkspaceIds,
-                                expectedWorkspaceBindingId = sWorkspaceBindingId,
-                                expectedWorkspaceCwd = sWorkspaceCwd,
-                                expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                            )
-                            lastAttempt = currentAttempt
-
-                            suspend fun verifyAfterFailure(failure: Throwable): Pair<SendWriteResult.Committed, PendingSendWrite> {
-                                val verified = withContext(NonCancellable) {
-                                    verifySendWrite(
-                                        attempt = currentAttempt,
-                                        failure = failure,
-                                        canContinueInOriginalJob = ownsActiveSlot(),
-                                    )
-                                }
-                                return when (verified) {
-                                    is SendWriteResult.Committed -> {
-                                        withContext(NonCancellable) {
-                                            adoptCommittedSend(
-                                                session = session,
-                                                attempt = currentAttempt,
-                                                result = verified,
-                                                isOriginalJob = true,
-                                                liveSettings = lockSettings,
-                                            )
-                                        }
-                                        persistedSend = true
-                                        attachedTarget = currentAttempt.candidateAttachedTarget
-                                        lastCommittedResult = verified
-                                        sendLandedWithLaterBranch = verified.landedWithLaterBranch
-                                        canDispatchModel = verified.canDispatch && ownsActiveSlot()
-                                        if (failure is CancellationException) throw failure
-                                        verified to currentAttempt
-                                    }
-                                    SendWriteResult.Withdrawn -> {
-                                        throw SendWithdrawnException(currentAttempt)
-                                    }
-                                    SendWriteResult.Unwritten -> throw failure
-                                    is SendWriteResult.Uncertain -> throw WriteOutcomeUnknownException(
-                                        attempt = currentAttempt,
-                                        message = "Pre-send persistence outcome uncertain",
-                                        cause = verified.cause,
-                                    )
-                                }
-                            }
-
-                            // Keep try/catch strictly around Room persistence (never wrapping adoption or markDelivered).
-                            var persistedInRoom: Conversation? = null
-                            var alreadyAdoptedResult: Pair<SendWriteResult.Committed, PendingSendWrite>? = null
-                            try {
-                                persistedInRoom = executePersist(firstW, firstAttached, expectedExisting = !isNewRow)
-                            } catch (noticeConflict: NoticeDeliveryCasConflictException) {
-                                throw noticeConflict
-                            } catch (conflict: MutationConflictException) {
-                                if (conflict.message == "SEND_CANCELLED" ||
-                                    isNewRow ||
-                                    writeBase == null
-                                ) {
-                                    throw conflict
-                                }
-                                // At most one harmless-metadata rebase against durable row.
-                                val durableRebase = conversationRepo.managedTree(conversationId) ?: throw conflict
-                                if (durableRebase.deletedAt != null ||
-                                    !isHarmlessMetadataOnlyDiff(
-                                        base = writeBase,
-                                        durable = durableRebase,
-                                        settings = lockSettings,
-                                        expectedWorkspaceIds = sWorkspaceIds,
-                                        expectedWorkspaceBindingId = sWorkspaceBindingId,
-                                        hasExpectedWorkspaceBinding = true,
-                                        expectedWorkspaceCwd = sWorkspaceCwd,
-                                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
-                                        expectedWorkspaceSelection = sWorkspaceSelection,
-                                    )
-                                ) {
-                                    throw conflict
-                                }
-                                val rebasedBase = durableRebase.projectForPersistence(transientReplyId = null)
-                                val (rebasedW, rebasedAttached) = buildCandidateAndTarget(rebasedBase)
-                                currentAttempt = currentAttempt.copy(
-                                    writeBase = rebasedBase,
-                                    expectedCandidate = rebasedW,
-                                    candidateAttachedTarget = rebasedAttached,
-                                )
-                                lastAttempt = currentAttempt
-                                try {
-                                    persistedInRoom = executePersist(rebasedW, rebasedAttached, expectedExisting = true)
-                                } catch (noticeConflict: NoticeDeliveryCasConflictException) {
-                                    throw noticeConflict
-                                } catch (secondConflict: MutationConflictException) {
-                                    throw secondConflict
-                                } catch (secondFailure: Throwable) {
-                                    alreadyAdoptedResult = verifyAfterFailure(secondFailure)
-                                }
-                            } catch (failure: Throwable) {
-                                alreadyAdoptedResult = verifyAfterFailure(failure)
-                            }
-
-                            val resultPair: Pair<SendWriteResult.Committed, PendingSendWrite> = if (alreadyAdoptedResult != null) {
-                                alreadyAdoptedResult
-                            } else {
-                                val saved = checkNotNull(persistedInRoom)
-                                val postWriteSettings = settingsStore.settingsFlow.value
-                                val liveNow = session.state.value
-                                val slotAlive = ownsActiveSlot()
-                                val canContinueAfterSave = slotAlive &&
-                                    liveNow.generation == saved.generation &&
-                                    liveNow.assistantId == saved.assistantId &&
-                                    liveNow.replyEpoch == saved.replyEpoch &&
-                                    saved.effectiveWorkspaceIds(postWriteSettings) == sWorkspaceIds &&
-                                    saved.effectiveWorkspaceBindingId(postWriteSettings) == sWorkspaceBindingId &&
-                                    saved.workspaceSelection == sWorkspaceSelection &&
-                                    saved.workspaceCwd == sWorkspaceCwd &&
-                                    saved.workspaceCwdScoped == sWorkspaceCwdScoped
-                                val committed = SendWriteResult.Committed(
-                                    stored = saved,
-                                    canDispatch = canContinueAfterSave,
-                                    landedWithLaterBranch = false,
-                                    attachedPhase = currentAttempt.candidateAttachedTarget?.let {
-                                        if (it.answer) "ATTACHED" else "APPLIED"
-                                    },
-                                    attachedTargetMatches = true,
-                                )
-                                withContext(NonCancellable) {
-                                    adoptCommittedSend(
-                                        session = session,
-                                        attempt = currentAttempt,
-                                        result = committed,
-                                        isOriginalJob = true,
-                                        liveSettings = postWriteSettings,
-                                    )
-                                }
-                                persistedSend = true
-                                attachedTarget = currentAttempt.candidateAttachedTarget
-                                lastCommittedResult = committed
-                                sendLandedWithLaterBranch = false
-                                canDispatchModel = canContinueAfterSave
-                                committed to currentAttempt
-                            }
-                            if (freeze) freezeConflictingQueueInMemory(session)
-                            if (target == null && session.attachedSend.value != null) {
-                                refreshAttachedSend(session)
-                            }
-                            checkFilesDelete(resultPair.first.stored, liveBefore)
-                            revalidateCacheWarm(conversationId)
-                            resultPair
-                        }
-                        attachedTarget = committedAttempt.candidateAttachedTarget
-                        lastCommittedResult = committedResult
-                        sendLandedWithLaterBranch = committedResult.landedWithLaterBranch
-                        canDispatchModel = committedResult.canDispatch && ownsActiveSlot()
-                        // Non-critical post-processing runs OUTSIDE persistence CAS retry (idempotent markDelivered).
-                        committedAttempt.letters?.let {
-                            runCatching { boardSteward?.markDelivered(it, userMessageId) }
-                                .onFailure { err ->
-                                    if (err is CancellationException) throw err
-                                    Log.w(TAG, "markDelivered failed after committed send ($conversationId)", err)
-                                }
-                        }
-                        noticeDelivery?.let { (manager, batch) ->
-                            runCatching {
-                                manager.onNoticeDeliveryCommitted(batch, appliedExpiredTaskIds)
-                            }.onFailure { projErr ->
-                                if (projErr is CancellationException) throw projErr
-                                Log.w(TAG, "Pre-send notice projection update failed; rebuilding from DB ($conversationId)", projErr)
-                                runCatching { manager.syncConversationProjectionsFromDb(conversationId) }
-                                    .onFailure { syncErr ->
-                                        if (syncErr is CancellationException) throw syncErr
-                                        Log.w(TAG, "Pre-send notice projection DB rebuild failed ($conversationId)", syncErr)
-                                    }
-                            }
-                        }
-                        persistedSend = true
-                        break
-                    } catch (casConflict: NoticeDeliveryCasConflictException) {
-                        Log.i(TAG, "Pre-send background notice delivery CAS conflict (attempt=$noticeAttempt, $conversationId): ${casConflict.message}")
-                        if (noticeAttempt == 2) throw casConflict
-                        continue
-                    }
+                    persistedSend = true
+                    attachedTarget = currentAttempt.candidateAttachedTarget
+                    lastCommittedResult = verified
+                    sendLandedWithLaterBranch = verified.landedWithLaterBranch
+                    canDispatchModel = verified.canDispatch && ownsActiveSlot()
+                    if (failure is CancellationException) throw failure
+                    verified to currentAttempt
                 }
-                check(persistedSend) { "Send persistence did not complete" }
-                if (attachedTarget != null) {
-                    admitted = attachedTarget
+                SendWriteResult.Withdrawn -> {
+                    throw SendWithdrawnException(currentAttempt)
                 }
-                // Separate SEND publish eligibility from model continuation eligibility:
-                // answer=false (send-only) still publishes TurnOutcome.Published(SEND) when U landed on current tail.
-                val shouldPublishSendOutcome = !sendLandedWithLaterBranch && ownsActiveSlot()
-                if (shouldPublishSendOutcome) {
-                    synchronized(session) {
-                        val live = session.state.value
-                        if (live.assistantId == currentConversation.assistantId &&
-                            live.generation == currentConversation.generation &&
-                            live.messageNodes.any { it.id == preparedUserNode.id && it.currentMessage.id == userMessageId }
-                        ) {
-                            session.publishTurnOutcome(
-                                TurnOutcome.Published(
-                                    kind = TurnOutcomeKind.SEND,
-                                    operationId = queued.operation,
-                                    assistantId = currentConversation.assistantId,
-                                    generation = currentConversation.generation,
-                                    userNodeId = preparedUserNode.id,
-                                    userMessageId = userMessageId,
-                                    queueRunId = queued.queueRunId,
-                                ),
-                            )
-                        }
-                    }
-                } else {
-                    session.endTurnOutcome(
-                        TurnOutcomeKind.SEND,
-                        queued.operation,
-                        currentConversation.assistantId,
-                        currentConversation.generation,
+                SendWriteResult.Unwritten -> throw failure
+                is SendWriteResult.Uncertain -> throw WriteOutcomeUnknownException(
+                    attempt = currentAttempt,
+                    message = "Pre-send persistence outcome uncertain",
+                    cause = verified.cause,
+                )
+            }
+        }
+
+        private suspend fun persistSendAttemptLocked(
+            baseForAttempt: Conversation,
+            appendedNodes: List<MessageNode>,
+            deliveredNoticeNode: MessageNode?,
+            deliveredNoticeMessage: UIMessage?,
+            noticeDelivery: Pair<BackgroundShellManager, PendingBackgroundNoticeBatch>?,
+            onAppliedExpiredTaskIds: (Set<String>) -> Unit,
+        ): Pair<SendWriteResult.Committed, PendingSendWrite> {
+            val target = initialTarget
+            val (livePair, metaPair) = synchronized(session) {
+                val current = session.state.value
+                // Strip active previews in the same monitor lock as capturing `liveBefore`
+                // so concurrent preview updates or `clearTranslationField` cannot slip in between.
+                (current to current.withoutInFlightTranslations(session)) to
+                    (settingsStore.settingsFlow.value to session.translatingMessageIds.toSet())
+            }
+            val (liveBefore, liveStripped) = livePair
+            val (lockSettings, liveTranslating) = metaPair
+            requirePreparedPrefix(liveBefore, lockSettings, attemptBase = baseForAttempt)
+            // Strip active previews ONCE from L before extracting candidate (never re-strip durable D).
+            val liveClean = liveStripped.projectForPersistence(transientReplyId = null)
+            val durableBefore = conversationRepo.managedTree(conversationId)
+            val isNewRow: Boolean
+            val writeBase: Conversation?
+            if (durableBefore == null) {
+                if (!currentConversation.newConversation || !liveBefore.newConversation || target != null) {
+                    throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
+                }
+                isNewRow = true
+                writeBase = null
+            } else {
+                if (durableBefore.deletedAt != null ||
+                    !isHarmlessMetadataOnlyDiff(
+                        base = sClean,
+                        durable = durableBefore,
+                        settings = lockSettings,
+                        expectedWorkspaceIds = sWorkspaceIds,
+                        expectedWorkspaceBindingId = sWorkspaceBindingId,
+                        hasExpectedWorkspaceBinding = true,
+                        expectedWorkspaceCwd = sWorkspaceCwd,
+                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+                        expectedWorkspaceSelection = sWorkspaceSelection,
+                    ) ||
+                    !isHarmlessMetadataOnlyDiff(
+                        base = liveClean,
+                        durable = durableBefore,
+                        settings = lockSettings,
+                        expectedWorkspaceIds = sWorkspaceIds,
+                        expectedWorkspaceBindingId = sWorkspaceBindingId,
+                        hasExpectedWorkspaceBinding = true,
+                        expectedWorkspaceCwd = sWorkspaceCwd,
+                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+                        expectedWorkspaceSelection = sWorkspaceSelection,
+                    )
+                ) {
+                    throw MutationConflictException(context.getString(R.string.history_queue_branch_changed))
+                }
+                isNewRow = false
+                writeBase = durableBefore.projectForPersistence(transientReplyId = null)
+            }
+
+            val initialWriteBaseConv = if (durableBefore != null) {
+                mergeHarmlessMetadata(
+                    base = liveClean,
+                    candidate = liveClean,
+                    durable = durableBefore,
+                    translatingIds = liveTranslating,
+                    preferDurableOnTranslationConflict = true,
+                ).copy(revision = durableBefore.revision, newConversation = false)
+            } else {
+                liveClean
+            }
+            val (firstW, firstAttached) = buildCandidateAndTarget(initialWriteBaseConv, appendedNodes, lockSettings)
+            val freeze = target == null && conflictsQueuedSends(liveBefore, firstW)
+            val txCommit: (suspend () -> Unit)? = noticeDelivery?.let { (manager, batch) ->
+                {
+                    onAppliedExpiredTaskIds(
+                        manager.commitNoticeDeliveryInTransaction(
+                            batch,
+                            deliveredNoticeMessage?.id,
+                        )
                     )
                 }
+            }
 
-                // 开始补全
-                val canContinueModel = answer && canDispatchModel && ownsActiveSlot()
-                if (canContinueModel) {
-                    suspend fun complete() {
-                        val settingsAtDispatch = settingsStore.settingsSnapshot()
-                        requireWorkspace(session.state.value, settingsAtDispatch, queued.workspace)
-                        if (session.state.value.cliSession?.agentId == CliAgent.AGY &&
-                            queued.agyAuthGeneration != settingsAtDispatch.agyAuthGeneration
-                        ) throw MutationConflictException("WORKSPACE_CHANGED")
-                        if (cli) {
-                            handleCliMessageComplete(conversationId, previewTurn = prepared, draft = content, historyStamp = preview?.historyStamp)
-                        } else handleMessageComplete(conversationId, reusePreparedTurn = prepared, draft = content,
-                            siwcPermit = queued.siwcPermit, assisted = queued.literalInput, preparedFreehand = executor)
-                    }
-                    val attached = attachedTarget
-                    if (attached == null) complete() else {
-                        val dispatch = queuedDispatch(session, attached)
-                        activeDispatch = dispatch
-                        dispatchedAttached = true
-                        withContext(dispatch) { complete() }
-                    }
-                }
-                if (!answer || cli) session.discardMessageRun(queued.runId)
-                if (activeDispatch?.waitingForHistoryChoice == true) {
-                    queued.reply?.complete(null)
-                    return@launchGenerationJob
-                }
+            val initialAttempt = PendingSendWrite(
+                queued = queued,
+                isNewConversation = isNewRow,
+                writeBase = writeBase,
+                liveBeforeClean = liveClean,
+                expectedCandidate = firstW,
+                preparedUserNode = preparedUserNode,
+                deliveredNoticeNode = deliveredNoticeNode,
+                deliveredNoticeMessage = deliveredNoticeMessage,
+                noticeDelivery = noticeDelivery,
+                admittedTarget = target,
+                candidateAttachedTarget = firstAttached,
+                capturedSaving = saving,
+                letters = letters,
+                targetIdentity = currentConversation.assistantId to currentConversation.generation,
+                preparedAttachmentUrls = preparedAttachmentUrls,
+                expectedWorkspaceSelection = sWorkspaceSelection,
+                expectedWorkspaceIds = sWorkspaceIds,
+                expectedWorkspaceBindingId = sWorkspaceBindingId,
+                expectedWorkspaceCwd = sWorkspaceCwd,
+                expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+            )
+            lastAttempt = initialAttempt
 
-                queued.reply?.completeWith(runCatching {
-                    val messages = session.state.value.currentMessages
-                    check(!session.messageQueue.userPaused && (cli || activeDispatch?.attempted != false)) {
-                        context.getString(R.string.chat_page_voice_generation_failed)
-                    }
-                    check(messages.none { message -> message.parts.any { it is UIMessagePart.Tool && it.isPending } }) {
-                        context.getString(R.string.chat_page_voice_tool_approval)
-                    }
-                    val previousIds = currentConversation.currentMessages.map { it.id }.toSet()
-                    messages.filter { it.id !in previousIds && it.role == MessageRole.ASSISTANT }
-                        .joinToString("\n") { it.toText() }
-                })
-                // Voice owns playback, including when its observer has already left the page.
-                // The ordinary autoplay collector must not read a late voice reply again.
-                if (queued.reply == null) _generationDoneFlow.emit(conversationId)
-            } catch (e: Exception) {
-                session.discardMessageRun(queued.runId)
-                queued.reply?.completeExceptionally(e)
-                val isAttached = attachedTarget?.attached == true || admitted?.attached == true
-                if (saving != null && admitted == null) {
-                    if (e is CancellationException) throw e
-                    return@launchGenerationJob
+            val resultPair = executePersistWithRebase(
+                initialAttempt = initialAttempt,
+                appendedNodes = appendedNodes,
+                lockSettings = lockSettings,
+                freeze = freeze,
+                txCommit = txCommit,
+            )
+            if (freeze) freezeConflictingQueueInMemory(session)
+            if (target == null && session.attachedSend.value != null) {
+                refreshAttachedSend(session)
+            }
+            checkFilesDelete(resultPair.first.stored, liveBefore)
+            revalidateCacheWarm(conversationId)
+            return resultPair
+        }
+
+        private suspend fun executePersistWithRebase(
+            initialAttempt: PendingSendWrite,
+            appendedNodes: List<MessageNode>,
+            lockSettings: Settings,
+            freeze: Boolean,
+            txCommit: (suspend () -> Unit)?,
+        ): Pair<SendWriteResult.Committed, PendingSendWrite> {
+            var currentAttempt = initialAttempt
+            val isNewRow = initialAttempt.isNewConversation
+            val writeBase = initialAttempt.writeBase
+            // Keep try/catch strictly around Room persistence (never wrapping adoption or markDelivered).
+            var persistedInRoom: Conversation? = null
+            var alreadyAdoptedResult: Pair<SendWriteResult.Committed, PendingSendWrite>? = null
+            try {
+                persistedInRoom = executePersistWrite(
+                    candidateW = initialAttempt.expectedCandidate,
+                    attached = initialAttempt.candidateAttachedTarget,
+                    expectedExisting = !isNewRow,
+                    freeze = freeze,
+                    txCommit = txCommit,
+                )
+            } catch (noticeConflict: NoticeDeliveryCasConflictException) {
+                throw noticeConflict
+            } catch (conflict: MutationConflictException) {
+                if (conflict.message == "SEND_CANCELLED" ||
+                    isNewRow ||
+                    writeBase == null
+                ) {
+                    throw conflict
                 }
-                if (e is SendWithdrawnException) {
+                // At most one harmless-metadata rebase against durable row.
+                val durableRebase = conversationRepo.managedTree(conversationId) ?: throw conflict
+                if (durableRebase.deletedAt != null ||
+                    !isHarmlessMetadataOnlyDiff(
+                        base = writeBase,
+                        durable = durableRebase,
+                        settings = lockSettings,
+                        expectedWorkspaceIds = sWorkspaceIds,
+                        expectedWorkspaceBindingId = sWorkspaceBindingId,
+                        hasExpectedWorkspaceBinding = true,
+                        expectedWorkspaceCwd = sWorkspaceCwd,
+                        expectedWorkspaceCwdScoped = sWorkspaceCwdScoped,
+                        expectedWorkspaceSelection = sWorkspaceSelection,
+                    )
+                ) {
+                    throw conflict
+                }
+                val rebasedBase = durableRebase.projectForPersistence(transientReplyId = null)
+                val (rebasedW, rebasedAttached) = buildCandidateAndTarget(rebasedBase, appendedNodes, lockSettings)
+                currentAttempt = currentAttempt.copy(
+                    writeBase = rebasedBase,
+                    expectedCandidate = rebasedW,
+                    candidateAttachedTarget = rebasedAttached,
+                )
+                lastAttempt = currentAttempt
+                try {
+                    persistedInRoom = executePersistWrite(rebasedW, rebasedAttached, expectedExisting = true, freeze = freeze, txCommit = txCommit)
+                } catch (noticeConflict: NoticeDeliveryCasConflictException) {
+                    throw noticeConflict
+                } catch (secondConflict: MutationConflictException) {
+                    throw secondConflict
+                } catch (secondFailure: Throwable) {
+                    alreadyAdoptedResult = verifyAfterPersistFailure(currentAttempt, secondFailure, lockSettings)
+                }
+            } catch (failure: Throwable) {
+                alreadyAdoptedResult = verifyAfterPersistFailure(currentAttempt, failure, lockSettings)
+            }
+            return alreadyAdoptedResult ?: adoptDirectPersistResult(checkNotNull(persistedInRoom), currentAttempt)
+        }
+
+        private suspend fun adoptDirectPersistResult(
+            saved: Conversation,
+            currentAttempt: PendingSendWrite,
+        ): Pair<SendWriteResult.Committed, PendingSendWrite> {
+            val postWriteSettings = settingsStore.settingsFlow.value
+            val liveNow = session.state.value
+            val slotAlive = ownsActiveSlot()
+            val canContinueAfterSave = slotAlive &&
+                liveNow.generation == saved.generation &&
+                liveNow.assistantId == saved.assistantId &&
+                liveNow.replyEpoch == saved.replyEpoch &&
+                saved.effectiveWorkspaceIds(postWriteSettings) == sWorkspaceIds &&
+                saved.effectiveWorkspaceBindingId(postWriteSettings) == sWorkspaceBindingId &&
+                saved.workspaceSelection == sWorkspaceSelection &&
+                saved.workspaceCwd == sWorkspaceCwd &&
+                saved.workspaceCwdScoped == sWorkspaceCwdScoped
+            val committed = SendWriteResult.Committed(
+                stored = saved,
+                canDispatch = canContinueAfterSave,
+                landedWithLaterBranch = false,
+                attachedPhase = currentAttempt.candidateAttachedTarget?.let {
+                    if (it.answer) "ATTACHED" else "APPLIED"
+                },
+                attachedTargetMatches = true,
+            )
+            withContext(NonCancellable) {
+                adoptCommittedSend(
+                    session = session,
+                    attempt = currentAttempt,
+                    result = committed,
+                    isOriginalJob = true,
+                    liveSettings = postWriteSettings,
+                )
+            }
+            persistedSend = true
+            attachedTarget = currentAttempt.candidateAttachedTarget
+            lastCommittedResult = committed
+            sendLandedWithLaterBranch = false
+            canDispatchModel = canContinueAfterSave
+            return committed to currentAttempt
+        }
+
+        private suspend fun persistSendWithNotices() {
+            val userMessageId = queued.id
+            for (noticeAttempt in 0..2) {
+                val baseForAttempt = if (noticeAttempt == 0) currentConversation else session.state.value
+                val liveSettings = if (noticeAttempt == 0) settings else settingsStore.settingsFlow.value
+                requirePreparedPrefix(baseForAttempt, liveSettings)
+                val noticeDelivery = prepareNoticeDelivery(noticeAttempt, baseForAttempt, liveSettings)
+                val deliveredNoticeNodeId = if (noticeDelivery?.second?.hasDeliverable == true) Uuid.random() else null
+                val deliveredNoticeMessage = noticeDelivery?.second?.takeIf { it.hasDeliverable }?.let { batch ->
+                    UIMessage(
+                        role = MessageRole.USER,
+                        parts = batch.deliverable.map { it.part },
+                    )
+                }
+                val deliveredNoticeNode = if (deliveredNoticeNodeId != null && deliveredNoticeMessage != null) {
+                    MessageNode(id = deliveredNoticeNodeId, messages = listOf(deliveredNoticeMessage), selectIndex = 0)
+                } else null
+                val appendedNodes = listOfNotNull(deliveredNoticeNode, preparedUserNode)
+                var appliedExpiredTaskIds: Set<String> = emptySet()
+                try {
+                    val (committedResult, committedAttempt) = session.withPersistence {
+                        persistSendAttemptLocked(
+                            baseForAttempt = baseForAttempt,
+                            appendedNodes = appendedNodes,
+                            deliveredNoticeNode = deliveredNoticeNode,
+                            deliveredNoticeMessage = deliveredNoticeMessage,
+                            noticeDelivery = noticeDelivery,
+                            onAppliedExpiredTaskIds = { appliedExpiredTaskIds = it },
+                        )
+                    }
+                    attachedTarget = committedAttempt.candidateAttachedTarget
+                    lastCommittedResult = committedResult
+                    sendLandedWithLaterBranch = committedResult.landedWithLaterBranch
+                    canDispatchModel = committedResult.canDispatch && ownsActiveSlot()
+                    // Non-critical post-processing runs OUTSIDE persistence CAS retry (idempotent markDelivered).
+                    committedAttempt.letters?.let {
+                        runCatching { boardSteward?.markDelivered(it, userMessageId) }
+                            .onFailure { err ->
+                                if (err is CancellationException) throw err
+                                Log.w(TAG, "markDelivered failed after committed send ($conversationId)", err)
+                            }
+                    }
+                    noticeDelivery?.let { (manager, batch) ->
+                        runCatching {
+                            manager.onNoticeDeliveryCommitted(batch, appliedExpiredTaskIds)
+                        }.onFailure { projErr ->
+                            if (projErr is CancellationException) throw projErr
+                            Log.w(TAG, "Pre-send notice projection update failed; rebuilding from DB ($conversationId)", projErr)
+                            runCatching { manager.syncConversationProjectionsFromDb(conversationId) }
+                                .onFailure { syncErr ->
+                                    if (syncErr is CancellationException) throw syncErr
+                                    Log.w(TAG, "Pre-send notice projection DB rebuild failed ($conversationId)", syncErr)
+                                }
+                        }
+                    }
+                    persistedSend = true
+                    break
+                } catch (casConflict: NoticeDeliveryCasConflictException) {
+                    Log.i(TAG, "Pre-send background notice delivery CAS conflict (attempt=$noticeAttempt, $conversationId): ${casConflict.message}")
+                    if (noticeAttempt == 2) throw casConflict
+                    continue
+                }
+            }
+            check(persistedSend) { "Send persistence did not complete" }
+            if (attachedTarget != null) {
+                admitted = attachedTarget
+            }
+        }
+
+        private suspend fun publishSendOutcomeAndComplete() {
+            val userMessageId = queued.id
+            // Separate SEND publish eligibility from model continuation eligibility:
+            // answer=false (send-only) still publishes TurnOutcome.Published(SEND) when U landed on current tail.
+            val shouldPublishSendOutcome = !sendLandedWithLaterBranch && ownsActiveSlot()
+            if (shouldPublishSendOutcome) {
+                synchronized(session) {
+                    val live = session.state.value
+                    if (live.assistantId == currentConversation.assistantId &&
+                        live.generation == currentConversation.generation &&
+                        live.messageNodes.any { it.id == preparedUserNode.id && it.currentMessage.id == userMessageId }
+                    ) {
+                        session.publishTurnOutcome(
+                            TurnOutcome.Published(
+                                kind = TurnOutcomeKind.SEND,
+                                operationId = queued.operation,
+                                assistantId = currentConversation.assistantId,
+                                generation = currentConversation.generation,
+                                userNodeId = preparedUserNode.id,
+                                userMessageId = userMessageId,
+                                queueRunId = queued.queueRunId,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                session.endTurnOutcome(
+                    TurnOutcomeKind.SEND,
+                    queued.operation,
+                    currentConversation.assistantId,
+                    currentConversation.generation,
+                )
+            }
+
+            // 开始补全
+            val canContinueModel = answer && canDispatchModel && ownsActiveSlot()
+            if (canContinueModel) {
+                suspend fun complete() {
+                    val settingsAtDispatch = settingsStore.settingsSnapshot()
+                    requireWorkspace(session.state.value, settingsAtDispatch, queued.workspace)
+                    if (session.state.value.cliSession?.agentId == CliAgent.AGY &&
+                        queued.agyAuthGeneration != settingsAtDispatch.agyAuthGeneration
+                    ) throw MutationConflictException("WORKSPACE_CHANGED")
+                    if (cli) {
+                        handleCliMessageComplete(conversationId, previewTurn = prepared, draft = content, historyStamp = preview?.historyStamp)
+                    } else handleMessageComplete(conversationId, reusePreparedTurn = prepared, draft = content,
+                        siwcPermit = queued.siwcPermit, assisted = queued.literalInput, preparedFreehand = executor)
+                }
+                val attached = attachedTarget
+                if (attached == null) complete() else {
+                    val dispatch = queuedDispatch(session, attached)
+                    activeDispatch = dispatch
+                    dispatchedAttached = true
+                    withContext(dispatch) { complete() }
+                }
+            }
+            if (!answer || cli) session.discardMessageRun(queued.runId)
+            if (activeDispatch?.waitingForHistoryChoice == true) {
+                queued.reply?.complete(null)
+                return
+            }
+
+            queued.reply?.completeWith(runCatching {
+                val messages = session.state.value.currentMessages
+                check(!session.messageQueue.userPaused && (cli || activeDispatch?.attempted != false)) {
+                    context.getString(R.string.chat_page_voice_generation_failed)
+                }
+                check(messages.none { message -> message.parts.any { it is UIMessagePart.Tool && it.isPending } }) {
+                    context.getString(R.string.chat_page_voice_tool_approval)
+                }
+                val previousIds = currentConversation.currentMessages.map { it.id }.toSet()
+                messages.filter { it.id !in previousIds && it.role == MessageRole.ASSISTANT }
+                    .joinToString("\n") { it.toText() }
+            })
+            // Voice owns playback, including when its observer has already left the page.
+            // The ordinary autoplay collector must not read a late voice reply again.
+            if (queued.reply == null) _generationDoneFlow.emit(conversationId)
+        }
+
+        suspend fun handleFailure(e: Exception) {
+            session.discardMessageRun(queued.runId)
+            queued.reply?.completeExceptionally(e)
+            val isAttached = attachedTarget?.attached == true || admitted?.attached == true
+            if (saving != null && admitted == null) {
+                if (e is CancellationException) throw e
+                return
+            }
+            if (e is SendWithdrawnException) {
+                sendWithdrawn.set(true)
+                settleWithdrawnSendLocked(session, e.attempt)
+                return
+            }
+            if (e is MutationConflictException && !isAttached && !persistedSend) {
+                val store = conversationRepo.chatSends
+                val operation = queued.webOperation ?: queued.id
+                val receipt = runCatching { store.receipt(store.key(conversationId, operation)) }.getOrNull()
+                val cancelledVersionMatch = e.message == "SEND_CANCELLED" || (
+                    receipt?.phase == "CANCELLED" &&
+                        (admitted == null || receipt.beforeToken == queued.queueRunId.toString()) &&
+                        (receipt.beforeToken.isEmpty() || receipt.beforeToken == queued.queueRunId.toString())
+                    )
+                if (cancelledVersionMatch) {
                     sendWithdrawn.set(true)
-                    settleWithdrawnSendLocked(session, e.attempt)
-                    return@launchGenerationJob
-                }
-                if (e is MutationConflictException && !isAttached && !persistedSend) {
-                    val store = conversationRepo.chatSends
-                    val operation = queued.webOperation ?: queued.id
-                    val receipt = runCatching { store.receipt(store.key(conversationId, operation)) }.getOrNull()
-                    val cancelledVersionMatch = e.message == "SEND_CANCELLED" || (
-                        receipt?.phase == "CANCELLED" &&
-                            (admitted == null || receipt.beforeToken == queued.queueRunId.toString()) &&
-                            (receipt.beforeToken.isEmpty() || receipt.beforeToken == queued.queueRunId.toString())
-                        )
-                    if (cancelledVersionMatch) {
-                        sendWithdrawn.set(true)
-                        synchronized(session) {
-                            if (session.submittingMessage?.id == queued.id &&
-                                session.submittingMessage?.queueRunId == queued.queueRunId
-                            ) {
-                                session.submittingMessage = null
-                            }
-                            if (saving != null) session.queuedSends.remove(queued.id, saving)
-                            else session.queuedSends.remove(queued.id)
-                            session.messageQueue.remove(queued.id, queued.queueRunId)
-                            session.endTurnOutcome(TurnOutcomeKind.SEND, queued.operation)
-                        }
-                        queued.parts.localFileUrls().mapNotNull(::extractUploadRelativePath).forEach {
-                            filesManager.attachmentLeases.track(it)
-                        }
-                        return@launchGenerationJob
-                    }
-                }
-                if (e is WriteOutcomeUnknownException) {
-                    sendWriteUncertain = true
-                    // Do NOT endTurnOutcome(SEND) here: if later reconciliation proves Unwritten,
-                    // user resuming the same queued item must still publish TurnOutcome.Published(SEND).
-                    synchronized(session) {
-                        session.pendingSendWrite = e.attempt
-                        if (session.messageQueue.state.value.messages.none { it.id == queued.id }) {
-                            session.messageQueue.returnToFront(queued)
-                        }
-                        session.messageQueue.holdForChoice { it.id == queued.id && it.queueRunId == queued.queueRunId }
-                        if (session.submittingMessage?.id == queued.id) {
-                            session.submittingMessage = null
-                        }
-                    }
-                    addError(
-                        IllegalStateException("发送结果暂时无法确认，原消息已保留", e.cause ?: e),
-                        conversationId,
-                        title = context.getString(R.string.error_title_send_message),
-                    )
-                    return@launchGenerationJob
-                }
-                if (persistedSend) {
-                    if (e is CancellationException) throw e
-                    addError(e, conversationId, title = context.getString(R.string.error_title_send_message),
-                        retryAnchor = attachedTarget?.takeIf { it.attached }?.id)
-                    return@launchGenerationJob
-                }
-                if (e is QueuedSendWithdrawn) {
-                    // Withdrawing caller owns queue/attached resolution; never re-queue directly here.
-                    throw e
-                }
-                if (e is CancellationException && isAttached) throw e
-                if (!isAttached) {
-                    val settingsNow = settingsStore.settingsFlow.value
-                    val moved = !queued.matchesPermissions(session.state.value, settingsNow, runtimeGate::queuedCommandEpoch) ||
-                        queued.workspace?.matchesWorkspace(session.state.value, settingsNow) == false ||
-                        session.state.value.cliSession?.agentId == CliAgent.AGY && queued.agyAuthGeneration != settingsNow.agyAuthGeneration
                     synchronized(session) {
                         if (session.submittingMessage?.id == queued.id &&
-                            session.messageQueue.state.value.messages.none { it.id == queued.id }
+                            session.submittingMessage?.queueRunId == queued.queueRunId
                         ) {
-                            session.messageQueue.returnToFront(queued)
-                        }
-                        if (moved) {
-                            holdQueuedWorkspace(session, queued)
-                        } else if (session.state.value.cliSession?.agentId != CliAgent.AGY) {
-                            session.messageQueue.pause()
-                        } else if (session.messageQueue.state.value.messages.firstOrNull()?.id == queued.id) {
-                            session.messageQueue.holdForChoice { it.id == queued.id && it.queueRunId == queued.queueRunId }
-                        }
-                        if (session.submittingMessage?.id == queued.id) {
                             session.submittingMessage = null
                         }
+                        if (saving != null) session.queuedSends.remove(queued.id, saving)
+                        else session.queuedSends.remove(queued.id)
+                        session.messageQueue.remove(queued.id, queued.queueRunId)
+                        session.endTurnOutcome(TurnOutcomeKind.SEND, queued.operation)
+                    }
+                    queued.parts.localFileUrls().mapNotNull(::extractUploadRelativePath).forEach {
+                        filesManager.attachmentLeases.track(it)
+                    }
+                    return
+                }
+            }
+            if (e is WriteOutcomeUnknownException) {
+                sendWriteUncertain = true
+                // Do NOT endTurnOutcome(SEND) here: if later reconciliation proves Unwritten,
+                // user resuming the same queued item must still publish TurnOutcome.Published(SEND).
+                synchronized(session) {
+                    session.pendingSendWrite = e.attempt
+                    if (session.messageQueue.state.value.messages.none { it.id == queued.id }) {
+                        session.messageQueue.returnToFront(queued)
+                    }
+                    session.messageQueue.holdForChoice { it.id == queued.id && it.queueRunId == queued.queueRunId }
+                    if (session.submittingMessage?.id == queued.id) {
+                        session.submittingMessage = null
                     }
                 }
+                addError(
+                    IllegalStateException("发送结果暂时无法确认，原消息已保留", e.cause ?: e),
+                    conversationId,
+                    title = context.resources.getString(R.string.error_title_send_message),
+                )
+                return
+            }
+            if (persistedSend) {
                 if (e is CancellationException) throw e
-                addError(e, conversationId, title = context.getString(R.string.error_title_send_message),
-                    retryAnchor = admitted?.takeIf { it.attached }?.id)
-            } finally {
-                val confirmedAttached = attachedTarget
-                when {
-                    confirmedAttached != null && dispatchedAttached -> {
-                        settleAttachedDispatch(session, confirmedAttached, activeDispatch)
+                addError(e, conversationId, title = context.resources.getString(R.string.error_title_send_message),
+                    retryAnchor = attachedTarget?.takeIf { it.attached }?.id)
+                return
+            }
+            if (e is QueuedSendWithdrawn) {
+                // Withdrawing caller owns queue/attached resolution; never re-queue directly here.
+                throw e
+            }
+            if (e is CancellationException && isAttached) throw e
+            if (!isAttached) {
+                val settingsNow = settingsStore.settingsFlow.value
+                val moved = !queued.matchesPermissions(session.state.value, settingsNow, runtimeGate::queuedCommandEpoch) ||
+                    queued.workspace?.matchesWorkspace(session.state.value, settingsNow) == false ||
+                    session.state.value.cliSession?.agentId == CliAgent.AGY && queued.agyAuthGeneration != settingsNow.agyAuthGeneration
+                synchronized(session) {
+                    if (session.submittingMessage?.id == queued.id &&
+                        session.messageQueue.state.value.messages.none { it.id == queued.id }
+                    ) {
+                        session.messageQueue.returnToFront(queued)
                     }
-                    confirmedAttached != null && persistedSend -> {
-                        withContext(NonCancellable) {
-                            settleCommittedAttachedSend(session, confirmedAttached, lastCommittedResult)
-                            synchronized(session) {
-                                if (session.inFlightAttachedId == confirmedAttached.id) {
-                                    session.inFlightAttachedId = null
-                                }
+                    if (moved) {
+                        holdQueuedWorkspace(session, queued)
+                    } else if (session.state.value.cliSession?.agentId != CliAgent.AGY) {
+                        session.messageQueue.pause()
+                    } else if (session.messageQueue.state.value.messages.firstOrNull()?.id == queued.id) {
+                        session.messageQueue.holdForChoice { it.id == queued.id && it.queueRunId == queued.queueRunId }
+                    }
+                    if (session.submittingMessage?.id == queued.id) {
+                        session.submittingMessage = null
+                    }
+                }
+            }
+            if (e is CancellationException) throw e
+            addError(e, conversationId, title = context.resources.getString(R.string.error_title_send_message),
+                retryAnchor = admitted?.takeIf { it.attached }?.id)
+        }
+
+        suspend fun settleFinally() {
+            val confirmedAttached = attachedTarget
+            val admittedNow = admitted
+            when {
+                confirmedAttached != null && dispatchedAttached -> {
+                    settleAttachedDispatch(session, confirmedAttached, activeDispatch)
+                }
+                confirmedAttached != null && persistedSend -> {
+                    withContext(NonCancellable) {
+                        settleCommittedAttachedSend(session, confirmedAttached, lastCommittedResult)
+                        synchronized(session) {
+                            if (session.inFlightAttachedId == confirmedAttached.id) {
+                                session.inFlightAttachedId = null
                             }
                         }
                     }
-                    admitted != null && !sendWriteUncertain && !persistedSend && !sendWithdrawn.get() && activeDispatch?.confirmedInDb != true -> {
-                        withContext(NonCancellable) {
-                            val held = runCatching {
-                                conversationRepo.chatSends.holdUnattached(session.id, admitted)
-                            }.onFailure { failure ->
-                                addError(failure, conversationId, title = context.getString(R.string.cli_history_status_uncertain))
+                }
+                admittedNow != null && !sendWriteUncertain && !persistedSend && !sendWithdrawn.get() && activeDispatch?.confirmedInDb != true -> {
+                    withContext(NonCancellable) {
+                        val held = runCatching {
+                            conversationRepo.chatSends.holdUnattached(session.id, admittedNow)
+                        }.onFailure { failure ->
+                            addError(failure, conversationId, title = context.getString(R.string.cli_history_status_uncertain))
+                        }.getOrNull()
+                        if (held != true) {
+                            // re-inspect when holdUnattached returns false or fails.
+                            val inspect = runCatching {
+                                conversationRepo.chatSends.inspectSendState(session.id, queued.operation)
                             }.getOrNull()
-                            if (held != true) {
-                                // re-inspect when holdUnattached returns false or fails.
-                                val inspect = runCatching {
-                                    conversationRepo.chatSends.inspectSendState(session.id, queued.operation)
-                                }.getOrNull()
-                                val receipt = inspect?.chatReceipt
-                                val sameQ = receipt?.beforeToken == queued.queueRunId.toString()
-                                when {
-                                    receipt?.phase == "CANCELLED" && sameQ && !inspect.hasAttachedInput -> {
-                                        sendWithdrawn.set(true)
-                                        synchronized(session) {
-                                            if (session.submittingMessage?.id == queued.id &&
-                                                session.submittingMessage?.queueRunId == queued.queueRunId
-                                            ) {
-                                                session.submittingMessage = null
-                                            }
-                                            if (saving != null) session.queuedSends.remove(queued.id, saving)
-                                            else session.queuedSends.remove(queued.id)
-                                            session.messageQueue.remove(queued.id, queued.queueRunId)
-                                            session.endTurnOutcome(TurnOutcomeKind.SEND, queued.operation)
+                            val receipt = inspect?.chatReceipt
+                            val sameQ = receipt?.beforeToken == queued.queueRunId.toString()
+                            when {
+                                receipt?.phase == "CANCELLED" && sameQ && !inspect.hasAttachedInput -> {
+                                    sendWithdrawn.set(true)
+                                    synchronized(session) {
+                                        if (session.submittingMessage?.id == queued.id &&
+                                            session.submittingMessage?.queueRunId == queued.queueRunId
+                                        ) {
+                                            session.submittingMessage = null
                                         }
-                                        queued.parts.localFileUrls().mapNotNull(::extractUploadRelativePath).forEach {
-                                            filesManager.attachmentLeases.track(it)
-                                        }
+                                        if (saving != null) session.queuedSends.remove(queued.id, saving)
+                                        else session.queuedSends.remove(queued.id)
+                                        session.messageQueue.remove(queued.id, queued.queueRunId)
+                                        session.endTurnOutcome(TurnOutcomeKind.SEND, queued.operation)
                                     }
-                                    receipt?.phase == "HELD" && sameQ && !inspect.hasAttachedInput -> Unit
-                                    else -> {
-                                        // Raced to ATTACHED/WRITING or DB unreadable: protect under pendingSendWrite if available.
-                                        lastAttempt?.let { fallbackAttempt ->
-                                            synchronized(session) {
-                                                if (session.pendingSendWrite == null) {
-                                                    session.pendingSendWrite = fallbackAttempt
-                                                }
-                                                if (session.messageQueue.state.value.messages.none { it.id == queued.id }) {
-                                                    session.messageQueue.returnToFront(queued)
-                                                }
-                                                session.messageQueue.holdForChoice {
-                                                    it.id == queued.id && it.queueRunId == queued.queueRunId
-                                                }
+                                    queued.parts.localFileUrls().mapNotNull(::extractUploadRelativePath).forEach {
+                                        filesManager.attachmentLeases.track(it)
+                                    }
+                                }
+                                receipt?.phase == "HELD" && sameQ && !inspect.hasAttachedInput -> Unit
+                                else -> {
+                                    // Raced to ATTACHED/WRITING or DB unreadable: protect under pendingSendWrite if available.
+                                    lastAttempt?.let { fallbackAttempt ->
+                                        synchronized(session) {
+                                            if (session.pendingSendWrite == null) {
+                                                session.pendingSendWrite = fallbackAttempt
+                                            }
+                                            if (session.messageQueue.state.value.messages.none { it.id == queued.id }) {
+                                                session.messageQueue.returnToFront(queued)
+                                            }
+                                            session.messageQueue.holdForChoice {
+                                                it.id == queued.id && it.queueRunId == queued.queueRunId
                                             }
                                         }
                                     }
@@ -7203,8 +7405,8 @@ class ChatService(
                 }
             }
         }
-        slotJob = job
-        job.invokeOnCompletion { cause ->
+
+        fun onJobCompleted(cause: Throwable?) {
             if (cause != null) queued.reply?.completeExceptionally(cause)
             val shouldReconcilePending = synchronized(session) {
                 val hasPendingForQueued = session.pendingSendWrite?.queued?.id == queued.id
@@ -7237,8 +7439,6 @@ class ChatService(
                 schedulePendingSendReconcile(session, notifyUser = false)
             }
         }
-        session.setJob(job)
-        return job
     }
 
     /**
@@ -8043,7 +8243,7 @@ class ChatService(
             val operations = activeRegenerations[session.id]?.requests.orEmpty()
             if (replacement == null && complete && operations.isNotEmpty()) {
                 adoptDurableVersion(session.id, conversationRepo.updateConversationWithSend(
-                    finished.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                    finished.projectForPersistence(session),
                     agyOperations = operations, confirmedSend = confirmedSend,
                 ))
             } else persistConversationSnapshot(finished, confirmedSend = confirmedSend)
@@ -8066,14 +8266,14 @@ class ChatService(
         val operations = activeRegenerations[session.id]?.requests.orEmpty()
         val published = if (plan != null) {
             conversationRepo.commitReplyChange(
-                plan, candidate.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                plan, candidate.projectForPersistence(session),
                 agyOperations = operations,
                 confirmedSend = confirmedSend, invalidatedAttachedIds = replacement.invalidatedAttachedIds,
             )
         } else {
             val linear = replacement.original.withAgyReply(replacement.input.size, candidate)
             val version = conversationRepo.updateConversationWithSend(
-                linear.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                linear.projectForPersistence(session),
                 agyOperations = operations, confirmedSend = confirmedSend,
                 invalidatedAttachedIds = replacement.invalidatedAttachedIds,
             )
@@ -9324,6 +9524,64 @@ class ChatService(
         val order: Int = 0,
     )
 
+    private data class ProvisionalSlotRollback(
+        val attemptId: Uuid,
+        val nodeId: Uuid,
+        val consumedReplacement: AttemptReplacement?,
+        val previousTrackedNodeId: Uuid?,
+        val previousTrackedSelectedId: Uuid?,
+        val previousLastBodyId: Uuid?,
+        val previousLastGeneratedReplyId: Uuid?,
+        val previousHistoricalNodeId: Uuid?,
+        val previousHistoricalMsgId: Uuid?,
+        val previousReplyMessageId: Uuid?,
+        val previousMessage: UIMessage? = null,
+        val previousSelectIndex: Int? = null,
+        val wasInPublishedCandidates: Boolean = false,
+        val previousBoundNodeIdInMap: Uuid? = null,
+        val wasInReplyPlanAttempts: Boolean = false,
+    )
+
+    private sealed interface RegisterOutcome {
+        data class Published(
+            val message: UIMessage,
+            val nodeId: Uuid,
+            val skipCheckpointForAmbiguousThinkPrefix: Boolean = false,
+        ) : RegisterOutcome
+
+        data class UnpublishedBodyless(
+            val rolledBackDurable: Boolean = false,
+        ) : RegisterOutcome
+
+        data class Rejected(val reason: String) : RegisterOutcome
+    }
+
+    private data class PendingManagedContinuationTruncation(
+        val draftId: Uuid,
+        val boundNodeId: Uuid?,
+        val stopReason: MessageStopReason = MessageStopReason.MAX_TOKENS,
+    )
+
+    private class ReplyRequest(
+        val id: String,
+        val baseId: Uuid,
+        val stepBase: Uuid?,
+        val previousUsage: TokenUsage?,
+        val publicPrefixSize: Int,
+        val segmentGeneration: Long,
+    ) {
+        val published = linkedMapOf<Uuid, Uuid>()
+        val durablyCheckpointedIds = hashSetOf<Uuid>()
+        var expected: Uuid = baseId
+        var lastBodyId: Uuid? = null
+        var pendingReplacement: AttemptReplacement? = null
+        var pendingWorkRunReplacement: Pair<AttemptReplacement, Uuid>? = null
+        var provisionalRollback: ProvisionalSlotRollback? = null
+        var settledPublished: Boolean = false
+        var closed: Boolean = false
+        val sealedIds = hashSetOf<Uuid>()
+    }
+
     private data class GenerationStepInputFact(
         val inputEndMessageId: Uuid?,
         val effectiveBoundaryMessageId: Uuid?,
@@ -9351,46 +9609,125 @@ class ChatService(
         preloadedSnapshot: me.rerere.rikkihub.data.board.WorkLedger.MainHistorySnapshot? = null,
         historyAlreadyLoaded: Boolean = false,
     ) {
-        val session = getOrCreateSession(conversationId)
-        val streamJob = session.getJob()
-        val completedTools = GenerationLoop.CompletedTools()
-        val cancelledRetainedReply = AtomicReference<CancelledRetainedReply?>(null)
-        val stepInputFact = AtomicReference<GenerationStepInputFact?>(null)
-        val persistenceAbortReason = AtomicReference<Throwable?>(null)
-        val effectiveApprovedSlots: Set<Int>? = approvedSlots ?: if (approvedMessageId != null) null else emptySet()
-        var generationBase: Conversation? = null
-        val workRun = currentCoroutineContext()[WorkRun]
-        val agyDispatch = currentCoroutineContext()[AgyDispatch] ?: AgyDispatch()
-        val previousOverflow = synchronized(session) { session.lastOverflowFailure }
-        val run = session.activeMessageRun
-        val recovery = run?.recovery ?: currentCoroutineContext()[ChatRequestRecovery]
-        val runId = run?.runId
-        val modelOverrideId = if (workRun?.resuming == true) workRun.target.model?.let(Uuid::parse)
+        val ctx = currentCoroutineContext()
+        ApiSegmentRun(
+            conversationId = conversationId,
+            messageRange = messageRange,
+            generationType = generationType,
+            reusePreparedTurn = reusePreparedTurn,
+            dryRunTurnPreparation = dryRunTurnPreparation,
+            revision = revision,
+            draft = draft,
+            siwcPermit = siwcPermit,
+            approvedMessageId = approvedMessageId,
+            approvedSlots = approvedSlots,
+            freehandWorkspace = freehandWorkspace,
+            preparedFreehand = preparedFreehand,
+            historicalRecoveryTarget = historicalRecoveryTarget,
+            excludedTailNodeId = excludedTailNodeId,
+            preloadedSnapshot = preloadedSnapshot,
+            historyAlreadyLoaded = historyAlreadyLoaded,
+            workRun = ctx[WorkRun],
+            agyDispatch = ctx[AgyDispatch] ?: AgyDispatch(),
+            contextRecovery = ctx[ChatRequestRecovery],
+        ).run()
+    }
+
+    private inner class ApiSegmentRun(
+        private val conversationId: Uuid,
+        private val messageRange: ClosedRange<Int>?,
+        private val generationType: GenerationType,
+        private val reusePreparedTurn: PreparedTurn?,
+        private val dryRunTurnPreparation: Boolean,
+        private val revision: RevisionRequest?,
+        private val draft: List<UIMessagePart>?,
+        private val siwcPermit: SiwcPermit?,
+        private val approvedMessageId: Uuid?,
+        approvedSlots: Set<Int>?,
+        private val freehandWorkspace: WorkspaceEntity?,
+        private val preparedFreehand: FreehandBashExecutor?,
+        private val historicalRecoveryTarget: HistoricalCandidateTarget?,
+        private val excludedTailNodeId: Uuid?,
+        private val preloadedSnapshot: me.rerere.rikkihub.data.board.WorkLedger.MainHistorySnapshot?,
+        private val historyAlreadyLoaded: Boolean,
+        private val workRun: WorkRun?,
+        private val agyDispatch: AgyDispatch,
+        contextRecovery: ChatRequestRecovery?,
+    ) {
+        private val session = getOrCreateSession(conversationId)
+        private val streamJob = session.getJob()
+        private val completedTools = GenerationLoop.CompletedTools()
+        private val cancelledRetainedReply = AtomicReference<CancelledRetainedReply?>(null)
+        private val stepInputFact = AtomicReference<GenerationStepInputFact?>(null)
+        private val persistenceAbortReason = AtomicReference<Throwable?>(null)
+        private val effectiveApprovedSlots: Set<Int>? = approvedSlots ?: if (approvedMessageId != null) null else emptySet()
+        private var generationBase: Conversation? = null
+        private val previousOverflow = synchronized(session) { session.lastOverflowFailure }
+        private val run = session.activeMessageRun
+        private val recovery = run?.recovery ?: contextRecovery
+        private val runId = run?.runId
+        private val modelOverrideId = if (workRun?.resuming == true) workRun.target.model?.let(Uuid::parse)
             else if (run != null) run.modelOverrideId else session.modelOverrideId
-        var generationEnd: GenerationChunk.GenerationEnd.Reason? = null
-        var approvalEndMessageId: Uuid? = null
-        var requestNodes = emptyList<MessageNode>()
-        var effectiveInputNodes = emptyList<MessageNode>()
-        var historicalRegenerate = false
-        var historicalTail: Pair<Uuid, Uuid>? = null
-        var originalRangeEndNode: MessageNode? = null
-        var originalNextNode: MessageNode? = null
-        var originalTargetSelectedMessageId: Uuid? = historicalRecoveryTarget?.originalSelectedMessageId
-        var generatedHistoricalCandidateNodeId: Uuid? = historicalRecoveryTarget?.targetNodeId
-        var generatedHistoricalCandidateMsgId: Uuid? = historicalRecoveryTarget?.targetMessageId
-        val publishedCandidateAttemptIds = LinkedHashSet<Uuid>().apply {
+        private var generationEnd: GenerationChunk.GenerationEnd.Reason? = null
+        private var approvalEndMessageId: Uuid? = null
+        private var requestNodes = emptyList<MessageNode>()
+        private var effectiveInputNodes = emptyList<MessageNode>()
+        private var historicalRegenerate = false
+        private var historicalTail: Pair<Uuid, Uuid>? = null
+        private var originalRangeEndNode: MessageNode? = null
+        private var originalNextNode: MessageNode? = null
+        private var originalTargetSelectedMessageId: Uuid? = historicalRecoveryTarget?.originalSelectedMessageId
+        private var generatedHistoricalCandidateNodeId: Uuid? = historicalRecoveryTarget?.targetNodeId
+        private var generatedHistoricalCandidateMsgId: Uuid? = historicalRecoveryTarget?.targetMessageId
+        private val publishedCandidateAttemptIds = LinkedHashSet<Uuid>().apply {
             historicalRecoveryTarget?.targetMessageId?.let(::add)
         }
-        val publishedNodeIdsByAttempt = HashMap<Uuid, Uuid>().apply {
+        private val publishedNodeIdsByAttempt = HashMap<Uuid, Uuid>().apply {
             if (historicalRecoveryTarget != null) {
                 put(historicalRecoveryTarget.targetMessageId, historicalRecoveryTarget.targetNodeId)
             }
         }
-        var attemptSequence = 0
-        val attemptReplacements = mutableMapOf<Uuid, AttemptReplacement>()
-        fun rootAttemptIdLocked(id: Uuid): Uuid = attemptReplacements[id]?.rootId ?: id
-        fun hasStepBaseReplacementLocked(id: Uuid): Boolean = attemptReplacements[id]?.hasStepBase == true
-        fun isForwardReplacementLocked(currentSelectedId: Uuid, incomingId: Uuid): Boolean {
+        private var attemptSequence = 0
+        private val attemptReplacements = mutableMapOf<Uuid, AttemptReplacement>()
+        private var trackedReplyNodeId: Uuid? = null
+        private var trackedExpectedSelectedId: Uuid? = null
+        private var verifiedPublicSlots: Map<Pair<Uuid, Int>, List<UIMessagePart>> = emptyMap()
+        private var lastGeneratedReplyId: Uuid? = null
+        private var lastStep: GenerationChunk.StepFinished? = null
+        private var completeReply = false
+        private var frozenTurn: PreparedTurn? = null
+        private var canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null
+
+        private lateinit var settings: Settings
+        private lateinit var initialConversation: Conversation
+        private lateinit var policy: ContextPolicy
+        private var owner: ProviderSetting? = null
+        private var selected: me.rerere.rikkihub.data.codex.CodexTurn? = null
+        private lateinit var assistant: Assistant
+        private lateinit var model: Model
+        private lateinit var senderName: String
+        private var freehand: FreehandBashExecutor? = null
+        private var contextReadOnly: Boolean = false
+        private var managed: ManagedContext? = null
+        private var useExternalWebSearch: Boolean = false
+        private lateinit var runTexts: PromptTexts
+        private lateinit var runGlobalTexts: PromptTexts
+        private lateinit var runPromptFingerprint: String
+        private var nativeTitleBaselineTitle: String = ""
+        private var nativeTitleBaselineGeneration: Long = 0L
+        private var nativeTitleActuallyRequested: Boolean = false
+        private var nativeConversationTitle: String? = null
+        private var registeredGenerationSave: Boolean = false
+        private var initialGeneration: Long = 0L
+        private lateinit var initialAssistantId: Uuid
+        private var initialReplyEpoch: Long = 0L
+        private var initialPlanOperation: Uuid? = null
+        private var useManagedAgy: Boolean = false
+        private var managedAgyToken: Any? = null
+
+        private fun rootAttemptIdLocked(id: Uuid): Uuid = attemptReplacements[id]?.rootId ?: id
+        private fun hasStepBaseReplacementLocked(id: Uuid): Boolean = attemptReplacements[id]?.hasStepBase == true
+        private fun isForwardReplacementLocked(currentSelectedId: Uuid, incomingId: Uuid): Boolean {
             var cursor = incomingId
             val visited = HashSet<Uuid>()
             while (visited.add(cursor)) {
@@ -9401,17 +9738,8 @@ class ChatService(
             }
             return false
         }
-        var trackedReplyNodeId: Uuid? = null
-        var trackedExpectedSelectedId: Uuid? = null
-        var verifiedPublicSlots: Map<Pair<Uuid, Int>, List<UIMessagePart>> = emptyMap()
-        var lastGeneratedReplyId: Uuid? = null
-        var lastStep: GenerationChunk.StepFinished? = null
-        var completeReply = false
-        var frozenTurn: PreparedTurn? = null
-        var canReuseFrozenTurn: ((Conversation, Settings) -> Boolean)? = null
-        val settings = settingsStore.settingsFlow.first()
-        val initialConversation = getConversationFlow(conversationId).value
-        suspend fun persistWithGenerationBase(
+
+        private suspend fun persistWithGenerationBase(
             snapshot: Conversation,
             confirmedSend: ChatSendStore.Confirmation? = null,
         ): Conversation? {
@@ -9433,192 +9761,185 @@ class ChatService(
                 throw conflict
             }
         }
-        // workspace 归属精确绑定会话助手。缺失时不允许借用全局助手的
-        // workspace——连 transformers 也不能看到回落助手的 workspaceId，
-        // 否则 WorkspaceReminderTransformer 会按全局助手归属查 DB 注入不
-        // 属于本会话的工作区提示。assistant 变量沿用旧回落仅用于 system
-        // prompt/记忆/展示名（workspaceId 剥掉）。
-        val conversationAssistant = initialConversation.effectiveAssistant(settings)
-        val policy = ContextJournal.policy(conversationId)
-        val activeAssistant = conversationAssistant ?: settings.getCurrentAssistant().withWorkspace(null)
-        val baseAssistant = policy.assistant(session.tavernChat?.takeIf { it.assistantId == activeAssistant.id && activeAssistant.tavernMode }
-            ?.current(activeAssistant) ?: activeAssistant)
-        val previous = if (draft == null && generationType != GenerationType.REGENERATE) {
-            codex?.sessions?.get(conversationId.toString())?.turn?.takeIf {
-                it.paused || it.awaitingApproval || dryRunTurnPreparation && session.codexTurn?.id == it.id
+
+        suspend fun run() {
+            prepareSessionContext()
+            try {
+                runCatching {
+                    executeRun()
+                }.onFailure {
+                    handleRunFailure(it)
+                }.onSuccess {
+                    handleRunSuccess()
+                }
+            } finally {
+                cleanupAfterRun()
             }
-        } else null
-        val baseModel = previous?.let { settings.findModelById(Uuid.parse(it.modelUuid)) }
-            ?: modelOverrideId?.let { requireOverrideModel(settings, it) }
-            ?: settings.findModelById(baseAssistant.chatModelId ?: settings.chatModelId)
-            ?: throw IllegalStateException("No chat model selected")
-        val owner = baseModel.findProvider(settings.providers, checkOverwrite = false)
-        if (run?.cliRevision != null && (owner as? ProviderSetting.AntigravityCli)?.sourceRevision != run.cliRevision) {
-            error("本机 CLI 来源已变化，请重新发送")
         }
-        if (owner is ProviderSetting.AntigravityCli) session.cacheWarmer?.stop("local CLI model", blockGeneration = true)
-        if (owner is ProviderSetting.Siwc || siwcPermit != null || baseModel.providerOverwrite is ProviderSetting.Siwc) {
-            check(owner is ProviderSetting.Siwc && owner.id == DEFAULT_SIWC_PROVIDER_ID && owner.enabled &&
-                baseModel.providerOverwrite == null && siwcPermit?.modelId == baseModel.id && siwcPermit.slug == baseModel.modelId
-            ) { context.getString(R.string.siwc_personal_chat) }
-        }
-        val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
-        val toolsCleared = freehandWorkspace != null ||
-            recovery?.pureTextWithoutTools == true ||
-            session.pureTextModel == baseModel.id
-        val selected = if (codexSetting == null) null else {
-            codex?.sessions?.get(conversationId.toString())
-            session.codexTurn?.takeIf {
-                runId != null && it.id == runId.toString() && it.modelUuid == baseModel.id.toString() && previous == null &&
-                    it.toolsCleared == toolsCleared &&
-                    codex?.sessions?.isTurnConsistent(conversationId.toString(), it, baseModel) != false
-            } ?: codex?.prepare(
-                setting = codexSetting,
-                conversation = conversationId.toString(),
-                runId = previous?.id ?: runId?.toString() ?: Uuid.random().toString(),
-                model = baseModel,
-                parts = initialConversation.currentMessages.take((messageRange?.endInclusive ?: Int.MAX_VALUE - 1) + 1)
-                    .lastOrNull { it.role == MessageRole.USER && !it.isNoticeOnly() }?.parts.orEmpty(),
-                resume = previous != null,
-                customBody = baseAssistant.customBodies + baseModel.customBodies,
-                toolsCleared = toolsCleared,
-                contextInputImage = codexContextHasInputImage(
-                    conversation = initialConversation,
-                    messageRange = messageRange,
-                    appendedParts = null,
-                    assistant = baseAssistant,
+
+        private suspend fun prepareSessionContext() {
+            settings = settingsStore.settingsFlow.first()
+            initialConversation = getConversationFlow(conversationId).value
+            // workspace 归属精确绑定会话助手。缺失时不允许借用全局助手的
+            // workspace——连 transformers 也不能看到回落助手的 workspaceId，
+            // 否则 WorkspaceReminderTransformer 会按全局助手归属查 DB 注入不
+            // 属于本会话的工作区提示。assistant 变量沿用旧回落仅用于 system
+            // prompt/记忆/展示名（workspaceId 剥掉）。
+            val conversationAssistant = initialConversation.effectiveAssistant(settings)
+            policy = ContextJournal.policy(conversationId)
+            val activeAssistant = conversationAssistant ?: settings.getCurrentAssistant().withWorkspace(null)
+            val baseAssistant = policy.assistant(session.tavernChat?.takeIf { it.assistantId == activeAssistant.id && activeAssistant.tavernMode }
+                ?.current(activeAssistant) ?: activeAssistant)
+            val previous = if (draft == null && generationType != GenerationType.REGENERATE) {
+                codex?.sessions?.get(conversationId.toString())?.turn?.takeIf {
+                    it.paused || it.awaitingApproval || dryRunTurnPreparation && session.codexTurn?.id == it.id
+                }
+            } else null
+            val baseModel = previous?.let { settings.findModelById(Uuid.parse(it.modelUuid)) }
+                ?: modelOverrideId?.let { requireOverrideModel(settings, it) }
+                ?: settings.findModelById(baseAssistant.chatModelId ?: settings.chatModelId)
+                ?: throw IllegalStateException("No chat model selected")
+            val resolvedOwner = baseModel.findProvider(settings.providers, checkOverwrite = false)
+            owner = resolvedOwner
+            if (run?.cliRevision != null && (resolvedOwner as? ProviderSetting.AntigravityCli)?.sourceRevision != run.cliRevision) {
+                error("本机 CLI 来源已变化，请重新发送")
+            }
+            if (resolvedOwner is ProviderSetting.AntigravityCli) session.cacheWarmer?.stop("local CLI model", blockGeneration = true)
+            if (resolvedOwner is ProviderSetting.Siwc || siwcPermit != null || baseModel.providerOverwrite is ProviderSetting.Siwc) {
+                check(resolvedOwner is ProviderSetting.Siwc && resolvedOwner.id == DEFAULT_SIWC_PROVIDER_ID && resolvedOwner.enabled &&
+                    baseModel.providerOverwrite == null && siwcPermit?.modelId == baseModel.id && siwcPermit.slug == baseModel.modelId
+                ) { context.getString(R.string.siwc_personal_chat) }
+            }
+            val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
+            val toolsCleared = freehandWorkspace != null ||
+                recovery?.pureTextWithoutTools == true ||
+                session.pureTextModel == baseModel.id
+            val resolvedSelected = if (codexSetting == null) null else {
+                codex?.sessions?.get(conversationId.toString())
+                session.codexTurn?.takeIf {
+                    runId != null && it.id == runId.toString() && it.modelUuid == baseModel.id.toString() && previous == null &&
+                        it.toolsCleared == toolsCleared &&
+                        codex?.sessions?.isTurnConsistent(conversationId.toString(), it, baseModel) != false
+                } ?: codex?.prepare(
+                    setting = codexSetting,
+                    conversation = conversationId.toString(),
+                    runId = previous?.id ?: runId?.toString() ?: Uuid.random().toString(),
                     model = baseModel,
-                    settings = settings,
-                    recovery = recovery,
-                    freehandWorkspace = freehandWorkspace,
-                ),
-            )
-        }
-        session.codexTurn = selected
-        val assistant = if (freehandWorkspace != null) baseAssistant.copy(enableWebSearch = false)
-            else selected?.search?.let { baseAssistant.copy(enableWebSearch = it == "local") } ?: baseAssistant
-        val model = selected?.modelFor(baseModel) ?: baseModel
-
-        val senderName = if (assistant.useAssistantAvatar) {
-            assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
-        } else {
-            model.displayName
-        }
-        val freehand = freehandWorkspace?.let {
-            preparedFreehand ?: freehandExecutor(it, initialConversation, assistant, model)
-        }
-        val contextReadOnly = revision != null || generationType == GenerationType.QUIET
-        val managed = if (freehand != null) null
-            else managedContext(initialConversation, assistant, model, settings, readOnly = contextReadOnly)
-        val useExternalWebSearch = freehand == null && shouldUseExternalWebSearch(assistant, model)
-        // 提示词模板在这次生成的入口取一次快照，整次生成（包括工具循环里的每个请求）共用；
-        // 之后用户切模板，从下一次生成才生效。
-        val runTexts = settings.promptTexts(assistant)
-        val runGlobalTexts = settings.promptTexts(null)
-        val runPromptFingerprint = promptFingerprint(settings, assistant)
-        var nativeTitleBaselineTitle = initialConversation.title
-        var nativeTitleBaselineGeneration = initialConversation.generation
-        var nativeTitleActuallyRequested = false
-        var nativeConversationTitle: String? = null
-
-        val registeredGenerationSave = if (streamJob != null && session.replyPlan == null && cliReplacements[session] == null) {
-            session.withPersistence {
-                val saveFn: suspend (Conversation, Uuid?) -> Conversation? = { snapshot, translationMsgId ->
-                    if (translationMsgId != null) {
-                        persistSingleTranslationAgainstBase(
-                            session = session,
-                            snapshot = snapshot,
-                            translationMsgId = translationMsgId,
-                            currentBase = { generationBase },
-                            onBaseAdvanced = { nextBase -> generationBase = nextBase },
-                            onStructuralAbort = { abortErr -> persistenceAbortReason.compareAndSet(null, abortErr) },
-                        )
-                    } else {
-                        persistWithGenerationBase(snapshot)
-                    }
-                }
-                session.generationSave = streamJob to saveFn
+                    parts = initialConversation.currentMessages.take((messageRange?.endInclusive ?: Int.MAX_VALUE - 1) + 1)
+                        .lastOrNull { it.role == MessageRole.USER && !it.isNoticeOnly() }?.parts.orEmpty(),
+                    resume = previous != null,
+                    customBody = baseAssistant.customBodies + baseModel.customBodies,
+                    toolsCleared = toolsCleared,
+                    contextInputImage = codexContextHasInputImage(
+                        conversation = initialConversation,
+                        messageRange = messageRange,
+                        appendedParts = null,
+                        assistant = baseAssistant,
+                        model = baseModel,
+                        settings = settings,
+                        recovery = recovery,
+                        freehandWorkspace = freehandWorkspace,
+                    ),
+                )
             }
-            true
-        } else false
+            selected = resolvedSelected
+            session.codexTurn = resolvedSelected
+            assistant = if (freehandWorkspace != null) baseAssistant.copy(enableWebSearch = false)
+                else resolvedSelected?.search?.let { baseAssistant.copy(enableWebSearch = it == "local") } ?: baseAssistant
+            model = resolvedSelected?.modelFor(baseModel) ?: baseModel
 
-        try {
-        runCatching {
-
-            // reset suggestions without overwriting newer node/translation edits
-            synchronized(session) {
-                if (streamJob != null && session.getJob() !== streamJob) {
-                    throw CancellationException("Superseded generation")
-                }
-                val live = session.state.value
-                if (live.generation != initialConversation.generation ||
-                    live.assistantId != initialConversation.assistantId ||
-                    live.replyEpoch != initialConversation.replyEpoch
-                ) {
-                    throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                }
-                if (live.chatSuggestions.isNotEmpty()) {
-                    session.updateState { it.copy(chatSuggestions = emptyList()) }
-                }
+            senderName = if (assistant.useAssistantAvatar) {
+                assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+            } else {
+                model.displayName
             }
-
-            // memory tool
-            if (revision == null && owner !is ProviderSetting.AntigravityCli && !model.abilities.contains(ModelAbility.TOOL)) {
-                if (useExternalWebSearch || mcpManager.getLiveTools(assistant).isNotEmpty() ||
-                    SkillManager.CONFIGURATION in assistant.enabledSkills
-                ) {
-                    addError(
-                        IllegalStateException(context.getString(R.string.tools_warning)),
-                        conversationId,
-                        title = context.getString(R.string.error_title_tool_unavailable),
-                        affectsReply = false,
-                    )
-                }
+            freehand = freehandWorkspace?.let {
+                preparedFreehand ?: freehandExecutor(it, initialConversation, assistant, model)
             }
+            contextReadOnly = revision != null || generationType == GenerationType.QUIET
+            managed = if (freehand != null) null
+                else managedContext(initialConversation, assistant, model, settings, readOnly = contextReadOnly)
+            useExternalWebSearch = freehand == null && shouldUseExternalWebSearch(assistant, model)
+            // 提示词模板在这次生成的入口取一次快照，整次生成（包括工具循环里的每个请求）共用；
+            // 之后用户切模板，从下一次生成才生效。
+            runTexts = settings.promptTexts(assistant)
+            runGlobalTexts = settings.promptTexts(null)
+            runPromptFingerprint = promptFingerprint(settings, assistant)
+            nativeTitleBaselineTitle = initialConversation.title
+            nativeTitleBaselineGeneration = initialConversation.generation
+            nativeTitleActuallyRequested = false
+            nativeConversationTitle = null
 
-            // 1) Establish confirmed baseline B0 under persistence lock.
-            if (session.replyPlan == null && cliReplacements[session] == null) {
+            registeredGenerationSave = if (streamJob != null && session.replyPlan == null && cliReplacements[session] == null) {
                 session.withPersistence {
-                    val liveInitial = session.state.value
-                    val exists = conversationRepo.existsConversationById(conversationId)
-                    if (exists) {
-                        val durable = conversationRepo.getConversationById(conversationId, seedBaseline = false)
-                            ?: throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                        if (durable.deletedAt != null || durable.generation != liveInitial.generation) {
-                            throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                    val saveFn: suspend (Conversation, Uuid?) -> Conversation? = { snapshot, translationMsgId ->
+                        if (translationMsgId != null) {
+                            persistSingleTranslationAgainstBase(
+                                session = session,
+                                snapshot = snapshot,
+                                translationMsgId = translationMsgId,
+                                currentBase = { generationBase },
+                                onBaseAdvanced = { nextBase -> generationBase = nextBase },
+                                onStructuralAbort = { abortErr -> persistenceAbortReason.compareAndSet(null, abortErr) },
+                            )
+                        } else {
+                            persistWithGenerationBase(snapshot)
                         }
-                        val cleanInitial = liveInitial.projectForPersistence(transientReplyId = null)
-                        val liveSettingsForBase = settingsStore.settingsFlow.value
-                        if (!isHarmlessMetadataOnlyDiff(cleanInitial, durable, liveSettingsForBase)) {
-                            throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                        }
-                        val cleanDurable = durable.projectForPersistence(transientReplyId = null)
-                        generationBase = cleanDurable
-                        if (durable.revision != liveInitial.revision) {
-                            synchronized(session) {
-                                val translating = session.translatingMessageIds.toSet()
-                                session.updateState { current ->
-                                    mergeHarmlessMetadata(
-                                        base = cleanInitial,
-                                        candidate = current,
-                                        durable = durable,
-                                        translatingIds = translating,
-                                    ).copy(
-                                        revision = durable.revision,
-                                        generation = durable.generation,
-                                        newConversation = false,
-                                    )
-                                }
+                    }
+                    session.generationSave = streamJob to saveFn
+                }
+                true
+            } else false
+
+            initialGeneration = initialConversation.generation
+            initialAssistantId = initialConversation.assistantId
+            initialReplyEpoch = initialConversation.replyEpoch
+            initialPlanOperation = session.replyPlan?.operation
+            useManagedAgy = resolvedOwner is ProviderSetting.AntigravityCli && revision == null
+        }
+
+        private suspend fun establishGenerationBaseline() {
+            if (session.replyPlan != null || cliReplacements[session] != null) return
+            session.withPersistence {
+                val liveInitial = session.state.value
+                val exists = conversationRepo.existsConversationById(conversationId)
+                if (exists) {
+                    val durable = conversationRepo.getConversationById(conversationId, seedBaseline = false)
+                        ?: throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
+                    if (durable.deletedAt != null || durable.generation != liveInitial.generation) {
+                        throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
+                    }
+                    val cleanInitial = liveInitial.projectForPersistence(transientReplyId = null)
+                    val liveSettingsForBase = settingsStore.settingsFlow.value
+                    if (!isHarmlessMetadataOnlyDiff(cleanInitial, durable, liveSettingsForBase)) {
+                        throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
+                    }
+                    val cleanDurable = durable.projectForPersistence(transientReplyId = null)
+                    generationBase = cleanDurable
+                    if (durable.revision != liveInitial.revision) {
+                        synchronized(session) {
+                            val translating = session.translatingMessageIds.toSet()
+                            session.updateState { current ->
+                                mergeHarmlessMetadata(
+                                    base = cleanInitial,
+                                    candidate = current,
+                                    durable = durable,
+                                    translatingIds = translating,
+                                ).copy(
+                                    revision = durable.revision,
+                                    generation = durable.generation,
+                                    newConversation = false,
+                                )
                             }
                         }
-                    } else if (!liveInitial.newConversation) {
-                        throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
                     }
+                } else if (!liveInitial.newConversation) {
+                    throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
                 }
             }
+        }
 
-            // 2) Reconcile workspace pending tools through the same controlled saver (B0 -> B1)
-            // so workspace revocation never self-conflicts against generationBase.
+        private suspend fun reconcileWorkspacePendingToolsForSegment() {
             val judgeBaseConv = session.state.value
             val judgeSettings = settingsStore.settingsFlow.value
             val workspaceJudge = prepareWorkspacePendingToolJudge(conversationId, judgeBaseConv, judgeSettings)
@@ -9654,6 +9975,198 @@ class ChatService(
             if (workspacePatched) {
                 revalidateCacheWarm(conversationId)
             }
+        }
+
+        private suspend fun applyWorkRunBackfillsIfNeeded(
+            prePatchConversation: Conversation,
+            prePatchRequestNodesInitial: List<MessageNode>,
+            savedWorkRun: WorkRun?,
+            mainHistorySnapshot: me.rerere.rikkihub.data.board.WorkLedger.MainHistorySnapshot?,
+        ): Conversation {
+            if (savedWorkRun == null || savedWorkRun.task.role != "main" || mainHistorySnapshot == null) {
+                return prePatchConversation
+            }
+            val projectedPrePatch = policy.project(
+                prePatchConversation.copy(messageNodes = prePatchRequestNodesInitial),
+            ).currentMessages
+            val backfills = savedWorkRun.resolvePublicBackfillsForNodes(
+                snapshot = mainHistorySnapshot,
+                requestNodes = prePatchRequestNodesInitial,
+                allPublicMessageIds = WorkRun.allPublicMessageIds(prePatchConversation),
+                approvedMessageId = approvedMessageId,
+                approvedSlots = effectiveApprovedSlots,
+                projectedPublicMessages = projectedPrePatch,
+                policy = policy,
+            )
+            if (backfills.isEmpty()) return prePatchConversation
+            session.withPersistence {
+                if (streamJob != null && session.getJob() !== streamJob) {
+                    throw CancellationException("Superseded generation")
+                }
+                val liveBeforeBackfill = session.state.value
+                val backfilled = WorkRun.applyPublicBackfills(liveBeforeBackfill, backfills)
+                if (backfilled !== liveBeforeBackfill) {
+                    val activePlan = session.replyPlan
+                    val activeCliRep = cliReplacements[session]
+                    when {
+                        activePlan == null && activeCliRep == null -> {
+                            val committed = persistWithGenerationBase(backfilled)
+                                ?: throw IllegalStateException("未能持久化已核实的工具回执，已保留原记录。")
+                            synchronized(session) {
+                                session.updateState { live ->
+                                    WorkRun.applyPublicBackfills(live, backfills).copy(
+                                        revision = committed.revision,
+                                        generation = committed.generation,
+                                        newConversation = false,
+                                    )
+                                }
+                            }
+                        }
+                        activePlan != null && activePlan.regenerate && activeCliRep == null -> {
+                            val stagedAttempt = activePlan.attempts.lastOrNull()
+                            val stagedReply = stagedAttempt?.let { id ->
+                                backfilled.getMessageNodeByMessageId(id)?.messages?.firstOrNull { it.id == id }
+                            }
+                            val allBackfillsInStagedPlan = stagedAttempt != null &&
+                                stagedReply != null &&
+                                stagedReply.parts.isNotEmpty() &&
+                                backfills.all { bf ->
+                                    bf.messageId in activePlan.attempts &&
+                                        (bf.nodeId == null || bf.nodeId == activePlan.point.anchor)
+                                }
+                            check(allBackfillsInStagedPlan) {
+                                "当前暂存候选无法确认持久化已核实的工具回执，已保留原记录。"
+                            }
+                            persistConversationSnapshotCommitted(backfilled)
+                            synchronized(session) {
+                                session.updateState { live -> WorkRun.applyPublicBackfills(live, backfills) }
+                            }
+                        }
+                        else -> {
+                            throw IllegalStateException("当前暂存状态无法确认持久化已核实的工具回执，已保留原记录。")
+                        }
+                    }
+                }
+            }
+            return getConversationFlow(conversationId).value
+        }
+
+        private suspend fun applyInterruptedToolPatch(
+            patchScopeNodeIds: Set<Uuid>?,
+            awaitingBatchId: Uuid?,
+        ) {
+            // Compute interrupted-tool patches outside the monitor (suspending file IO),
+            // then validate ownership/branch and atomically merge only unchanged target tool slots.
+            val snapshotForInterruptPatch = session.state.value
+            val patchedAfterInterrupt = snapshotForInterruptPatch.patchInterruptedTools(
+                scopeNodeIds = patchScopeNodeIds,
+                awaitingBatchId = awaitingBatchId,
+                workRun = workRun,
+            )
+            if (patchedAfterInterrupt === snapshotForInterruptPatch) return
+            val partDiffsByNodeAndMsg = LinkedHashMap<Pair<Uuid, Uuid>, Map<Int, Pair<UIMessagePart, UIMessagePart>>>()
+            for (nodeIdx in snapshotForInterruptPatch.messageNodes.indices) {
+                val origNode = snapshotForInterruptPatch.messageNodes[nodeIdx]
+                val nextNode = patchedAfterInterrupt.messageNodes.getOrNull(nodeIdx) ?: continue
+                if (origNode === nextNode || origNode.id != nextNode.id) continue
+                for (msgIdx in origNode.messages.indices) {
+                    val origMsg = origNode.messages[msgIdx]
+                    val nextMsg = nextNode.messages.getOrNull(msgIdx) ?: continue
+                    if (origMsg === nextMsg || origMsg.id != nextMsg.id || origMsg.parts.size != nextMsg.parts.size) continue
+                    val slotDiffs = LinkedHashMap<Int, Pair<UIMessagePart, UIMessagePart>>()
+                    for (pIdx in origMsg.parts.indices) {
+                        val oldPart = origMsg.parts[pIdx]
+                        val newPart = nextMsg.parts[pIdx]
+                        if (oldPart != newPart) slotDiffs[pIdx] = oldPart to newPart
+                    }
+                    if (slotDiffs.isNotEmpty()) {
+                        partDiffsByNodeAndMsg[origNode.id to origMsg.id] = slotDiffs
+                    }
+                }
+            }
+            if (partDiffsByNodeAndMsg.isEmpty()) return
+            synchronized(session) {
+                if (streamJob != null && session.getJob() !== streamJob) {
+                    throw CancellationException("Superseded generation")
+                }
+                val live = session.state.value
+                if (live.generation != snapshotForInterruptPatch.generation ||
+                    live.assistantId != snapshotForInterruptPatch.assistantId ||
+                    live.replyEpoch != snapshotForInterruptPatch.replyEpoch
+                ) {
+                    throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                }
+                session.updateState { current ->
+                    var anyChanged = false
+                    val mergedNodes = current.messageNodes.map { node ->
+                        if (patchScopeNodeIds != null && node.id !in patchScopeNodeIds) return@map node
+                        var nodeChanged = false
+                        val mergedMsgs = node.messages.map { msg ->
+                            val slotDiffs = partDiffsByNodeAndMsg[node.id to msg.id] ?: return@map msg
+                            var msgChanged = false
+                            val mergedParts = msg.parts.mapIndexed { pIdx, livePart ->
+                                val diff = slotDiffs[pIdx]
+                                if (diff != null && livePart == diff.first) {
+                                    msgChanged = true
+                                    diff.second
+                                } else livePart
+                            }
+                            if (msgChanged) {
+                                nodeChanged = true
+                                msg.copy(parts = mergedParts)
+                            } else msg
+                        }
+                        if (nodeChanged) {
+                            anyChanged = true
+                            node.copy(messages = mergedMsgs)
+                        } else node
+                    }
+                    if (anyChanged) current.copy(messageNodes = mergedNodes) else current
+                }
+            }
+        }
+
+        private suspend fun executeRun() {
+            // reset suggestions without overwriting newer node/translation edits
+            synchronized(session) {
+                if (streamJob != null && session.getJob() !== streamJob) {
+                    throw CancellationException("Superseded generation")
+                }
+                val live = session.state.value
+                if (live.generation != initialConversation.generation ||
+                    live.assistantId != initialConversation.assistantId ||
+                    live.replyEpoch != initialConversation.replyEpoch
+                ) {
+                    throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
+                }
+                if (useManagedAgy && streamJob != null) {
+                    managedAgyToken = session.beginManagedAgyRun(streamJob)
+                }
+                if (live.chatSuggestions.isNotEmpty()) {
+                    session.updateState { it.copy(chatSuggestions = emptyList()) }
+                }
+            }
+
+            // memory tool
+            if (revision == null && owner !is ProviderSetting.AntigravityCli && !model.abilities.contains(ModelAbility.TOOL)) {
+                if (useExternalWebSearch || mcpManager.getLiveTools(assistant).isNotEmpty() ||
+                    SkillManager.CONFIGURATION in assistant.enabledSkills
+                ) {
+                    addError(
+                        IllegalStateException(context.getString(R.string.tools_warning)),
+                        conversationId,
+                        title = context.getString(R.string.error_title_tool_unavailable),
+                        affectsReply = false,
+                    )
+                }
+            }
+
+            // 1) Establish confirmed baseline B0 under persistence lock.
+            establishGenerationBaseline()
+
+            // 2) Reconcile workspace pending tools through the same controlled saver (B0 -> B1)
+            // so workspace revocation never self-conflicts against generationBase.
+            reconcileWorkspacePendingToolsForSegment()
 
             // 3) Resolve scope, pre-check proven private->public tool backfills BEFORE interrupted-tool patch,
             // then apply interrupted-tool patch strictly within this operation's scope.
@@ -9678,72 +10191,12 @@ class ChatService(
                     run.ledger.readMainHistory(run.task, WorkRun.allPublicMessageIds(prePatchConversation))
                 }
             }
-            if (savedWorkRun != null && savedWorkRun.task.role == "main" && mainHistorySnapshot != null) {
-                val projectedPrePatch = policy.project(
-                    prePatchConversation.copy(messageNodes = prePatchRequestNodesInitial),
-                ).currentMessages
-                val backfills = savedWorkRun.resolvePublicBackfillsForNodes(
-                    snapshot = mainHistorySnapshot,
-                    requestNodes = prePatchRequestNodesInitial,
-                    allPublicMessageIds = WorkRun.allPublicMessageIds(prePatchConversation),
-                    approvedMessageId = approvedMessageId,
-                    approvedSlots = effectiveApprovedSlots,
-                    projectedPublicMessages = projectedPrePatch,
-                    policy = policy,
-                )
-                if (backfills.isNotEmpty()) {
-                    session.withPersistence {
-                        if (streamJob != null && session.getJob() !== streamJob) {
-                            throw CancellationException("Superseded generation")
-                        }
-                        val liveBeforeBackfill = session.state.value
-                        val backfilled = WorkRun.applyPublicBackfills(liveBeforeBackfill, backfills)
-                        if (backfilled !== liveBeforeBackfill) {
-                            val activePlan = session.replyPlan
-                            val activeCliRep = cliReplacements[session]
-                            when {
-                                activePlan == null && activeCliRep == null -> {
-                                    val committed = persistWithGenerationBase(backfilled)
-                                        ?: throw IllegalStateException("未能持久化已核实的工具回执，已保留原记录。")
-                                    synchronized(session) {
-                                        session.updateState { live ->
-                                            WorkRun.applyPublicBackfills(live, backfills).copy(
-                                                revision = committed.revision,
-                                                generation = committed.generation,
-                                                newConversation = false,
-                                            )
-                                        }
-                                    }
-                                }
-                                activePlan != null && activePlan.regenerate && activeCliRep == null -> {
-                                    val stagedAttempt = activePlan.attempts.lastOrNull()
-                                    val stagedReply = stagedAttempt?.let { id ->
-                                        backfilled.getMessageNodeByMessageId(id)?.messages?.firstOrNull { it.id == id }
-                                    }
-                                    val allBackfillsInStagedPlan = stagedAttempt != null &&
-                                        stagedReply != null &&
-                                        stagedReply.parts.isNotEmpty() &&
-                                        backfills.all { bf ->
-                                            bf.messageId in activePlan.attempts &&
-                                                (bf.nodeId == null || bf.nodeId == activePlan.point.anchor)
-                                        }
-                                    check(allBackfillsInStagedPlan) {
-                                        "当前暂存候选无法确认持久化已核实的工具回执，已保留原记录。"
-                                    }
-                                    persistConversationSnapshotCommitted(backfilled)
-                                    synchronized(session) {
-                                        session.updateState { live -> WorkRun.applyPublicBackfills(live, backfills) }
-                                    }
-                                }
-                                else -> {
-                                    throw IllegalStateException("当前暂存状态无法确认持久化已核实的工具回执，已保留原记录。")
-                                }
-                            }
-                        }
-                    }
-                    prePatchConversation = getConversationFlow(conversationId).value
-                }
-            }
+            prePatchConversation = applyWorkRunBackfillsIfNeeded(
+                prePatchConversation = prePatchConversation,
+                prePatchRequestNodesInitial = prePatchRequestNodesInitial,
+                savedWorkRun = savedWorkRun,
+                mainHistorySnapshot = mainHistorySnapshot,
+            )
             val prePatchRequestNodes = if (messageRange == null) prePatchConversation.messageNodes else {
                 prePatchConversation.messageNodes.subList(messageRange.start, messageRange.endInclusive + 1)
             }
@@ -9753,77 +10206,7 @@ class ChatService(
             val patchScopeNodeIds = if (scopeIsHistorical) prePatchRequestNodes.mapTo(HashSet()) { it.id } else null
             val awaitingBatchId = approvedMessageId
                 ?: awaitingToolBatchMessageId(prePatchRequestNodes.map { it.currentMessage })
-            // Compute interrupted-tool patches outside the monitor (suspending file IO),
-            // then validate ownership/branch and atomically merge only unchanged target tool slots.
-            val snapshotForInterruptPatch = session.state.value
-            val patchedAfterInterrupt = snapshotForInterruptPatch.patchInterruptedTools(
-                scopeNodeIds = patchScopeNodeIds,
-                awaitingBatchId = awaitingBatchId,
-                workRun = workRun,
-            )
-            if (patchedAfterInterrupt !== snapshotForInterruptPatch) {
-                val partDiffsByNodeAndMsg = LinkedHashMap<Pair<Uuid, Uuid>, Map<Int, Pair<UIMessagePart, UIMessagePart>>>()
-                for (nodeIdx in snapshotForInterruptPatch.messageNodes.indices) {
-                    val origNode = snapshotForInterruptPatch.messageNodes[nodeIdx]
-                    val nextNode = patchedAfterInterrupt.messageNodes.getOrNull(nodeIdx) ?: continue
-                    if (origNode === nextNode || origNode.id != nextNode.id) continue
-                    for (msgIdx in origNode.messages.indices) {
-                        val origMsg = origNode.messages[msgIdx]
-                        val nextMsg = nextNode.messages.getOrNull(msgIdx) ?: continue
-                        if (origMsg === nextMsg || origMsg.id != nextMsg.id || origMsg.parts.size != nextMsg.parts.size) continue
-                        val slotDiffs = LinkedHashMap<Int, Pair<UIMessagePart, UIMessagePart>>()
-                        for (pIdx in origMsg.parts.indices) {
-                            val oldPart = origMsg.parts[pIdx]
-                            val newPart = nextMsg.parts[pIdx]
-                            if (oldPart != newPart) slotDiffs[pIdx] = oldPart to newPart
-                        }
-                        if (slotDiffs.isNotEmpty()) {
-                            partDiffsByNodeAndMsg[origNode.id to origMsg.id] = slotDiffs
-                        }
-                    }
-                }
-                if (partDiffsByNodeAndMsg.isNotEmpty()) {
-                    synchronized(session) {
-                        if (streamJob != null && session.getJob() !== streamJob) {
-                            throw CancellationException("Superseded generation")
-                        }
-                        val live = session.state.value
-                        if (live.generation != snapshotForInterruptPatch.generation ||
-                            live.assistantId != snapshotForInterruptPatch.assistantId ||
-                            live.replyEpoch != snapshotForInterruptPatch.replyEpoch
-                        ) {
-                            throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                        }
-                        session.updateState { current ->
-                            var anyChanged = false
-                            val mergedNodes = current.messageNodes.map { node ->
-                                if (patchScopeNodeIds != null && node.id !in patchScopeNodeIds) return@map node
-                                var nodeChanged = false
-                                val mergedMsgs = node.messages.map { msg ->
-                                    val slotDiffs = partDiffsByNodeAndMsg[node.id to msg.id] ?: return@map msg
-                                    var msgChanged = false
-                                    val mergedParts = msg.parts.mapIndexed { pIdx, livePart ->
-                                        val diff = slotDiffs[pIdx]
-                                        if (diff != null && livePart == diff.first) {
-                                            msgChanged = true
-                                            diff.second
-                                        } else livePart
-                                    }
-                                    if (msgChanged) {
-                                        nodeChanged = true
-                                        msg.copy(parts = mergedParts)
-                                    } else msg
-                                }
-                                if (nodeChanged) {
-                                    anyChanged = true
-                                    node.copy(messages = mergedMsgs)
-                                } else node
-                            }
-                            if (anyChanged) current.copy(messageNodes = mergedNodes) else current
-                        }
-                    }
-                }
-            }
+            applyInterruptedToolPatch(patchScopeNodeIds, awaitingBatchId)
 
             val conversation = getConversationFlow(conversationId).value
             requestNodes = if (messageRange == null) conversation.messageNodes else {
@@ -9918,10 +10301,30 @@ class ChatService(
             val initialSnapshot = if (noTools) ChatToolSnapshot(
                 tools = emptyList(), bindings = emptyMap(), texts = runTexts, globalTexts = runGlobalTexts,
             ) else toolSnapshotProvider()
-            if (freehand != null) {
-                if (generationType == GenerationType.REGENERATE) withContext(Dispatchers.IO) { freehand.store.restore() }
+            val currentFreehand = freehand
+            if (currentFreehand != null) {
+                if (generationType == GenerationType.REGENERATE) withContext(Dispatchers.IO) { currentFreehand.store.restore() }
             }
 
+            val turnRun = TurnRun(
+                savedWorkRun = savedWorkRun,
+                mainHistorySnapshot = mainHistorySnapshot,
+                conversation = conversation,
+                recoveryBatchIdx = recoveryBatchIdx,
+                recoveryBatchNode = recoveryBatchNode,
+                pendingApprovedNoticeSuffix = pendingApprovedNoticeSuffix,
+                initialWorkspaceIds = initialWorkspaceIds,
+                initialWorkspaceBindingId = initialWorkspaceBindingId,
+                initialWorkspaceCwd = initialWorkspaceCwd,
+                initialWorkspaceCwdScoped = initialWorkspaceCwdScoped,
+                workspace = workspace,
+                allowMidTurnCompression = allowMidTurnCompression,
+                capturedBoardAwareness = capturedBoardAwareness,
+                capturedSpecialistRevision = capturedSpecialistRevision,
+                toolSnapshotProvider = toolSnapshotProvider,
+                noTools = noTools,
+                initialSnapshot = initialSnapshot,
+            )
             // 整 turn 的生产循环（首个 provider 请求 → 步间间隙 → 步级重试）
             // 作为一个 GENERATION 操作在 gate 在册：设备连接结构变更的
             // prepare/admission 复查据此判定 busy 拒绝；其他结构级 publish
@@ -9929,146 +10332,292 @@ class ChatService(
             // 空 stableIds 与非 null 的 affectedStableIds 不相交，单工具开关
             // 不会取消整个 turn。生成 job 派发到 admission 的缝由
             // isWorkspaceBusy 探针补上。无工作区会话不登记（设备面不涉及）。
-            suspend fun runGenerationTurn() {
-            val projected = policy.project(conversation.copy(messageNodes = requestNodes))
-            var publicProjectedMessages = projected.currentMessages
-            val resume = workRun?.takeIf { it.resuming }
-            val unprojectedPublicMessages = requestNodes.map { it.currentMessage }
-            val allPublicIdsNow = WorkRun.allPublicMessageIds(conversation)
-            val batchTargetId = approvedMessageId ?: recoveryBatchNode?.currentMessage?.id
-            val initialPendingAssistantId = batchTargetId?.takeIf { targetId ->
-                val pubMsg = unprojectedPublicMessages.lastOrNull { it.id == targetId }
-                pubMsg != null && pubMsg.role == MessageRole.ASSISTANT && pubMsg.getTools().any { !it.isExecuted }
-            }
-            val reconciledMain = if (savedWorkRun != null && mainHistorySnapshot != null && savedWorkRun.task.role == "main") {
-                savedWorkRun.prepareMainHistory(
-                    snapshot = mainHistorySnapshot,
-                    unprojectedPublicMessages = unprojectedPublicMessages,
-                    allPublicMessageIds = allPublicIdsNow,
-                    approvedMessageId = approvedMessageId,
-                    approvedSlots = effectiveApprovedSlots,
-                    projectedPublicMessages = publicProjectedMessages,
-                    requestNodes = requestNodes,
-                    policy = policy,
-                )
-            } else null
-            if (savedWorkRun != null && reconciledMain != null && reconciledMain.changedFromNormalized) {
-                check(
-                    savedWorkRun.ledger.storeHistory(
-                        savedWorkRun.task,
-                        JsonInstant.encodeToString(reconciledMain.messages),
-                    )
-                )
-                savedWorkRun.confirmLedgerHistory(reconciledMain.messages)
-            }
-            val history = when {
-                reconciledMain != null && savedWorkRun != null -> savedWorkRun.projectForModel(unprojectedPublicMessages, publicProjectedMessages)
-                workRun != null && workRun.task.role == "main" -> workRun.initializeMainBase(
-                    unprojectedPublic = unprojectedPublicMessages,
-                    projectedPublic = publicProjectedMessages,
-                    pendingAssistantId = initialPendingAssistantId,
-                )
-                savedWorkRun != null && savedWorkRun.task.role != "main" -> savedWorkRun.ledger.historyMessages(savedWorkRun.task)
-                else -> null
-            }
-            verifiedPublicSlots = when {
-                reconciledMain != null -> reconciledMain.verifiedPublicSlots
-                workRun != null && workRun.task.role == "main" -> workRun.currentVerifiedPublicSlots()
-                else -> emptyMap()
-            }
-            val hasPersistedPrivateHistory = reconciledMain != null ||
-                (savedWorkRun != null && savedWorkRun.task.role != "main" && history != null)
-            val hasPrivateHistory = workRun != null && history != null
-            val hasWorkPrivacyBoundary = workRun != null
-            val batchAlreadySettled = batchTargetId != null && run {
-                val publicMsg = effectiveInputNodes.lastOrNull()?.currentMessage
-                val privateMsg = when {
-                    reconciledMain != null -> reconciledMain.messages
-                        .lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
-                    hasPrivateHistory -> history
-                        ?.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
-                    else -> null
-                }
-                val targetCheck = privateMsg ?: publicMsg
-                targetCheck != null && targetCheck.id == batchTargetId &&
-                    targetCheck.getTools().all { it.isExecuted }
-            }
-            if (batchAlreadySettled) {
-                effectiveInputNodes = requestNodes
-            }
-            var approvedNoticeRecoveryTargetId: Uuid? = if (batchTargetId != null &&
-                pendingApprovedNoticeSuffix.isNotEmpty() && !batchAlreadySettled
-            ) batchTargetId else null
-            val chatForTurn = when {
-                resume != null -> resume.withResults(history ?: projected.currentMessages)
-                batchTargetId != null -> {
-                    val path = projected.currentMessages
-                    val index = path.indexOfLast { it.id == batchTargetId }
-                    check(index >= 0) { "审批消息已不在当前分支。" }
-                    when {
-                        history != null -> history
-                        batchAlreadySettled -> path
-                        else -> path.take(index + 1)
+            val generationWorkspaceId = workspace?.id
+            if (generationWorkspaceId == null) {
+                turnRun.run()
+            } else {
+                runtimeGate.withOperation(
+                    workspaceId = generationWorkspaceId,
+                    kind = WorkspaceOperationKind.GENERATION,
+                    stableIds = emptySet(),
+                    handleClass = WorkspaceHandleClass.MODEL_EXECUTION,
+                ) {
+                    try {
+                        turnRun.run()
+                    } finally {
+                        if (freehand?.close() == false) addError(
+                            IllegalStateException("Freehand 临时目录未能清理，电脑上可能仍有残留。"),
+                            conversationId, affectsReply = false,
+                        )
                     }
                 }
-                history != null -> history
-                else -> projected.currentMessages
             }
-            // If after WorkRun.withResults (which may restore an expired call), the tail assistant still
-            // has unexecuted tools and public notices follow it, ensure approvedNoticeRecoveryTargetId is set.
-            if (approvedNoticeRecoveryTargetId == null && pendingApprovedNoticeSuffix.isNotEmpty()) {
-                val tailAfterRestore = chatForTurn.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
-                if (tailAfterRestore != null &&
-                    tailAfterRestore.role == MessageRole.ASSISTANT &&
-                    tailAfterRestore.getTools().any { !it.isExecuted } &&
-                    tailAfterRestore.id == recoveryBatchNode?.currentMessage?.id
-                ) {
-                    approvedNoticeRecoveryTargetId = tailAfterRestore.id
-                    effectiveInputNodes = requestNodes.take(recoveryBatchIdx + 1)
-                }
-            }
-            var returning = hasPersistedPrivateHistory || resume != null || (approvedNoticeRecoveryTargetId != null)
-            var originals = if (!returning && !hasWorkPrivacyBoundary && projected.messageNodes === requestNodes) chatForTurn
-                else requestNodes.map { it.currentMessage }
-            var originalIds = originals.mapTo(HashSet()) { it.id }
-            val nextNode = originalNextNode
-            val insertBefore = when {
+        }
+
+        private inner class TurnRun(
+            private val savedWorkRun: WorkRun?,
+            private val mainHistorySnapshot: me.rerere.rikkihub.data.board.WorkLedger.MainHistorySnapshot?,
+            private val conversation: Conversation,
+            private val recoveryBatchIdx: Int,
+            private val recoveryBatchNode: MessageNode?,
+            private val pendingApprovedNoticeSuffix: List<MessageNode>,
+            private val initialWorkspaceIds: List<Uuid>,
+            private val initialWorkspaceBindingId: String?,
+            private val initialWorkspaceCwd: String?,
+            private val initialWorkspaceCwdScoped: Boolean,
+            private val workspace: WorkspaceEntity?,
+            private val allowMidTurnCompression: Boolean,
+            private val capturedBoardAwareness: BoardAwarenessSnapshot?,
+            private val capturedSpecialistRevision: Long,
+            private val toolSnapshotProvider: suspend () -> ChatToolSnapshot,
+            private val noTools: Boolean,
+            private val initialSnapshot: ChatToolSnapshot,
+        ) {
+            private val resume = workRun?.takeIf { it.resuming }
+            private val hasWorkPrivacyBoundary = workRun != null
+            private var hasPersistedPrivateHistory = false
+            private var publicProjectedMessages: List<UIMessage> = emptyList()
+            private var approvedNoticeRecoveryTargetId: Uuid? = null
+            private var returning = false
+            private var originals: List<UIMessage> = emptyList()
+            private var originalIds: HashSet<Uuid> = HashSet()
+            private val insertBefore = when {
                 historicalRecoveryTarget?.nextBoundaryNodeId != null -> historicalRecoveryTarget.nextBoundaryNodeId
-                historicalRegenerate && session.replyPlan == null && nextNode != null -> nextNode.id
+                historicalRegenerate && session.replyPlan == null && originalNextNode != null -> originalNextNode!!.id
                 else -> null
             }
-            val canShareReplyTail = {
+            private val canShareReplyTail: () -> Boolean = {
                 insertBefore == null &&
                     !historicalRegenerate &&
                     excludedTailNodeId == null &&
                     historicalRecoveryTarget == null &&
                     session.replyPlan == null
             }
-            var replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
-            // Track existing input-tail assistant node/selectedId so same-ID updates and a1->a2->a3
-            // replacements update that single slot without truncating hidden trailing nodes.
-            synchronized(session) {
-                val inputTailAssistant = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                val tailNode = inputTailAssistant?.let { tail ->
-                    requestNodes.lastOrNull { it.currentMessage.id == tail.id }
-                }
-                if (tailNode != null) {
-                    trackedReplyNodeId = tailNode.id
-                    trackedExpectedSelectedId = tailNode.currentMessage.id
-                    publishedNodeIdsByAttempt[tailNode.currentMessage.id] = tailNode.id
-                } else {
-                    trackedReplyNodeId = null
-                    trackedExpectedSelectedId = null
-                }
-                recoveryBatchNode?.let { publishedNodeIdsByAttempt[it.currentMessage.id] = it.id }
+            private lateinit var replies: StreamedReplies
+            private var startingReply: UIMessage? = null
+            private var stepStartingReplyId: Uuid? = null
+            private var stepStartedMidTurn: Boolean = false
+            private var knownMessageIds: HashSet<Uuid> = HashSet()
+            private var activationRecord: JsonObject? = null
+            private var cacheWarmGeneration: Long = 0L
+            private var requestNativeTitle: Boolean = false
+            private var requestMemories: List<me.rerere.rikkihub.data.model.MemoryFile> = emptyList()
+            private var journal: ContextRun? = null
+            private var scripts: TavernGeneration? = null
+
+            private var activeReplyRequest: ReplyRequest? = null
+            private var activeToolOwnerRequestId: String? = null
+            private var pendingManagedContinuationTruncation: PendingManagedContinuationTruncation? = null
+            private var segmentGeneration = 0L
+            private val agyCheckpointSaveFailures = mutableListOf<Throwable>()
+            private val pendingRevisionFacts = LinkedHashMap<Uuid, MutableList<AgyFacts>>()
+
+            private val executedToolIndexesByMessage = mutableMapOf<Uuid, MutableSet<Int>>()
+            private var lastSavedAssistant: Triple<Long, Uuid, List<UIMessagePart>>? = null
+            private var lastSavedRevision = Long.MIN_VALUE
+
+            suspend fun run() {
+                val (chatForTurn, turn) = initializeTurnState()
+                val generationFlow = buildGenerationFlow(chatForTurn, turn)
+                collectGenerationFlow(generationFlow)
             }
 
-            fun currentVerifiedPublicSlotsLocked(): Map<Pair<Uuid, Int>, List<UIMessagePart>> =
+            private suspend fun initializeTurnState(): Pair<List<UIMessage>, PreparedTurn> {
+                val projected = policy.project(conversation.copy(messageNodes = requestNodes))
+                publicProjectedMessages = projected.currentMessages
+                val unprojectedPublicMessages = requestNodes.map { it.currentMessage }
+                val allPublicIdsNow = WorkRun.allPublicMessageIds(conversation)
+                val batchTargetId = approvedMessageId ?: recoveryBatchNode?.currentMessage?.id
+                val initialPendingAssistantId = batchTargetId?.takeIf { targetId ->
+                    val pubMsg = unprojectedPublicMessages.lastOrNull { it.id == targetId }
+                    pubMsg != null && pubMsg.role == MessageRole.ASSISTANT && pubMsg.getTools().any { !it.isExecuted }
+                }
+                val reconciledMain = if (savedWorkRun != null && mainHistorySnapshot != null && savedWorkRun.task.role == "main") {
+                    savedWorkRun.prepareMainHistory(
+                        snapshot = mainHistorySnapshot,
+                        unprojectedPublicMessages = unprojectedPublicMessages,
+                        allPublicMessageIds = allPublicIdsNow,
+                        approvedMessageId = approvedMessageId,
+                        approvedSlots = effectiveApprovedSlots,
+                        projectedPublicMessages = publicProjectedMessages,
+                        requestNodes = requestNodes,
+                        policy = policy,
+                    )
+                } else null
+                if (savedWorkRun != null && reconciledMain != null && reconciledMain.changedFromNormalized) {
+                    check(
+                        savedWorkRun.ledger.storeHistory(
+                            savedWorkRun.task,
+                            JsonInstant.encodeToString(reconciledMain.messages),
+                        )
+                    )
+                    savedWorkRun.confirmLedgerHistory(reconciledMain.messages)
+                }
+                val history = when {
+                    reconciledMain != null && savedWorkRun != null -> savedWorkRun.projectForModel(unprojectedPublicMessages, publicProjectedMessages)
+                    workRun != null && workRun.task.role == "main" -> workRun.initializeMainBase(
+                        unprojectedPublic = unprojectedPublicMessages,
+                        projectedPublic = publicProjectedMessages,
+                        pendingAssistantId = initialPendingAssistantId,
+                    )
+                    savedWorkRun != null && savedWorkRun.task.role != "main" -> savedWorkRun.ledger.historyMessages(savedWorkRun.task)
+                    else -> null
+                }
+                verifiedPublicSlots = when {
+                    reconciledMain != null -> reconciledMain.verifiedPublicSlots
+                    workRun != null && workRun.task.role == "main" -> workRun.currentVerifiedPublicSlots()
+                    else -> emptyMap()
+                }
+                hasPersistedPrivateHistory = reconciledMain != null ||
+                    (savedWorkRun != null && savedWorkRun.task.role != "main" && history != null)
+                val hasPrivateHistory = workRun != null && history != null
+                val batchAlreadySettled = batchTargetId != null && run {
+                    val publicMsg = effectiveInputNodes.lastOrNull()?.currentMessage
+                    val privateMsg = when {
+                        reconciledMain != null -> reconciledMain.messages
+                            .lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
+                        hasPrivateHistory -> history
+                            ?.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
+                        else -> null
+                    }
+                    val targetCheck = privateMsg ?: publicMsg
+                    targetCheck != null && targetCheck.id == batchTargetId &&
+                        targetCheck.getTools().all { it.isExecuted }
+                }
+                if (batchAlreadySettled) {
+                    effectiveInputNodes = requestNodes
+                }
+                approvedNoticeRecoveryTargetId = if (batchTargetId != null &&
+                    pendingApprovedNoticeSuffix.isNotEmpty() && !batchAlreadySettled
+                ) batchTargetId else null
+                val chatForTurn = when {
+                    resume != null -> resume.withResults(history ?: projected.currentMessages)
+                    batchTargetId != null -> {
+                        val path = projected.currentMessages
+                        val index = path.indexOfLast { it.id == batchTargetId }
+                        check(index >= 0) { "审批消息已不在当前分支。" }
+                        when {
+                            history != null -> history
+                            batchAlreadySettled -> path
+                            else -> path.take(index + 1)
+                        }
+                    }
+                    history != null -> history
+                    else -> projected.currentMessages
+                }
+                // If after WorkRun.withResults (which may restore an expired call), the tail assistant still
+                // has unexecuted tools and public notices follow it, ensure approvedNoticeRecoveryTargetId is set.
+                if (approvedNoticeRecoveryTargetId == null && pendingApprovedNoticeSuffix.isNotEmpty()) {
+                    val tailAfterRestore = chatForTurn.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
+                    if (tailAfterRestore != null &&
+                        tailAfterRestore.role == MessageRole.ASSISTANT &&
+                        tailAfterRestore.getTools().any { !it.isExecuted } &&
+                        tailAfterRestore.id == recoveryBatchNode?.currentMessage?.id
+                    ) {
+                        approvedNoticeRecoveryTargetId = tailAfterRestore.id
+                        effectiveInputNodes = requestNodes.take(recoveryBatchIdx + 1)
+                    }
+                }
+                returning = hasPersistedPrivateHistory || resume != null || (approvedNoticeRecoveryTargetId != null)
+                originals = if (!returning && !hasWorkPrivacyBoundary && projected.messageNodes === requestNodes) chatForTurn
+                    else requestNodes.map { it.currentMessage }
+                originalIds = originals.mapTo(HashSet()) { it.id }
+                replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
+                // Track existing input-tail assistant node/selectedId so same-ID updates and a1->a2->a3
+                // replacements update that single slot without truncating hidden trailing nodes.
+                synchronized(session) {
+                    val inputTailAssistant = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                    val tailNode = inputTailAssistant?.let { tail ->
+                        requestNodes.lastOrNull { it.currentMessage.id == tail.id }
+                    }
+                    if (tailNode != null) {
+                        trackedReplyNodeId = tailNode.id
+                        trackedExpectedSelectedId = tailNode.currentMessage.id
+                        publishedNodeIdsByAttempt[tailNode.currentMessage.id] = tailNode.id
+                    } else {
+                        trackedReplyNodeId = null
+                        trackedExpectedSelectedId = null
+                    }
+                    recoveryBatchNode?.let { publishedNodeIdsByAttempt[it.currentMessage.id] = it.id }
+                }
+
+                // 审批后继续时接着上一条助手消息写，本轮回复就是它；否则等第一次输出
+                session.replyMessageId.value = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
+                check(reusePreparedTurn == null || reusePreparedTurn.freehandMode == (freehand != null)) {
+                    "工作区模式已变化，请重新发送。"
+                }
+                val turn = reusePreparedTurn ?: prepareTurn(
+                    freehandMode = freehand != null,
+                    conversation = conversation,
+                    assistant = assistant,
+                    model = model,
+                    messages = chatForTurn,
+                    generationType = generationType,
+                    dryRun = dryRunTurnPreparation,
+                )
+                frozenTurn = turn
+                if (reusePreparedTurn != null && !dryRunTurnPreparation) commitTurn(conversation, turn)
+                val preparedSettings = settingsStore.settingsFlow.value
+                val assistantId = conversation.assistantId
+                val systemPrompt = conversation.customSystemPrompt
+                val characterId = conversation.characterId
+                val libraryIds = conversation.modeInjectionIds
+                val lorebookIds = conversation.lorebookIds
+                val tavernMetadata = session.state.value.tavernMetadata
+                canReuseFrozenTurn = { current, latestSettings ->
+                    latestSettings == preparedSettings && current.assistantId == assistantId &&
+                        current.customSystemPrompt == systemPrompt && current.characterId == characterId &&
+                        current.modeInjectionIds == libraryIds && current.lorebookIds == lorebookIds &&
+                        current.tavernMetadata == tavernMetadata
+                }
+                val resolvedStartingReply = chatForTurn.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
+                    ?.takeIf { it.role == MessageRole.ASSISTANT }
+                startingReply = resolvedStartingReply
+                stepStartingReplyId = resolvedStartingReply?.id
+                stepStartedMidTurn = resolvedStartingReply?.isMidTurnAfterToolExecution() == true
+                stepInputFact.set(computeStepInputFact(chatForTurn, continuing = null, observed = false))
+                // 世界书激活记录：生成开始前就有的消息不动，之后出现的回复补上记录（见 ActivationRecord）
+                knownMessageIds = if (requestNodes === conversation.messageNodes) originalIds
+                    else conversation.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
+                activationRecord = ActivationRecord.encode(turn.activations)
+                // claudelife：每次用户发起的生成（发送/重新生成/审批后继续）一个轮次号；
+                // 保活因失败/上下文变化停止后，本轮次后续请求不再重建任务。
+                cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
+                nativeTitleBaselineTitle = session.state.value.title
+                nativeTitleBaselineGeneration = session.state.value.generation
+                requestNativeTitle = settings.titleModelId == null && freehand == null && revision == null && settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
+                nativeTitleActuallyRequested = false
+                nativeConversationTitle = null
+                requestMemories = if (freehand != null) emptyList() else memoriesFor(assistant).projectMemory(policy, assistant.memoryId)
+                val startedJournal = ContextJournal.begin(conversationId,
+                    anchor = publicProjectedMessages.lastOrNull()?.id?.toString().orEmpty(),
+                    dependencies = publicProjectedMessages.map { it.id.toString() })
+                journal = startedJournal
+                if (startedJournal != null) {
+                    workRun?.let { it.ledger.linkRecord(it.task, "CONTEXT", startedJournal.id) }
+                    publicProjectedMessages.lastOrNull {
+                        it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isNoticeOnly() && !it.isSynthetic
+                    }?.let {
+                        startedJournal.recordInput(it, draft)
+                    }
+                    startedJournal.recordTurn(turn, originals, requestMemories, assistant.memoryId, assistant.id.toString())
+                }
+                scripts = if (assistant.tavernMode && freehand == null && revision == null &&
+                    generationType != GenerationType.QUIET) {
+                    getTavernChat(conversationId)?.let { runtime ->
+                        val input = TavernScriptInput(assistant, preparedSettings, activeCharacterOf(conversation, preparedSettings), session.state.value)
+                        TavernGeneration(runtime.page, input).also { it.start(chatForTurn, generationType, model, returning, turn) }
+                    }
+                } else null
+                return chatForTurn to turn
+            }
+
+            private fun currentVerifiedPublicSlotsLocked(): Map<Pair<Uuid, Int>, List<UIMessagePart>> =
                 if (workRun != null && workRun.task.role == "main") {
                     workRun.currentVerifiedPublicSlots().ifEmpty { verifiedPublicSlots }
                 } else verifiedPublicSlots
 
-            fun sanitizePublicAssistantLocked(
+            private fun sanitizePublicAssistantLocked(
                 message: UIMessage,
                 publicFallback: UIMessage?,
                 alreadyPublic: Boolean = true,
@@ -10086,7 +10635,7 @@ class ChatService(
                 )
             }
 
-            fun buildFallbackStepMapLocked(incoming: UIMessage): StepSlotMap {
+            private fun buildFallbackStepMapLocked(incoming: UIMessage): StepSlotMap {
                 val stepBaseRep = attemptReplacements[incoming.id]?.takeIf { it.hasStepBase && it.rootId != incoming.id }
                 val orig = originals.lastOrNull {
                     it.id == incoming.id || (stepBaseRep != null && it.id == stepBaseRep.rootId)
@@ -10114,29 +10663,219 @@ class ChatService(
                 }
             }
 
-            // Stage 1: single-step projection from a model assistant onto the frozen step StepSlotMap.
-            fun projectModelAssistantToPublicLocked(
-                incoming: UIMessage,
+            private fun isAgyRunValidLocked(allowStopped: Boolean): Boolean {
+                val token = managedAgyToken
+                if (token != null && !session.isManagedAgyOwner(token)) return false
+                if (!allowStopped) {
+                    if (streamJob != null && session.getJob() !== streamJob) return false
+                    if (session.stopped(streamJob)) return false
+                }
+                val live = session.state.value
+                if (live.generation != initialGeneration ||
+                    live.assistantId != initialAssistantId ||
+                    live.replyEpoch != initialReplyEpoch
+                ) return false
+                val plan = session.replyPlan
+                if (plan?.operation != initialPlanOperation) return false
+                if (plan != null && plan.regenerate && live.messageNodes.none { it.id == plan.point.anchor }) {
+                    return false
+                }
+                return true
+            }
+
+            private fun chooseBetterPublicStopCandidate(frozen: UIMessage, retained: UIMessage): UIMessage {
+                if (retained.id != frozen.id || retained.parts.size < frozen.parts.size) return frozen
+                var strictlyRicher = retained.parts.size > frozen.parts.size
+                for (i in frozen.parts.indices) {
+                    val fPart = frozen.parts[i]
+                    val rPart = retained.parts[i]
+                    when {
+                        fPart is UIMessagePart.Tool -> {
+                            if (rPart !is UIMessagePart.Tool ||
+                                rPart.toolCallId != fPart.toolCallId ||
+                                rPart.toolName != fPart.toolName ||
+                                rPart.input != fPart.input
+                            ) return frozen
+                            if (fPart.isExecuted && !rPart.isExecuted) return frozen
+                            if (fPart.isExecuted && rPart.output != fPart.output) return frozen
+                            if (!fPart.isExecuted && rPart.isExecuted) strictlyRicher = true
+                            else if (fPart.startedAt == null && rPart.startedAt != null) strictlyRicher = true
+                        }
+                        fPart is UIMessagePart.Text && rPart is UIMessagePart.Text -> {
+                            if (rPart.text.length < fPart.text.length) return frozen
+                            if (rPart.text.length > fPart.text.length) strictlyRicher = true
+                        }
+                        fPart is UIMessagePart.Reasoning && rPart is UIMessagePart.Reasoning -> {
+                            if (rPart.reasoning.length < fPart.reasoning.length) return frozen
+                            if (rPart.reasoning.length > fPart.reasoning.length) strictlyRicher = true
+                        }
+                        else -> if (rPart != fPart) return frozen
+                    }
+                }
+                return if (strictlyRicher) retained else frozen
+            }
+
+            private fun restoreClearedPreviewSlotIfNeededLocked(
+                currentConv: Conversation,
+                incomingId: Uuid,
+            ): Conversation {
+                var publishConv = currentConv
+                if (session.replyPlan == null &&
+                    trackedReplyNodeId != null &&
+                    trackedExpectedSelectedId == incomingId &&
+                    incomingId !in originalIds &&
+                    currentConv.messageNodes.none { node -> node.messages.any { m -> m.id == incomingId } }
+                ) {
+                    val existingIdx = currentConv.messageNodes.indexOfFirst { it.id == trackedReplyNodeId }
+                    val existingNode = currentConv.messageNodes.getOrNull(existingIdx)
+                    when {
+                        existingNode == null && incomingId !in attemptReplacements -> {
+                            trackedReplyNodeId = null
+                            trackedExpectedSelectedId = null
+                            publishedCandidateAttemptIds.remove(incomingId)
+                            publishedNodeIdsByAttempt.remove(incomingId)
+                        }
+                        existingNode != null && incomingId in attemptReplacements -> {
+                            val predIdx = existingNode.messages.indexOfLast {
+                                isForwardReplacementLocked(it.id, incomingId)
+                            }
+                            if (predIdx >= 0) {
+                                val pred = existingNode.messages[predIdx]
+                                trackedExpectedSelectedId = pred.id
+                                publishedCandidateAttemptIds.remove(incomingId)
+                                publishedNodeIdsByAttempt.remove(incomingId)
+                                if (existingNode.selectIndex != predIdx) {
+                                    publishConv = currentConv.copy(
+                                        messageNodes = currentConv.messageNodes.toMutableList().apply {
+                                            set(existingIdx, existingNode.copy(selectIndex = predIdx))
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        existingNode != null &&
+                            incomingId !in attemptReplacements &&
+                            (excludedTailNodeId == existingNode.id ||
+                                historicalRecoveryTarget?.excludedReplyNode?.id == existingNode.id ||
+                                (currentConv.messageNodes.getOrNull(originals.size)?.id == existingNode.id &&
+                                    existingNode.role == MessageRole.ASSISTANT)) -> {
+                            trackedReplyNodeId = null
+                            trackedExpectedSelectedId = null
+                            publishedCandidateAttemptIds.remove(incomingId)
+                            publishedNodeIdsByAttempt.remove(incomingId)
+                        }
+                    }
+                }
+                return publishConv
+            }
+
+            private fun resolvePublicMessageByIdLocked(currentConv: Conversation, targetId: Uuid): UIMessage? {
+                val boundNodeId = publishedNodeIdsByAttempt[targetId] ?: trackedReplyNodeId
+                return boundNodeId?.let { nodeId ->
+                    currentConv.messageNodes.firstOrNull { it.id == nodeId }?.messages?.firstOrNull { it.id == targetId }
+                } ?: currentConv.messageNodes.lastOrNull { node ->
+                    node.messages.any { it.id == targetId }
+                }?.messages?.firstOrNull { it.id == targetId }
+                    ?: originals.lastOrNull { it.id == targetId }
+            }
+
+            private fun resolveAndProjectModelAssistantLocked(
+                rawMessages: List<UIMessage>,
                 stepMap: StepSlotMap?,
-                framePartSourceIndexes: List<Int>? = incoming.partSourceIndexes,
+                currentConv: Conversation,
+                stepBaseId: Uuid? = null,
+                requireBoundStepBase: Boolean = false,
+                applyCancelMergeAndFreeze: Boolean = false,
+                stripCurrentStepUnexecutedTools: Boolean = false,
+                publicPrefixSize: Int = 0,
+                attachActivationAndRevision: Boolean = false,
+                activationRecord: JsonObject? = null,
+                knownIds: Set<Uuid> = emptySet(),
+                incomingFilter: ((UIMessage) -> Boolean)? = null,
             ): UIMessage? {
-                if (incoming.role != MessageRole.ASSISTANT) return null
+                val prepared = if (attachActivationAndRevision) {
+                    val tagged = ActivationRecord.attach(rawMessages, knownIds, activationRecord)
+                    if (revision == null) tagged else tagged.map { message ->
+                        if (message.role == MessageRole.ASSISTANT && message.id !in knownIds) revision.revision.attach(message) else message
+                    }
+                } else {
+                    rawMessages
+                }
+                val nonPrivate = if (hasWorkPrivacyBoundary) WorkRun.stripPrivateDeliveries(prepared) else prepared
+                val incoming = nonPrivate.lastOrNull()
+                    ?.takeIf { it.role == MessageRole.ASSISTANT && (incomingFilter == null || incomingFilter(it)) }
+                    ?: return null
                 val stepBaseRep = attemptReplacements[incoming.id]?.takeIf { it.hasStepBase && it.rootId != incoming.id }
-                val effectiveStepMap = stepMap?.takeIf {
+                val hasStepBase = stepBaseId != null || stepBaseRep != null
+                var effectiveStepMap = stepMap?.takeIf {
                     it.messageId == incoming.id || (stepBaseRep != null && it.rootMessageId == stepBaseRep.rootId)
                 } ?: workRun?.currentStepMap(incoming.id)
                     ?: buildFallbackStepMapLocked(incoming)
-                return WorkRun.projectAssistantForPublic(
-                    incoming = incoming,
+                if (requireBoundStepBase && hasStepBase && effectiveStepMap.publicBase == null) {
+                    val baseId = stepBaseRep?.rootId ?: stepBaseId ?: incoming.id
+                    val boundPublic = resolvePublicMessageByIdLocked(currentConv, baseId)
+                    val modelBase = effectiveStepMap.modelBase
+                    if (boundPublic != null && modelBase != null) {
+                        effectiveStepMap = StepSlotMap.fromBases(boundPublic, modelBase).let { bound ->
+                            if (incoming.id == bound.messageId) bound else bound.forAttemptReplacement(incoming.id)
+                        }
+                    } else if (boundPublic != null) {
+                        effectiveStepMap = effectiveStepMap.copy(
+                            publicBase = boundPublic,
+                            originalPrefixSize = boundPublic.parts.size,
+                        )
+                    } else {
+                        throw MutationConflictException("无法核验当前助手版本的公开工具槽来源，已中止替换以保护原记录。")
+                    }
+                }
+                val modelPrefix = effectiveStepMap.projectedPrefixSize
+                if (applyCancelMergeAndFreeze) {
+                    val cleaned = incoming.withoutTemporaryImagePreviews(trackPartIndexes = true)
+                        .let {
+                            if (stripCurrentStepUnexecutedTools) {
+                                it.withoutNewUnexecutedTools(modelPrefix, trackPartIndexes = true)
+                            } else it
+                        }
+                    if (!requireBoundStepBase && cleaned.parts.isEmpty()) return null
+                    val retainedIndexes = cleaned.partSourceIndexes
+                    val mergedModel = completedTools.merge(cleaned, originalPartIndexes = null) { frameIdx ->
+                        effectiveStepMap.frameToOriginal(frameIdx, retainedIndexes)
+                    }
+                    val projected = WorkRun.projectAssistantForPublic(
+                        incoming = mergedModel,
+                        stepMap = effectiveStepMap,
+                        verifiedPublicSlots = currentVerifiedPublicSlotsLocked(),
+                        isStepBaseReplacement = stepBaseRep != null,
+                        framePartSourceIndexes = retainedIndexes,
+                    ) ?: return null
+                    val sanitized = if (stripCurrentStepUnexecutedTools) {
+                        projected.withoutNewUnexecutedTools(publicPrefixSize)
+                    } else {
+                        projected
+                    }
+                    return sanitized.freezeAgyStop()
+                }
+                val sourceIncoming = if (stripCurrentStepUnexecutedTools) {
+                    incoming.withoutNewUnexecutedTools(modelPrefix, trackPartIndexes = true)
+                } else {
+                    incoming
+                }
+                val projected = WorkRun.projectAssistantForPublic(
+                    incoming = sourceIncoming,
                     stepMap = effectiveStepMap,
                     verifiedPublicSlots = currentVerifiedPublicSlotsLocked(),
                     isStepBaseReplacement = stepBaseRep != null,
-                    framePartSourceIndexes = framePartSourceIndexes,
-                )
+                    framePartSourceIndexes = sourceIncoming.partSourceIndexes,
+                ) ?: return null
+                return if (stripCurrentStepUnexecutedTools) {
+                    projected.withoutNewUnexecutedTools(publicPrefixSize)
+                } else {
+                    projected
+                }
             }
 
-            // Stage 2: single-slot node-bound publication of an already-public assistant (reusing StreamedReplies).
-            fun isExcludedNodeAdoptedLocked(
+            // Stage 2: single-slot node-bound placement of an already-public assistant without mutating tracking maps.
+            private fun isExcludedNodeAdoptedLocked(
                 node: MessageNode,
                 tailMessageId: Uuid? = null,
             ): Boolean {
@@ -10147,52 +10886,101 @@ class ChatService(
                     publishedNodeIdsByAttempt[selectedId] == node.id
             }
 
-            fun publishPublicAssistantLocked(
+            private fun placeInBoundNodeLocked(
                 currentConv: Conversation,
                 visible: UIMessage,
-            ): Pair<Conversation, UIMessage?> {
-                if (visible.role != MessageRole.ASSISTANT) return currentConv to null
-                val rep = attemptReplacements[visible.id]
+                pendingReplacement: AttemptReplacement? = null,
+                sealedAttemptIds: Set<Uuid> = emptySet(),
+            ): Triple<Conversation, UIMessage, Uuid>? {
+                if (visible.role != MessageRole.ASSISTANT) return null
+                val rep = pendingReplacement ?: attemptReplacements[visible.id]
+                fun isForwardToVisibleLocked(currentSelectedId: Uuid): Boolean {
+                    if (pendingReplacement != null) {
+                        if (pendingReplacement.oldId == currentSelectedId) return true
+                        if (pendingReplacement.oldId !in publishedCandidateAttemptIds &&
+                            isForwardReplacementLocked(currentSelectedId, pendingReplacement.oldId)
+                        ) return true
+                    }
+                    return isForwardReplacementLocked(currentSelectedId, visible.id)
+                }
                 val slotNodeId = trackedReplyNodeId ?: if (rep != null) {
-                    currentConv.messageNodes.lastOrNull { isForwardReplacementLocked(it.currentMessage.id, visible.id) }?.id
+                    currentConv.messageNodes.lastOrNull { isForwardToVisibleLocked(it.currentMessage.id) }?.id
                 } else null
-                val slotSelectedId = trackedExpectedSelectedId ?: if (slotNodeId != null) {
-                    val nodes = currentConv.messageNodes
-                    nodes.lastOrNull()?.takeIf { it.id == slotNodeId }?.currentMessage?.id
-                        ?: nodes.firstOrNull { it.id == slotNodeId }?.currentMessage?.id
-                } else null
-                if (slotNodeId != null && slotSelectedId != null) {
+                val slotNodeIdx = slotNodeId?.let { id ->
+                    currentConv.messageNodes.indexOfFirst { it.id == id }
+                } ?: -1
+                val slotNode = currentConv.messageNodes.getOrNull(slotNodeIdx)
+                val slotSelectedId = trackedExpectedSelectedId ?: slotNode?.currentMessage?.id
+
+                // (1) Same-ID unsealed update and (2) forward replacement A -> B inside bound slot.
+                if (slotNode != null && slotSelectedId != null) {
                     val matchesSame = visible.id == slotSelectedId
-                    val matchesReplacement = !matchesSame && isForwardReplacementLocked(slotSelectedId, visible.id)
-                    if (matchesSame || matchesReplacement) {
+                    val matchesReplacement = !matchesSame && isForwardToVisibleLocked(slotSelectedId)
+                    if (matchesSame) {
+                        if (visible.id in sealedAttemptIds) return null
                         val (updated, picked) = replies.update(
                             current = currentConv,
                             incoming = listOf(visible),
-                            existingReplyNodeId = slotNodeId,
+                            existingReplyNodeId = slotNode.id,
                             expectedSelectedId = slotSelectedId,
-                            isReplacement = matchesReplacement,
+                            isReplacement = false,
                         )
-                        if (picked != null) {
-                            publishedNodeIdsByAttempt[picked.id] = slotNodeId
-                            if (matchesReplacement) {
-                                trackedReplyNodeId = slotNodeId
-                                trackedExpectedSelectedId = picked.id
+                        return picked?.let { Triple(updated, it, slotNode.id) }
+                    }
+                    if (matchesReplacement) {
+                        if (slotNode.currentMessage.id != slotSelectedId) return null
+                        if (slotNode.messages.any { it.id == visible.id }) return null
+                        val baseConv = if (slotNode.currentMessage.stopped != null) {
+                            val unfrozenPrev = slotNode.currentMessage.copy(
+                                stopped = null,
+                                stopReason = slotNode.currentMessage.stopReason ?: MessageStopReason.INCOMPLETE,
+                            )
+                            val updatedMsgs = slotNode.messages.toMutableList().apply {
+                                set(slotNode.selectIndex, unfrozenPrev)
                             }
+                            currentConv.copy(
+                                messageNodes = currentConv.messageNodes.toMutableList().apply {
+                                    set(slotNodeIdx, slotNode.copy(messages = updatedMsgs))
+                                }
+                            )
+                        } else {
+                            currentConv
                         }
-                        return updated to picked
+                        val (updated, picked) = replies.update(
+                            current = baseConv,
+                            incoming = listOf(visible),
+                            existingReplyNodeId = slotNode.id,
+                            expectedSelectedId = slotSelectedId,
+                            isReplacement = true,
+                        )
+                        return picked?.let { Triple(updated, it, slotNode.id) }
                     }
                 }
-                val isKnownOrStale = rep != null ||
-                    visible.id in publishedCandidateAttemptIds ||
-                    visible.id in originalIds ||
-                    attemptReplacements.values.any { it.oldId == visible.id || it.rootId == visible.id }
-                if (isKnownOrStale) {
-                    return currentConv to null
+
+                // (4) Reject original history, sealed IDs, already-published attempts, or any chain already materialized.
+                if (visible.id in originalIds ||
+                    visible.id in sealedAttemptIds ||
+                    visible.id in publishedCandidateAttemptIds
+                ) {
+                    return null
                 }
+                val visibleRoot = rep?.rootId ?: rootAttemptIdLocked(visible.id)
+                val sameChainAlreadyPublished =
+                    publishedCandidateAttemptIds.any { rootAttemptIdLocked(it) == visibleRoot } ||
+                        publishedNodeIdsByAttempt.keys.any { rootAttemptIdLocked(it) == visibleRoot } ||
+                        (slotSelectedId != null && rootAttemptIdLocked(slotSelectedId) == visibleRoot) ||
+                        currentConv.messageNodes.any { node ->
+                            node.messages.any { msg -> rootAttemptIdLocked(msg.id) == visibleRoot }
+                        }
+                if (sameChainAlreadyPublished) {
+                    return null
+                }
+
+                // (3) First slot creation for a fresh chain (including pre-registered chains never yet published).
                 if (trackedReplyNodeId != null) {
                     val nodes = currentConv.messageNodes
                     val prevIdx = nodes.indexOfLast { it.id == trackedReplyNodeId }
-                    if (prevIdx < 0) return currentConv to null
+                    if (prevIdx < 0) return null
                     val tailExclId = excludedTailNodeId ?: historicalRecoveryTarget?.excludedReplyNode?.id
                     val insertAt = when {
                         insertBefore != null -> {
@@ -10228,10 +11016,7 @@ class ChatService(
                     val updated = if (insertAt == nodes.size && canShareReplyTail()) {
                         rawUpdated.shareSingleReplyTail(newNode.id, visible.id)
                     } else rawUpdated
-                    trackedReplyNodeId = newNode.id
-                    trackedExpectedSelectedId = visible.id
-                    publishedNodeIdsByAttempt[visible.id] = newNode.id
-                    return updated to visible
+                    return Triple(updated, visible, newNode.id)
                 }
                 val (rawUpdated, tail) = replies.update(currentConv, originals + visible)
                 val lastNode = rawUpdated.messageNodes.lastOrNull()
@@ -10241,69 +11026,44 @@ class ChatService(
                     rawUpdated.messageNodes.lastOrNull { it.currentMessage.id == visible.id }
                 }
                 val picked = located?.currentMessage ?: tail?.takeIf { it.id == visible.id }
-                val updated = if (located != null && picked != null) {
-                    trackedReplyNodeId = located.id
-                    trackedExpectedSelectedId = picked.id
-                    publishedNodeIdsByAttempt[picked.id] = located.id
-                    if (canShareReplyTail() && rawUpdated !== currentConv) {
-                        rawUpdated.shareSingleReplyTail(located.id, picked.id)
-                    } else rawUpdated
+                if (located == null || picked == null) return null
+                val updated = if (located.messages.size == 1 && canShareReplyTail() && rawUpdated !== currentConv) {
+                    rawUpdated.shareSingleReplyTail(located.id, picked.id)
                 } else rawUpdated
+                return Triple(updated, picked, located.id)
+            }
+
+            private fun publishPublicAssistantLocked(
+                currentConv: Conversation,
+                visible: UIMessage,
+            ): Pair<Conversation, UIMessage?> {
+                val placed = placeInBoundNodeLocked(
+                    currentConv = currentConv,
+                    visible = visible,
+                    sealedAttemptIds = activeReplyRequest?.sealedIds.orEmpty(),
+                ) ?: return currentConv to null
+                val (updated, picked, nodeId) = placed
+                trackedReplyNodeId = nodeId
+                trackedExpectedSelectedId = picked.id
+                publishedNodeIdsByAttempt[picked.id] = nodeId
                 return updated to picked
             }
 
-            fun applyPublicStreamFrameLocked(
+            private fun applyPublicStreamFrameLocked(
                 currentConv: Conversation,
                 rawMessages: List<UIMessage>,
                 stepMap: StepSlotMap?,
             ): Triple<UIMessage?, Conversation, UIMessage?> {
-                val nonPrivate = if (hasWorkPrivacyBoundary) WorkRun.stripPrivateDeliveries(rawMessages) else rawMessages
-                val incoming = nonPrivate.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                    ?: return Triple(null, currentConv, null)
-                val visible = projectModelAssistantToPublicLocked(
-                    incoming = incoming,
+                val visible = resolveAndProjectModelAssistantLocked(
+                    rawMessages = rawMessages,
                     stepMap = stepMap,
-                    framePartSourceIndexes = incoming.partSourceIndexes,
+                    currentConv = currentConv,
                 ) ?: return Triple(null, currentConv, null)
                 val (updated, picked) = publishPublicAssistantLocked(currentConv, visible)
                 return Triple(visible, updated, picked)
             }
 
-            // 审批后继续时接着上一条助手消息写，本轮回复就是它；否则等第一次输出
-            session.replyMessageId.value = chatForTurn.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.id
-            check(reusePreparedTurn == null || reusePreparedTurn.freehandMode == (freehand != null)) {
-                "工作区模式已变化，请重新发送。"
-            }
-            val turn = reusePreparedTurn ?: prepareTurn(
-                freehandMode = freehand != null,
-                conversation = conversation,
-                assistant = assistant,
-                model = model,
-                messages = chatForTurn,
-                generationType = generationType,
-                dryRun = dryRunTurnPreparation,
-            )
-            frozenTurn = turn
-            if (reusePreparedTurn != null && !dryRunTurnPreparation) commitTurn(conversation, turn)
-            val preparedSettings = settingsStore.settingsFlow.value
-            val assistantId = conversation.assistantId
-            val systemPrompt = conversation.customSystemPrompt
-            val characterId = conversation.characterId
-            val libraryIds = conversation.modeInjectionIds
-            val lorebookIds = conversation.lorebookIds
-            val tavernMetadata = session.state.value.tavernMetadata
-            canReuseFrozenTurn = { current, latestSettings ->
-                latestSettings == preparedSettings && current.assistantId == assistantId &&
-                    current.customSystemPrompt == systemPrompt && current.characterId == characterId &&
-                    current.modeInjectionIds == libraryIds && current.lorebookIds == lorebookIds &&
-                    current.tavernMetadata == tavernMetadata
-            }
-            val startingReply = chatForTurn.lastOrNull { !it.isNoticeOnly() && !WorkRun.isPrivateDeliveryMessage(it) }
-                ?.takeIf { it.role == MessageRole.ASSISTANT }
-            var stepStartingReplyId: Uuid? = startingReply?.id
-            var stepStartedMidTurn: Boolean = startingReply?.isMidTurnAfterToolExecution() == true
-
-            fun mergeCompletedPublic(current: Conversation): Conversation {
+            private fun mergeCompletedPublic(current: Conversation): Conversation {
                 val recordedIds = completedTools.recordedMessageIds()
                 if (recordedIds.isEmpty()) return current
                 var allowedIds: Set<Uuid> = emptySet()
@@ -10346,7 +11106,7 @@ class ChatService(
                 return if (anyChanged) current.copy(messageNodes = updatedNodes) else current
             }
 
-            fun computeStepInputFact(
+            private fun computeStepInputFact(
                 inputMessages: List<UIMessage>,
                 continuing: TextContinuation?,
                 observed: Boolean,
@@ -10381,294 +11141,1530 @@ class ChatService(
                     hasObservedStep = observed,
                 )
             }
-            stepInputFact.set(computeStepInputFact(chatForTurn, continuing = null, observed = false))
-            // 世界书激活记录：生成开始前就有的消息不动，之后出现的回复补上记录（见 ActivationRecord）
-            var knownMessageIds = if (requestNodes === conversation.messageNodes) originalIds
-                else conversation.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
-            val activationRecord = ActivationRecord.encode(turn.activations)
-            // claudelife：每次用户发起的生成（发送/重新生成/审批后继续）一个轮次号；
-            // 保活因失败/上下文变化停止后，本轮次后续请求不再重建任务。
-            var cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
-            nativeTitleBaselineTitle = session.state.value.title
-            nativeTitleBaselineGeneration = session.state.value.generation
-            val requestNativeTitle = settings.titleModelId == null && freehand == null && revision == null && settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
-            nativeTitleActuallyRequested = false
-            nativeConversationTitle = null
-            val requestMemories = if (freehand != null) emptyList() else memoriesFor(assistant).projectMemory(policy, assistant.memoryId)
-            val journal = ContextJournal.begin(conversationId,
-                anchor = publicProjectedMessages.lastOrNull()?.id?.toString().orEmpty(),
-                dependencies = publicProjectedMessages.map { it.id.toString() })
-            if (journal != null) {
-                workRun?.let { it.ledger.linkRecord(it.task, "CONTEXT", journal.id) }
-                publicProjectedMessages.lastOrNull {
-                    it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isNoticeOnly() && !it.isSynthetic
-                }?.let {
-                    journal.recordInput(it, draft)
-                }
-                journal.recordTurn(turn, originals, requestMemories, assistant.memoryId, assistant.id.toString())
+            private fun applyPendingRevisionFactsLocked(message: UIMessage): UIMessage {
+                if (revision != null && message.id.toString() == revision.report.anchor) return message
+                val queued = pendingRevisionFacts[message.id] ?: return message
+                return queued.fold(message) { acc, facts -> acc.withAgyFacts(facts.input, facts.notices) }
             }
-            val scripts = if (assistant.tavernMode && freehand == null && revision == null &&
-                generationType != GenerationType.QUIET) {
-                getTavernChat(conversationId)?.let { runtime ->
-                    val input = TavernScriptInput(assistant, preparedSettings, activeCharacterOf(conversation, preparedSettings), session.state.value)
-                    TavernGeneration(runtime.page, input).also { it.start(chatForTurn, generationType, model, returning, turn) }
+
+            private fun hasEligibleNewPublicDelta(
+                message: UIMessage,
+                publicPrefixSize: Int,
+                phase: AgyReplyFrame.Phase,
+            ): Boolean {
+                val newParts = message.parts.drop(publicPrefixSize.coerceIn(0, message.parts.size))
+                return newParts.any { part ->
+                    when (part) {
+                        is UIMessagePart.Text -> part.text.hasVisibleAgyText()
+                        is UIMessagePart.Image -> !part.isTemporaryImagePreview() &&
+                            part.url.isNotBlank() &&
+                            !part.url.startsWith("data:")
+                        is UIMessagePart.Tool -> phase == AgyReplyFrame.Phase.SETTLED
+                        is UIMessagePart.ServerTool -> phase == AgyReplyFrame.Phase.SETTLED && part.output != null
+                        else -> false
+                    }
                 }
-            } else null
-            // Hand off tool results before a following provider failure can cancel the stream.
-            generationLoop.generateTextObserved(
-                completedTools = completedTools,
-                publicAssistantBase = { id -> synchronized(session) { originals.lastOrNull { it.id == id } } },
-                onCancelledRetainedStepReply = { cancelledRetainedReply.set(it) },
-                enableMidTurnBatchBoundary = allowMidTurnCompression,
-                onStepInput = { stepMessages, continuing ->
-                    stepInputFact.set(computeStepInputFact(stepMessages, continuing, observed = true))
-                },
-                approvedNoticeRecoveryMessageId = approvedNoticeRecoveryTargetId,
-                isPersistenceAborted = { persistenceAbortReason.get() != null },
-                onContinuationDraft = { draftMessage ->
-                    val prev = stepInputFact.get()
-                    val base = prev ?: GenerationStepInputFact(
-                        inputEndMessageId = effectiveInputNodes.lastOrNull()?.currentMessage?.id,
-                        effectiveBoundaryMessageId = effectiveInputNodes.lastOrNull { !it.currentMessage.isNoticeOnly() }?.currentMessage?.id,
-                        midTurnAfterToolExecution = stepStartedMidTurn,
+            }
+
+            private fun isAmbiguousThinkOpenPrefix(
+                message: UIMessage,
+                publicPrefixSize: Int,
+            ): Boolean {
+                val newParts = message.parts.drop(publicPrefixSize.coerceIn(0, message.parts.size))
+                if (newParts.any { part ->
+                        part is UIMessagePart.Reasoning ||
+                            part is UIMessagePart.Tool ||
+                            part is UIMessagePart.ServerTool ||
+                            (part is UIMessagePart.Image && !part.isTemporaryImagePreview() &&
+                                part.url.isNotBlank() && !part.url.startsWith("data:"))
+                    }
+                ) {
+                    return false
+                }
+                val combinedText = newParts.filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("") { it.text }
+                    .trimStart()
+                return combinedText.isNotEmpty() &&
+                    combinedText.length < "<think>".length &&
+                    "<think>".startsWith(combinedText)
+            }
+
+            private fun flushPendingWorkRunReplacementLocked(scope: ReplyRequest, messageId: Uuid) {
+                scope.pendingWorkRunReplacement?.takeIf { it.second == messageId }?.let { (prior, _) ->
+                    workRun?.registerAttemptReplacement(prior.oldId, messageId, prior.hasStepBase)
+                    scope.pendingWorkRunReplacement = null
+                }
+            }
+
+            private fun rollbackProvisionalSlotLocked(
+                scope: ReplyRequest,
+                withdrawnId: Uuid,
+            ): RegisterOutcome.UnpublishedBodyless {
+                val before = session.state.value
+                val rb = scope.provisionalRollback?.takeIf { it.attemptId == withdrawnId }
+                val boundNodeId = rb?.nodeId ?: scope.published[withdrawnId] ?: publishedNodeIdsByAttempt[withdrawnId]
+                val preferredSelectId = rb?.consumedReplacement?.oldId
+                    ?: rb?.previousTrackedSelectedId
+                    ?: attemptReplacements[withdrawnId]?.oldId
+                var restoredSelectedId: Uuid? = null
+                var nodeSurvived = false
+                val after = if (boundNodeId != null) {
+                    val idx = before.messageNodes.indexOfFirst { it.id == boundNodeId }
+                    if (idx >= 0) {
+                        val node = before.messageNodes[idx]
+                        val removeIdx = node.messages.indexOfFirst { it.id == withdrawnId }
+                        if (removeIdx >= 0) {
+                            val previousMessage = rb?.previousMessage
+                            if (previousMessage != null) {
+                                nodeSurvived = true
+                                val restoredMessage = if (session.stopped(streamJob)) {
+                                    previousMessage.freezeAgyStop()
+                                } else {
+                                    previousMessage
+                                }
+                                val updatedMessages = node.messages.toMutableList().apply {
+                                    set(removeIdx, restoredMessage)
+                                }
+                                val nextSelect = (rb.previousSelectIndex ?: node.selectIndex)
+                                    .coerceIn(0, updatedMessages.lastIndex)
+                                val updatedNode = node.copy(messages = updatedMessages, selectIndex = nextSelect)
+                                restoredSelectedId = updatedNode.currentMessage.id
+                                before.copy(
+                                    messageNodes = before.messageNodes.toMutableList().apply {
+                                        set(idx, updatedNode)
+                                    }
+                                )
+                            } else {
+                                val remaining = node.messages.toMutableList().apply { removeAt(removeIdx) }
+                                if (remaining.isEmpty()) {
+                                    before.copy(
+                                        messageNodes = before.messageNodes.toMutableList().apply { removeAt(idx) }
+                                    )
+                                } else {
+                                    nodeSurvived = true
+                                    val nextSelect = preferredSelectId?.let { targetId ->
+                                        remaining.indexOfFirst { it.id == targetId }.takeIf { it >= 0 }
+                                    } ?: when {
+                                        removeIdx < node.selectIndex -> node.selectIndex - 1
+                                        removeIdx == node.selectIndex -> (node.selectIndex - 1).coerceAtLeast(0)
+                                        else -> node.selectIndex
+                                    }.coerceIn(0, remaining.lastIndex)
+                                    restoredSelectedId = remaining[nextSelect].id
+                                    before.copy(
+                                        messageNodes = before.messageNodes.toMutableList().apply {
+                                            set(idx, node.copy(messages = remaining, selectIndex = nextSelect))
+                                        }
+                                    )
+                                }
+                            }
+                        } else before
+                    } else before
+                } else before
+                if (after !== before) {
+                    updateConversation(conversationId, after, checkFileRefs = false)
+                }
+                val wasDurable = scope.durablyCheckpointedIds.remove(withdrawnId)
+                scope.published.remove(withdrawnId)
+                if (rb != null) {
+                    if (rb.wasInPublishedCandidates) {
+                        publishedCandidateAttemptIds.add(withdrawnId)
+                    } else {
+                        publishedCandidateAttemptIds.remove(withdrawnId)
+                    }
+                    if (rb.previousBoundNodeIdInMap != null) {
+                        publishedNodeIdsByAttempt[withdrawnId] = rb.previousBoundNodeIdInMap
+                    } else {
+                        publishedNodeIdsByAttempt.remove(withdrawnId)
+                    }
+                } else {
+                    publishedNodeIdsByAttempt.remove(withdrawnId)
+                    publishedCandidateAttemptIds.remove(withdrawnId)
+                }
+                scope.pendingWorkRunReplacement = null
+                if (rb != null) {
+                    if (rb.consumedReplacement != null) {
+                        scope.pendingReplacement = rb.consumedReplacement
+                    }
+                    scope.lastBodyId = rb.previousLastBodyId
+                    trackedReplyNodeId = if (nodeSurvived) boundNodeId else rb.previousTrackedNodeId
+                    trackedExpectedSelectedId = if (nodeSurvived) restoredSelectedId else rb.previousTrackedSelectedId
+                    lastGeneratedReplyId = rb.previousLastGeneratedReplyId
+                    if (historicalRegenerate) {
+                        generatedHistoricalCandidateNodeId = rb.previousHistoricalNodeId
+                        generatedHistoricalCandidateMsgId = rb.previousHistoricalMsgId
+                    }
+                } else {
+                    if (scope.lastBodyId == withdrawnId) {
+                        scope.lastBodyId = scope.published.keys.lastOrNull()
+                    }
+                    if (trackedReplyNodeId == boundNodeId) {
+                        trackedReplyNodeId = if (nodeSurvived) boundNodeId else null
+                        trackedExpectedSelectedId = if (nodeSurvived) restoredSelectedId else null
+                    }
+                    if (lastGeneratedReplyId == withdrawnId) {
+                        lastGeneratedReplyId = restoredSelectedId
+                    }
+                }
+                scope.provisionalRollback = null
+                val restoreReplyId = if (rb?.previousMessage != null) {
+                    restoredSelectedId ?: rb.previousReplyMessageId
+                } else {
+                    rb?.previousReplyMessageId ?: restoredSelectedId
+                }
+                val withdrawFromPlan = if (rb?.previousMessage != null) {
+                    !rb.wasInReplyPlanAttempts
+                } else {
+                    !(rb?.wasInReplyPlanAttempts ?: false) && !wasDurable
+                }
+                session.rollbackProvisionalReply(
+                    job = streamJob,
+                    withdrawnId = withdrawnId,
+                    restoreReplyId = restoreReplyId,
+                    withdrawFromPlan = withdrawFromPlan,
+                )
+                managedAgyToken?.let { session.setManagedAgyProvisional(it, null) }
+                return RegisterOutcome.UnpublishedBodyless(rolledBackDurable = wasDurable)
+            }
+
+            private fun registerPublicLocked(
+                scope: ReplyRequest,
+                frame: GenerationChunk.Messages,
+                phase: AgyReplyFrame.Phase,
+            ): RegisterOutcome {
+                val before = session.state.value
+                val effectivePhase = if (session.stopped(streamJob) && phase != AgyReplyFrame.Phase.PREVIEW) {
+                    AgyReplyFrame.Phase.CANCELLED
+                } else {
+                    phase
+                }
+                val projected = resolveAndProjectModelAssistantLocked(
+                    rawMessages = frame.messages,
+                    stepMap = frame.stepMap,
+                    currentConv = before,
+                    stepBaseId = scope.stepBase,
+                    requireBoundStepBase = true,
+                    applyCancelMergeAndFreeze = effectivePhase == AgyReplyFrame.Phase.CANCELLED,
+                    stripCurrentStepUnexecutedTools = effectivePhase != AgyReplyFrame.Phase.SETTLED,
+                    publicPrefixSize = scope.publicPrefixSize,
+                    attachActivationAndRevision = true,
+                    activationRecord = activationRecord,
+                    knownIds = knownMessageIds,
+                ) ?: return RegisterOutcome.Rejected("无法投影当前助手回复帧。")
+                if (projected.id != scope.expected) {
+                    return RegisterOutcome.Rejected("回复版本 ID 与当前期望不一致。")
+                }
+                val projectedEligible = hasEligibleNewPublicDelta(
+                    message = projected,
+                    publicPrefixSize = scope.publicPrefixSize,
+                    phase = effectivePhase,
+                )
+                val isProvisionalUnsealed = projected.id in scope.published &&
+                    projected.id !in scope.sealedIds &&
+                    projected.id !in scope.durablyCheckpointedIds
+                if (!projectedEligible) {
+                    if (isProvisionalUnsealed) {
+                        return rollbackProvisionalSlotLocked(scope, projected.id)
+                    }
+                    val existingSelected = (trackedReplyNodeId?.let { nodeId ->
+                        before.messageNodes.firstOrNull { it.id == nodeId }?.currentMessage
+                    } ?: before.messageNodes.lastOrNull { it.currentMessage.id == projected.id }?.currentMessage)
+                        ?.takeIf { it.id == projected.id }
+                    val canKeepAlreadyCommittedStop = effectivePhase == AgyReplyFrame.Phase.CANCELLED &&
+                        projected.id in scope.published &&
+                        projected.id !in scope.sealedIds &&
+                        projected.id in scope.durablyCheckpointedIds &&
+                        existingSelected != null &&
+                        existingSelected.stopped != null &&
+                        hasEligibleNewPublicDelta(existingSelected, scope.publicPrefixSize, effectivePhase)
+                    if (!canKeepAlreadyCommittedStop) {
+                        return RegisterOutcome.UnpublishedBodyless(rolledBackDurable = false)
+                    }
+                }
+                val publishConv = if (effectivePhase == AgyReplyFrame.Phase.CANCELLED) {
+                    restoreClearedPreviewSlotIfNeededLocked(before, projected.id)
+                } else {
+                    before
+                }
+                val visible = if (effectivePhase == AgyReplyFrame.Phase.CANCELLED) {
+                    val existingSelected = (trackedReplyNodeId?.let { nodeId ->
+                        publishConv.messageNodes.firstOrNull { it.id == nodeId }?.currentMessage
+                    } ?: publishConv.messageNodes.lastOrNull { it.currentMessage.id == projected.id }?.currentMessage)
+                        ?.takeIf { it.id == projected.id && it.stopped != null }
+                    if (existingSelected != null) {
+                        chooseBetterPublicStopCandidate(existingSelected, projected)
+                    } else {
+                        projected
+                    }
+                } else {
+                    projected
+                }
+                val isFirstSlotPublication = visible.id !in scope.published
+                val priorTrackedNodeId = trackedReplyNodeId
+                val priorTrackedSelectedId = trackedExpectedSelectedId
+                val priorLastBodyId = scope.lastBodyId
+                val priorLastGeneratedReplyId = lastGeneratedReplyId
+                val priorHistoricalNodeId = generatedHistoricalCandidateNodeId
+                val priorHistoricalMsgId = generatedHistoricalCandidateMsgId
+                val priorReplyMessageId = session.replyMessageId.value
+                val priorPendingReplacement = scope.pendingReplacement
+                val priorInPublishedCandidates = visible.id in publishedCandidateAttemptIds
+                val priorBoundNodeIdInMap = publishedNodeIdsByAttempt[visible.id]
+                val priorInReplyPlanAttempts = session.replyPlan?.let { visible.id in it.attempts } == true
+                val placed = placeInBoundNodeLocked(
+                    currentConv = publishConv,
+                    visible = visible,
+                    pendingReplacement = priorPendingReplacement,
+                    sealedAttemptIds = scope.sealedIds,
+                ) ?: return RegisterOutcome.Rejected("绑定节点、选中版本或替换槽位已变化。")
+                val (after, message, nodeId) = placed
+                val priorNodeInPublishConv = publishConv.messageNodes.firstOrNull { it.id == nodeId }
+                val priorMessageInNode = priorNodeInPublishConv?.messages?.firstOrNull { it.id == visible.id }
+                val priorSelectIndexInNode = priorNodeInPublishConv?.selectIndex
+                val skipCheckpointForAmbiguousThinkPrefix =
+                    effectivePhase == AgyReplyFrame.Phase.PREVIEW &&
+                        isAmbiguousThinkOpenPrefix(message, scope.publicPrefixSize)
+                if (after !== before) {
+                    updateConversation(conversationId, after, checkFileRefs = false)
+                }
+                trackedReplyNodeId = nodeId
+                trackedExpectedSelectedId = message.id
+                publishedNodeIdsByAttempt[message.id] = nodeId
+                publishedCandidateAttemptIds.add(message.id)
+                scope.published[message.id] = nodeId
+                if (isFirstSlotPublication) {
+                    scope.provisionalRollback = ProvisionalSlotRollback(
+                        attemptId = message.id,
+                        nodeId = nodeId,
+                        consumedReplacement = priorPendingReplacement,
+                        previousTrackedNodeId = priorTrackedNodeId,
+                        previousTrackedSelectedId = priorTrackedSelectedId,
+                        previousLastBodyId = priorLastBodyId,
+                        previousLastGeneratedReplyId = priorLastGeneratedReplyId,
+                        previousHistoricalNodeId = priorHistoricalNodeId,
+                        previousHistoricalMsgId = priorHistoricalMsgId,
+                        previousReplyMessageId = priorReplyMessageId,
+                        previousMessage = priorMessageInNode,
+                        previousSelectIndex = priorSelectIndexInNode,
+                        wasInPublishedCandidates = priorInPublishedCandidates,
+                        previousBoundNodeIdInMap = priorBoundNodeIdInMap,
+                        wasInReplyPlanAttempts = priorInReplyPlanAttempts,
                     )
-                    stepInputFact.set(
-                        base.copy(
-                            continuedDraftId = draftMessage.id,
-                            continuedDraftParts = draftMessage.parts,
-                        )
-                    )
-                },
-                onAttemptReplaced = { oldId, newId, hasStepBase ->
-                    synchronized(session) {
-                        val root = attemptReplacements[oldId]?.rootId ?: oldId
-                        attemptReplacements[newId] = AttemptReplacement(
-                            oldId = oldId,
-                            rootId = root,
-                            hasStepBase = hasStepBase,
-                            order = ++attemptSequence,
+                }
+                if (message.parts.drop(scope.publicPrefixSize.coerceIn(0, message.parts.size)).any {
+                        it is UIMessagePart.Text && it.text.hasVisibleAgyText()
+                    }
+                ) {
+                    scope.lastBodyId = message.id
+                }
+                if (historicalRegenerate) {
+                    generatedHistoricalCandidateNodeId = nodeId
+                    generatedHistoricalCandidateMsgId = message.id
+                }
+                if (priorPendingReplacement != null) {
+                    if (skipCheckpointForAmbiguousThinkPrefix) {
+                        scope.pendingWorkRunReplacement = priorPendingReplacement to message.id
+                    } else {
+                        workRun?.registerAttemptReplacement(
+                            priorPendingReplacement.oldId,
+                            message.id,
+                            priorPendingReplacement.hasStepBase,
                         )
                     }
-                },
-                isStopped = { session.stopped(streamJob) },
-                toolChanges = toolChanges,
-                agyDispatch = agyDispatch.takeIf { owner is ProviderSetting.AntigravityCli },
-                managedContext = managed,
-                usageTag = if (selected != null || siwcPermit != null) {
-                    UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = selected, siwcPermit = siwcPermit)
-                } else null,
-                promptTexts = runTexts,
-                settings = settings,
-                model = model,
-                processingStatus = session.processingStatus,
-                messages = chatForTurn,
-                assistant = assistant,
-                conversationId = conversationId,
-                conversationSystemPrompt = conversation.customSystemPrompt,
-                turn = turn,
-                workspaceCwd = conversation.workspaceCwd,
-                exposeUpload = workspace?.exposeUpload != false,
-                memories = requestMemories,
-                inputTransformers = if (freehand != null) emptyList() else generationInputTransformers(
-                    assistant,
-                    conversationId,
-                    recovery = recovery,
-                    userMessageId = publicProjectedMessages.lastOrNull {
-                        it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly()
-                    }?.id,
-                ) + listOfNotNull(revision),
-                outputTransformers = if (freehand == null) outputTransformers else
-                    listOf(ThinkTagTransformer, Base64ImageToLocalFileTransformer),
-                tools = initialSnapshot.tools,
-                toolSnapshotProvider = toolSnapshotProvider.takeUnless { noTools },
-                requestConversationTitle = requestNativeTitle,
-                cliChat = if (owner is ProviderSetting.AntigravityCli) CliChatOptions(
-                    effort = if (modelOverrideId == null) settings.chatEffort(assistant)
-                        else if (run != null) run.cliEffort else session.overrideEffort,
-                    pureTextWithoutTools = recovery?.pureTextWithoutTools == true || session.pureTextModel == model.id,
-                    recentOnly = freehand == null && recovery?.recentOnly == true,
-                ) else null,
-                refineLocal = if (freehand == null && settings.qubagu.enabled && settings.qubagu.refine &&
-                    settings.qubagu.mode == QubaguMode.AUTO && recovery?.skipQubaguRefine != true &&
-                    qubaguRefiner.usesCli(settings, model)
-                ) { local, from, publish ->
-                    val run = QubaguRun(session.qubaguProgress)
-                    synchronized(session) { session.activeRefine = run }
-                    try {
-                        publish()
-                        val refined = qubaguRefiner.refineMessage(local, from, settings, model,
-                            UsageTag(UsageSource.QUBAGU, assistant.id, conversationId), run, automatic = true)
-                        val current = session.state.value.currentMessages.lastOrNull { it.id == local.id }
-                        if (current == null || current.parts == local.parts) refined else {
-                            local.copy(parts = local.parts.mapIndexed { index, part ->
-                                val visible = current.parts.getOrNull(index)
-                                if (part is UIMessagePart.Text && visible is UIMessagePart.Text && visible != part) visible
-                                else refined.parts[index]
+                    scope.pendingReplacement = null
+                } else if (!skipCheckpointForAmbiguousThinkPrefix) {
+                    flushPendingWorkRunReplacementLocked(scope, message.id)
+                }
+                session.noteReply(
+                    streamJob,
+                    message,
+                    publishTurnOutcome = !skipCheckpointForAmbiguousThinkPrefix,
+                )
+                if (session.stopped(streamJob)) {
+                    session.adoptStoppedReply(streamJob, message)
+                }
+                managedAgyToken?.let { token ->
+                    when (effectivePhase) {
+                        AgyReplyFrame.Phase.PREVIEW,
+                        AgyReplyFrame.Phase.SETTLED -> session.setManagedAgyProvisional(token, message.id)
+                        AgyReplyFrame.Phase.FAILED,
+                        AgyReplyFrame.Phase.INTERRUPTED,
+                        AgyReplyFrame.Phase.CANCELLED -> session.setManagedAgyProvisional(token, null)
+                    }
+                }
+                if (lastGeneratedReplyId != message.id) {
+                    journal?.bind(message.id.toString())
+                }
+                lastGeneratedReplyId = message.id
+                if (!skipCheckpointForAmbiguousThinkPrefix) {
+                    workRun?.progress(message)
+                }
+                return RegisterOutcome.Published(
+                    message = message,
+                    nodeId = nodeId,
+                    skipCheckpointForAmbiguousThinkPrefix = skipCheckpointForAmbiguousThinkPrefix,
+                )
+            }
+
+            // Must be called while already holding session.withPersistence inside NonCancellable, outside synchronized(session).
+            private suspend fun persistCapturedAgyCheckpoint(
+                snapshot: Conversation,
+                activePlan: ReplyPlan?,
+                expectedNodeId: Uuid,
+                expectedMsg: UIMessage,
+                requireSelected: Boolean,
+            ) {
+                persistenceAbortReason.get()?.let { throw it }
+                val expectedParts = expectedMsg.withoutTemporaryImagePreviews().parts
+                if (activePlan != null && activePlan.regenerate) {
+                    val (provisionalId, deferStoppedId) = session.managedAgyProjectionIds()
+                    val projected = snapshot.withoutInFlightTranslations(session)
+                        .projectForPersistence(
+                            transientReplyId = session.replyMessageId.value,
+                            provisionalReplyId = provisionalId,
+                            deferStoppedReplyId = deferStoppedId,
+                        )
+                    val durable = try {
+                        stageReplyPlan(session, activePlan, projected)
+                    } catch (conflict: MutationConflictException) {
+                        persistenceAbortReason.compareAndSet(null, conflict)
+                        throw conflict
+                    }
+                    val anchorNode = durable.messageNodes.firstOrNull { it.id == activePlan.point.anchor }
+                    val storedMsg = anchorNode?.messages?.firstOrNull { it.id == expectedMsg.id }
+                    if (anchorNode == null ||
+                        anchorNode.currentMessage.id != activePlan.point.from ||
+                        storedMsg == null ||
+                        storedMsg.parts != expectedParts
+                    ) {
+                        throw IllegalStateException("历史重答检查点持久化未能核验目标版本。")
+                    }
+                } else {
+                    val durable = persistWithGenerationBase(snapshot)
+                        ?: throw IllegalStateException("检查点持久化未返回确认结果。")
+                    val durableNode = durable.messageNodes.firstOrNull { it.id == expectedNodeId }
+                    val storedMsg = durableNode?.messages?.firstOrNull { it.id == expectedMsg.id }
+                    val selectionOk = !requireSelected || durableNode?.currentMessage?.id == expectedMsg.id
+                    if (durableNode == null ||
+                        storedMsg == null ||
+                        !selectionOk ||
+                        storedMsg.parts != expectedParts
+                    ) {
+                        throw IllegalStateException("检查点持久化未能核验目标节点或正文。")
+                    }
+                }
+            }
+
+            private suspend fun persistClosedFactsCheckpoint(
+                snapshot: Conversation,
+                activePlan: ReplyPlan?,
+                modifiedTargets: List<Pair<Uuid, UIMessage>>,
+            ) {
+                persistenceAbortReason.get()?.let { throw it }
+                if (activePlan != null && activePlan.regenerate) {
+                    val latestAttempt = activePlan.attempts.lastOrNull() ?: return
+                    val (provisionalId, deferStoppedId) = session.managedAgyProjectionIds()
+                    val projected = snapshot.withoutInFlightTranslations(session)
+                        .projectForPersistence(
+                            transientReplyId = session.replyMessageId.value,
+                            provisionalReplyId = provisionalId,
+                            deferStoppedReplyId = deferStoppedId,
+                        )
+                    val latestReply = projected.messageNodes.firstOrNull { it.id == activePlan.point.anchor }
+                        ?.messages?.firstOrNull { it.id == latestAttempt }
+                    if (latestReply == null || latestReply.parts.isEmpty()) return
+                    val durable = try {
+                        stageReplyPlan(session, activePlan, projected)
+                    } catch (conflict: MutationConflictException) {
+                        persistenceAbortReason.compareAndSet(null, conflict)
+                        throw conflict
+                    }
+                    val anchorNode = durable.messageNodes.firstOrNull { it.id == activePlan.point.anchor }
+                        ?: throw IllegalStateException("历史重答收据检查点未能核验锚点节点。")
+                    for ((_, expectedMsg) in modifiedTargets) {
+                        if (expectedMsg.id !in activePlan.attempts) continue
+                        val stored = anchorNode.messages.firstOrNull { it.id == expectedMsg.id }
+                        if (stored == null ||
+                            stored.cliInput != expectedMsg.cliInput ||
+                            stored.cliNotices != expectedMsg.cliNotices ||
+                            stored.cliHistoryStatus != expectedMsg.cliHistoryStatus ||
+                            stored.usage != expectedMsg.usage ||
+                            (expectedMsg.stopReason != null && stored.stopReason != expectedMsg.stopReason)
+                        ) {
+                            throw IllegalStateException("历史重答收据检查点未能核验元数据。")
+                        }
+                    }
+                } else {
+                    val durable = persistWithGenerationBase(snapshot)
+                        ?: throw IllegalStateException("收据检查点持久化未返回确认结果。")
+                    for ((nodeId, expectedMsg) in modifiedTargets) {
+                        val stored = durable.messageNodes.firstOrNull { it.id == nodeId }
+                            ?.messages?.firstOrNull { it.id == expectedMsg.id }
+                        if (stored == null ||
+                            stored.cliInput != expectedMsg.cliInput ||
+                            stored.cliNotices != expectedMsg.cliNotices ||
+                            stored.cliHistoryStatus != expectedMsg.cliHistoryStatus ||
+                            stored.usage != expectedMsg.usage ||
+                            (expectedMsg.stopReason != null && stored.stopReason != expectedMsg.stopReason)
+                        ) {
+                            throw IllegalStateException("收据检查点持久化未能核验元数据。")
+                        }
+                    }
+                }
+            }
+
+            private suspend fun commitManagedAgyTerminalFrame(
+                request: String,
+                frame: GenerationChunk.Messages,
+                phase: AgyReplyFrame.Phase,
+                onAfterCommittedLocked: ((ReplyRequest, RegisterOutcome) -> Unit)? = null,
+            ) {
+                withContext(NonCancellable) {
+                    session.withPersistence {
+                        var targetScope: ReplyRequest? = null
+                        var outcome: RegisterOutcome? = null
+                        var effectivePhase = phase
+                        var capturedSnapshot: Conversation? = null
+                        var capturedPlan: ReplyPlan? = null
+                        synchronized(session) {
+                            persistenceAbortReason.get()?.let { throw it }
+                            if (!isAgyRunValidLocked(allowStopped = true)) {
+                                val conflict = MutationConflictException(
+                                    context.resources.getString(R.string.chat_page_compress_conversation_changed)
+                                )
+                                persistenceAbortReason.compareAndSet(null, conflict)
+                                throw conflict
+                            }
+                            val scope = activeReplyRequest?.takeIf {
+                                it.id == request && !it.closed && it.segmentGeneration == segmentGeneration
+                            } ?: run {
+                                val conflict = MutationConflictException("Mandatory AGY terminal frame for inactive request")
+                                persistenceAbortReason.compareAndSet(null, conflict)
+                                throw conflict
+                            }
+                            effectivePhase = if (session.stopped(streamJob)) {
+                                AgyReplyFrame.Phase.CANCELLED
+                            } else {
+                                phase
+                            }
+                            val result = try {
+                                registerPublicLocked(scope, frame, effectivePhase)
+                            } catch (conflict: MutationConflictException) {
+                                persistenceAbortReason.compareAndSet(null, conflict)
+                                throw conflict
+                            }
+                            if (result is RegisterOutcome.Rejected) {
+                                val conflict = MutationConflictException(result.reason)
+                                persistenceAbortReason.compareAndSet(null, conflict)
+                                throw conflict
+                            }
+                            targetScope = scope
+                            outcome = result
+                            when (result) {
+                                is RegisterOutcome.Published -> {
+                                    when (effectivePhase) {
+                                        AgyReplyFrame.Phase.SETTLED -> {
+                                            scope.settledPublished = true
+                                            managedAgyToken?.let { session.setManagedAgyProvisional(it, result.message.id) }
+                                        }
+                                        AgyReplyFrame.Phase.FAILED,
+                                        AgyReplyFrame.Phase.INTERRUPTED,
+                                        AgyReplyFrame.Phase.CANCELLED -> {
+                                            managedAgyToken?.let { session.setManagedAgyProvisional(it, null) }
+                                        }
+                                        AgyReplyFrame.Phase.PREVIEW -> Unit
+                                    }
+                                    capturedSnapshot = session.state.value
+                                    capturedPlan = session.replyPlan
+                                }
+                                is RegisterOutcome.UnpublishedBodyless -> {
+                                    if (result.rolledBackDurable) {
+                                        capturedSnapshot = session.state.value
+                                        capturedPlan = session.replyPlan
+                                    }
+                                }
+                                is RegisterOutcome.Rejected -> error("Unreachable")
+                            }
+                        }
+                        val scope = checkNotNull(targetScope)
+                        val resolved = checkNotNull(outcome)
+                        when (resolved) {
+                            is RegisterOutcome.Published -> {
+                                val snapshot = checkNotNull(capturedSnapshot)
+                                appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, resolved.message, senderName))
+                                try {
+                                    persistCapturedAgyCheckpoint(
+                                        snapshot = snapshot,
+                                        activePlan = capturedPlan,
+                                        expectedNodeId = resolved.nodeId,
+                                        expectedMsg = resolved.message,
+                                        requireSelected = true,
+                                    )
+                                } catch (saveError: Throwable) {
+                                    if (saveError is MutationConflictException) {
+                                        persistenceAbortReason.compareAndSet(null, saveError)
+                                    }
+                                    val shouldTrackFailure = effectivePhase != AgyReplyFrame.Phase.SETTLED ||
+                                        session.stopped(streamJob) || !currentCoroutineContext().isActive
+                                    if (shouldTrackFailure) {
+                                        synchronized(session) { agyCheckpointSaveFailures.add(saveError) }
+                                    }
+                                    throw saveError
+                                }
+                                synchronized(session) {
+                                    scope.durablyCheckpointedIds.add(resolved.message.id)
+                                    if (scope.provisionalRollback?.attemptId == resolved.message.id &&
+                                        effectivePhase != AgyReplyFrame.Phase.PREVIEW
+                                    ) {
+                                        scope.provisionalRollback = null
+                                    }
+                                    if (onAfterCommittedLocked != null) {
+                                        if (!isAgyRunValidLocked(allowStopped = true) ||
+                                            activeReplyRequest !== scope ||
+                                            scope.closed ||
+                                            scope.segmentGeneration != segmentGeneration
+                                        ) {
+                                            val conflict = MutationConflictException(
+                                                context.resources.getString(R.string.chat_page_compress_conversation_changed)
+                                            )
+                                            persistenceAbortReason.compareAndSet(null, conflict)
+                                            throw conflict
+                                        }
+                                        onAfterCommittedLocked(scope, resolved)
+                                    }
+                                }
+                            }
+                            is RegisterOutcome.UnpublishedBodyless -> {
+                                if (resolved.rolledBackDurable && capturedSnapshot != null && capturedPlan == null) {
+                                    persistWithGenerationBase(capturedSnapshot!!)
+                                }
+                                if (onAfterCommittedLocked != null) {
+                                    synchronized(session) {
+                                        if (!isAgyRunValidLocked(allowStopped = true) ||
+                                            activeReplyRequest !== scope ||
+                                            scope.closed ||
+                                            scope.segmentGeneration != segmentGeneration
+                                        ) {
+                                            val conflict = MutationConflictException(
+                                                context.resources.getString(R.string.chat_page_compress_conversation_changed)
+                                            )
+                                            persistenceAbortReason.compareAndSet(null, conflict)
+                                            throw conflict
+                                        }
+                                        onAfterCommittedLocked(scope, resolved)
+                                    }
+                                }
+                            }
+                            is RegisterOutcome.Rejected -> error("Unreachable")
+                        }
+                    }
+                }
+            }
+
+            private suspend fun handleAgyReply(event: AgyReplyFrame) {
+                when (event) {
+                    is AgyReplyFrame.Started -> {
+                        synchronized(session) {
+                            persistenceAbortReason.get()?.let { throw it }
+                            if (session.stopped(streamJob) || (streamJob != null && session.getJob() !== streamJob)) {
+                                throw CancellationException("Generation stopped")
+                            }
+                            if (!isAgyRunValidLocked(allowStopped = false)) {
+                                throw MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
+                            }
+                            val live = session.state.value
+                            val publicStepBase = event.stepBase?.let { resolvePublicMessageByIdLocked(live, it) }
+                            val req = ReplyRequest(
+                                id = event.request,
+                                baseId = event.baseId,
+                                stepBase = event.stepBase,
+                                previousUsage = publicStepBase?.usage,
+                                publicPrefixSize = publicStepBase?.parts?.size ?: 0,
+                                segmentGeneration = segmentGeneration,
+                            )
+                            activeReplyRequest = req
+                            activeToolOwnerRequestId = event.request
+                        }
+                    }
+
+                    is AgyReplyFrame.Update -> {
+                        when (event.phase) {
+                            AgyReplyFrame.Phase.PREVIEW -> handleAgyPreviewUpdate(event)
+                            AgyReplyFrame.Phase.SETTLED -> handleAgySettledUpdate(event)
+                            AgyReplyFrame.Phase.FAILED,
+                            AgyReplyFrame.Phase.CANCELLED,
+                            AgyReplyFrame.Phase.INTERRUPTED -> {
+                                commitManagedAgyTerminalFrame(
+                                    request = event.request,
+                                    frame = event.frame,
+                                    phase = event.phase,
+                                )
+                            }
+                        }
+                    }
+
+                    is AgyReplyFrame.Interrupted -> {
+                        commitManagedAgyTerminalFrame(
+                            request = event.request,
+                            frame = event.attempt.frame,
+                            phase = AgyReplyFrame.Phase.INTERRUPTED,
+                            onAfterCommittedLocked = { scope, outcome ->
+                                val nextId = event.attempt.nextId
+                                when (outcome) {
+                                    is RegisterOutcome.Published -> {
+                                        val oldId = outcome.message.id
+                                        val rootId = rootAttemptIdLocked(oldId)
+                                        val rep = AttemptReplacement(
+                                            oldId = oldId,
+                                            rootId = rootId,
+                                            hasStepBase = event.attempt.hasStepBase,
+                                            order = ++attemptSequence,
+                                        )
+                                        attemptReplacements[nextId] = rep
+                                        scope.sealedIds.add(oldId)
+                                        scope.pendingReplacement = rep
+                                        scope.expected = nextId
+                                    }
+                                    is RegisterOutcome.UnpublishedBodyless -> {
+                                        val oldExpected = scope.expected
+                                        val existingPending = scope.pendingReplacement
+                                        if (existingPending != null) {
+                                            attemptReplacements.remove(oldExpected)
+                                            attemptReplacements[nextId] = existingPending
+                                        }
+                                        scope.expected = nextId
+                                    }
+                                    is RegisterOutcome.Rejected -> error("Unreachable")
+                                }
+                            },
+                        )
+                    }
+
+                    is AgyReplyFrame.Closed -> handleAgyClosed(event)
+                }
+            }
+
+            private suspend fun handleAgyPreviewUpdate(event: AgyReplyFrame.Update) {
+                var fastPublished: UIMessage? = null
+                var needsCheckpoint = false
+                var rolledBackDurable = false
+                var targetScope: ReplyRequest? = null
+                synchronized(session) {
+                    if (!isAgyRunValidLocked(allowStopped = false)) return
+                    val scope = activeReplyRequest?.takeIf {
+                        it.id == event.request && !it.closed && it.segmentGeneration == segmentGeneration
+                    } ?: return
+                    if (scope.expected !in scope.durablyCheckpointedIds) {
+                        val previewOutcome = try {
+                            registerPublicLocked(scope, event.frame, AgyReplyFrame.Phase.PREVIEW)
+                        } catch (_: MutationConflictException) {
+                            return
+                        }
+                        when (previewOutcome) {
+                            is RegisterOutcome.Published -> {
+                                if (previewOutcome.skipCheckpointForAmbiguousThinkPrefix) {
+                                    fastPublished = previewOutcome.message
+                                } else {
+                                    needsCheckpoint = true
+                                    targetScope = scope
+                                }
+                            }
+                            is RegisterOutcome.UnpublishedBodyless -> {
+                                rolledBackDurable = previewOutcome.rolledBackDurable
+                                targetScope = scope
+                            }
+                            is RegisterOutcome.Rejected -> return
+                        }
+                    } else {
+                        val previewOutcome = try {
+                            registerPublicLocked(scope, event.frame, AgyReplyFrame.Phase.PREVIEW)
+                        } catch (_: MutationConflictException) {
+                            return
+                        }
+                        when (previewOutcome) {
+                            is RegisterOutcome.Published -> fastPublished = previewOutcome.message
+                            is RegisterOutcome.UnpublishedBodyless -> {
+                                rolledBackDurable = previewOutcome.rolledBackDurable
+                                targetScope = scope
+                            }
+                            is RegisterOutcome.Rejected -> return
+                        }
+                    }
+                }
+                if (fastPublished != null) {
+                    appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, fastPublished!!, senderName))
+                    return
+                }
+                if (rolledBackDurable) {
+                    withContext(NonCancellable) {
+                        session.withPersistence {
+                            val snapshot = synchronized(session) {
+                                if (!isAgyRunValidLocked(allowStopped = false) || session.replyPlan != null) null
+                                else session.state.value
+                            }
+                            if (snapshot != null && persistenceAbortReason.get() == null) {
+                                persistWithGenerationBase(snapshot)
+                            }
+                        }
+                    }
+                    return
+                }
+                if (!needsCheckpoint) return
+                val scope = targetScope ?: return
+                withContext(NonCancellable) {
+                    session.withPersistence {
+                        var registeredMsg: UIMessage? = null
+                        var boundNodeId: Uuid? = null
+                        var capturedSnapshot: Conversation? = null
+                        var capturedPlan: ReplyPlan? = null
+                        var rollbackDurableNow = false
+                        synchronized(session) {
+                            if (!isAgyRunValidLocked(allowStopped = false)) return@synchronized
+                            if (activeReplyRequest !== scope || scope.closed || scope.segmentGeneration != segmentGeneration) {
+                                return@synchronized
+                            }
+                            val placed = try {
+                                registerPublicLocked(scope, event.frame, AgyReplyFrame.Phase.PREVIEW)
+                            } catch (_: MutationConflictException) {
+                                return@synchronized
+                            }
+                            when (placed) {
+                                is RegisterOutcome.Published -> {
+                                    if (placed.skipCheckpointForAmbiguousThinkPrefix) return@synchronized
+                                    registeredMsg = placed.message
+                                    boundNodeId = placed.nodeId
+                                    managedAgyToken?.let { session.setManagedAgyProvisional(it, placed.message.id) }
+                                    capturedSnapshot = session.state.value
+                                    capturedPlan = session.replyPlan
+                                }
+                                is RegisterOutcome.UnpublishedBodyless -> {
+                                    if (placed.rolledBackDurable && session.replyPlan == null) {
+                                        rollbackDurableNow = true
+                                        capturedSnapshot = session.state.value
+                                    }
+                                }
+                                is RegisterOutcome.Rejected -> return@synchronized
+                            }
+                        }
+                        if (rollbackDurableNow && capturedSnapshot != null && persistenceAbortReason.get() == null) {
+                            persistWithGenerationBase(capturedSnapshot!!)
+                            return@withPersistence
+                        }
+                        val msg = registeredMsg ?: return@withPersistence
+                        val nodeId = boundNodeId ?: return@withPersistence
+                        val snapshot = capturedSnapshot ?: return@withPersistence
+                        appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, msg, senderName))
+                        persistCapturedAgyCheckpoint(
+                            snapshot = snapshot,
+                            activePlan = capturedPlan,
+                            expectedNodeId = nodeId,
+                            expectedMsg = msg,
+                            requireSelected = true,
+                        )
+                        synchronized(session) {
+                            scope.durablyCheckpointedIds.add(msg.id)
+                            if (scope.provisionalRollback?.attemptId == msg.id) {
+                                scope.provisionalRollback = null
+                            }
+                        }
+                    }
+                }
+            }
+
+            private suspend fun handleAgySettledUpdate(event: AgyReplyFrame.Update) {
+                var fastPublished: UIMessage? = null
+                var fastUnpublished = false
+                var fastRolledBackDurable = false
+                var needsCheckpoint = false
+                synchronized(session) {
+                    persistenceAbortReason.get()?.let { throw it }
+                    if (!isAgyRunValidLocked(allowStopped = true)) {
+                        val conflict = MutationConflictException(
+                            context.resources.getString(R.string.chat_page_compress_conversation_changed)
+                        )
+                        persistenceAbortReason.compareAndSet(null, conflict)
+                        throw conflict
+                    }
+                    val scope = activeReplyRequest?.takeIf {
+                        it.id == event.request && !it.closed && it.segmentGeneration == segmentGeneration
+                    } ?: run {
+                        val conflict = MutationConflictException("Mandatory SETTLED frame for inactive request")
+                        persistenceAbortReason.compareAndSet(null, conflict)
+                        throw conflict
+                    }
+                    val stoppedNow = session.stopped(streamJob)
+                    val needsDurable = scope.expected !in scope.durablyCheckpointedIds
+                    val rawTail = event.frame.messages.lastOrNull()
+                    val hasPendingTools = rawTail?.getTools()?.any { !it.isExecuted } == true
+                    if (needsDurable || stoppedNow || hasPendingTools) {
+                        needsCheckpoint = true
+                    } else {
+                        val placed = try {
+                            registerPublicLocked(scope, event.frame, AgyReplyFrame.Phase.SETTLED)
+                        } catch (conflict: MutationConflictException) {
+                            persistenceAbortReason.compareAndSet(null, conflict)
+                            throw conflict
+                        }
+                        when (placed) {
+                            is RegisterOutcome.Published -> {
+                                scope.settledPublished = true
+                                if (scope.provisionalRollback?.attemptId == placed.message.id) {
+                                    scope.provisionalRollback = null
+                                }
+                                fastPublished = placed.message
+                            }
+                            is RegisterOutcome.UnpublishedBodyless -> {
+                                fastUnpublished = true
+                                fastRolledBackDurable = placed.rolledBackDurable
+                            }
+                            is RegisterOutcome.Rejected -> {
+                                val conflict = MutationConflictException(placed.reason)
+                                persistenceAbortReason.compareAndSet(null, conflict)
+                                throw conflict
+                            }
+                        }
+                    }
+                }
+                if (fastPublished != null) {
+                    appEventBus.tryEmit(AppEvent.ChatGenerationUpdate(conversationId, fastPublished!!, senderName))
+                    return
+                }
+                if (fastUnpublished) {
+                    if (fastRolledBackDurable) {
+                        withContext(NonCancellable) {
+                            session.withPersistence {
+                                val snapshot = synchronized(session) {
+                                    if (!isAgyRunValidLocked(allowStopped = true) || session.replyPlan != null) null
+                                    else session.state.value
+                                }
+                                if (snapshot != null && persistenceAbortReason.get() == null) {
+                                    persistWithGenerationBase(snapshot)
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+                if (needsCheckpoint) {
+                    commitManagedAgyTerminalFrame(
+                        request = event.request,
+                        frame = event.frame,
+                        phase = AgyReplyFrame.Phase.SETTLED,
+                    )
+                }
+            }
+
+            private suspend fun handleAgyClosed(event: AgyReplyFrame.Closed) {
+                val reqInput = event.facts.input.filter { it.attempt == event.facts.request }
+                val reqNotices = event.facts.notices.filter { it.attempt == event.facts.request }
+                val finalUsage = event.facts.finalUsage
+                val finalUsageComplete = event.facts.finalUsageComplete
+                val isCancel = event.failure is CancellationException || session.stopped(streamJob)
+                val isNonCancelFailure = event.failure != null && !isCancel
+                withContext(NonCancellable) {
+                    session.withPersistence {
+                        var capturedSnapshot: Conversation? = null
+                        var capturedPlan: ReplyPlan? = null
+                        val modifiedTargets = mutableListOf<Pair<Uuid, UIMessage>>()
+                        synchronized(session) {
+                            val scope = activeReplyRequest?.takeIf { it.id == event.request } ?: return@synchronized
+                            if (scope.closed) return@synchronized
+                            scope.closed = true
+                            if (scope.pendingReplacement != null) {
+                                if (scope.expected !in scope.published) {
+                                    attemptReplacements.remove(scope.expected)
+                                }
+                                scope.pendingReplacement = null
+                            }
+                            if (!isAgyRunValidLocked(allowStopped = true)) return@synchronized
+                            val live = session.state.value
+                            if (scope.published.isNotEmpty()) {
+                                val lastPublishedId = scope.published.keys.last()
+                                val lastBodyId = scope.lastBodyId
+                                val updatedMessagesByNode = LinkedHashMap<Uuid, MutableMap<Uuid, UIMessage>>()
+                                for ((msgId, nodeId) in scope.published) {
+                                    val node = live.messageNodes.firstOrNull { it.id == nodeId } ?: continue
+                                    val existing = node.messages.firstOrNull { it.id == msgId } ?: continue
+                                    var updated = existing.withAgyFacts(reqInput, reqNotices)
+                                    if ((isCancel || isNonCancelFailure) && finalUsage != null && msgId == lastPublishedId) {
+                                        val correctedUsage = scope.previousUsage.sum(finalUsage)
+                                        if (correctedUsage != null) {
+                                            updated = updated.copy(
+                                                usage = correctedUsage,
+                                                lastUsage = finalUsage.takeIf { finalUsageComplete },
+                                                usageComplete = false,
+                                            )
+                                        }
+                                    }
+                                    if (isNonCancelFailure && lastBodyId != null && msgId == lastBodyId) {
+                                        updated = updated.copy(
+                                            stopReason = resolveAgyClosedStopReason(
+                                                existing = updated.stopReason,
+                                                stopped = updated.stopped != null,
+                                                failure = event.failure,
+                                            ),
+                                            cliHistoryStatus = "uncertain",
+                                        )
+                                    }
+                                    if (updated != existing) {
+                                        updatedMessagesByNode.getOrPut(node.id) { LinkedHashMap() }[msgId] = updated
+                                        modifiedTargets += node.id to updated
+                                    }
+                                }
+                                if (updatedMessagesByNode.isNotEmpty()) {
+                                    val updatedConv = live.copy(
+                                        messageNodes = live.messageNodes.map { node ->
+                                            val patches = updatedMessagesByNode[node.id] ?: return@map node
+                                            node.copy(
+                                                messages = node.messages.map { msg -> patches[msg.id] ?: msg },
+                                            )
+                                        }
+                                    )
+                                    updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                                    if (session.stopped(streamJob)) {
+                                        val frozenId = session.frozenReply(streamJob)?.id
+                                        if (frozenId != null) {
+                                            modifiedTargets.firstOrNull { it.second.id == frozenId }?.second?.let {
+                                                session.updateStoppedReply(streamJob, it)
+                                            }
+                                        }
+                                    }
+                                    capturedSnapshot = session.state.value
+                                    capturedPlan = session.replyPlan
+                                }
+                            } else if ((reqInput.isNotEmpty() || reqNotices.isNotEmpty()) &&
+                                session.replyPlan == null &&
+                                scope.stepBase == null
+                            ) {
+                                val lastNonNotice = publicProjectedMessages.lastOrNull {
+                                    !it.isContextCheckpoint && !it.isNoticeOnly() && !it.isSynthetic
+                                }
+                                val fallbackUser = lastNonNotice?.takeIf { it.role == MessageRole.USER }
+                                if (fallbackUser != null) {
+                                    val userNode = live.messageNodes.lastOrNull {
+                                        it.currentMessage.id == fallbackUser.id && it.role == MessageRole.USER
+                                    }
+                                    if (userNode != null) {
+                                        val existing = userNode.currentMessage
+                                        val updated = existing.withAgyFacts(reqInput, reqNotices)
+                                        if (updated != existing) {
+                                            val updatedConv = live.copy(
+                                                messageNodes = live.messageNodes.map { node ->
+                                                    if (node.id != userNode.id) node else node.copy(
+                                                        messages = node.messages.map { msg ->
+                                                            if (msg.id == existing.id) updated else msg
+                                                        }
+                                                    )
+                                                }
+                                            )
+                                            updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                                            modifiedTargets += userNode.id to updated
+                                            capturedSnapshot = session.state.value
+                                            capturedPlan = session.replyPlan
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val snapshot = capturedSnapshot
+                        if (snapshot != null && modifiedTargets.isNotEmpty() && persistenceAbortReason.get() == null) {
+                            try {
+                                persistClosedFactsCheckpoint(snapshot, capturedPlan, modifiedTargets)
+                            } catch (saveError: Throwable) {
+                                if (saveError is MutationConflictException) {
+                                    persistenceAbortReason.compareAndSet(null, saveError)
+                                }
+                                synchronized(session) { agyCheckpointSaveFailures.add(saveError) }
+                                throw saveError
+                            }
+                        }
+                    }
+                }
+            }
+
+            private fun handleAgyRevisionFacts(candidateId: Uuid, facts: AgyFacts) {
+                val activeRevision = revision ?: return
+                val reqInput = facts.input.filter { it.attempt == facts.request }
+                val reqNotices = facts.notices.filter { it.attempt == facts.request }
+                if ((reqInput.isNotEmpty() || reqNotices.isNotEmpty()) &&
+                    candidateId.toString() != activeRevision.report.anchor
+                ) {
+                    synchronized(session) {
+                        pendingRevisionFacts.getOrPut(candidateId) { mutableListOf() }
+                            .add(facts.copy(input = reqInput, notices = reqNotices))
+                        val live = session.state.value
+                        var patchedCandidate: UIMessage? = null
+                        val updatedNodes = live.messageNodes.map { node ->
+                            if (node.messages.none { it.id == candidateId }) node
+                            else node.copy(
+                                messages = node.messages.map { msg ->
+                                    if (msg.id == candidateId) {
+                                        msg.withAgyFacts(reqInput, reqNotices).also { patchedCandidate = it }
+                                    } else msg
+                                }
+                            )
+                        }
+                        if (updatedNodes != live.messageNodes) {
+                            session.updateState { it.copy(messageNodes = updatedNodes) }
+                        }
+                        if (session.stopped(streamJob)) {
+                            val frozen = session.frozenReply(streamJob)
+                            if (frozen != null && frozen.id == candidateId) {
+                                val updatedFrozen = patchedCandidate?.takeIf { it.stopped != null }
+                                    ?: frozen.withAgyFacts(reqInput, reqNotices)
+                                session.updateStoppedReply(streamJob, updatedFrozen)
+                            }
+                        }
+                    }
+                }
+            }
+
+            private suspend fun refineLocalMessage(
+                local: UIMessage,
+                from: Int,
+                publish: suspend () -> Unit,
+            ): UIMessage {
+                val run = QubaguRun(session.qubaguProgress)
+                synchronized(session) { session.activeRefine = run }
+                return try {
+                    publish()
+                    val refined = qubaguRefiner.refineMessage(local, from, settings, model,
+                        UsageTag(UsageSource.QUBAGU, assistant.id, conversationId), run, automatic = true)
+                    val current = session.state.value.currentMessages.lastOrNull { it.id == local.id }
+                    if (current == null || current.parts == local.parts) refined else {
+                        local.copy(parts = local.parts.mapIndexed { index, part ->
+                            val visible = current.parts.getOrNull(index)
+                            if (part is UIMessagePart.Text && visible is UIMessagePart.Text && visible != part) visible
+                            else refined.parts[index]
+                        })
+                    }
+                } finally {
+                    synchronized(session) { if (session.activeRefine === run) session.activeRefine = null }
+                }
+            }
+
+            private suspend fun persistStepToolCheckpoint(checkpoint: me.rerere.rikkihub.data.ai.ToolCheckpoint) {
+                persistenceAbortReason.get()?.let { throw it }
+                val tagged = ActivationRecord.attach(checkpoint.messages, knownMessageIds, activationRecord)
+                val targetMsgId = checkpoint.targetMessageId
+                val targetOrigSlot = checkpoint.targetOriginalSlot
+                var expectedTargetPart: UIMessagePart.Tool? = null
+                var checkpointBoundNodeId: Uuid? = null
+                fun matchesExpectedCheckpoint(actual: UIMessagePart.Tool?, expected: UIMessagePart.Tool): Boolean =
+                    actual != null &&
+                        actual.toolCallId == expected.toolCallId &&
+                        actual.toolName == expected.toolName &&
+                        actual.input == expected.input &&
+                        (expected.startedAt == null || actual.startedAt != null) &&
+                        (!expected.isExecuted || actual.isExecuted) &&
+                        TOOL_CHECKPOINT_KEYS.all { key ->
+                            val expectedVal = expected.metadata?.get(key)
+                            expectedVal == null || actual.metadata?.get(key) == expectedVal
+                        }
+                synchronized(session) {
+                    if (session.stopped(streamJob) || session.getJob() !== streamJob) {
+                        throw CancellationException("Generation stopped")
+                    }
+                    val current = getConversationFlow(conversationId).value
+                    val (projectedAssistant, updatedConv, picked) = applyPublicStreamFrameLocked(
+                        currentConv = current,
+                        rawMessages = tagged,
+                        stepMap = checkpoint.stepMap,
+                    )
+                    if (targetMsgId != null && targetOrigSlot != null) {
+                        val expectedPart = projectedAssistant
+                            ?.takeIf { it.id == targetMsgId }
+                            ?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
+                        expectedTargetPart = expectedPart
+                        val boundNodeId = publishedNodeIdsByAttempt[targetMsgId] ?: trackedReplyNodeId
+                        checkpointBoundNodeId = boundNodeId
+                        val adoptedMsg = picked?.takeIf { it.id == targetMsgId }
+                            ?: boundNodeId?.let { nodeId ->
+                                updatedConv.messageNodes.firstOrNull { it.id == nodeId }?.currentMessage
+                                    ?.takeIf { it.id == targetMsgId }
+                            }
+                            ?: updatedConv.messageNodes.lastOrNull { it.currentMessage.id == targetMsgId }?.currentMessage
+                        val adoptedPart = adoptedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
+                        check(expectedPart != null && matchesExpectedCheckpoint(adoptedPart, expectedPart)) {
+                            "工具检查点未能落位到目标槽（slot=$targetOrigSlot），已阻断执行并保留原记录。"
+                        }
+                    }
+                    if (updatedConv !== current) {
+                        updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                    }
+                    if (picked != null && picked.role == MessageRole.ASSISTANT) {
+                        publishedCandidateAttemptIds.add(picked.id)
+                        if (lastGeneratedReplyId != picked.id) journal?.bind(picked.id.toString())
+                        lastGeneratedReplyId = picked.id
+                        session.noteReply(streamJob, picked)
+                        if (historicalRegenerate) {
+                            updatedConv.messageNodes.lastOrNull { it.currentMessage.id == picked.id }?.let { located ->
+                                generatedHistoricalCandidateNodeId = located.id
+                                generatedHistoricalCandidateMsgId = picked.id
+                            }
+                        }
+                    }
+                }
+                session.withPersistence {
+                    val snapshotToPersist = session.state.value
+                    val activePlan = session.replyPlan
+                    val activeCliRep = cliReplacements[session]
+                    val expectedPart = expectedTargetPart
+                    if (targetMsgId != null && targetOrigSlot != null && expectedPart != null &&
+                        activePlan != null && activePlan.regenerate && activeCliRep == null
+                    ) {
+                        val (provisionalId, deferStoppedId) = session.managedAgyProjectionIds()
+                        val projectedForStage = snapshotToPersist.withoutInFlightTranslations(session)
+                            .projectForPersistence(
+                                transientReplyId = session.replyMessageId.value,
+                                provisionalReplyId = provisionalId,
+                                deferStoppedReplyId = deferStoppedId,
+                            )
+                        val stagedAttempt = activePlan.attempts.lastOrNull()
+                        val stagedReplyNonEmpty = stagedAttempt != null &&
+                            projectedForStage.getMessageNodeByMessageId(stagedAttempt)
+                                ?.messages?.firstOrNull { it.id == stagedAttempt }
+                                ?.parts?.isNotEmpty() == true
+                        val stagedMsg = projectedForStage.messageNodes
+                            .firstOrNull { it.id == activePlan.point.anchor }
+                            ?.messages?.firstOrNull { it.id == targetMsgId }
+                            ?: projectedForStage.getMessageNodeByMessageId(targetMsgId)
+                                ?.messages?.firstOrNull { it.id == targetMsgId }
+                        val stagedPart = stagedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
+                        check(
+                            targetMsgId in activePlan.attempts &&
+                                stagedReplyNonEmpty &&
+                                stagedMsg != null &&
+                                stagedMsg.parts.isNotEmpty() &&
+                                matchesExpectedCheckpoint(stagedPart, expectedPart)
+                        ) {
+                            "暂存重答检查点未能覆盖目标槽（slot=$targetOrigSlot），已阻断执行并保留原记录。"
+                        }
+                    }
+                    val committed = persistWithGenerationBase(snapshotToPersist)
+                    if (targetMsgId != null && targetOrigSlot != null && expectedPart != null &&
+                        (activePlan == null || !activePlan.regenerate || activeCliRep != null)
+                    ) {
+                        val confirmedMsg = checkpointBoundNodeId?.let { nodeId ->
+                            committed?.messageNodes?.firstOrNull { it.id == nodeId }
+                                ?.messages?.firstOrNull { it.id == targetMsgId }
+                        } ?: committed?.messageNodes
+                            ?.lastOrNull { it.currentMessage.id == targetMsgId }?.currentMessage
+                        val confirmedPart = confirmedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
+                        check(matchesExpectedCheckpoint(confirmedPart, expectedPart)) {
+                            "工具检查点持久化未确认（slot=$targetOrigSlot），已阻断执行并保留原记录。"
+                        }
+                    }
+                }
+            }
+
+            private fun onRequestObserved(
+                providerSetting: ProviderSetting,
+                requestMessages: List<UIMessage>,
+                params: TextGenerationParams,
+                contextMessages: List<UIMessage>,
+            ) {
+                if (revision != null) return
+                if (willInjectDeepSeekNativeTitle(providerSetting, params)) {
+                    nativeTitleActuallyRequested = true
+                }
+                if (providerSetting is ProviderSetting.AntigravityCli || freehand != null || projects?.state?.value?.member(conversationId.toString()) != null) return
+                session.cacheWarmer?.start(
+                    request = CacheWarmRequest(
+                        providerSetting = providerSetting,
+                        messages = requestMessages,
+                        params = params,
+                        contextMessages = contextMessages,
+                    ),
+                    generation = cacheWarmGeneration,
+                    isCurrent = cacheWarmContextCheck(
+                        conversationId = conversationId,
+                        baseline = contextMessages,
+                        modelId = model.id,
+                        modelOverrideId = modelOverrideId,
+                        assistantId = conversation.assistantId,
+                        systemPrompt = conversation.customSystemPrompt,
+                        assistantPromptPreset = assistant.promptPreset,
+                        assistantTavernMode = assistant.tavernMode,
+                        requestProvider = providerSetting,
+                        // 本 attempt 实际捕获的策略快照与
+                        // observer 启动时刻的别名表（随重试刷新），
+                        // isCurrent 闭包与 gate/最新 settings 实际比较。
+                        requestPolicy = params.workspaceToolPolicy,
+                        requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
+                        requestPromptFingerprint = runPromptFingerprint,
+                        requestBoardAwareness = checkNotNull(capturedBoardAwareness),
+                        requestCollaboration = initialConversation.collaborationOverride,
+                        assistantCollaboration = assistant.collaboration,
+                        requestSubagents = initialConversation.subagents,
+                        assistantSubagents = assistant.subagents,
+                        requestSpecialistRevision = capturedSpecialistRevision,
+                        requestCustomBodies = assistant.customBodies + model.customBodies,
+                        requestWorkspaceIds = conversation.effectiveWorkspaceIds(settingsStore.settingsFlow.value).map { it.toString() },
+                        requestWorkspaceBindingId = conversation.effectiveWorkspaceBindingId(settingsStore.settingsFlow.value),
+                        requestWorkspaceEpochs = conversation.effectiveWorkspaceIds(settingsStore.settingsFlow.value)
+                            .associate { wsId -> wsId.toString() to runtimeGate.currentEpoch(wsId.toString()) },
+                    ),
+                )
+            }
+
+            private fun buildGenerationFlow(
+                chatForTurn: List<UIMessage>,
+                turn: PreparedTurn,
+            ): Flow<GenerationChunk> {
+                val currentFreehand = freehand
+                val currentScripts = scripts
+                val currentJournal = journal
+                // Hand off tool results before a following provider failure can cancel the stream.
+                return generationLoop.generateTextObserved(
+                    completedTools = completedTools,
+                    publicAssistantBase = { id -> synchronized(session) { originals.lastOrNull { it.id == id } } },
+                    onCancelledRetainedStepReply = { cancelledRetainedReply.set(it) },
+                    onAgyReply = if (useManagedAgy) ::handleAgyReply else null,
+                    onAgyRevisionFacts = if (owner is ProviderSetting.AntigravityCli && revision != null) ::handleAgyRevisionFacts else null,
+                    enableMidTurnBatchBoundary = allowMidTurnCompression,
+                    onStepInput = { stepMessages, continuing ->
+                        stepInputFact.set(computeStepInputFact(stepMessages, continuing, observed = true))
+                        if (useManagedAgy && continuing != null) {
+                            val draftMsg = stepMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                            if (draftMsg != null) {
+                                synchronized(session) {
+                                    val boundNodeId = publishedNodeIdsByAttempt[draftMsg.id]
+                                        ?: trackedReplyNodeId?.takeIf { trackedExpectedSelectedId == draftMsg.id }
+                                    pendingManagedContinuationTruncation = PendingManagedContinuationTruncation(
+                                        draftId = draftMsg.id,
+                                        boundNodeId = boundNodeId,
+                                        stopReason = MessageStopReason.MAX_TOKENS,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    approvedNoticeRecoveryMessageId = approvedNoticeRecoveryTargetId,
+                    isPersistenceAborted = { persistenceAbortReason.get() != null },
+                    onContinuationDraft = { draftMessage ->
+                        val prev = stepInputFact.get()
+                        val base = prev ?: GenerationStepInputFact(
+                            inputEndMessageId = effectiveInputNodes.lastOrNull()?.currentMessage?.id,
+                            effectiveBoundaryMessageId = effectiveInputNodes.lastOrNull { !it.currentMessage.isNoticeOnly() }?.currentMessage?.id,
+                            midTurnAfterToolExecution = stepStartedMidTurn,
+                        )
+                        stepInputFact.set(
+                            base.copy(
+                                continuedDraftId = draftMessage.id,
+                                continuedDraftParts = draftMessage.parts,
+                            )
+                        )
+                    },
+                    onAttemptReplaced = { oldId, newId, hasStepBase ->
+                        synchronized(session) {
+                            val root = attemptReplacements[oldId]?.rootId ?: oldId
+                            attemptReplacements[newId] = AttemptReplacement(
+                                oldId = oldId,
+                                rootId = root,
+                                hasStepBase = hasStepBase,
+                                order = ++attemptSequence,
+                            )
+                        }
+                    },
+                    isStopped = { session.stopped(streamJob) },
+                    toolChanges = toolChanges,
+                    agyDispatch = agyDispatch.takeIf { owner is ProviderSetting.AntigravityCli },
+                    managedContext = managed,
+                    usageTag = if (selected != null || siwcPermit != null) {
+                        UsageTag(UsageSource.CHAT, assistant.id, conversationId, codexTurn = selected, siwcPermit = siwcPermit)
+                    } else null,
+                    promptTexts = runTexts,
+                    settings = settings,
+                    model = model,
+                    processingStatus = session.processingStatus,
+                    messages = chatForTurn,
+                    assistant = assistant,
+                    conversationId = conversationId,
+                    conversationSystemPrompt = conversation.customSystemPrompt,
+                    turn = turn,
+                    workspaceCwd = conversation.workspaceCwd,
+                    exposeUpload = workspace?.exposeUpload != false,
+                    memories = requestMemories,
+                    inputTransformers = if (currentFreehand != null) emptyList() else generationInputTransformers(
+                        assistant,
+                        conversationId,
+                        recovery = recovery,
+                        userMessageId = publicProjectedMessages.lastOrNull {
+                            it.role == MessageRole.USER && !it.isSynthetic && !it.isNoticeOnly()
+                        }?.id,
+                    ) + listOfNotNull(revision),
+                    outputTransformers = if (currentFreehand == null) outputTransformers else
+                        listOf(ThinkTagTransformer, Base64ImageToLocalFileTransformer),
+                    tools = initialSnapshot.tools,
+                    toolSnapshotProvider = toolSnapshotProvider.takeUnless { noTools },
+                    requestConversationTitle = requestNativeTitle,
+                    cliChat = if (owner is ProviderSetting.AntigravityCli) CliChatOptions(
+                        effort = if (modelOverrideId == null) settings.chatEffort(assistant)
+                            else if (run != null) run.cliEffort else session.overrideEffort,
+                        pureTextWithoutTools = recovery?.pureTextWithoutTools == true || session.pureTextModel == model.id,
+                        recentOnly = currentFreehand == null && recovery?.recentOnly == true,
+                    ) else null,
+                    refineLocal = if (currentFreehand == null && settings.qubagu.enabled && settings.qubagu.refine &&
+                        settings.qubagu.mode == QubaguMode.AUTO && recovery?.skipQubaguRefine != true &&
+                        qubaguRefiner.usesCli(settings, model)
+                    ) ::refineLocalMessage else null,
+                    persistStepToolCheckpoint = if (revision != null) null else ::persistStepToolCheckpoint,
+                    // claudelife：每次真实 provider 请求开始侧（含重试 attempt）
+                    // 以本次完整构建输入建立/替换本会话的保活任务，旧任务与在途重放同时取消。
+                    requestObserver = ProviderRequestObserver(::onRequestObserved),
+                ).let { if (currentFreehand != null) it.flowOn(currentFreehand) else it }
+                    .let { if (currentScripts != null) it.flowOn(currentScripts) else it }
+                    .let { if (currentJournal != null) it.flowOn(currentJournal) else it }
+                    .buffer(0)
+                    .onCompletion { cause -> handleStreamCompletion(cause) }
+            }
+
+            private suspend fun saveFinalGenerationSnapshot(
+                snapshot: Conversation,
+                cause: Throwable?,
+                apiConfirm: ChatSendStore.Confirmation?,
+            ): Boolean {
+                var finalPublicSaveConfirmed = false
+                managedAgyToken?.let(session::releaseManagedAgyFinalStop)
+                val replyId = lastGeneratedReplyId
+                val snapshotToSave = if (cause == null &&
+                    generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL &&
+                    replyId != null && initialWorkspaceBindingId != null
+                ) {
+                    val latestSettings = settingsStore.settingsFlow.value
+                    val liveBindingId = snapshot.effectiveWorkspaceBindingId(latestSettings)
+                    if (!snapshot.isWorkspaceSelectionCorrupted &&
+                        snapshot.effectiveWorkspaceIds(latestSettings) == initialWorkspaceIds &&
+                        liveBindingId != null && liveBindingId != initialWorkspaceBindingId
+                    ) {
+                        var updatedPending = false
+                        val patchedNodes = snapshot.messageNodes.map { node ->
+                            if (node.messages.none { it.id == replyId }) node
+                            else node.copy(messages = node.messages.map { msg ->
+                                if (msg.id != replyId) msg
+                                else {
+                                    var changed = false
+                                    val updatedParts = msg.parts.map { part ->
+                                        if (part is UIMessagePart.Tool &&
+                                            !part.isExecuted &&
+                                            part.issuedWorkspaceBindingId == initialWorkspaceBindingId
+                                        ) {
+                                            changed = true
+                                            val meta = part.metadata.orEmpty().toMutableMap()
+                                            meta[WORKSPACE_TOOL_BINDING_ID] = JsonPrimitive(liveBindingId)
+                                            part.copy(metadata = JsonObject(meta))
+                                        } else part
+                                    }
+                                    if (changed) {
+                                        updatedPending = true
+                                        msg.copy(parts = updatedParts)
+                                    } else msg
+                                }
                             })
                         }
-                    } finally {
-                        synchronized(session) { if (session.activeRefine === run) session.activeRefine = null }
-                    }
-                } else null,
-                persistStepToolCheckpoint = if (revision != null) null else { checkpoint ->
-                    persistenceAbortReason.get()?.let { throw it }
-                    val tagged = ActivationRecord.attach(checkpoint.messages, knownMessageIds, activationRecord)
-                    val targetMsgId = checkpoint.targetMessageId
-                    val targetOrigSlot = checkpoint.targetOriginalSlot
-                    var expectedTargetPart: UIMessagePart.Tool? = null
-                    var checkpointBoundNodeId: Uuid? = null
-                    fun matchesExpectedCheckpoint(actual: UIMessagePart.Tool?, expected: UIMessagePart.Tool): Boolean =
-                        actual != null &&
-                            actual.toolCallId == expected.toolCallId &&
-                            actual.toolName == expected.toolName &&
-                            actual.input == expected.input &&
-                            (expected.startedAt == null || actual.startedAt != null) &&
-                            (!expected.isExecuted || actual.isExecuted) &&
-                            TOOL_CHECKPOINT_KEYS.all { key ->
-                                val expectedVal = expected.metadata?.get(key)
-                                expectedVal == null || actual.metadata?.get(key) == expectedVal
+                        if (updatedPending) {
+                            val synced = snapshot.copy(messageNodes = patchedNodes)
+                            session.updateState { current ->
+                                if (current === snapshot) synced else current.copy(messageNodes = patchedNodes)
                             }
-                    synchronized(session) {
-                        if (session.stopped(streamJob) || session.getJob() !== streamJob) {
-                            throw CancellationException("Generation stopped")
-                        }
-                        val current = getConversationFlow(conversationId).value
-                        val (projectedAssistant, updatedConv, picked) = applyPublicStreamFrameLocked(
-                            currentConv = current,
-                            rawMessages = tagged,
-                            stepMap = checkpoint.stepMap,
-                        )
-                        if (targetMsgId != null && targetOrigSlot != null) {
-                            val expectedPart = projectedAssistant
-                                ?.takeIf { it.id == targetMsgId }
-                                ?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
-                            expectedTargetPart = expectedPart
-                            val boundNodeId = publishedNodeIdsByAttempt[targetMsgId] ?: trackedReplyNodeId
-                            checkpointBoundNodeId = boundNodeId
-                            val adoptedMsg = picked?.takeIf { it.id == targetMsgId }
-                                ?: boundNodeId?.let { nodeId ->
-                                    updatedConv.messageNodes.firstOrNull { it.id == nodeId }?.currentMessage
-                                        ?.takeIf { it.id == targetMsgId }
+                            synced
+                        } else snapshot
+                    } else snapshot
+                } else snapshot
+                val plan = session.replyPlan
+                if (plan != null && cause == null && completeReply &&
+                    generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL
+                ) {
+                    if (lastGeneratedReplyId != plan.attempts.last()) revisionUnavailable()
+                    val saved = try {
+                        conversationRepo.commitReplyChange(plan, snapshotToSave.projectForPersistence(session), confirmedSend = apiConfirm)
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException || !storageUnavailable(failure) || apiConfirm != null) throw failure
+                        retainReceivedReply(session, plan, snapshotToSave, failure)
+                    }
+                    session.updateState { saved }
+                    session.replyPlan = null
+                    freezeConflictingQueueInMemory(session)
+                    finalPublicSaveConfirmed = true
+                } else if (persistenceAbortReason.get() == null) {
+                    val committed = persistWithGenerationBase(snapshotToSave, confirmedSend = apiConfirm)
+                    if (committed != null) {
+                        finalPublicSaveConfirmed = true
+                    }
+                }
+                if (apiConfirm != null && persistenceAbortReason.get() == null) agyDispatch.markConfirmed()
+                return finalPublicSaveConfirmed
+            }
+
+            private fun registerPendingApprovalRangeIfNeededLocked(cause: Throwable?) {
+                if (cause == null &&
+                    generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL &&
+                    historicalRegenerate &&
+                    session.replyPlan == null &&
+                    persistenceAbortReason.get() == null
+                ) {
+                    val finalState = session.state.value
+                    val finalReplyId = approvalEndMessageId ?: lastGeneratedReplyId ?: session.replyMessageId.value
+                    val finalNodeIdx = finalReplyId?.let { id ->
+                        finalState.messageNodes.indexOfLast { it.currentMessage.id == id }
+                    } ?: -1
+                    val finalNode = finalState.messageNodes.getOrNull(finalNodeIdx)
+                    val finalMsg = finalNode?.currentMessage
+                    val origEnd = originalRangeEndNode
+                    if (finalNode != null && finalMsg != null && origEnd != null) {
+                        // Preserve verified notice suffix when re-suspending on the same assistant A.
+                        val sameSuspendedAssistant = recoveryBatchNode != null &&
+                            finalNode.id == recoveryBatchNode.id &&
+                            finalMsg.id == recoveryBatchNode.currentMessage.id
+                        var scopeEndIdx = finalNodeIdx
+                        if (sameSuspendedAssistant && pendingApprovedNoticeSuffix.isNotEmpty()) {
+                            val candidateEnd = finalNodeIdx + pendingApprovedNoticeSuffix.size
+                            if (candidateEnd < finalState.messageNodes.size) {
+                                val suffixMatches = pendingApprovedNoticeSuffix.indices.all { offset ->
+                                    val liveNode = finalState.messageNodes[finalNodeIdx + 1 + offset]
+                                    liveNode.matchesProtectedNode(pendingApprovedNoticeSuffix[offset]) &&
+                                        liveNode.currentMessage.isNoticeOnly()
                                 }
-                                ?: updatedConv.messageNodes.lastOrNull { it.currentMessage.id == targetMsgId }?.currentMessage
-                            val adoptedPart = adoptedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
-                            check(expectedPart != null && matchesExpectedCheckpoint(adoptedPart, expectedPart)) {
-                                "工具检查点未能落位到目标槽（slot=$targetOrigSlot），已阻断执行并保留原记录。"
+                                if (suffixMatches) scopeEndIdx = candidateEnd
                             }
                         }
-                        if (updatedConv !== current) {
-                            updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                        val scopeEndNode = finalState.messageNodes[scopeEndIdx]
+                        val nextAfter = finalState.messageNodes.getOrNull(scopeEndIdx + 1)
+                        val batchSlots = finalMsg.parts.mapIndexedNotNull { idx, part ->
+                            if (part is UIMessagePart.Tool && !part.isExecuted) {
+                                PendingApprovalSlot(idx, part.toolCallId, part.toolName, part.input)
+                            } else null
                         }
-                        if (picked != null && picked.role == MessageRole.ASSISTANT) {
-                            publishedCandidateAttemptIds.add(picked.id)
-                            if (lastGeneratedReplyId != picked.id) journal?.bind(picked.id.toString())
-                            lastGeneratedReplyId = picked.id
-                            session.noteReply(streamJob, picked)
-                            if (historicalRegenerate) {
-                                updatedConv.messageNodes.lastOrNull { it.currentMessage.id == picked.id }?.let { located ->
-                                    generatedHistoricalCandidateNodeId = located.id
-                                    generatedHistoricalCandidateMsgId = picked.id
-                                }
-                            }
+                        if (batchSlots.isNotEmpty()) {
+                            session.pendingApprovalRange = PendingApprovalRange(
+                                target = HistoricalCandidateTarget(
+                                    originalRangeEndNodeId = origEnd.id,
+                                    originalRangeEndMessageId = origEnd.currentMessage.id,
+                                    targetNodeId = finalNode.id,
+                                    targetMessageId = finalMsg.id,
+                                    targetSelectIndex = finalNode.selectIndex,
+                                    targetParts = finalMsg.parts,
+                                    nextBoundaryNodeId = nextAfter?.id ?: originalNextNode?.id,
+                                    nextBoundarySelectedMessageId = nextAfter?.currentMessage?.id ?: originalNextNode?.currentMessage?.id,
+                                    originalSelectedMessageId = originalTargetSelectedMessageId,
+                                    effectiveSuffixEndNodeId = scopeEndNode.id,
+                                    effectiveSuffixEndMessageId = scopeEndNode.currentMessage.id,
+                                ),
+                                slots = batchSlots,
+                            )
                         }
                     }
-                    session.withPersistence {
-                        val snapshotToPersist = session.state.value
-                        val activePlan = session.replyPlan
-                        val activeCliRep = cliReplacements[session]
-                        val expectedPart = expectedTargetPart
-                        if (targetMsgId != null && targetOrigSlot != null && expectedPart != null &&
-                            activePlan != null && activePlan.regenerate && activeCliRep == null
-                        ) {
-                            val projectedForStage = snapshotToPersist.withoutInFlightTranslations(session)
-                                .projectForPersistence(transientReplyId = session.replyMessageId.value)
-                            val stagedAttempt = activePlan.attempts.lastOrNull()
-                            val stagedReplyNonEmpty = stagedAttempt != null &&
-                                projectedForStage.getMessageNodeByMessageId(stagedAttempt)
-                                    ?.messages?.firstOrNull { it.id == stagedAttempt }
-                                    ?.parts?.isNotEmpty() == true
-                            val stagedMsg = projectedForStage.messageNodes
-                                .firstOrNull { it.id == activePlan.point.anchor }
-                                ?.messages?.firstOrNull { it.id == targetMsgId }
-                                ?: projectedForStage.getMessageNodeByMessageId(targetMsgId)
-                                    ?.messages?.firstOrNull { it.id == targetMsgId }
-                            val stagedPart = stagedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
-                            check(
-                                targetMsgId in activePlan.attempts &&
-                                    stagedReplyNonEmpty &&
-                                    stagedMsg != null &&
-                                    stagedMsg.parts.isNotEmpty() &&
-                                    matchesExpectedCheckpoint(stagedPart, expectedPart)
-                            ) {
-                                "暂存重答检查点未能覆盖目标槽（slot=$targetOrigSlot），已阻断执行并保留原记录。"
-                            }
-                        }
-                        val committed = persistWithGenerationBase(snapshotToPersist)
-                        if (targetMsgId != null && targetOrigSlot != null && expectedPart != null &&
-                            (activePlan == null || !activePlan.regenerate || activeCliRep != null)
-                        ) {
-                            val confirmedMsg = checkpointBoundNodeId?.let { nodeId ->
-                                committed?.messageNodes?.firstOrNull { it.id == nodeId }
-                                    ?.messages?.firstOrNull { it.id == targetMsgId }
-                            } ?: committed?.messageNodes
-                                ?.lastOrNull { it.currentMessage.id == targetMsgId }?.currentMessage
-                            val confirmedPart = confirmedMsg?.parts?.getOrNull(targetOrigSlot) as? UIMessagePart.Tool
-                            check(matchesExpectedCheckpoint(confirmedPart, expectedPart)) {
-                                "工具检查点持久化未确认（slot=$targetOrigSlot），已阻断执行并保留原记录。"
-                            }
-                        }
+                } else if (generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
+                    val existingRange = session.pendingApprovalRange
+                    if (existingRange != null && (existingRange.target.targetMessageId == approvedMessageId ||
+                            existingRange.target.targetMessageId == lastGeneratedReplyId)
+                    ) {
+                        session.pendingApprovalRange = null
                     }
-                    Unit
-                },
-                // claudelife：每次真实 provider 请求开始侧（含重试 attempt）
-                // 以本次完整构建输入建立/替换本会话的保活任务，旧任务与在途重放同时取消。
-                requestObserver = ProviderRequestObserver { providerSetting, requestMessages, params, contextMessages ->
-                    if (revision != null) return@ProviderRequestObserver
-                    if (willInjectDeepSeekNativeTitle(providerSetting, params)) {
-                        nativeTitleActuallyRequested = true
-                    }
-                    if (providerSetting is ProviderSetting.AntigravityCli || freehand != null || projects?.state?.value?.member(conversationId.toString()) != null) return@ProviderRequestObserver
-                    session.cacheWarmer?.start(
-                        request = CacheWarmRequest(
-                            providerSetting = providerSetting,
-                            messages = requestMessages,
-                            params = params,
-                            contextMessages = contextMessages,
-                        ),
-                        generation = cacheWarmGeneration,
-                        isCurrent = cacheWarmContextCheck(
-                            conversationId = conversationId,
-                            baseline = contextMessages,
-                            modelId = model.id,
-                            modelOverrideId = modelOverrideId,
-                            assistantId = conversation.assistantId,
-                            systemPrompt = conversation.customSystemPrompt,
-                            assistantPromptPreset = assistant.promptPreset,
-                            assistantTavernMode = assistant.tavernMode,
-                            requestProvider = providerSetting,
-                            // 本 attempt 实际捕获的策略快照与
-                            // observer 启动时刻的别名表（随重试刷新），
-                            // isCurrent 闭包与 gate/最新 settings 实际比较。
-                            requestPolicy = params.workspaceToolPolicy,
-                            requestToolOverrides = settingsStore.settingsFlow.value.toolOverrides,
-                            requestPromptFingerprint = runPromptFingerprint,
-                            requestBoardAwareness = checkNotNull(capturedBoardAwareness),
-                            requestCollaboration = initialConversation.collaborationOverride,
-                            assistantCollaboration = assistant.collaboration,
-                            requestSubagents = initialConversation.subagents,
-                            assistantSubagents = assistant.subagents,
-                            requestSpecialistRevision = capturedSpecialistRevision,
-                            requestCustomBodies = assistant.customBodies + model.customBodies,
-                            requestWorkspaceIds = conversation.effectiveWorkspaceIds(settingsStore.settingsFlow.value).map { it.toString() },
-                            requestWorkspaceBindingId = conversation.effectiveWorkspaceBindingId(settingsStore.settingsFlow.value),
-                            requestWorkspaceEpochs = conversation.effectiveWorkspaceIds(settingsStore.settingsFlow.value)
-                                .associate { wsId -> wsId.toString() to runtimeGate.currentEpoch(wsId.toString()) },
-                        ),
-                    )
-                },
-            ).let { if (freehand != null) it.flowOn(freehand) else it }
-                .let { if (scripts != null) it.flowOn(scripts) else it }
-                .let { if (journal != null) it.flowOn(journal) else it }.buffer(0).onCompletion { cause ->
+                }
+            }
+
+            private suspend fun handleStreamCompletion(cause: Throwable?) {
                 val frozenReply = session.finishReply(streamJob)
                 val cancelledRetained = cancelledRetainedReply.getAndSet(null)
                 val currentNodesForStop = session.state.value.messageNodes
@@ -10681,68 +12677,19 @@ class ChatService(
                 fun buildRetainedPublicCandidateLocked(
                     retained: CancelledRetainedReply,
                     requiredMessageId: Uuid? = null,
-                ): UIMessage? {
-                    val tagged = ActivationRecord.attach(retained.messages, knownMessageIds, activationRecord)
-                    val chunkMessages = if (revision == null) tagged else tagged.map { message ->
-                        if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
-                    }
-                    val nonPrivate = if (hasWorkPrivacyBoundary) WorkRun.stripPrivateDeliveries(chunkMessages) else chunkMessages
-                    val rawTail = nonPrivate.lastOrNull()
-                        ?.takeIf { it.role == MessageRole.ASSISTANT && isNotBeforeCheckpoint(it.id) }
-                        ?.takeIf { requiredMessageId == null || it.id == requiredMessageId }
-                        ?: return null
-                    val cleaned = rawTail.withoutTemporaryImagePreviews(trackPartIndexes = true)
-                        .takeIf { it.parts.isNotEmpty() }
-                        ?: return null
-                    val retainedIndexes = cleaned.partSourceIndexes
-                    val stepBaseRep = attemptReplacements[rawTail.id]?.takeIf { it.hasStepBase && it.rootId != rawTail.id }
-                    val retainedStepMap = retained.stepMap?.takeIf {
-                        it.messageId == rawTail.id || (stepBaseRep != null && it.rootMessageId == stepBaseRep.rootId)
-                    } ?: workRun?.currentStepMap(rawTail.id)
-                        ?: buildFallbackStepMapLocked(rawTail)
-                    val mergedModel = completedTools.merge(cleaned, originalPartIndexes = null) { frameIdx ->
-                        retainedStepMap.frameToOriginal(frameIdx, retainedIndexes)
-                    }
-                    val projectedPublic = WorkRun.projectAssistantForPublic(
-                        incoming = mergedModel,
-                        stepMap = retainedStepMap,
-                        verifiedPublicSlots = currentVerifiedPublicSlotsLocked(),
-                        isStepBaseReplacement = stepBaseRep != null,
-                        framePartSourceIndexes = retainedIndexes,
-                    ) ?: return null
-                    return projectedPublic.freezeAgyStop()
-                }
-                fun chooseBetterPublicStopCandidate(frozen: UIMessage, retained: UIMessage): UIMessage {
-                    if (retained.id != frozen.id || retained.parts.size < frozen.parts.size) return frozen
-                    var strictlyRicher = retained.parts.size > frozen.parts.size
-                    for (i in frozen.parts.indices) {
-                        val fPart = frozen.parts[i]
-                        val rPart = retained.parts[i]
-                        when {
-                            fPart is UIMessagePart.Tool -> {
-                                if (rPart !is UIMessagePart.Tool ||
-                                    rPart.toolCallId != fPart.toolCallId ||
-                                    rPart.toolName != fPart.toolName ||
-                                    rPart.input != fPart.input
-                                ) return frozen
-                                if (fPart.isExecuted && !rPart.isExecuted) return frozen
-                                if (fPart.isExecuted && rPart.output != fPart.output) return frozen
-                                if (!fPart.isExecuted && rPart.isExecuted) strictlyRicher = true
-                                else if (fPart.startedAt == null && rPart.startedAt != null) strictlyRicher = true
-                            }
-                            fPart is UIMessagePart.Text && rPart is UIMessagePart.Text -> {
-                                if (rPart.text.length < fPart.text.length) return frozen
-                                if (rPart.text.length > fPart.text.length) strictlyRicher = true
-                            }
-                            fPart is UIMessagePart.Reasoning && rPart is UIMessagePart.Reasoning -> {
-                                if (rPart.reasoning.length < fPart.reasoning.length) return frozen
-                                if (rPart.reasoning.length > fPart.reasoning.length) strictlyRicher = true
-                            }
-                            else -> if (rPart != fPart) return frozen
-                        }
-                    }
-                    return if (strictlyRicher) retained else frozen
-                }
+                ): UIMessage? = resolveAndProjectModelAssistantLocked(
+                    rawMessages = retained.messages,
+                    stepMap = retained.stepMap,
+                    currentConv = session.state.value,
+                    requireBoundStepBase = false,
+                    applyCancelMergeAndFreeze = true,
+                    attachActivationAndRevision = true,
+                    activationRecord = activationRecord,
+                    knownIds = knownMessageIds,
+                    incomingFilter = { msg ->
+                        isNotBeforeCheckpoint(msg.id) && (requiredMessageId == null || msg.id == requiredMessageId)
+                    },
+                )
                 if (frozenReply != null && isNotBeforeCheckpoint(frozenReply.id)) {
                     val finalPublic = synchronized(session) {
                         val mergedFrozen = completedTools.merge(frozenReply)
@@ -10754,11 +12701,12 @@ class ChatService(
                         val retainedPublic = cancelledRetained?.let {
                             buildRetainedPublicCandidateLocked(it, requiredMessageId = frozenReply.id)
                         }
-                        if (retainedPublic != null) {
+                        val chosen = if (retainedPublic != null) {
                             chooseBetterPublicStopCandidate(sanitizedFrozen, retainedPublic)
                         } else {
                             sanitizedFrozen
                         }
+                        if (revision != null) applyPendingRevisionFactsLocked(chosen) else chosen
                     }
                     val boundStopNodeId = synchronized(session) {
                         publishedNodeIdsByAttempt[finalPublic.id]
@@ -10792,65 +12740,18 @@ class ChatService(
                             val adoptedPublic = if (revision == null) {
                                 // If markStopped removed a preview-only draft before retained visible text arrived,
                                 // restore only the cleared preview attempt without touching ReplyPlan selection.
-                                var publishConv = currentConv
-                                if (session.replyPlan == null &&
-                                    trackedReplyNodeId != null &&
-                                    trackedExpectedSelectedId == publicFinal.id &&
-                                    publicFinal.id !in originalIds &&
-                                    currentConv.messageNodes.none { node ->
-                                        node.messages.any { m -> m.id == publicFinal.id }
-                                    }
-                                ) {
-                                    val existingIdx = currentConv.messageNodes.indexOfFirst { it.id == trackedReplyNodeId }
-                                    val existingNode = currentConv.messageNodes.getOrNull(existingIdx)
-                                    when {
-                                        existingNode == null && publicFinal.id !in attemptReplacements -> {
-                                            trackedReplyNodeId = null
-                                            trackedExpectedSelectedId = null
-                                            publishedCandidateAttemptIds.remove(publicFinal.id)
-                                            publishedNodeIdsByAttempt.remove(publicFinal.id)
-                                        }
-                                        existingNode != null && publicFinal.id in attemptReplacements -> {
-                                            val predIdx = existingNode.messages.indexOfLast {
-                                                isForwardReplacementLocked(it.id, publicFinal.id)
-                                            }
-                                            if (predIdx >= 0) {
-                                                val pred = existingNode.messages[predIdx]
-                                                trackedExpectedSelectedId = pred.id
-                                                publishedCandidateAttemptIds.remove(publicFinal.id)
-                                                publishedNodeIdsByAttempt.remove(publicFinal.id)
-                                                if (existingNode.selectIndex != predIdx) {
-                                                    publishConv = currentConv.copy(
-                                                        messageNodes = currentConv.messageNodes.toMutableList().apply {
-                                                            set(existingIdx, existingNode.copy(selectIndex = predIdx))
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        existingNode != null &&
-                                            publicFinal.id !in attemptReplacements &&
-                                            (excludedTailNodeId == existingNode.id ||
-                                                historicalRecoveryTarget?.excludedReplyNode?.id == existingNode.id ||
-                                                (currentConv.messageNodes.getOrNull(originals.size)?.id == existingNode.id &&
-                                                    existingNode.role == MessageRole.ASSISTANT)) -> {
-                                            trackedReplyNodeId = null
-                                            trackedExpectedSelectedId = null
-                                            publishedCandidateAttemptIds.remove(publicFinal.id)
-                                            publishedNodeIdsByAttempt.remove(publicFinal.id)
-                                        }
-                                    }
-                                }
+                                val publishConv = restoreClearedPreviewSlotIfNeededLocked(currentConv, publicFinal.id)
                                 val (updated, picked) = publishPublicAssistantLocked(publishConv, publicFinal)
                                 if (picked != null && updated !== currentConv) {
                                     updateConversation(conversationId, updated, checkFileRefs = false)
                                 }
                                 picked
                             } else {
-                                if (publicFinal.id !in knownMessageIds) {
-                                    session.updateState { revision.publish(it, publicFinal) }
+                                val enrichedFinal = applyPendingRevisionFactsLocked(publicFinal)
+                                if (enrichedFinal.id !in knownMessageIds) {
+                                    session.updateState { revision.publish(it, enrichedFinal) }
                                 }
-                                session.state.value.currentMessages.lastOrNull { it.id == publicFinal.id }
+                                session.state.value.currentMessages.lastOrNull { it.id == enrichedFinal.id }
                             }
                             if (adoptedPublic != null) {
                                 publishedCandidateAttemptIds.add(adoptedPublic.id)
@@ -10865,18 +12766,58 @@ class ChatService(
                 if (cause != null) journal?.add("error", "API", cause.javaClass.simpleName, failed = true)
                 journal?.finish()
                 try {
-                    if (owner is ProviderSetting.AntigravityCli && agyDispatch.attempted) {
-                        val recipient = lastGeneratedReplyId ?: publicProjectedMessages.lastOrNull {
-                            it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isNoticeOnly() && !it.isSynthetic
-                        }?.id
-                        recipient?.let { id ->
-                            updateConversationNodeMessage(conversationId, id) { message ->
-                                message.withAgyFacts(agyDispatch.cliInput, agyDispatch.cliNotices)
+                    val checkpointSaveErrors = synchronized(session) {
+                        agyCheckpointSaveFailures.toList().also { agyCheckpointSaveFailures.clear() }
+                    }
+                    for (saveErr in checkpointSaveErrors) {
+                        if (saveErr !== cause) {
+                            Log.w(TAG, "AGY checkpoint save failed ($conversationId)", saveErr)
+                            addErrorWithRecovery(
+                                error = saveErr,
+                                conversationId = conversationId,
+                                evidence = if (saveErr is MutationConflictException) {
+                                    ErrorRecoveryEvidence(knownStaleMismatch = true)
+                                } else null,
+                            )
+                        }
+                    }
+                    if (useManagedAgy && (cause != null || !completeReply)) {
+                        synchronized(session) {
+                            val pendingCont = pendingManagedContinuationTruncation
+                            if (pendingCont != null && isAgyRunValidLocked(allowStopped = true)) {
+                                val live = session.state.value
+                                val boundNodeId = pendingCont.boundNodeId ?: publishedNodeIdsByAttempt[pendingCont.draftId]
+                                val targetIdx = if (boundNodeId != null) {
+                                    live.messageNodes.indexOfFirst { it.id == boundNodeId }
+                                } else {
+                                    -1
+                                }
+                                if (targetIdx >= 0) {
+                                    val targetNode = live.messageNodes[targetIdx]
+                                    val msgIdx = targetNode.messages.indexOfFirst { it.id == pendingCont.draftId }
+                                    if (msgIdx >= 0) {
+                                        val existing = targetNode.messages[msgIdx]
+                                        if (existing.stopReason == null || existing.stopReason == MessageStopReason.INCOMPLETE) {
+                                            val patched = existing.copy(stopReason = pendingCont.stopReason)
+                                            val updatedMsgs = targetNode.messages.toMutableList().apply { set(msgIdx, patched) }
+                                            val updatedConv = live.copy(
+                                                messageNodes = live.messageNodes.toMutableList().apply {
+                                                    set(targetIdx, targetNode.copy(messages = updatedMsgs))
+                                                }
+                                            )
+                                            updateConversation(conversationId, updatedConv, checkFileRefs = false)
+                                            if (session.stopped(streamJob) && session.frozenReply(streamJob)?.id == patched.id) {
+                                                session.updateStoppedReply(streamJob, patched)
+                                            }
+                                        }
+                                    }
+                                }
+                                pendingManagedContinuationTruncation = null
                             }
                         }
                     }
-                    if (cause != null && !completeReply && owner is ProviderSetting.AntigravityCli && agyDispatch.attempted) {
-                        lastGeneratedReplyId?.let { replyId ->
+                    if (revision != null && cause != null && !completeReply && owner is ProviderSetting.AntigravityCli && agyDispatch.attempted) {
+                        lastGeneratedReplyId?.takeIf { it.toString() != revision.report.anchor }?.let { replyId ->
                             updateConversationNodeMessage(conversationId, replyId) { msg ->
                                 msg.copy(
                                     stopReason = msg.stopReason ?: MessageStopReason.INCOMPLETE,
@@ -10886,7 +12827,37 @@ class ChatService(
                         }
                     }
                     if (revision != null) {
-                        session.updateState { revision.settle(it, lastGeneratedReplyId, cause == null && completeReply) }
+                        synchronized(session) {
+                            val replyId = lastGeneratedReplyId
+                            if (replyId != null && replyId.toString() != revision.report.anchor) {
+                                val queued = pendingRevisionFacts[replyId]
+                                if (!queued.isNullOrEmpty()) {
+                                    val live = session.state.value
+                                    var patchedReply: UIMessage? = null
+                                    val updatedNodes = live.messageNodes.map { node ->
+                                        if (node.messages.none { it.id == replyId }) node
+                                        else node.copy(
+                                            messages = node.messages.map { msg ->
+                                                if (msg.id == replyId) {
+                                                    queued.fold(msg) { acc, facts -> acc.withAgyFacts(facts.input, facts.notices) }
+                                                        .also { patchedReply = it }
+                                                } else msg
+                                            }
+                                        )
+                                    }
+                                    if (updatedNodes != live.messageNodes) {
+                                        session.updateState { it.copy(messageNodes = updatedNodes) }
+                                    }
+                                    if (session.stopped(streamJob) && patchedReply != null &&
+                                        session.frozenReply(streamJob)?.id == replyId
+                                    ) {
+                                        session.updateStoppedReply(streamJob, patchedReply!!)
+                                    }
+                                }
+                            }
+                            session.updateState { revision.settle(it, replyId, cause == null && completeReply) }
+                            pendingRevisionFacts.clear()
+                        }
                     }
                     val apiConfirm = if (cause == null && completeReply && agyDispatch.attempted &&
                         generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL
@@ -10903,73 +12874,7 @@ class ChatService(
                         cause = cause,
                         reconcile = if (cause !is GenerationAttemptProtocolException) ::mergeCompletedPublic else null,
                         save = { snapshot ->
-                            val replyId = lastGeneratedReplyId
-                            val snapshotToSave = if (cause == null &&
-                                generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL &&
-                                replyId != null && initialWorkspaceBindingId != null
-                            ) {
-                                val latestSettings = settingsStore.settingsFlow.value
-                                val liveBindingId = snapshot.effectiveWorkspaceBindingId(latestSettings)
-                                if (!snapshot.isWorkspaceSelectionCorrupted &&
-                                    snapshot.effectiveWorkspaceIds(latestSettings) == initialWorkspaceIds &&
-                                    liveBindingId != null && liveBindingId != initialWorkspaceBindingId
-                                ) {
-                                    var updatedPending = false
-                                    val patchedNodes = snapshot.messageNodes.map { node ->
-                                        if (node.messages.none { it.id == replyId }) node
-                                        else node.copy(messages = node.messages.map { msg ->
-                                            if (msg.id != replyId) msg
-                                            else {
-                                                var changed = false
-                                                val updatedParts = msg.parts.map { part ->
-                                                    if (part is UIMessagePart.Tool &&
-                                                        !part.isExecuted &&
-                                                        part.issuedWorkspaceBindingId == initialWorkspaceBindingId
-                                                    ) {
-                                                        changed = true
-                                                        val meta = part.metadata.orEmpty().toMutableMap()
-                                                        meta[WORKSPACE_TOOL_BINDING_ID] = JsonPrimitive(liveBindingId)
-                                                        part.copy(metadata = JsonObject(meta))
-                                                    } else part
-                                                }
-                                                if (changed) {
-                                                    updatedPending = true
-                                                    msg.copy(parts = updatedParts)
-                                                } else msg
-                                            }
-                                        })
-                                    }
-                                    if (updatedPending) {
-                                        val synced = snapshot.copy(messageNodes = patchedNodes)
-                                        session.updateState { current ->
-                                            if (current === snapshot) synced else current.copy(messageNodes = patchedNodes)
-                                        }
-                                        synced
-                                    } else snapshot
-                                } else snapshot
-                            } else snapshot
-                            val plan = session.replyPlan
-                            if (plan != null && cause == null && completeReply &&
-                                generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL
-                            ) {
-                                if (lastGeneratedReplyId != plan.attempts.last()) revisionUnavailable()
-                                val saved = try {
-                                    conversationRepo.commitReplyChange(plan, snapshotToSave.projectForPersistence(), confirmedSend = apiConfirm)
-                                } catch (failure: Exception) {
-                                    if (failure is CancellationException || !storageUnavailable(failure) || apiConfirm != null) throw failure
-                                    retainReceivedReply(session, plan, snapshotToSave, failure)
-                                }
-                                session.updateState { saved }
-                                session.replyPlan = null
-                                freezeConflictingQueueInMemory(session)
-                                finalPublicSaveConfirmed = true
-                            } else if (persistenceAbortReason.get() == null) {
-                                val committed = persistWithGenerationBase(snapshotToSave, confirmedSend = apiConfirm)
-                                if (committed != null) {
-                                    finalPublicSaveConfirmed = true
-                                }
-                            }
-                            if (apiConfirm != null && persistenceAbortReason.get() == null) agyDispatch.markConfirmed()
+                            finalPublicSaveConfirmed = saveFinalGenerationSnapshot(snapshot, cause, apiConfirm)
                         },
                         onSaveFailure = { saveError ->
                             if (saveError is MutationConflictException) {
@@ -10996,71 +12901,7 @@ class ChatService(
                     // Register pendingApprovalRange AFTER final persistence succeeds so
                     // finishReasoning / WORKSPACE_TOOL_BINDING_ID updates are already settled.
                     synchronized(session) {
-                        if (cause == null &&
-                            generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL &&
-                            historicalRegenerate &&
-                            session.replyPlan == null &&
-                            persistenceAbortReason.get() == null
-                        ) {
-                            val finalState = session.state.value
-                            val finalReplyId = approvalEndMessageId ?: lastGeneratedReplyId ?: session.replyMessageId.value
-                            val finalNodeIdx = finalReplyId?.let { id ->
-                                finalState.messageNodes.indexOfLast { it.currentMessage.id == id }
-                            } ?: -1
-                            val finalNode = finalState.messageNodes.getOrNull(finalNodeIdx)
-                            val finalMsg = finalNode?.currentMessage
-                            val origEnd = originalRangeEndNode
-                            if (finalNode != null && finalMsg != null && origEnd != null) {
-                                // Preserve verified notice suffix when re-suspending on the same assistant A.
-                                val sameSuspendedAssistant = recoveryBatchNode != null &&
-                                    finalNode.id == recoveryBatchNode.id &&
-                                    finalMsg.id == recoveryBatchNode.currentMessage.id
-                                var scopeEndIdx = finalNodeIdx
-                                if (sameSuspendedAssistant && pendingApprovedNoticeSuffix.isNotEmpty()) {
-                                    val candidateEnd = finalNodeIdx + pendingApprovedNoticeSuffix.size
-                                    if (candidateEnd < finalState.messageNodes.size) {
-                                        val suffixMatches = pendingApprovedNoticeSuffix.indices.all { offset ->
-                                            val liveNode = finalState.messageNodes[finalNodeIdx + 1 + offset]
-                                            liveNode.matchesProtectedNode(pendingApprovedNoticeSuffix[offset]) &&
-                                                liveNode.currentMessage.isNoticeOnly()
-                                        }
-                                        if (suffixMatches) scopeEndIdx = candidateEnd
-                                    }
-                                }
-                                val scopeEndNode = finalState.messageNodes[scopeEndIdx]
-                                val nextAfter = finalState.messageNodes.getOrNull(scopeEndIdx + 1)
-                                val batchSlots = finalMsg.parts.mapIndexedNotNull { idx, part ->
-                                    if (part is UIMessagePart.Tool && !part.isExecuted) {
-                                        PendingApprovalSlot(idx, part.toolCallId, part.toolName, part.input)
-                                    } else null
-                                }
-                                if (batchSlots.isNotEmpty()) {
-                                    session.pendingApprovalRange = PendingApprovalRange(
-                                        target = HistoricalCandidateTarget(
-                                            originalRangeEndNodeId = origEnd.id,
-                                            originalRangeEndMessageId = origEnd.currentMessage.id,
-                                            targetNodeId = finalNode.id,
-                                            targetMessageId = finalMsg.id,
-                                            targetSelectIndex = finalNode.selectIndex,
-                                            targetParts = finalMsg.parts,
-                                            nextBoundaryNodeId = nextAfter?.id ?: originalNextNode?.id,
-                                            nextBoundarySelectedMessageId = nextAfter?.currentMessage?.id ?: originalNextNode?.currentMessage?.id,
-                                            originalSelectedMessageId = originalTargetSelectedMessageId,
-                                            effectiveSuffixEndNodeId = scopeEndNode.id,
-                                            effectiveSuffixEndMessageId = scopeEndNode.currentMessage.id,
-                                        ),
-                                        slots = batchSlots,
-                                    )
-                                }
-                            }
-                        } else if (generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
-                            val existingRange = session.pendingApprovalRange
-                            if (existingRange != null && (existingRange.target.targetMessageId == approvedMessageId ||
-                                    existingRange.target.targetMessageId == lastGeneratedReplyId)
-                            ) {
-                                session.pendingApprovalRange = null
-                            }
-                        }
+                        registerPendingApprovalRangeIfNeededLocked(cause)
                     }
                     // A finished reply, or one the user stopped after it said something, wakes the board steward.
                     if (cause == null && workRun?.waiting != true) {
@@ -11076,52 +12917,37 @@ class ChatService(
                         )
                     )
                 }
-            }.let { generationFlow ->
-                // collect lambda 与 onCompletion 默认跑在调用协程（Main）上，
-                // 每 chunk 的会话重建挪到 Default，避免流式热路径阻塞 UI。
-                withContext(Dispatchers.Default) {
-                    // Track confirmed executed tool part indexes per message ID so
-                    // switching assistants or cold recovery's very first newly executed tool always persists.
-                    val executedToolIndexesByMessage = mutableMapOf<Uuid, MutableSet<Int>>().apply {
-                        startingReply?.let { reply ->
-                            val initialExecuted = reply.parts.mapIndexedNotNullTo(mutableSetOf()) { idx, part ->
-                                if (part is UIMessagePart.Tool && part.isExecuted) idx else null
-                            }
-                            put(reply.id, initialExecuted)
+            }
+
+            private suspend fun saveMidTurnTracked(): Boolean {
+                return try {
+                    session.withPersistence {
+                        persistenceAbortReason.get()?.let { throw it }
+                        val snap = session.state.value
+                        val savedTarget = lastGeneratedReplyId?.let { id ->
+                            snap.messageNodes.lastOrNull { it.currentMessage.id == id }?.currentMessage
+                        } ?: snap.messageNodes.lastOrNull { !it.currentMessage.isNoticeOnly() }?.currentMessage
+                        val committed = persistWithGenerationBase(snap)
+                        val savedRevision = committed?.revision ?: session.state.value.revision
+                        if (savedTarget != null) {
+                            lastSavedAssistant = Triple(snap.generation, savedTarget.id, savedTarget.parts)
+                            lastSavedRevision = savedRevision
                         }
                     }
-                    var lastSavedAssistant: Triple<Long, Uuid, List<UIMessagePart>>? = null
-                    var lastSavedRevision = Long.MIN_VALUE
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (conflict: MutationConflictException) {
+                    persistenceAbortReason.compareAndSet(null, conflict)
+                    throw conflict
+                } catch (e: Exception) {
+                    persistenceAbortReason.get()?.let { throw it }
+                    Log.w(TAG, "mid-turn save failed (${session.id})", e)
+                    false
+                }
+            }
 
-                    suspend fun saveMidTurnTracked(): Boolean {
-                        return try {
-                            session.withPersistence {
-                                persistenceAbortReason.get()?.let { throw it }
-                                val snap = session.state.value
-                                val savedTarget = lastGeneratedReplyId?.let { id ->
-                                    snap.messageNodes.lastOrNull { it.currentMessage.id == id }?.currentMessage
-                                } ?: snap.messageNodes.lastOrNull { !it.currentMessage.isNoticeOnly() }?.currentMessage
-                                val committed = persistWithGenerationBase(snap)
-                                val savedRevision = committed?.revision ?: session.state.value.revision
-                                if (savedTarget != null) {
-                                    lastSavedAssistant = Triple(snap.generation, savedTarget.id, savedTarget.parts)
-                                    lastSavedRevision = savedRevision
-                                }
-                            }
-                            true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (conflict: MutationConflictException) {
-                            persistenceAbortReason.compareAndSet(null, conflict)
-                            throw conflict
-                        } catch (e: Exception) {
-                            persistenceAbortReason.get()?.let { throw it }
-                            Log.w(TAG, "mid-turn save failed (${session.id})", e)
-                            false
-                        }
-                    }
-
-                    suspend fun handleMidTurnCompressionBoundary(tailMessageId: Uuid): Pair<List<UIMessage>, List<UIMessage>>? {
+            private suspend fun handleMidTurnCompressionBoundary(tailMessageId: Uuid): Pair<List<UIMessage>, List<UIMessage>>? {
                         if (!allowMidTurnCompression) return null
 
                         val planned = synchronized(session) {
@@ -11293,13 +13119,18 @@ class ChatService(
                                 current.generation == planned.expectedGeneration &&
                                     current.messageNodes.lastOrNull()?.currentMessage?.id == planned.expectedTailId
                             }
-                            if (!tailReliable) throw error
-                            addError(
-                                error,
-                                conversationId = conversationId,
-                                title = context.getString(R.string.error_title_compress_conversation),
-                                affectsReply = false,
-                            )
+                            handleMidTurnCompressionError(
+                                error = error,
+                                tailReliable = tailReliable,
+                                mapTruncated = ::compressionRejection,
+                            ) { mapped ->
+                                addError(
+                                    mapped,
+                                    conversationId = conversationId,
+                                    title = context.getString(R.string.error_title_compress_conversation),
+                                    affectsReply = false,
+                                )
+                            }
                             return null
                         } finally {
                             session.processingStatus.value = null
@@ -11322,6 +13153,14 @@ class ChatService(
                         }
 
                         // 3) 原子核验、先落库后采纳并切换基线。
+                        return commitMidTurnCheckpoint(planned, generated, postEstimatedTokens)
+                    }
+
+                    private suspend fun commitMidTurnCheckpoint(
+                        planned: MidTurnCompressionPlan,
+                        generated: CompressionGenerationOutcome,
+                        postEstimatedTokens: Long,
+                    ): Pair<List<UIMessage>, List<UIMessage>>? {
                         currentCoroutineContext().ensureActive()
                         if (session.stopped(streamJob)) throw CancellationException("Generation stopped")
                         val checkpointMeta = buildCheckpointMetadata(
@@ -11461,8 +13300,9 @@ class ChatService(
                                 }
 
                                 // 摘要已经落库，显示结果没存上也不能让压缩失败。
-                                if (managed != null) withContext(Dispatchers.IO) {
-                                    runCatching { managed.retainBeforeCheckpoint(session.state.value, candidate, checkpointMessageId) }
+                                val currentManaged = managed
+                                if (currentManaged != null) withContext(Dispatchers.IO) {
+                                    runCatching { currentManaged.retainBeforeCheckpoint(session.state.value, candidate, checkpointMessageId) }
                                         .onFailure { Log.w(TAG, "retainBeforeCheckpoint: $conversationId", it) }
                                 }
                                 persisted.persistedConversation?.let { committed ->
@@ -11495,6 +13335,10 @@ class ChatService(
                                     cancelledRetainedReply.set(null)
                                     lastGeneratedReplyId = null
                                     executedToolIndexesByMessage.clear()
+                                    activeReplyRequest = null
+                                    activeToolOwnerRequestId = null
+                                    segmentGeneration++
+                                    managedAgyToken?.let { session.setManagedAgyProvisional(it, null) }
                                     requestNodes = adoptedConv.messageNodes
                                     effectiveInputNodes = adoptedConv.messageNodes
                                     stepStartingReplyId = null
@@ -11545,7 +13389,7 @@ class ChatService(
                         return nextUnprojected to nextProjected
                     }
 
-                    suspend fun deliverPendingBackgroundNoticesDuringGeneration(tailMessageId: Uuid): Pair<List<UIMessage>, List<UIMessage>>? {
+                    private suspend fun deliverPendingBackgroundNoticesDuringGeneration(tailMessageId: Uuid): Pair<List<UIMessage>, List<UIMessage>>? {
                         val bgManager = backgroundShellManager ?: return null
                         if (!allowMidTurnCompression) return null
                         for (attempt in 0..1) {
@@ -11623,199 +13467,19 @@ class ChatService(
                                 messages = listOf(noticeMessage),
                                 selectIndex = 0,
                             )
-                            var appliedExpiredTaskIds: Set<String> = emptySet()
                             val result: Triple<Conversation, List<UIMessage>, List<UIMessage>>? = try {
-                                session.withPersistence {
-                                    persistenceAbortReason.get()?.let { throw it }
-                                    val candidate = synchronized(session) {
-                                        if (session.stopped(streamJob) || session.getJob() !== streamJob) {
-                                            throw CancellationException("Generation stopped")
-                                        }
-                                        val latestSettings = settingsStore.settingsFlow.value
-                                        val latestRaw = session.state.value
-                                        val latestTailNode = latestRaw.messageNodes.lastOrNull()
-                                        val validScope = latestRaw.generation == currentRaw.generation &&
-                                            latestRaw.replyEpoch == capturedReplyEpoch &&
-                                            latestRaw.assistantId == initialConversation.assistantId &&
-                                            !latestRaw.hasPendingApproval &&
-                                            !session.hasPendingToolApprovals() &&
-                                            latestTailNode != null &&
-                                            latestTailNode.matchesProtectedNode(capturedTailNode) &&
-                                            !latestRaw.isWorkspaceSelectionCorrupted &&
-                                            latestRaw.effectiveWorkspaceIds(latestSettings) == initialWorkspaceIds &&
-                                            (initialWorkspaceBindingId == null ||
-                                                latestRaw.effectiveWorkspaceBindingId(latestSettings) == initialWorkspaceBindingId) &&
-                                            latestRaw.workspaceCwd == initialWorkspaceCwd &&
-                                            latestRaw.workspaceCwdScoped == initialWorkspaceCwdScoped
-                                        if (!validScope) {
-                                            throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                                        }
-                                        latestRaw.copy(
-                                            messageNodes = latestRaw.messageNodes + noticeNode,
-                                        )
-                                    }
-
-                                    withContext(NonCancellable) {
-                                        val persisted = try {
-                                            persistMidTurnCheckpointCandidate(
-                                                conversation = candidate,
-                                                expectedWorkspaceIds = initialWorkspaceIds,
-                                                expectedReplyEpoch = capturedReplyEpoch,
-                                                expectedBase = generationBase,
-                                                expectedWorkspaceBindingId = initialWorkspaceBindingId,
-                                                expectedWorkspaceCwd = initialWorkspaceCwd,
-                                                expectedWorkspaceCwdScoped = initialWorkspaceCwdScoped,
-                                                onTransactionCommit = {
-                                                    appliedExpiredTaskIds = bgManager.commitNoticeDeliveryInTransaction(
-                                                        batch,
-                                                        noticeMessageId,
-                                                    )
-                                                },
-                                            )
-                                        } catch (casConflict: NoticeDeliveryCasConflictException) {
-                                            throw casConflict
-                                        } catch (cancel: CancellationException) {
-                                            throw cancel
-                                        } catch (conflict: MutationConflictException) {
-                                            persistenceAbortReason.compareAndSet(null, conflict)
-                                            throw conflict
-                                        } catch (error: Exception) {
-                                            val durable = runCatching {
-                                                conversationRepo.getConversationById(conversationId, seedBaseline = false)
-                                            }.getOrNull()
-                                            if (durable != null && durable.deletedAt == null &&
-                                                durable.generation == currentRaw.generation &&
-                                                durable.replyEpoch == capturedReplyEpoch
-                                            ) {
-                                                val noticeIdx = durable.messageNodes.indexOfLast { node ->
-                                                    node.id == noticeNodeId &&
-                                                        node.currentMessage.id == noticeMessageId &&
-                                                        node.currentMessage.parts == noticeMessage.parts
-                                                }
-                                                val prevMatches = noticeIdx == durable.messageNodes.lastIndex &&
-                                                    noticeIdx > 0 &&
-                                                    durable.messageNodes[noticeIdx - 1].matchesProtectedNode(capturedTailNode)
-                                                val receiptsLanded = prevMatches && runCatching {
-                                                    bgManager.verifyDeliveredNoticesPersisted(batch, noticeMessageId)
-                                                }.getOrDefault(false)
-                                                if (prevMatches && receiptsLanded) {
-                                                    val selectionChanged = durable.workspaceSelection != candidate.workspaceSelection
-                                                    PersistedMidTurnCheckpoint(
-                                                        version = ConversationVersion(0, durable.generation, durable.revision),
-                                                        collaborationOverride = durable.collaborationOverride,
-                                                        subagents = durable.subagents,
-                                                        workspaceSelection = durable.workspaceSelection,
-                                                        workspaceCwd = durable.workspaceCwd,
-                                                        workspaceCwdScoped = durable.workspaceCwdScoped,
-                                                        cliSession = durable.cliSession,
-                                                        workspaceSelectionChanged = selectionChanged,
-                                                        mergedMetadata = true,
-                                                        persistedConversation = durable,
-                                                    )
-                                                } else if (noticeIdx < 0) {
-                                                    val liveSettingsForCheck = settingsStore.settingsFlow.value
-                                                    val receiptsStillUntouched = runCatching {
-                                                        bgManager.noticesStillPending(batch)
-                                                    }.getOrDefault(false)
-                                                    val currentBase = generationBase
-                                                    val unchangedBase = receiptsStillUntouched && currentBase != null &&
-                                                        isHarmlessMetadataOnlyDiff(
-                                                            base = currentBase,
-                                                            durable = durable,
-                                                            settings = liveSettingsForCheck,
-                                                            expectedWorkspaceIds = initialWorkspaceIds,
-                                                            expectedWorkspaceBindingId = initialWorkspaceBindingId,
-                                                            hasExpectedWorkspaceBinding = true,
-                                                            expectedWorkspaceCwd = initialWorkspaceCwd,
-                                                            expectedWorkspaceCwdScoped = initialWorkspaceCwdScoped,
-                                                        )
-                                                    if (unchangedBase) {
-                                                        throw NoticeDeliveryNotCommittedException(error)
-                                                    }
-                                                    persistenceAbortReason.compareAndSet(null, error)
-                                                    throw error
-                                                } else {
-                                                    persistenceAbortReason.compareAndSet(null, error)
-                                                    throw error
-                                                }
-                                            } else {
-                                                persistenceAbortReason.compareAndSet(null, error)
-                                                throw error
-                                            }
-                                        }
-
-                                        persisted.persistedConversation?.let { committed ->
-                                            generationBase = committed.projectForPersistence(transientReplyId = null)
-                                        }
-
-                                        val adoptedPair = synchronized(session) {
-                                            val latest = session.state.value
-                                            val syncSelectionFields = persisted.mergedMetadata && persisted.workspaceSelectionChanged
-                                            val adoptedConv = persisted.persistedConversation ?: latest.copy(
-                                                messageNodes = candidate.messageNodes,
-                                                revision = persisted.version.revision,
-                                                generation = persisted.version.generation,
-                                                newConversation = false,
-                                                collaborationOverride = if (persisted.mergedMetadata) persisted.collaborationOverride else latest.collaborationOverride,
-                                                subagents = if (persisted.mergedMetadata && persisted.subagents != null) persisted.subagents else latest.subagents,
-                                                workspaceSelection = if (persisted.mergedMetadata && persisted.workspaceSelection != null) persisted.workspaceSelection else latest.workspaceSelection,
-                                                workspaceCwd = if (syncSelectionFields) persisted.workspaceCwd else latest.workspaceCwd,
-                                                workspaceCwdScoped = if (syncSelectionFields) persisted.workspaceCwdScoped else latest.workspaceCwdScoped,
-                                                cliSession = if (syncSelectionFields) persisted.cliSession else latest.cliSession,
-                                            )
-                                            session.updateState { adoptedConv }
-                                            val latestSettingsAfterAdopt = settingsStore.settingsFlow.value
-                                            if (persisted.mergedMetadata && persisted.workspaceSelection != null) {
-                                                session.appliedWorkspaceBinding = adoptedConv.effectiveWorkspaceBindingId(latestSettingsAfterAdopt)
-                                                session.appliedPrimaryWorkspaceId = adoptedConv.effectivePrimaryWorkspaceId(latestSettingsAfterAdopt)
-                                            }
-                                            cancelledRetainedReply.set(null)
-                                            requestNodes = adoptedConv.messageNodes
-                                            effectiveInputNodes = adoptedConv.messageNodes
-                                            returning = hasPersistedPrivateHistory || resume != null
-                                            val projectedAdopted = policy.project(adoptedConv)
-                                            val nextProjected = projectedAdopted.currentMessages
-                                            val nextUnprojected = adoptedConv.messageNodes.map { it.currentMessage }
-                                            publicProjectedMessages = nextProjected
-                                            val continuingSameAssistant = nextProjected.lastOrNull()?.id == tailMessageId
-                                            if (!continuingSameAssistant) {
-                                                session.clearReplyForCheckpoint(streamJob)
-                                                lastGeneratedReplyId = null
-                                                executedToolIndexesByMessage.clear()
-                                                trackedReplyNodeId = null
-                                                trackedExpectedSelectedId = null
-                                            }
-                                            val effStart = nextProjected.lastOrNull { !it.isNoticeOnly() }
-                                                ?.takeIf { it.role == MessageRole.ASSISTANT }
-                                            stepStartingReplyId = effStart?.id
-                                            stepStartedMidTurn = effStart?.isMidTurnAfterToolExecution() == true
-                                            originals = if (!hasWorkPrivacyBoundary && projectedAdopted.messageNodes === adoptedConv.messageNodes) nextProjected
-                                                else nextUnprojected
-                                            originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
-                                            knownMessageIds = originalIds
-                                            stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
-                                            Triple(adoptedConv, nextUnprojected, nextProjected)
-                                        }
-                                        runCatching {
-                                            bgManager.onNoticeDeliveryCommitted(batch, appliedExpiredTaskIds)
-                                        }.onFailure { projErr ->
-                                            if (projErr is CancellationException) throw projErr
-                                            Log.w(TAG, "Mid-turn notice projection update failed; rebuilding from DB ($conversationId)", projErr)
-                                            runCatching { bgManager.syncConversationProjectionsFromDb(conversationId) }
-                                                .onFailure { syncErr ->
-                                                    if (syncErr is CancellationException) throw syncErr
-                                                    Log.w(TAG, "Mid-turn notice projection DB rebuild failed ($conversationId)", syncErr)
-                                                    addError(
-                                                        IllegalStateException("后台任务通知视图同步失败，已保留已投递记录。"),
-                                                        conversationId = conversationId,
-                                                        affectsReply = false,
-                                                    )
-                                                }
-                                        }
-                                        adoptedPair
-                                    }
-                                }
+                                commitMidTurnNoticeDelivery(
+                                    bgManager = bgManager,
+                                    batch = batch,
+                                    currentRaw = currentRaw,
+                                    capturedReplyEpoch = capturedReplyEpoch,
+                                    capturedTailNode = capturedTailNode,
+                                    tailMessageId = tailMessageId,
+                                    noticeNode = noticeNode,
+                                    noticeNodeId = noticeNodeId,
+                                    noticeMessage = noticeMessage,
+                                    noticeMessageId = noticeMessageId,
+                                )
                             } catch (casConflict: NoticeDeliveryCasConflictException) {
                                 Log.i(TAG, "Mid-turn background notice delivery CAS conflict (attempt=$attempt, $conversationId): ${casConflict.message}")
                                 if (attempt == 0) continue
@@ -11846,363 +13510,743 @@ class ChatService(
                         return null
                     }
 
-                    generationFlow.collect { chunk ->
-                        when (chunk) {
-                            is GenerationChunk.Messages -> {
-                                val tagged = ActivationRecord.attach(chunk.messages, knownMessageIds, activationRecord)
-                                val chunkMessages = if (revision == null) tagged else tagged.map { message ->
-                                    if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
+                    private suspend fun commitMidTurnNoticeDelivery(
+                        bgManager: BackgroundShellManager,
+                        batch: PendingBackgroundNoticeBatch,
+                        currentRaw: Conversation,
+                        capturedReplyEpoch: Long,
+                        capturedTailNode: MessageNode,
+                        tailMessageId: Uuid,
+                        noticeNode: MessageNode,
+                        noticeNodeId: Uuid,
+                        noticeMessage: UIMessage,
+                        noticeMessageId: Uuid,
+                    ): Triple<Conversation, List<UIMessage>, List<UIMessage>>? {
+                        var appliedExpiredTaskIds: Set<String> = emptySet()
+                        return session.withPersistence {
+                            persistenceAbortReason.get()?.let { throw it }
+                            val candidate = synchronized(session) {
+                                if (session.stopped(streamJob) || session.getJob() !== streamJob) {
+                                    throw CancellationException("Generation stopped")
                                 }
-                                val reply = synchronized(session) {
-                                    if (session.stopped(streamJob)) return@collect
-                                    val currentConv = getConversationFlow(conversationId).value
-                                    val reply = if (revision == null) {
-                                        val (_, updated, picked) = applyPublicStreamFrameLocked(
-                                            currentConv = currentConv,
-                                            rawMessages = chunkMessages,
-                                            stepMap = chunk.stepMap,
-                                        )
-                                        if (updated !== currentConv) {
-                                            updateConversation(conversationId, updated, checkFileRefs = false)
-                                        }
-                                        if (picked != null && picked.role == MessageRole.ASSISTANT) {
-                                            publishedCandidateAttemptIds.add(picked.id)
-                                            if (historicalRegenerate) {
-                                                val locatedNode = updated.messageNodes.lastOrNull { it.currentMessage.id == picked.id }
-                                                if (locatedNode != null) {
-                                                    generatedHistoricalCandidateNodeId = locatedNode.id
-                                                    generatedHistoricalCandidateMsgId = picked.id
-                                                }
-                                            }
-                                        }
-                                        picked
-                                    } else {
-                                        val nonPrivate = if (hasWorkPrivacyBoundary) WorkRun.stripPrivateDeliveries(chunkMessages) else chunkMessages
-                                        val incoming = nonPrivate.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-                                        incoming?.let { msg ->
-                                            val projected = projectModelAssistantToPublicLocked(msg, chunk.stepMap, msg.partSourceIndexes)
-                                            val existing = currentConv.messageNodes.lastOrNull { it.currentMessage.id == msg.id }?.currentMessage
-                                            if (projected != null && existing != null) projected.withToolCheckpointsFrom(existing) else projected
-                                        }
-                                    }?.takeIf { it.role == MessageRole.ASSISTANT }
-                                    if (revision != null && reply != null && reply.id !in knownMessageIds) {
-                                        session.updateState { revision.publish(it, reply) }
-                                    }
-                                    reply?.let {
-                                        workRun?.progress(it)
-                                        if (lastGeneratedReplyId != it.id) journal?.bind(it.id.toString())
-                                        lastGeneratedReplyId = it.id
-                                        session.noteReply(streamJob, it)
-                                    }
-                                    reply
+                                val latestSettings = settingsStore.settingsFlow.value
+                                val latestRaw = session.state.value
+                                val latestTailNode = latestRaw.messageNodes.lastOrNull()
+                                val validScope = latestRaw.generation == currentRaw.generation &&
+                                    latestRaw.replyEpoch == capturedReplyEpoch &&
+                                    latestRaw.assistantId == initialConversation.assistantId &&
+                                    !latestRaw.hasPendingApproval &&
+                                    !session.hasPendingToolApprovals() &&
+                                    latestTailNode != null &&
+                                    latestTailNode.matchesProtectedNode(capturedTailNode) &&
+                                    !latestRaw.isWorkspaceSelectionCorrupted &&
+                                    latestRaw.effectiveWorkspaceIds(latestSettings) == initialWorkspaceIds &&
+                                    (initialWorkspaceBindingId == null ||
+                                        latestRaw.effectiveWorkspaceBindingId(latestSettings) == initialWorkspaceBindingId) &&
+                                    latestRaw.workspaceCwd == initialWorkspaceCwd &&
+                                    latestRaw.workspaceCwdScoped == initialWorkspaceCwdScoped
+                                if (!validScope) {
+                                    throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
                                 }
-                                if (reply != null) {
-                                    val currentExecuted = reply.parts.mapIndexedNotNullTo(mutableSetOf()) { idx, part ->
-                                        if (part is UIMessagePart.Tool && part.isExecuted) idx else null
-                                    }
-                                    val seenExecuted = executedToolIndexesByMessage.getOrPut(reply.id) { mutableSetOf() }
-                                    val hasNewlyExecuted = currentExecuted.any { it !in seenExecuted }
-                                    if (hasNewlyExecuted && saveMidTurnTracked()) {
-                                        // Only advance seenExecuted after save succeeds.
-                                        seenExecuted.addAll(currentExecuted)
-                                    }
-                                }
+                                latestRaw.copy(
+                                    messageNodes = latestRaw.messageNodes + noticeNode,
+                                )
+                            }
 
-                                // 通知等边缘副作用由 ChatNotificationManager 消费（只传公开合入后的回复，绝不泄露私有历史）
-                                reply?.let { publicReply ->
-                                    appEventBus.tryEmit(
-                                        AppEvent.ChatGenerationUpdate(conversationId, publicReply, senderName)
+                            withContext(NonCancellable) {
+                                val persisted = try {
+                                    persistMidTurnCheckpointCandidate(
+                                        conversation = candidate,
+                                        expectedWorkspaceIds = initialWorkspaceIds,
+                                        expectedReplyEpoch = capturedReplyEpoch,
+                                        expectedBase = generationBase,
+                                        expectedWorkspaceBindingId = initialWorkspaceBindingId,
+                                        expectedWorkspaceCwd = initialWorkspaceCwd,
+                                        expectedWorkspaceCwdScoped = initialWorkspaceCwdScoped,
+                                        onTransactionCommit = {
+                                            appliedExpiredTaskIds = bgManager.commitNoticeDeliveryInTransaction(
+                                                batch,
+                                                noticeMessageId,
+                                            )
+                                        },
                                     )
-                                }
-                            }
-
-                            // 主聊天 UI 以消息列表为准；步结束记录最后一步 finishReason 并落库。
-                            is GenerationChunk.StepFinished -> {
-                                lastStep = chunk
-                                chunk.conversationTitle?.takeIf { it.isNotBlank() }?.let { title ->
-                                    nativeConversationTitle = title
-                                }
-                                saveMidTurnTracked()
-                            }
-
-                            is GenerationChunk.ToolBatchCompleted -> {
-                                try {
-                                    if (session.stopped(streamJob)) {
-                                        throw CancellationException("Generation stopped")
-                                    }
-                                    persistenceAbortReason.get()?.let { throw it }
-                                    fun resolveBatchScopeNodesLocked(
-                                        currentRaw: Conversation,
-                                        tailMessageId: Uuid,
-                                    ): List<MessageNode> {
-                                        val nodes = currentRaw.messageNodes
-                                        if (messageRange == null) return nodes
-                                        if (insertBefore != null) {
-                                            val cut = nodes.indexOfFirst { it.id == insertBefore }
-                                            if (cut < 0) {
-                                                throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                                            }
-                                            var limit = cut
-                                            val exclId = historicalRecoveryTarget?.excludedReplyNode?.id
-                                            if (exclId != null) {
-                                                val exclIdx = (0 until cut).lastOrNull { nodes[it].id == exclId }
-                                                if (exclIdx != null && !isExcludedNodeAdoptedLocked(nodes[exclIdx], tailMessageId)) {
-                                                    limit = exclIdx
-                                                }
-                                            }
-                                            return nodes.take(limit)
+                                } catch (casConflict: NoticeDeliveryCasConflictException) {
+                                    throw casConflict
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (conflict: MutationConflictException) {
+                                    persistenceAbortReason.compareAndSet(null, conflict)
+                                    throw conflict
+                                } catch (error: Exception) {
+                                    val durable = runCatching {
+                                        conversationRepo.getConversationById(conversationId, seedBaseline = false)
+                                    }.getOrNull()
+                                    if (durable != null && durable.deletedAt == null &&
+                                        durable.generation == currentRaw.generation &&
+                                        durable.replyEpoch == capturedReplyEpoch
+                                    ) {
+                                        val noticeIdx = durable.messageNodes.indexOfLast { node ->
+                                            node.id == noticeNodeId &&
+                                                node.currentMessage.id == noticeMessageId &&
+                                                node.currentMessage.parts == noticeMessage.parts
                                         }
-                                        val tailExclId = excludedTailNodeId ?: historicalRecoveryTarget?.excludedReplyNode?.id
-                                        val hardLimit = if (tailExclId != null) {
-                                            val excludedIdx = nodes.indexOfLast { it.id == tailExclId }
-                                            if (excludedIdx < 0) {
-                                                if (excludedTailNodeId != null) {
-                                                    throw MutationConflictException(context.getString(R.string.history_edit_changed))
-                                                }
-                                                nodes.size
-                                            } else if (isExcludedNodeAdoptedLocked(nodes[excludedIdx], tailMessageId)) {
-                                                nodes.size
-                                            } else {
-                                                excludedIdx
-                                            }
-                                        } else {
-                                            nodes.size
-                                        }
-                                        val boundTailIdx = (0 until hardLimit).lastOrNull { idx ->
-                                            val node = nodes[idx]
-                                            (trackedReplyNodeId != null && node.id == trackedReplyNodeId) ||
-                                                node.currentMessage.id == tailMessageId
-                                        } ?: -1
-                                        val targetEnd = if (boundTailIdx >= 0) {
-                                            maxOf(messageRange.endInclusive, boundTailIdx)
-                                        } else {
-                                            messageRange.endInclusive
-                                        }
-                                        return nodes.take((targetEnd + 1).coerceAtMost(hardLimit))
-                                    }
-                                    val isLegacyApprovedRecovery = approvedNoticeRecoveryTargetId != null &&
-                                        chunk.tailMessageId == approvedNoticeRecoveryTargetId
-                                    val regular = allowMidTurnCompression && chunk.regularBatchBoundary
-                                    if (isLegacyApprovedRecovery || !regular) {
-                                        // Mandatory save confirmation before restoring old N or continuing next step.
-                                        if (!saveMidTurnTracked()) {
-                                            throw IllegalStateException("Failed to persist settled tool batch before continuing")
-                                        }
-                                    }
-                                    if (!isLegacyApprovedRecovery && !regular) {
-                                        // Pure mandatory-save sync handoff: refresh public scope pair for WorkRun
-                                        // without clearing the continuing assistant's bound node or executed slots.
-                                        val (syncUnprojected, syncProjected) = synchronized(session) {
-                                            val currentRaw = session.state.value
-                                            val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
-                                            val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
-                                            val unproj = scopeNodes.map { it.currentMessage }
-                                            val proj = projectedScope.currentMessages
-                                            requestNodes = scopeNodes
-                                            effectiveInputNodes = scopeNodes
-                                            publicProjectedMessages = proj
-                                            originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
-                                            originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
-                                            unproj to proj
-                                        }
-                                        if (workRun != null && workRun.task.role == "main") {
-                                            workRun.installPublicBatchScope(syncUnprojected, syncProjected)
-                                        }
-                                        chunk.decision.complete(null)
-                                        return@collect
-                                    }
-                                    val compressedPair = if (regular && !isLegacyApprovedRecovery) {
-                                        try {
-                                            handleMidTurnCompressionBoundary(chunk.tailMessageId)
-                                        } catch (notPersisted: MidTurnCheckpointNotPersistedException) {
-                                            synchronized(session) { session.midTurnCompression.suppressedForTurn = true }
-                                            addError(
-                                                notPersisted.cause ?: notPersisted,
-                                                conversationId = conversationId,
-                                                title = context.getString(R.string.error_title_compress_conversation),
-                                                affectsReply = false,
+                                        val prevMatches = noticeIdx == durable.messageNodes.lastIndex &&
+                                            noticeIdx > 0 &&
+                                            durable.messageNodes[noticeIdx - 1].matchesProtectedNode(capturedTailNode)
+                                        val receiptsLanded = prevMatches && runCatching {
+                                            bgManager.verifyDeliveredNoticesPersisted(batch, noticeMessageId)
+                                        }.getOrDefault(false)
+                                        if (prevMatches && receiptsLanded) {
+                                            val selectionChanged = durable.workspaceSelection != candidate.workspaceSelection
+                                            PersistedMidTurnCheckpoint(
+                                                version = ConversationVersion(0, durable.generation, durable.revision),
+                                                collaborationOverride = durable.collaborationOverride,
+                                                subagents = durable.subagents,
+                                                workspaceSelection = durable.workspaceSelection,
+                                                workspaceCwd = durable.workspaceCwd,
+                                                workspaceCwdScoped = durable.workspaceCwdScoped,
+                                                cliSession = durable.cliSession,
+                                                workspaceSelectionChanged = selectionChanged,
+                                                mergedMetadata = true,
+                                                persistedConversation = durable,
                                             )
-                                            null
+                                        } else if (noticeIdx < 0) {
+                                            val liveSettingsForCheck = settingsStore.settingsFlow.value
+                                            val receiptsStillUntouched = runCatching {
+                                                bgManager.noticesStillPending(batch)
+                                            }.getOrDefault(false)
+                                            val currentBase = generationBase
+                                            val unchangedBase = receiptsStillUntouched && currentBase != null &&
+                                                isHarmlessMetadataOnlyDiff(
+                                                    base = currentBase,
+                                                    durable = durable,
+                                                    settings = liveSettingsForCheck,
+                                                    expectedWorkspaceIds = initialWorkspaceIds,
+                                                    expectedWorkspaceBindingId = initialWorkspaceBindingId,
+                                                    hasExpectedWorkspaceBinding = true,
+                                                    expectedWorkspaceCwd = initialWorkspaceCwd,
+                                                    expectedWorkspaceCwdScoped = initialWorkspaceCwdScoped,
+                                                )
+                                            if (unchangedBase) {
+                                                throw NoticeDeliveryNotCommittedException(error)
+                                            }
+                                            persistenceAbortReason.compareAndSet(null, error)
+                                            throw error
+                                        } else {
+                                            persistenceAbortReason.compareAndSet(null, error)
+                                            throw error
                                         }
-                                    } else null
-                                    val legacyApprovedNoticePair = if (compressedPair == null && isLegacyApprovedRecovery) {
-                                        synchronized(session) {
-                                            if (session.stopped(streamJob) || session.getJob() !== streamJob) {
-                                                throw CancellationException("Generation stopped")
-                                            }
-                                            val currentRaw = session.state.value
-                                            val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
-                                            val tailIdx = scopeNodes.indexOfLast {
-                                                it.currentMessage.id == chunk.tailMessageId
-                                            }
-                                            if (tailIdx < 0 || tailIdx >= scopeNodes.lastIndex) {
-                                                throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                                            }
-                                            val tailMsg = scopeNodes[tailIdx].currentMessage
-                                            val suffix = scopeNodes.subList(tailIdx + 1, scopeNodes.size)
-                                            val suffixIntact = tailMsg.getTools().all { it.isExecuted } &&
-                                                suffix.size == pendingApprovedNoticeSuffix.size &&
-                                                suffix.indices.all { i ->
-                                                    suffix[i].matchesProtectedNode(pendingApprovedNoticeSuffix[i]) &&
-                                                        suffix[i].currentMessage.isNoticeOnly()
-                                                }
-                                            if (!suffixIntact) {
-                                                throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
-                                            }
-                                            val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
-                                            val nextProjected = projectedScope.currentMessages
-                                            val nextUnprojected = scopeNodes.map { it.currentMessage }
-                                            publicProjectedMessages = nextProjected
-                                            approvedNoticeRecoveryTargetId = null
-                                            cancelledRetainedReply.set(null)
-                                            val continuingSameAssistant = nextProjected.lastOrNull()?.id == chunk.tailMessageId
-                                            if (!continuingSameAssistant) {
-                                                trackedReplyNodeId = null
-                                                trackedExpectedSelectedId = null
-                                                session.clearReplyForCheckpoint(streamJob)
-                                                lastGeneratedReplyId = null
-                                                executedToolIndexesByMessage.clear()
-                                            }
-                                            requestNodes = scopeNodes
-                                            effectiveInputNodes = scopeNodes
-                                            returning = hasPersistedPrivateHistory || resume != null
-                                            val effStart = nextProjected.lastOrNull { !it.isNoticeOnly() }
-                                                ?.takeIf { it.role == MessageRole.ASSISTANT }
-                                            stepStartingReplyId = effStart?.id
-                                            stepStartedMidTurn = effStart?.isMidTurnAfterToolExecution() == true
-                                            originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) {
-                                                nextProjected
-                                            } else {
-                                                nextUnprojected
-                                            }
-                                            originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
-                                            knownMessageIds = if (scopeNodes === currentRaw.messageNodes) originalIds
-                                                else currentRaw.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
-                                            stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
-                                            nextUnprojected to nextProjected
-                                        }
-                                    } else null
-                                    val basePair = compressedPair ?: legacyApprovedNoticePair
-                                    val effectiveTailId = if (isLegacyApprovedRecovery) {
-                                        // Use raw physical tail ID (not projected tail which may filter notices).
-                                        requestNodes.lastOrNull()?.currentMessage?.id ?: chunk.tailMessageId
                                     } else {
-                                        basePair?.first?.lastOrNull()?.id ?: chunk.tailMessageId
+                                        persistenceAbortReason.compareAndSet(null, error)
+                                        throw error
                                     }
-                                    val deliveredPair = if (regular) {
-                                        try {
-                                            deliverPendingBackgroundNoticesDuringGeneration(effectiveTailId)
-                                        } catch (notCommitted: NoticeDeliveryNotCommittedException) {
-                                            Log.w(TAG, "Mid-turn background notice delivery failed before commit ($conversationId)", notCommitted.cause ?: notCommitted)
+                                }
+
+                                persisted.persistedConversation?.let { committed ->
+                                    generationBase = committed.projectForPersistence(transientReplyId = null)
+                                }
+
+                                val adoptedPair = synchronized(session) {
+                                    val latest = session.state.value
+                                    val syncSelectionFields = persisted.mergedMetadata && persisted.workspaceSelectionChanged
+                                    val adoptedConv = persisted.persistedConversation ?: latest.copy(
+                                        messageNodes = candidate.messageNodes,
+                                        revision = persisted.version.revision,
+                                        generation = persisted.version.generation,
+                                        newConversation = false,
+                                        collaborationOverride = if (persisted.mergedMetadata) persisted.collaborationOverride else latest.collaborationOverride,
+                                        subagents = if (persisted.mergedMetadata && persisted.subagents != null) persisted.subagents else latest.subagents,
+                                        workspaceSelection = if (persisted.mergedMetadata && persisted.workspaceSelection != null) persisted.workspaceSelection else latest.workspaceSelection,
+                                        workspaceCwd = if (syncSelectionFields) persisted.workspaceCwd else latest.workspaceCwd,
+                                        workspaceCwdScoped = if (syncSelectionFields) persisted.workspaceCwdScoped else latest.workspaceCwdScoped,
+                                        cliSession = if (syncSelectionFields) persisted.cliSession else latest.cliSession,
+                                    )
+                                    session.updateState { adoptedConv }
+                                    val latestSettingsAfterAdopt = settingsStore.settingsFlow.value
+                                    if (persisted.mergedMetadata && persisted.workspaceSelection != null) {
+                                        session.appliedWorkspaceBinding = adoptedConv.effectiveWorkspaceBindingId(latestSettingsAfterAdopt)
+                                        session.appliedPrimaryWorkspaceId = adoptedConv.effectivePrimaryWorkspaceId(latestSettingsAfterAdopt)
+                                    }
+                                    cancelledRetainedReply.set(null)
+                                    requestNodes = adoptedConv.messageNodes
+                                    effectiveInputNodes = adoptedConv.messageNodes
+                                    returning = hasPersistedPrivateHistory || resume != null
+                                    val projectedAdopted = policy.project(adoptedConv)
+                                    val nextProjected = projectedAdopted.currentMessages
+                                    val nextUnprojected = adoptedConv.messageNodes.map { it.currentMessage }
+                                    publicProjectedMessages = nextProjected
+                                    val continuingSameAssistant = nextProjected.lastOrNull()?.id == tailMessageId
+                                    if (!continuingSameAssistant) {
+                                        session.clearReplyForCheckpoint(streamJob)
+                                        lastGeneratedReplyId = null
+                                        executedToolIndexesByMessage.clear()
+                                        trackedReplyNodeId = null
+                                        trackedExpectedSelectedId = null
+                                        activeReplyRequest = null
+                                        activeToolOwnerRequestId = null
+                                        segmentGeneration++
+                                        managedAgyToken?.let { session.setManagedAgyProvisional(it, null) }
+                                    } else {
+                                        activeReplyRequest = null
+                                        segmentGeneration++
+                                    }
+                                    val effStart = nextProjected.lastOrNull { !it.isNoticeOnly() }
+                                        ?.takeIf { it.role == MessageRole.ASSISTANT }
+                                    stepStartingReplyId = effStart?.id
+                                    stepStartedMidTurn = effStart?.isMidTurnAfterToolExecution() == true
+                                    originals = if (!hasWorkPrivacyBoundary && projectedAdopted.messageNodes === adoptedConv.messageNodes) nextProjected
+                                        else nextUnprojected
+                                    originalIds = originals.mapTo(HashSet()) { it.id }
+                                    replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
+                                    knownMessageIds = originalIds
+                                    stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
+                                    Triple(adoptedConv, nextUnprojected, nextProjected)
+                                }
+                                runCatching {
+                                    bgManager.onNoticeDeliveryCommitted(batch, appliedExpiredTaskIds)
+                                }.onFailure { projErr ->
+                                    if (projErr is CancellationException) throw projErr
+                                    Log.w(TAG, "Mid-turn notice projection update failed; rebuilding from DB ($conversationId)", projErr)
+                                    runCatching { bgManager.syncConversationProjectionsFromDb(conversationId) }
+                                        .onFailure { syncErr ->
+                                            if (syncErr is CancellationException) throw syncErr
+                                            Log.w(TAG, "Mid-turn notice projection DB rebuild failed ($conversationId)", syncErr)
                                             addError(
-                                                IllegalStateException("后台任务通知暂未送出，已保留当前对话进度。"),
+                                                IllegalStateException("后台任务通知视图同步失败，已保留已投递记录。"),
                                                 conversationId = conversationId,
                                                 affectsReply = false,
                                             )
-                                            null
                                         }
-                                    } else null
-                                    val nextPair = deliveredPair ?: basePair
-                                    val nextInput = nextPair?.second
-                                    val batchScopePair = if (nextPair != null) {
-                                        nextPair
-                                    } else {
-                                        if (regular && !isLegacyApprovedRecovery) {
-                                            // Ensure settled tool batch is persisted even when
-                                            // compression early-exited and no notices were delivered.
-                                            val snapNow = session.state.value
-                                            val tailNow = snapNow.messageNodes.lastOrNull {
-                                                it.currentMessage.id == chunk.tailMessageId
-                                            }?.currentMessage
-                                            val alreadySaved = tailNow != null &&
-                                                lastSavedAssistant == Triple(snapNow.generation, tailNow.id, tailNow.parts) &&
-                                                lastSavedRevision == snapNow.revision
-                                            if (!alreadySaved && !saveMidTurnTracked()) {
-                                                throw IllegalStateException("Failed to persist settled tool batch before continuing")
-                                            }
-                                        }
-                                        synchronized(session) {
-                                            val currentRaw = session.state.value
-                                            val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
-                                            val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
-                                            val unproj = scopeNodes.map { it.currentMessage }
-                                            val proj = projectedScope.currentMessages
-                                            requestNodes = scopeNodes
-                                            effectiveInputNodes = scopeNodes
-                                            publicProjectedMessages = proj
-                                            originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
-                                            originalIds = originals.mapTo(HashSet()) { it.id }
-                                            replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
-                                            unproj to proj
-                                        }
-                                    }
-                                    if (session.stopped(streamJob) || !currentCoroutineContext().isActive) {
-                                        throw CancellationException("Generation stopped")
-                                    }
-                                    persistenceAbortReason.get()?.let { throw it }
-                                    if (workRun != null && workRun.task.role == "main") {
-                                        workRun.installPublicBatchScope(batchScopePair.first, batchScopePair.second)
-                                    }
-                                    chunk.decision.complete(nextInput)
-                                } catch (error: Throwable) {
-                                    chunk.decision.completeExceptionally(error)
-                                    throw error
-                                } finally {
-                                    if (!chunk.decision.isCompleted) {
-                                        chunk.decision.complete(null)
-                                    }
                                 }
+                                adoptedPair
                             }
+                        }
+                    }
 
-                            is GenerationChunk.GenerationEnd -> {
-                                session.finishReply(streamJob)
-                                if (session.stopped(streamJob)) return@collect
-                                generationEnd = chunk.reason
-                                if (chunk.reason == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
-                                    approvalEndMessageId = chunk.approvalMessageId
-                                    workRun?.approvalMessage = (chunk.approvalMessageId ?: session.replyMessageId.value)?.toString()
+                    private suspend fun collectGenerationFlow(generationFlow: Flow<GenerationChunk>) {
+                        // collect lambda 与 onCompletion 默认跑在调用协程（Main）上，
+                        // 每 chunk 的会话重建挪到 Default，避免流式热路径阻塞 UI。
+                        withContext(Dispatchers.Default) {
+                            // Track confirmed executed tool part indexes per message ID so
+                            // switching assistants or cold recovery's very first newly executed tool always persists.
+                            executedToolIndexesByMessage.clear()
+                            startingReply?.let { reply ->
+                                val initialExecuted = reply.parts.mapIndexedNotNullTo(mutableSetOf()) { idx, part ->
+                                    if (part is UIMessagePart.Tool && part.isExecuted) idx else null
                                 }
-                                val stopReason = classifyGenerationStopReason(chunk.reason, lastStep?.finishReason)
-                                completeReply = session.state.value.currentMessages.lastOrNull { it.id == lastGeneratedReplyId }
-                                    ?.let { completedApiTurn(chunk, lastStep, it) && (revision == null || it.toText().isNotBlank()) } == true
-                                if (stopReason != null) {
-                                    workRun?.failure = "生成未完整结束。原因 ${lastStep?.finishReason ?: chunk.reason}"
-                                    session.replyMessageId.value?.let { replyId ->
-                                        updateConversationNodeMessage(conversationId, replyId) { it.copy(stopReason = stopReason) }
-                                    }
+                                executedToolIndexesByMessage[reply.id] = initialExecuted
+                            }
+                            generationFlow.collect { chunk ->
+                                when (chunk) {
+                                    is GenerationChunk.Messages -> handleMessagesChunk(chunk)
+                                    is GenerationChunk.StepFinished -> handleStepFinishedChunk(chunk)
+                                    is GenerationChunk.ToolBatchCompleted -> handleToolBatchCompletedChunk(chunk)
+                                    is GenerationChunk.GenerationEnd -> handleGenerationEndChunk(chunk)
                                 }
                             }
                         }
                     }
-                }
-            }
-            }
-            val generationWorkspaceId = workspace?.id
-            if (generationWorkspaceId == null) {
-                runGenerationTurn()
-            } else {
-                runtimeGate.withOperation(
-                    workspaceId = generationWorkspaceId,
-                    kind = WorkspaceOperationKind.GENERATION,
-                    stableIds = emptySet(),
-                    handleClass = WorkspaceHandleClass.MODEL_EXECUTION,
-                ) {
-                    try {
-                        runGenerationTurn()
-                    } finally {
-                        if (freehand?.close() == false) addError(
-                            IllegalStateException("Freehand 临时目录未能清理，电脑上可能仍有残留。"),
-                            conversationId, affectsReply = false,
+
+                    private suspend fun handleMessagesChunk(chunk: GenerationChunk.Messages) {
+                        if (useManagedAgy) {
+                            val dropStale = synchronized(session) {
+                                val ownerReq = activeToolOwnerRequestId
+                                val req = chunk.agyRequest
+                                when {
+                                    req != null -> req != ownerReq ||
+                                        (activeReplyRequest != null && activeReplyRequest!!.id != req)
+                                    else -> activeReplyRequest != null && !activeReplyRequest!!.closed
+                                }
+                            }
+                            if (dropStale) return
+                        }
+                        val tagged = ActivationRecord.attach(chunk.messages, knownMessageIds, activationRecord)
+                        val chunkMessages = if (revision == null) tagged else tagged.map { message ->
+                            if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
+                        }
+                        val reply = synchronized(session) {
+                            if (session.stopped(streamJob)) return
+                            val currentConv = getConversationFlow(conversationId).value
+                            val reply = if (revision == null) {
+                                val (_, updated, picked) = applyPublicStreamFrameLocked(
+                                    currentConv = currentConv,
+                                    rawMessages = chunkMessages,
+                                    stepMap = chunk.stepMap,
+                                )
+                                if (updated !== currentConv) {
+                                    updateConversation(conversationId, updated, checkFileRefs = false)
+                                }
+                                if (picked != null && picked.role == MessageRole.ASSISTANT) {
+                                    publishedCandidateAttemptIds.add(picked.id)
+                                    if (historicalRegenerate) {
+                                        val locatedNode = updated.messageNodes.lastOrNull { it.currentMessage.id == picked.id }
+                                        if (locatedNode != null) {
+                                            generatedHistoricalCandidateNodeId = locatedNode.id
+                                            generatedHistoricalCandidateMsgId = picked.id
+                                        }
+                                    }
+                                }
+                                picked
+                            } else {
+                                val projected = resolveAndProjectModelAssistantLocked(
+                                    rawMessages = chunkMessages,
+                                    stepMap = chunk.stepMap,
+                                    currentConv = currentConv,
+                                )
+                                val existing = projected?.let { p ->
+                                    currentConv.messageNodes.lastOrNull { it.currentMessage.id == p.id }?.currentMessage
+                                }
+                                if (projected != null && existing != null) projected.withToolCheckpointsFrom(existing) else projected
+                            }?.takeIf { it.role == MessageRole.ASSISTANT }
+                            val effectiveReply = if (revision != null && reply != null && reply.id !in knownMessageIds) {
+                                val enriched = applyPendingRevisionFactsLocked(reply)
+                                session.updateState { revision.publish(it, enriched) }
+                                enriched
+                            } else {
+                                reply
+                            }
+                            effectiveReply?.let {
+                                workRun?.progress(it)
+                                if (lastGeneratedReplyId != it.id) journal?.bind(it.id.toString())
+                                lastGeneratedReplyId = it.id
+                                session.noteReply(streamJob, it)
+                            }
+                            effectiveReply
+                        }
+                        if (reply != null) {
+                            val currentExecuted = reply.parts.mapIndexedNotNullTo(mutableSetOf()) { idx, part ->
+                                if (part is UIMessagePart.Tool && part.isExecuted) idx else null
+                            }
+                            val seenExecuted = executedToolIndexesByMessage.getOrPut(reply.id) { mutableSetOf() }
+                            val hasNewlyExecuted = currentExecuted.any { it !in seenExecuted }
+                            if (hasNewlyExecuted && saveMidTurnTracked()) {
+                                // Only advance seenExecuted after save succeeds.
+                                seenExecuted.addAll(currentExecuted)
+                            }
+                        }
+
+                        // 通知等边缘副作用由 ChatNotificationManager 消费（只传公开合入后的回复，绝不泄露私有历史）
+                        reply?.let { publicReply ->
+                            appEventBus.tryEmit(
+                                AppEvent.ChatGenerationUpdate(conversationId, publicReply, senderName)
+                            )
+                        }
+                    }
+
+                    // 主聊天 UI 以消息列表为准；步结束记录最后一步 finishReason 并落库。
+                    private suspend fun handleStepFinishedChunk(chunk: GenerationChunk.StepFinished) {
+                        lastStep = chunk
+                        if (useManagedAgy) {
+                            val classified = classifyProviderFinishReason(chunk.finishReason)
+                            synchronized(session) {
+                                val stepTailId = chunk.stepMessages?.lastOrNull()
+                                    ?.takeIf { it.role == MessageRole.ASSISTANT }?.id
+                                    ?: lastGeneratedReplyId
+                                if (classified == MessageStopReason.MAX_TOKENS &&
+                                    chunk.pendingToolCount == 0 &&
+                                    stepTailId != null
+                                ) {
+                                    val boundNodeId = publishedNodeIdsByAttempt[stepTailId]
+                                        ?: trackedReplyNodeId?.takeIf { trackedExpectedSelectedId == stepTailId }
+                                    pendingManagedContinuationTruncation = PendingManagedContinuationTruncation(
+                                        draftId = stepTailId,
+                                        boundNodeId = boundNodeId,
+                                        stopReason = MessageStopReason.MAX_TOKENS,
+                                    )
+                                } else if (classified == null &&
+                                    pendingManagedContinuationTruncation?.draftId == stepTailId
+                                ) {
+                                    pendingManagedContinuationTruncation = null
+                                }
+                            }
+                        }
+                        chunk.conversationTitle?.takeIf { it.isNotBlank() }?.let { title ->
+                            nativeConversationTitle = title
+                        }
+                        saveMidTurnTracked()
+                    }
+
+                    private fun resolveBatchScopeNodesLocked(
+                        currentRaw: Conversation,
+                        tailMessageId: Uuid,
+                    ): List<MessageNode> {
+                        val nodes = currentRaw.messageNodes
+                        if (messageRange == null) return nodes
+                        if (insertBefore != null) {
+                            val cut = nodes.indexOfFirst { it.id == insertBefore }
+                            if (cut < 0) {
+                                throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                            }
+                            var limit = cut
+                            val exclId = historicalRecoveryTarget?.excludedReplyNode?.id
+                            if (exclId != null) {
+                                val exclIdx = (0 until cut).lastOrNull { nodes[it].id == exclId }
+                                if (exclIdx != null && !isExcludedNodeAdoptedLocked(nodes[exclIdx], tailMessageId)) {
+                                    limit = exclIdx
+                                }
+                            }
+                            return nodes.take(limit)
+                        }
+                        val tailExclId = excludedTailNodeId ?: historicalRecoveryTarget?.excludedReplyNode?.id
+                        val hardLimit = if (tailExclId != null) {
+                            val excludedIdx = nodes.indexOfLast { it.id == tailExclId }
+                            if (excludedIdx < 0) {
+                                if (excludedTailNodeId != null) {
+                                    throw MutationConflictException(context.getString(R.string.history_edit_changed))
+                                }
+                                nodes.size
+                            } else if (isExcludedNodeAdoptedLocked(nodes[excludedIdx], tailMessageId)) {
+                                nodes.size
+                            } else {
+                                excludedIdx
+                            }
+                        } else {
+                            nodes.size
+                        }
+                        val boundTailIdx = (0 until hardLimit).lastOrNull { idx ->
+                            val node = nodes[idx]
+                            (trackedReplyNodeId != null && node.id == trackedReplyNodeId) ||
+                                node.currentMessage.id == tailMessageId
+                        } ?: -1
+                        val targetEnd = if (boundTailIdx >= 0) {
+                            maxOf(messageRange.endInclusive, boundTailIdx)
+                        } else {
+                            messageRange.endInclusive
+                        }
+                        return nodes.take((targetEnd + 1).coerceAtMost(hardLimit))
+                    }
+
+                    private suspend fun handleToolBatchCompletedChunk(chunk: GenerationChunk.ToolBatchCompleted) {
+                        try {
+                            if (session.stopped(streamJob)) {
+                                throw CancellationException("Generation stopped")
+                            }
+                            persistenceAbortReason.get()?.let { throw it }
+                            val isLegacyApprovedRecovery = approvedNoticeRecoveryTargetId != null &&
+                                chunk.tailMessageId == approvedNoticeRecoveryTargetId
+                            val regular = allowMidTurnCompression && chunk.regularBatchBoundary
+                            if (isLegacyApprovedRecovery || !regular) {
+                                // Mandatory save confirmation before restoring old N or continuing next step.
+                                if (!saveMidTurnTracked()) {
+                                    throw IllegalStateException("Failed to persist settled tool batch before continuing")
+                                }
+                            }
+                            if (!isLegacyApprovedRecovery && !regular) {
+                                // Pure mandatory-save sync handoff: refresh public scope pair for WorkRun
+                                // without clearing the continuing assistant's bound node or executed slots.
+                                val (syncUnprojected, syncProjected) = synchronized(session) {
+                                    val currentRaw = session.state.value
+                                    val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
+                                    val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
+                                    val unproj = scopeNodes.map { it.currentMessage }
+                                    val proj = projectedScope.currentMessages
+                                    requestNodes = scopeNodes
+                                    effectiveInputNodes = scopeNodes
+                                    publicProjectedMessages = proj
+                                    originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
+                                    originalIds = originals.mapTo(HashSet()) { it.id }
+                                    replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
+                                    unproj to proj
+                                }
+                                if (workRun != null && workRun.task.role == "main") {
+                                    workRun.installPublicBatchScope(syncUnprojected, syncProjected)
+                                }
+                                chunk.decision.complete(null)
+                                return
+                            }
+                            val compressedPair = if (regular && !isLegacyApprovedRecovery) {
+                                try {
+                                    handleMidTurnCompressionBoundary(chunk.tailMessageId)
+                                } catch (notPersisted: MidTurnCheckpointNotPersistedException) {
+                                    synchronized(session) { session.midTurnCompression.suppressedForTurn = true }
+                                    addError(
+                                        notPersisted.cause ?: notPersisted,
+                                        conversationId = conversationId,
+                                        title = context.getString(R.string.error_title_compress_conversation),
+                                        affectsReply = false,
+                                    )
+                                    null
+                                }
+                            } else null
+                            val legacyApprovedNoticePair = if (compressedPair == null && isLegacyApprovedRecovery) {
+                                synchronized(session) {
+                                    if (session.stopped(streamJob) || session.getJob() !== streamJob) {
+                                        throw CancellationException("Generation stopped")
+                                    }
+                                    val currentRaw = session.state.value
+                                    val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
+                                    val tailIdx = scopeNodes.indexOfLast {
+                                        it.currentMessage.id == chunk.tailMessageId
+                                    }
+                                    if (tailIdx < 0 || tailIdx >= scopeNodes.lastIndex) {
+                                        throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                                    }
+                                    val tailMsg = scopeNodes[tailIdx].currentMessage
+                                    val suffix = scopeNodes.subList(tailIdx + 1, scopeNodes.size)
+                                    val suffixIntact = tailMsg.getTools().all { it.isExecuted } &&
+                                        suffix.size == pendingApprovedNoticeSuffix.size &&
+                                        suffix.indices.all { i ->
+                                            suffix[i].matchesProtectedNode(pendingApprovedNoticeSuffix[i]) &&
+                                                suffix[i].currentMessage.isNoticeOnly()
+                                        }
+                                    if (!suffixIntact) {
+                                        throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                                    }
+                                    val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
+                                    val nextProjected = projectedScope.currentMessages
+                                    val nextUnprojected = scopeNodes.map { it.currentMessage }
+                                    publicProjectedMessages = nextProjected
+                                    approvedNoticeRecoveryTargetId = null
+                                    cancelledRetainedReply.set(null)
+                                    val continuingSameAssistant = nextProjected.lastOrNull()?.id == chunk.tailMessageId
+                                    if (!continuingSameAssistant) {
+                                        trackedReplyNodeId = null
+                                        trackedExpectedSelectedId = null
+                                        session.clearReplyForCheckpoint(streamJob)
+                                        lastGeneratedReplyId = null
+                                        executedToolIndexesByMessage.clear()
+                                        activeReplyRequest = null
+                                        activeToolOwnerRequestId = null
+                                        segmentGeneration++
+                                        managedAgyToken?.let { session.setManagedAgyProvisional(it, null) }
+                                    } else {
+                                        activeReplyRequest = null
+                                        segmentGeneration++
+                                    }
+                                    requestNodes = scopeNodes
+                                    effectiveInputNodes = scopeNodes
+                                    returning = hasPersistedPrivateHistory || resume != null
+                                    val effStart = nextProjected.lastOrNull { !it.isNoticeOnly() }
+                                        ?.takeIf { it.role == MessageRole.ASSISTANT }
+                                    stepStartingReplyId = effStart?.id
+                                    stepStartedMidTurn = effStart?.isMidTurnAfterToolExecution() == true
+                                    originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) {
+                                        nextProjected
+                                    } else {
+                                        nextUnprojected
+                                    }
+                                    originalIds = originals.mapTo(HashSet()) { it.id }
+                                    replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
+                                    knownMessageIds = if (scopeNodes === currentRaw.messageNodes) originalIds
+                                        else currentRaw.messageNodes.mapTo(HashSet()) { it.currentMessage.id }
+                                    stepInputFact.set(computeStepInputFact(nextProjected, continuing = null, observed = false))
+                                    nextUnprojected to nextProjected
+                                }
+                            } else null
+                            val basePair = compressedPair ?: legacyApprovedNoticePair
+                            val effectiveTailId = if (isLegacyApprovedRecovery) {
+                                // Use raw physical tail ID (not projected tail which may filter notices).
+                                requestNodes.lastOrNull()?.currentMessage?.id ?: chunk.tailMessageId
+                            } else {
+                                basePair?.first?.lastOrNull()?.id ?: chunk.tailMessageId
+                            }
+                            val deliveredPair = if (regular) {
+                                try {
+                                    deliverPendingBackgroundNoticesDuringGeneration(effectiveTailId)
+                                } catch (notCommitted: NoticeDeliveryNotCommittedException) {
+                                    Log.w(TAG, "Mid-turn background notice delivery failed before commit ($conversationId)", notCommitted.cause ?: notCommitted)
+                                    addError(
+                                        IllegalStateException("后台任务通知暂未送出，已保留当前对话进度。"),
+                                        conversationId = conversationId,
+                                        affectsReply = false,
+                                    )
+                                    null
+                                }
+                            } else null
+                            val nextPair = deliveredPair ?: basePair
+                            val nextInput = nextPair?.second
+                            val batchScopePair = if (nextPair != null) {
+                                nextPair
+                            } else {
+                                if (regular && !isLegacyApprovedRecovery) {
+                                    // Ensure settled tool batch is persisted even when
+                                    // compression early-exited and no notices were delivered.
+                                    val snapNow = session.state.value
+                                    val tailNow = snapNow.messageNodes.lastOrNull {
+                                        it.currentMessage.id == chunk.tailMessageId
+                                    }?.currentMessage
+                                    val alreadySaved = tailNow != null &&
+                                        lastSavedAssistant == Triple(snapNow.generation, tailNow.id, tailNow.parts) &&
+                                        lastSavedRevision == snapNow.revision
+                                    if (!alreadySaved && !saveMidTurnTracked()) {
+                                        throw IllegalStateException("Failed to persist settled tool batch before continuing")
+                                    }
+                                }
+                                synchronized(session) {
+                                    val currentRaw = session.state.value
+                                    val scopeNodes = resolveBatchScopeNodesLocked(currentRaw, chunk.tailMessageId)
+                                    val projectedScope = policy.project(currentRaw.copy(messageNodes = scopeNodes))
+                                    val unproj = scopeNodes.map { it.currentMessage }
+                                    val proj = projectedScope.currentMessages
+                                    requestNodes = scopeNodes
+                                    effectiveInputNodes = scopeNodes
+                                    publicProjectedMessages = proj
+                                    originals = if (!hasWorkPrivacyBoundary && projectedScope.messageNodes === scopeNodes) proj else unproj
+                                    originalIds = originals.mapTo(HashSet()) { it.id }
+                                    replies = StreamedReplies(originals, originalIds, insertBefore, canShareReplyTail)
+                                    unproj to proj
+                                }
+                            }
+                            if (session.stopped(streamJob) || !currentCoroutineContext().isActive) {
+                                throw CancellationException("Generation stopped")
+                            }
+                            persistenceAbortReason.get()?.let { throw it }
+                            if (workRun != null && workRun.task.role == "main") {
+                                workRun.installPublicBatchScope(batchScopePair.first, batchScopePair.second)
+                            }
+                            chunk.decision.complete(nextInput)
+                        } catch (error: Throwable) {
+                            chunk.decision.completeExceptionally(error)
+                            throw error
+                        } finally {
+                            if (!chunk.decision.isCompleted) {
+                                chunk.decision.complete(null)
+                            }
+                        }
+                    }
+
+                    private fun handleGenerationEndChunk(chunk: GenerationChunk.GenerationEnd) {
+                        session.finishReply(streamJob)
+                        if (session.stopped(streamJob)) return
+                        generationEnd = chunk.reason
+                        if (chunk.reason == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
+                            approvalEndMessageId = chunk.approvalMessageId
+                            workRun?.approvalMessage = (chunk.approvalMessageId ?: session.replyMessageId.value)?.toString()
+                        }
+                        val rawStopReason = classifyGenerationStopReason(chunk.reason, lastStep?.finishReason)
+                        val pendingCont = synchronized(session) { pendingManagedContinuationTruncation }
+                        val stopReason = if (rawStopReason == MessageStopReason.INCOMPLETE && pendingCont != null) {
+                            pendingCont.stopReason
+                        } else {
+                            rawStopReason
+                        }
+                        val managedAgySettled = !useManagedAgy || synchronized(session) {
+                            val req = activeReplyRequest
+                            req == null || req.settledPublished
+                        }
+                        completeReply = managedAgySettled && session.state.value.currentMessages.lastOrNull { it.id == lastGeneratedReplyId }
+                            ?.let { reply ->
+                                val baseComplete = completedApiTurn(chunk, lastStep, reply) &&
+                                    (revision == null || reply.toText().isNotBlank())
+                                if (!baseComplete) false
+                                else if (!useManagedAgy) true
+                                else reply.parts.any { part ->
+                                    when (part) {
+                                        is UIMessagePart.Text -> part.text.hasVisibleAgyText()
+                                        is UIMessagePart.Image -> !part.isTemporaryImagePreview() &&
+                                            part.url.isNotBlank() &&
+                                            !part.url.startsWith("data:")
+                                        is UIMessagePart.Tool -> true
+                                        is UIMessagePart.ServerTool -> part.output != null
+                                        else -> false
+                                    }
+                                }
+                            } == true
+                        if (stopReason != null) {
+                            workRun?.failure = "生成未完整结束。原因 ${lastStep?.finishReason ?: chunk.reason}"
+                            session.replyMessageId.value?.let { replyId ->
+                                updateConversationNodeMessage(conversationId, replyId) { it.copy(stopReason = stopReason) }
+                            }
+                            if (pendingCont != null && session.replyMessageId.value == pendingCont.draftId) {
+                                synchronized(session) { pendingManagedContinuationTruncation = null }
+                            }
+                        }
+                    }
+        }
+
+        private suspend fun recoverProtocolFailure(it: GenerationAttemptProtocolException) {
+            val liveSession = sessions[conversationId] ?: return
+            runCatching {
+                withContext(NonCancellable) {
+                    // Restore from frozen step publicBase (never live failing state), merge completedTools
+                    // by original public slot, sanitize in-place, and scope rollback to the bound node.
+                    val (publicBase, boundNodeId) = synchronized(liveSession) {
+                        val currentVerified = if (workRun != null && workRun.task.role == "main") {
+                            workRun.currentVerifiedPublicSlots().ifEmpty { verifiedPublicSlots }
+                        } else verifiedPublicSlots
+                        val failureStepMap = it.stepMap
+                        val frozenPublicBase = failureStepMap?.publicBase
+                        val basePublicCandidate = when {
+                            frozenPublicBase != null -> {
+                                if (frozenPublicBase.id == it.assistantMessageId) frozenPublicBase
+                                else frozenPublicBase.copy(id = it.assistantMessageId)
+                            }
+                            failureStepMap != null -> {
+                                WorkRun.projectAssistantForPublic(
+                                    incoming = it.baseMessage,
+                                    stepMap = failureStepMap,
+                                    verifiedPublicSlots = currentVerified,
+                                    isStepBaseReplacement = false,
+                                    framePartSourceIndexes = it.baseMessage.partSourceIndexes,
+                                ) ?: it.baseMessage.copy(parts = emptyList(), sourceSlots = null, partSourceIndexes = null)
+                            }
+                            else -> {
+                                val origFallback = requestNodes.lastOrNull { node ->
+                                    node.currentMessage.id == it.assistantMessageId
+                                }?.currentMessage
+                                origFallback ?: WorkRun.projectAssistantForPublic(
+                                    incoming = it.baseMessage,
+                                    stepMap = StepSlotMap.forNewAssistant(it.baseMessage.id),
+                                    verifiedPublicSlots = currentVerified,
+                                    isStepBaseReplacement = false,
+                                    framePartSourceIndexes = it.baseMessage.partSourceIndexes,
+                                ) ?: it.baseMessage.copy(parts = emptyList(), sourceSlots = null, partSourceIndexes = null)
+                            }
+                        }
+                        val merged = completedTools.merge(basePublicCandidate)
+                        val sanitized = if (workRun != null) {
+                            WorkRun.sanitizePublicAssistantMessage(
+                                message = merged,
+                                publicFallback = frozenPublicBase ?: basePublicCandidate,
+                                verifiedPublicSlots = currentVerified,
+                                alreadyPublic = true,
+                            )
+                        } else if (merged.sourceSlots != null || merged.partSourceIndexes != null) {
+                            merged.copy(sourceSlots = null, partSourceIndexes = null)
+                        } else {
+                            merged
+                        }
+                        val targetNode = publishedNodeIdsByAttempt[it.assistantMessageId]
+                            ?: trackedReplyNodeId?.takeIf { _ ->
+                                trackedExpectedSelectedId == it.assistantMessageId ||
+                                    it.assistantMessageId in publishedCandidateAttemptIds
+                            }
+                        sanitized to targetNode
+                    }
+                    val sanitizedFailure = if (publicBase === it.baseMessage) it else GenerationAttemptProtocolException(
+                        protocolError = it.protocolError,
+                        conversationId = it.conversationId,
+                        assistantMessageId = it.assistantMessageId,
+                        attemptIndex = it.attemptIndex,
+                        baseMessage = publicBase,
+                    )
+                    liveSession.recoverProtocolFailedAttempt(sanitizedFailure, targetNodeId = boundNodeId) { conversation ->
+                        persistProtocolRollbackState(
+                            conversationId,
+                            conversation,
+                            generationBase = generationBase,
+                            persistenceAborted = persistenceAbortReason.get() != null,
+                            persistWithBase = { conv -> persistWithGenerationBase(conv) },
                         )
                     }
                 }
+            }.onFailure { cleanupError ->
+                if (cleanupError is MutationConflictException) {
+                    persistenceAbortReason.compareAndSet(null, cleanupError)
+                }
+                Log.w(
+                    TAG,
+                    "protocol attempt rollback failed " +
+                        "(code=${it.protocolCode}, conversation=$conversationId)",
+                    cleanupError,
+                )
             }
-        }.onFailure {
+        }
+
+        private suspend fun handleRunFailure(it: Throwable) {
             if (it is PendingReplySave) {
                 runId?.let(session::discardMessageRun)
-                return@onFailure
+                return
             }
             workRun?.failure = it.message ?: it.javaClass.simpleName
             // 协议失败 attempt 的权威清理: 上游错误经 flowOn 上抛时在途 Messages
@@ -12213,94 +14257,7 @@ class ChatService(
             // setJob 与本清理之间无互斥, 安全由后继"先 join 前任再读状态"的
             // 排序不变量保证 (见 ConversationSession.rollbackProtocolFailedAttempt)。
             if (it is GenerationAttemptProtocolException) {
-                val session = sessions[conversationId]
-                if (session != null) {
-                    runCatching {
-                        withContext(NonCancellable) {
-                            // Restore from frozen step publicBase (never live failing state), merge completedTools
-                            // by original public slot, sanitize in-place, and scope rollback to the bound node.
-                            val (publicBase, boundNodeId) = synchronized(session) {
-                                val currentVerified = if (workRun != null && workRun.task.role == "main") {
-                                    workRun.currentVerifiedPublicSlots().ifEmpty { verifiedPublicSlots }
-                                } else verifiedPublicSlots
-                                val failureStepMap = it.stepMap
-                                val frozenPublicBase = failureStepMap?.publicBase
-                                val basePublicCandidate = when {
-                                    frozenPublicBase != null -> {
-                                        if (frozenPublicBase.id == it.assistantMessageId) frozenPublicBase
-                                        else frozenPublicBase.copy(id = it.assistantMessageId)
-                                    }
-                                    failureStepMap != null -> {
-                                        WorkRun.projectAssistantForPublic(
-                                            incoming = it.baseMessage,
-                                            stepMap = failureStepMap,
-                                            verifiedPublicSlots = currentVerified,
-                                            isStepBaseReplacement = false,
-                                            framePartSourceIndexes = it.baseMessage.partSourceIndexes,
-                                        ) ?: it.baseMessage.copy(parts = emptyList(), sourceSlots = null, partSourceIndexes = null)
-                                    }
-                                    else -> {
-                                        val origFallback = requestNodes.lastOrNull { node ->
-                                            node.currentMessage.id == it.assistantMessageId
-                                        }?.currentMessage
-                                        origFallback ?: WorkRun.projectAssistantForPublic(
-                                            incoming = it.baseMessage,
-                                            stepMap = StepSlotMap.forNewAssistant(it.baseMessage.id),
-                                            verifiedPublicSlots = currentVerified,
-                                            isStepBaseReplacement = false,
-                                            framePartSourceIndexes = it.baseMessage.partSourceIndexes,
-                                        ) ?: it.baseMessage.copy(parts = emptyList(), sourceSlots = null, partSourceIndexes = null)
-                                    }
-                                }
-                                val merged = completedTools.merge(basePublicCandidate)
-                                val sanitized = if (workRun != null) {
-                                    WorkRun.sanitizePublicAssistantMessage(
-                                        message = merged,
-                                        publicFallback = frozenPublicBase ?: basePublicCandidate,
-                                        verifiedPublicSlots = currentVerified,
-                                        alreadyPublic = true,
-                                    )
-                                } else if (merged.sourceSlots != null || merged.partSourceIndexes != null) {
-                                    merged.copy(sourceSlots = null, partSourceIndexes = null)
-                                } else {
-                                    merged
-                                }
-                                val targetNode = publishedNodeIdsByAttempt[it.assistantMessageId]
-                                    ?: trackedReplyNodeId?.takeIf { _ ->
-                                        trackedExpectedSelectedId == it.assistantMessageId ||
-                                            it.assistantMessageId in publishedCandidateAttemptIds
-                                    }
-                                sanitized to targetNode
-                            }
-                            val sanitizedFailure = if (publicBase === it.baseMessage) it else GenerationAttemptProtocolException(
-                                protocolError = it.protocolError,
-                                conversationId = it.conversationId,
-                                assistantMessageId = it.assistantMessageId,
-                                attemptIndex = it.attemptIndex,
-                                baseMessage = publicBase,
-                            )
-                            session.recoverProtocolFailedAttempt(sanitizedFailure, targetNodeId = boundNodeId) { conversation ->
-                                persistProtocolRollbackState(
-                                    conversationId,
-                                    conversation,
-                                    generationBase = generationBase,
-                                    persistenceAborted = persistenceAbortReason.get() != null,
-                                    persistWithBase = { conv -> persistWithGenerationBase(conv) },
-                                )
-                            }
-                        }
-                    }.onFailure { cleanupError ->
-                        if (cleanupError is MutationConflictException) {
-                            persistenceAbortReason.compareAndSet(null, cleanupError)
-                        }
-                        Log.w(
-                            TAG,
-                            "protocol attempt rollback failed " +
-                                "(code=${it.protocolCode}, conversation=$conversationId)",
-                            cleanupError,
-                        )
-                    }
-                }
+                recoverProtocolFailure(it)
             }
             // 兜底取消 Live Update 通知（生成开始前失败时 onCompletion 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
@@ -12319,7 +14276,7 @@ class ChatService(
             } else it
             // 写入前失败的已挂接问题自己挡住后续排队，处理完它队列就继续，不能再加一层用户暂停。
             if (agyDispatch.target?.attached == true && !agyDispatch.attempted) {
-                session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_generation_failed))
+                session.messageQueue.failReplyWaiters(context.resources.getString(R.string.chat_page_voice_generation_failed))
             } else sessions[conversationId]?.messageQueue?.pause()
 
             effectiveFailure.printStackTrace()
@@ -12330,17 +14287,74 @@ class ChatService(
             val capturedStepFact = stepInputFact.get()
             val effectiveMidTurnAfterToolExecution = capturedStepFact?.midTurnAfterToolExecution == true
             val failure = synchronized(session) {
-                if (abortedByPersistence) {
-                    session.lastOverflowFailure = null
-                    addErrorWithRecovery(
-                        error = effectiveFailure,
-                        conversationId = conversationId,
-                        title = context.getString(R.string.error_title_generation),
-                        solution = null,
-                        evidence = ErrorRecoveryEvidence(knownStaleMismatch = true),
-                    )
-                    return@synchronized null
+                buildOverflowFailureRecordLocked(
+                    abortedByPersistence = abortedByPersistence,
+                    effectiveFailure = effectiveFailure,
+                    overflow = overflow,
+                    capturedStepFact = capturedStepFact,
+                    effectiveMidTurnAfterToolExecution = effectiveMidTurnAfterToolExecution,
+                )
+            }
+            val currentSelected = selected
+            if (currentSelected != null && failure == null && !historicalRegenerate) {
+                val hasExecutedTool = completedTools.anyToolExecuted || effectiveMidTurnAfterToolExecution
+                if (shouldPauseCodexTurnOnFailure(it, hasExecutedTool)) {
+                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                        if (dialog.turn?.id != currentSelected.id) dialog
+                        else {
+                            val selection = it as? CodexSelectionError
+                            dialog.copy(
+                                turn = currentSelected.copy(paused = true),
+                                conflict = selection?.reasons?.joinToString() ?: "interrupted",
+                                trial = selection?.trial,
+                            )
+                        }
+                    }
+                } else {
+                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                        if (dialog.turn?.id != currentSelected.id) dialog
+                        else dialog.copy(
+                            turn = currentSelected.copy(paused = false, awaitingApproval = false),
+                            conflict = null,
+                            trial = null,
+                        )
+                    }
                 }
+            } else if (currentSelected != null && failure == null && historicalRegenerate && it is CodexSelectionError) {
+                codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                    if (dialog.turn?.id != currentSelected.id) dialog
+                    else dialog.copy(
+                        turn = null,
+                        conflict = it.reasons.joinToString(),
+                        trial = it.trial,
+                    )
+                }
+            }
+            if (failure != null && it !is CliInputTooLargeException) scheduleOverflowRetry(session, failure)
+            if (Logging.isRequestLoggingEnabled()) {
+                Logging.log(TAG, "handleMessageComplete: $it")
+                Logging.log(TAG, it.stackTraceToString())
+            }
+        }
+
+        private fun buildOverflowFailureRecordLocked(
+            abortedByPersistence: Boolean,
+            effectiveFailure: Throwable,
+            overflow: Boolean,
+            capturedStepFact: GenerationStepInputFact?,
+            effectiveMidTurnAfterToolExecution: Boolean,
+        ): OverflowFailureContext? {
+            if (abortedByPersistence) {
+                session.lastOverflowFailure = null
+                addErrorWithRecovery(
+                    error = effectiveFailure,
+                    conversationId = conversationId,
+                    title = context.resources.getString(R.string.error_title_generation),
+                    solution = null,
+                    evidence = ErrorRecoveryEvidence(knownStaleMismatch = true),
+                )
+                return null
+            }
                 val latestState = session.state.value
                 val latest = latestState.messageNodes
                 val continuedDraftId = capturedStepFact?.continuedDraftId
@@ -12666,7 +14680,7 @@ class ChatService(
                 session.lastOverflowFailure = record
                 val reportedError = if (overflow && checkpointTailOverflow) {
                     IllegalStateException(
-                        context.getString(R.string.chat_page_compress_checkpoint_overflow_hint),
+                        context.resources.getString(R.string.chat_page_compress_checkpoint_overflow_hint),
                         effectiveFailure,
                     )
                 } else effectiveFailure
@@ -12683,7 +14697,7 @@ class ChatService(
                 val recordedErrorId = addErrorWithRecovery(
                     error = reportedError,
                     conversationId = conversationId,
-                    title = context.getString(R.string.error_title_generation),
+                    title = context.resources.getString(R.string.error_title_generation),
                     solution = if (record != null) ChatErrorSolution.CompressAndRetry else null,
                     retryAnchor = anchor,
                     failedReplyId = effectiveFailedReplyId,
@@ -12706,56 +14720,19 @@ class ChatService(
                         ownerJob = streamJob,
                     )
                 }
-                record
+                return record
             }
-            if (selected != null && failure == null && !historicalRegenerate) {
-                val hasExecutedTool = completedTools.anyToolExecuted || effectiveMidTurnAfterToolExecution
-                if (shouldPauseCodexTurnOnFailure(it, hasExecutedTool)) {
-                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
-                        if (dialog.turn?.id != selected.id) dialog
-                        else {
-                            val selection = it as? CodexSelectionError
-                            dialog.copy(
-                                turn = selected.copy(paused = true),
-                                conflict = selection?.reasons?.joinToString() ?: "interrupted",
-                                trial = selection?.trial,
-                            )
-                        }
-                    }
-                } else {
-                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
-                        if (dialog.turn?.id != selected.id) dialog
-                        else dialog.copy(
-                            turn = selected.copy(paused = false, awaitingApproval = false),
-                            conflict = null,
-                            trial = null,
-                        )
-                    }
-                }
-            } else if (selected != null && failure == null && historicalRegenerate && it is CodexSelectionError) {
-                codex?.sessions?.edit(conversationId.toString()) { dialog ->
-                    if (dialog.turn?.id != selected.id) dialog
-                    else dialog.copy(
-                        turn = null,
-                        conflict = it.reasons.joinToString(),
-                        trial = it.trial,
-                    )
-                }
-            }
-            if (failure != null && it !is CliInputTooLargeException) scheduleOverflowRetry(session, failure)
-            if (Logging.isRequestLoggingEnabled()) {
-                Logging.log(TAG, "handleMessageComplete: $it")
-                Logging.log(TAG, it.stackTraceToString())
-            }
-        }.onSuccess {
+
+        private suspend fun handleRunSuccess() {
             if (workRun?.waiting == true) {
                 runId?.let(session::discardMessageRun)
-                return@onSuccess
+                return
             }
-            if (selected != null) {
+            val currentSelected = selected
+            if (currentSelected != null) {
                 codex?.sessions?.edit(conversationId.toString()) { dialog ->
-                    if (dialog.turn?.id != selected.id) dialog else
-                        dialog.copy(turn = selected.copy(
+                    if (dialog.turn?.id != currentSelected.id) dialog else
+                        dialog.copy(turn = currentSelected.copy(
                             awaitingApproval = generationEnd == GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL,
                         ))
                 }
@@ -12764,9 +14741,9 @@ class ChatService(
                 // A replacement draft is part of the same turn. Do not repeat title, suggestions or memory jobs.
                 if (!completeReply) addError(
                     IllegalStateException(collaborationStatus.incomplete),
-                    conversationId, title = context.getString(R.string.error_title_regenerate_message),
+                    conversationId, title = context.resources.getString(R.string.error_title_regenerate_message),
                 )
-                return@onSuccess
+                return
             }
             val finalConversation = getConversationFlow(conversationId).value
             if (runId != null && generationEnd != GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL) {
@@ -12785,7 +14762,7 @@ class ChatService(
                 }
             }
 
-            if (freehand != null) return@onSuccess
+            if (freehand != null) return
             when (generationEnd) {
                 GenerationChunk.GenerationEnd.Reason.COMPLETED -> {
                     val nativeTitle = nativeConversationTitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -12845,15 +14822,17 @@ class ChatService(
                 if (session.lastOverflowFailure === previousOverflow) session.lastOverflowFailure = null
                 session.lastOverflowFailure == null && !session.isCompressing
             }
-            val assistant = settingsStore.settingsFlow.value.getAssistantById(finalConversation.assistantId)
-            if (mayConsolidate && assistant?.enableMemory == true) {
+            val liveAssistant = settingsStore.settingsFlow.value.getAssistantById(finalConversation.assistantId)
+            if (mayConsolidate && liveAssistant?.enableMemory == true) {
                 memoryConsolidationScheduler.onTurnFinished(
                     finalConversation,
-                    allowAutoHold = assistant.autoConsolidateMemory,
+                    allowAutoHold = liveAssistant.autoConsolidateMemory,
                 )
             }
         }
-        } finally {
+
+        private suspend fun cleanupAfterRun() {
+            managedAgyToken?.let(session::endManagedAgyRun)
             if (registeredGenerationSave && streamJob != null) {
                 withContext(NonCancellable) {
                     session.withPersistence {
@@ -14250,44 +16229,6 @@ class ChatService(
     }
 
     private enum class AgyTurnDelivery { CONFIRMED, UNCONFIRMED_LIVE, NOT_CONFIRMED }
-
-    private fun stripAgyUserWrapper(raw: String): String =
-        raw.substringBeforeLast("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>").removePrefix("<USER_REQUEST>\n")
-
-    private fun matchesAgyUserStep(
-        step: JsonObject,
-        expectedText: String? = null,
-        expectedHash: String? = null,
-    ): Boolean {
-        if (step.str("type") != "USER_INPUT") return false
-        val raw = AgyProfileStore.extractTranscriptText(step)
-        val unwrapped = stripAgyUserWrapper(raw)
-        if (expectedText != null) {
-            if (expectedText.isEmpty()) return false
-            if (unwrapped == expectedText) return true
-            val stripped = expectedText.replace("\u200B", "").replace("\u2060", "")
-            if (stripped != expectedText && unwrapped == stripped) return true
-            return AgyGenerationEvidence.matchesClippedUserPrefix(raw, expectedText)
-        }
-        if (expectedHash != null) {
-            return CliPrompts.hash(unwrapped) == expectedHash
-        }
-        return false
-    }
-
-    private suspend fun confirmedAgyQuote(
-        message: UIMessage, pending: AgyPendingTurn?, linux: File?,
-    ): Boolean {
-        if (linux == null || pending?.cursor == null || !message.toRawText().hasAgyExecutorError()) return false
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val data = AgyProfileStore.cliDataDir(linux)
-                val row = AgyProfileStore.transcriptSince(data, pending.cursor)?.steps?.lastOrNull()
-                row?.str("source") == "MODEL" && row.str("type") == "PLANNER_RESPONSE" &&
-                    row.str("status") == "DONE" && row.str("content")?.trim() == message.agyRevisionText()?.trim()
-            }.getOrDefault(false)
-        }
-    }
 
     private suspend fun openRevisedChat(
         live: AcpSessionManager.Live, cli: ConversationCliSession, cwd: String, servers: JsonArray, meta: JsonObject?,
@@ -15947,6 +17888,7 @@ class ChatService(
                             cursor = pending?.cursor,
                             conversationId = conversationId,
                         )
+                        attempt.confirmQuote = { tail -> confirmedAgyQuote(tail, pending, sourceLinux) }
                     }
                     val candidate = if (pending == null) openedCli else openedCli.copy(
                         agyFragmentCopies = pending.candidate.agyFragmentCopies,
@@ -16147,6 +18089,7 @@ class ChatService(
                                 }
                             }
                         } finally {
+                            attempt?.confirmQuote = null
                             if (agy) {
                                 observedInput = channel.cliInput
                                 observedNotices = UIMessage.CliNotice.merge(observedNotices, channel.cliNotices)
@@ -16165,59 +18108,44 @@ class ChatService(
                         channel.runningCommands = true
                     }
                     interruptedReply = null
-                    workRun?.checkAgy(result)
-                    projectDelivery?.received()
-                    if (channel.compacted) {
-                        live.resetWorldInfo()
-                    } else live.recordInjectedWorldInfo(opened.sessionId, dynamicTavern.newlyInjectedWorldInfoHashes)
-                    confirmedWorldInfo = live.worldInfoInjectedSnapshot(opened.sessionId)
-                    confirmedUsage = channel.lastPromptUsed
                     val generationTimeMs = (System.currentTimeMillis() - startTime - permissionWaitMs).coerceAtLeast(0L)
                     val runtime = channel.runtime.value
                     val modelSnapshot = cliModelSnapshot(
                         modelId = runtime.effectiveModelId ?: cli.modelId ?: agent.id,
                         displayName = runtime.currentModelName ?: runtime.currentModeName ?: agent.name,
                     )
+                    val contextLength = runtime.contextTokens?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
+                    val used = if (agent.id == CliAgent.AGY) channel.lastPromptUsed else runtime.usedTokens
+                    val contextUsed = used?.takeIf { it in 0..Int.MAX_VALUE }?.toInt()
+                    val (tokenUsage, stopReason) = projectNativeCliTurnResultAndCheckHandoff(
+                        agy = agy,
+                        result = result,
+                        agent = agent,
+                        modelName = runtime.effectiveModelId ?: cli.modelId,
+                        conversationId = conversationId,
+                        modelSnapshot = modelSnapshot,
+                        contextLength = contextLength,
+                        contextUsed = contextUsed,
+                        generationTimeMs = generationTimeMs,
+                        usageRecorder = usageRecorder,
+                        workRun = workRun,
+                        publish = { transform -> publish { transform(it) } },
+                    )
+                    projectDelivery?.received()
+                    if (channel.compacted) {
+                        live.resetWorldInfo()
+                    } else live.recordInjectedWorldInfo(opened.sessionId, dynamicTavern.newlyInjectedWorldInfoHashes)
+                    confirmedWorldInfo = live.worldInfoInjectedSnapshot(opened.sessionId)
+                    confirmedUsage = channel.lastPromptUsed
                     if (agent.id == CliAgent.AGY && (contextRun == null || channel.lastPromptUsed == null)) {
                         val model = runtime.configOptions.firstOrNull { it.category == "model" }?.currentValue
                             ?: modelSnapshot.modelId
                         ContextJournal.usage(conversationId, "main", channel.lastPromptUsed, runtime.contextTokens, model,
                             threshold = channel.agent.compactThreshold(runtime.contextTokens))
                     }
-                    val contextLength = runtime.contextTokens?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
-                    val used = if (agent.id == CliAgent.AGY) channel.lastPromptUsed else runtime.usedTokens
-                    val contextUsed = used?.takeIf { it in 0..Int.MAX_VALUE }?.toInt()
-                    val tokenUsage = result.tokenUsage()
-                    val stopReason = classifyCliStopReason(result.stopReason) ?: MessageStopReason.INCOMPLETE.takeIf {
-                        agent.id == CliAgent.AGY && (!result.hasExplicitStopReason || result.stopReason != "end_turn" && result.stopReason != "cancelled")
-                    }
-                    if (tokenUsage != null || contextUsed != null) {
-                        // The agent reports the whole turn at once; its context occupancy comes from usage_update.
-                        publish {
-                            it.copy(
-                                modelSnapshot = modelSnapshot,
-                                contextLength = contextLength,
-                                generationTimeMs = generationTimeMs,
-                                usage = tokenUsage ?: TokenUsage(),
-                                lastUsage = contextUsed?.let { used -> TokenUsage(promptTokens = used, totalTokens = used) },
-                                stepCount = 1,
-                                usageComplete = tokenUsage != null,
-                                stopReason = stopReason,
-                            )
-                        }
-                    } else {
-                        publish {
-                            it.copy(
-                                modelSnapshot = modelSnapshot,
-                                contextLength = contextLength,
-                                generationTimeMs = generationTimeMs,
-                                stopReason = stopReason,
-                            )
-                        }
-                    }
                     // An internal failure ends the turn normally: agy reports it as one line of reply text, others may send nothing.
                     val observed = synchronized(session) { synchronized(lock) { reply } }
-                    verifiedModelText = agy && confirmedAgyQuote(observed, pending, sourceLinux)
+                    verifiedModelText = agy && result.agyEnd?.verifiedQuote == true
                     replyDelivery = if (agy) {
                         val refusals = if (cancelledCalls == null && !session.stopped(streamJob) &&
                             workRun?.waiting != true && workRun?.hasUnconfirmedNative != true &&
@@ -16232,15 +18160,28 @@ class ChatService(
                     val input = result.cliInput
                     observedNotices = UIMessage.CliNotice.merge(observedNotices, result.cliNotices)
                     val partialUserDelivery = input.any { it.call == "initial" && it.partial }
-                    if (failedInside || result.stopReason != "end_turn" || !result.hasExplicitStopReason) {
-                        workRun?.failure = "AGY 未正常完成本轮。结束原因 ${result.stopReason}"
+                    val agySpecificStop = agy && stopReason in setOf(
+                        MessageStopReason.CONTENT_FILTER,
+                        MessageStopReason.MAX_TOKENS,
+                        MessageStopReason.STEP_LIMIT,
+                    )
+                    val incompleteTurn = if (agy && result.agyEnd != null) {
+                        result.agyEnd.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE
+                    } else {
+                        result.stopReason != "end_turn"
+                    }
+                    if (failedInside || incompleteTurn || !result.hasExplicitStopReason) {
+                        val reasonLabel = result.agyEnd?.kind?.name?.takeIf { agy } ?: result.stopReason
+                        workRun?.failure = "AGY 未正常完成本轮。结束原因 $reasonLabel"
                     }
                     if (failedInside) {
-                        addError(
-                            IllegalStateException(context.getString(R.string.cli_error_internal, agent.name, agent.logDir.orEmpty())),
-                            conversationId,
-                            title = agent.name,
-                        )
+                        if (!agySpecificStop) {
+                            addError(
+                                IllegalStateException(context.getString(R.string.cli_error_internal, agent.name, agent.logDir.orEmpty())),
+                                conversationId,
+                                title = agent.name,
+                            )
+                        }
                     } else if (!result.parked && result.stopReason == "end_turn" && silentReply) {
                         workRun?.failure = "AGY 返回结束信号，但没有可交付的答复。"
                         val message = if (agy && observed.getTools().any { it.toolName != AcpParts.PLAN_TOOL }) {
@@ -16249,10 +18190,10 @@ class ChatService(
                             ?: context.getString(R.string.cli_error_empty_turn, agent.name)
                         addError(IllegalStateException(message), conversationId, title = agent.name)
                     }
-                    accepted = result.hasExplicitStopReason && result.stopReason == "end_turn" &&
+                    accepted = result.hasExplicitStopReason && !incompleteTurn &&
                         !failedInside && !result.handoffUncertain && replyDelivery != AgyDelivery.INCOMPLETE && (!silentReply || result.parked)
                     if (agy && (failedInside || silentReply)) {
-                        publish { it.copy(stopReason = MessageStopReason.INCOMPLETE) }
+                        publish { it.copy(stopReason = it.stopReason ?: MessageStopReason.INCOMPLETE) }
                     }
                     confirmedModel = runtime.effectiveModelId
                     confirmedCli = candidate.withConfirmedThoughtLevel(runtime)
@@ -16271,15 +18212,6 @@ class ChatService(
                     completeCliReply = if (agy) eligible else eligible && synchronized(session) {
                         synchronized(lock) { completedAgyTurn(result, reply) }
                     }
-                    if (tokenUsage != null) {
-                        usageRecorder?.recordCliUsage(
-                            agentId = agent.id,
-                            agentName = agent.name,
-                            modelName = runtime.effectiveModelId ?: cli.modelId,
-                            conversationId = conversationId,
-                            usage = tokenUsage,
-                        )
-                    }
                     val latestTitleSettings = settingsStore.settingsFlow.value
                     val titleEligible = !freehand && eligible && latestTitleSettings.enableAutoTitle && result.stopReason == "end_turn"
                     if (latestTitleSettings.titleModelId != null) {
@@ -16295,6 +18227,7 @@ class ChatService(
                         }
                     }
                 } finally {
+                    currentCoroutineContext()[AgyRevisionSend]?.confirmQuote = null
                     activeBridge?.clearActiveTurnAndJoin()
                     evidence?.close()
                 }
@@ -16753,7 +18686,7 @@ class ChatService(
         if (session.state.value.cliSession?.awaitingWorkspaceBinding() == true ||
             acpSessionManager?.isRunning(conversationId) == true
         ) return
-        val interrupted = context.getString(R.string.cli_tool_interrupted)
+        val interrupted = context.resources.getString(R.string.cli_tool_interrupted)
         val keepBackground = liveCliSession(conversationId)?.isOpen == true || acpSessionManager?.runningCommands(conversationId) == true
         var changed = false
         session.updateState { current ->
@@ -18021,8 +19954,13 @@ class ChatService(
                 }
             }
 
+        val (provisionalReplyId, deferStoppedReplyId) = session.managedAgyProjectionIds()
         val targetDirect = base.withSingleTranslation(translationMsgId, newTranslation)
-            .projectForPersistence(transientReplyId = null)
+            .projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
         var directCasConflict = false
         val directResult = try {
             conversationRepo.updateConversationWithSendReturning(targetDirect, expectedExisting = true)
@@ -18064,7 +20002,11 @@ class ChatService(
             throw TranslationPersistFailedException("翻译与另一处更新冲突，已保留最新已保存译文。")
         }
         val rebased = durable.withSingleTranslation(translationMsgId, newTranslation)
-            .projectForPersistence(transientReplyId = null)
+            .projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
         val savedRebased = try {
             conversationRepo.updateConversationWithSendReturning(rebased, expectedExisting = true)
         } catch (failure: Throwable) {
@@ -18126,6 +20068,71 @@ class ChatService(
             receipt.afterToken == expectedFinalToken
     }
 
+    private suspend fun stageReplyPlan(
+        session: ConversationSession,
+        plan: ReplyPlan,
+        projected: Conversation,
+    ): Conversation {
+        val replacement = cliReplacements[session]
+        if (projected.generation != plan.current.generation ||
+            projected.replyEpoch != plan.point.epoch ||
+            projected.assistantId != plan.current.assistantId
+        ) {
+            throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+        }
+        val attempts = plan.attempts
+        if (attempts.isEmpty() ||
+            attempts.first() != plan.point.to ||
+            plan.point.from in attempts ||
+            attempts.toSet().size != attempts.size
+        ) {
+            throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+        }
+        val staged = if (replacement == null) projected else projected.copy(
+            cliSession = replacement.durableCli,
+            tavernMetadata = replacement.original.tavernMetadata,
+        )
+        val anchorNode = (staged.messageNodes.firstOrNull { it.id == plan.point.anchor }
+            ?: if (replacement != null) staged.getMessageNodeByMessageId(attempts.last()) else null)
+            ?: throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+        if (replacement == null && anchorNode.currentMessage.id != attempts.last()) {
+            throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+        }
+        if (plan.point.questionNode != null &&
+            staged.messageNodes.none { it.id == plan.point.questionNode }
+        ) {
+            throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+        }
+        val expectedAttempts = LinkedHashMap<Uuid, UIMessage>(attempts.size)
+        for (attemptId in attempts) {
+            val matched = anchorNode.messages.singleOrNull { it.id == attemptId }
+                ?: throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+            if (matched.role != MessageRole.ASSISTANT || matched.parts.isEmpty()) {
+                throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
+            }
+            expectedAttempts[attemptId] = matched
+        }
+        val savedPlan = try {
+            conversationRepo.updateConversationWithSendReturning(staged, replyPlan = plan)
+        } catch (conflict: MutationConflictException) {
+            throw conflict
+        } catch (failure: Throwable) {
+            val verified = withContext(NonCancellable) {
+                runCatching {
+                    conversationRepo.verifyReplyPlanStaged(plan, staged, expectedAttempts)
+                }.getOrNull()
+            }
+            if (verified != null) {
+                adoptDurableVersion(projected.id, ConversationVersion(0, verified.generation, verified.revision))
+                if (failure is CancellationException) throw failure
+                return verified
+            }
+            throw failure
+        }
+        adoptDurableVersion(projected.id, ConversationVersion(0, savedPlan.generation, savedPlan.revision))
+        return savedPlan
+    }
+
     private suspend fun persistConversationSnapshotCommitted(
         conversation: Conversation,
         deletedMessageIds: Set<Uuid> = emptySet(),
@@ -18146,55 +20153,35 @@ class ChatService(
         val replacement = session?.let { cliReplacements[it] }
         val plan = session?.replyPlan
         val transientReplyId = session?.replyMessageId?.value
+        val (provisionalReplyId, deferStoppedReplyId) = session?.managedAgyProjectionIds() ?: (null to null)
         val projected = conversation.withoutInFlightTranslations(session)
-            .projectForPersistence(transientReplyId = transientReplyId)
+            .projectForPersistence(
+                transientReplyId = transientReplyId,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
         if (plan != null && plan.regenerate) {
             if (webOperation != null || queued != null || conversation.generation != plan.current.generation ||
                 conversation.replyEpoch != plan.point.epoch || conversation.assistantId != plan.current.assistantId
-            ) throw MutationConflictException(context.getString(R.string.history_edit_changed))
+            ) throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
             val attempt = plan.attempts.lastOrNull() ?: return null
             val reply = projected.getMessageNodeByMessageId(attempt)?.messages?.firstOrNull { it.id == attempt }
             // The durable selection changes only after a completed answer. Checkpoints retain the previous tail.
             if (reply == null || reply.parts.isEmpty()) return null
-            val staged = if (replacement == null) projected else projected.copy(
-                cliSession = replacement.durableCli, tavernMetadata = replacement.original.tavernMetadata,
-            )
-            val expectedAttempts = buildMap {
-                val anchorNode = staged.messageNodes.firstOrNull { it.id == plan.point.anchor }
-                if (anchorNode != null) {
-                    for (attemptId in plan.attempts) {
-                        anchorNode.messages.firstOrNull { it.id == attemptId }?.let { put(attemptId, it) }
-                    }
-                }
-                if (attempt !in this) put(attempt, reply)
-            }
-            val savedPlan = try {
-                conversationRepo.updateConversationWithSendReturning(staged, replyPlan = plan)
-            } catch (conflict: MutationConflictException) {
-                throw conflict
-            } catch (failure: Throwable) {
-                val verified = withContext(NonCancellable) {
-                    runCatching {
-                        conversationRepo.verifyReplyPlanStaged(plan, staged, expectedAttempts)
-                    }.getOrNull()
-                }
-                if (verified != null) {
-                    adoptDurableVersion(conversation.id, ConversationVersion(0, verified.generation, verified.revision))
-                    if (failure is CancellationException) throw failure
-                    return null
-                }
-                throw failure
-            }
-            adoptDurableVersion(conversation.id, ConversationVersion(0, savedPlan.generation, savedPlan.revision))
+            stageReplyPlan(session, plan, projected)
             return null
         }
         if (replacement != null) {
             if (!replacement.matches(conversation, session.replyMessageId.value)) {
                 throw MutationConflictException("CLI reply changed")
             }
-            val retained = replacement.recover(conversation, context.getString(R.string.cli_tool_interrupted))
+            val retained = replacement.recover(conversation, context.resources.getString(R.string.cli_tool_interrupted))
                 .withoutInFlightTranslations(session)
-                .projectForPersistence(transientReplyId = transientReplyId)
+                .projectForPersistence(
+                    transientReplyId = transientReplyId,
+                    provisionalReplyId = provisionalReplyId,
+                    deferStoppedReplyId = deferStoppedReplyId,
+                )
             val version = conversationRepo.updateConversationWithSend(
                 retained, deletedMessageIds, confirmedSend = confirmedSend,
                 freezeUnwrittenSends = freezeUnwrittenSends, invalidatedAttachedIds = invalidatedAttachedIds,
@@ -18215,7 +20202,11 @@ class ChatService(
             stripPreviews: Boolean = true,
         ): Conversation {
             val clean = (if (stripPreviews) snapshot.withoutInFlightTranslations(session) else snapshot)
-                .projectForPersistence(transientReplyId = transientReplyId)
+                .projectForPersistence(
+                    transientReplyId = transientReplyId,
+                    provisionalReplyId = provisionalReplyId,
+                    deferStoppedReplyId = deferStoppedReplyId,
+                )
             return when {
                 queued != null -> {
                     val revision = conversationRepo.attachQueuedMessage(
@@ -18407,7 +20398,11 @@ class ChatService(
 
             if (generationBase == null) {
                 val cleanTarget = conversation.withoutInFlightTranslations(session)
-                    .projectForPersistence(transientReplyId = transientReplyId)
+                    .projectForPersistence(
+                        transientReplyId = transientReplyId,
+                        provisionalReplyId = provisionalReplyId,
+                        deferStoppedReplyId = deferStoppedReplyId,
+                    )
                 // separate Room persist from commitAdoptedOnce so post-commit errors never re-write.
                 var verifiedInsert: Conversation? = null
                 val inserted = try {
@@ -18426,12 +20421,16 @@ class ChatService(
                 conversation.replyEpoch != generationBase.replyEpoch ||
                 conversation.assistantId != generationBase.assistantId
             ) {
-                val conflict = MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+                val conflict = MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
                 onGenerationAbort?.invoke(conflict)
                 throw conflict
             }
             val cleanCandidate = conversation.withoutInFlightTranslations(session)
-                .projectForPersistence(transientReplyId = transientReplyId)
+                .projectForPersistence(
+                    transientReplyId = transientReplyId,
+                    provisionalReplyId = provisionalReplyId,
+                    deferStoppedReplyId = deferStoppedReplyId,
+                )
             if (conversation.revision == generationBase.revision) {
                 val targetDirect = cleanCandidate.copy(revision = generationBase.revision)
                 var directCasConflict = false
@@ -18450,7 +20449,7 @@ class ChatService(
                     return commitAdoptedOnce(directPersisted, preWriteMemClean, mergedMetadata = false)
                 }
             }
-            val conflict = MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
+            val conflict = MutationConflictException(context.resources.getString(R.string.chat_page_compress_conversation_changed))
             val durable1 = conversationRepo.managedTree(conversation.id)
                 ?: run {
                     onGenerationAbort?.invoke(conflict)
@@ -19473,6 +21472,9 @@ class ChatService(
         val checkpointNodeId: Uuid? = null,
     )
 
+    private fun compressionRejection(e: CompressionSummaryTruncatedException): CompressRejectedException =
+        buildCompressionRejection(e, context::getString)
+
     /** Bare /compact has no user turn: no dice, title, letters, tools, or dummy assistant bubble. */
     private suspend fun compactNativeSession(
         session: ConversationSession,
@@ -19498,7 +21500,6 @@ class ChatService(
                 val dataDir = linuxDir?.let { AgyProfileStore.cliDataDir(it) }
                 AgyTurnRecord(contextRun).withTranscript(dataDir, channel) {
                     val attemptedTool = java.util.concurrent.atomic.AtomicBoolean()
-                    val reply = StringBuilder()
                     var compactionId: String? = null
                     var eventStatus: String? = null
                     val timeout = plan.config.chunkTimeoutSeconds ?: me.rerere.rikkihub.data.ai.CompressionConfig.MAX_CHUNK_TIMEOUT_SECONDS
@@ -19508,10 +21509,6 @@ class ChatService(
                             onUpdate = { update ->
                                 when ((update["sessionUpdate"] as? JsonPrimitive)?.content) {
                                     "tool_call", "tool_call_update" -> attemptedTool.set(true)
-                                    "agent_message_chunk" -> {
-                                        val text = ((update["content"] as? JsonObject)?.get("text") as? JsonPrimitive)?.content
-                                        if (text != null && reply.length < 512) reply.append(text.take(512))
-                                    }
                                     "compaction_update" -> {
                                         val eventId = (update["compactionId"] as? JsonPrimitive)?.content
                                         val status = (update["status"] as? JsonPrimitive)?.content
@@ -19539,11 +21536,12 @@ class ChatService(
                         )
                     }
                     if (attemptedTool.get()) throw CompressionToolCallException()
-                    if (!result.hasExplicitStopReason || result.stopReason != "end_turn" ||
-                        reply.toString().hasAgyExecutorError() || eventStatus in setOf("failed", "cancelled")
-                    ) {
-                        throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, context.getString(R.string.cli_compact_incomplete))
-                    }
+                    validateNativeCompactResult(
+                        result = result,
+                        eventStatus = eventStatus,
+                        incompleteMessage = context.getString(R.string.cli_compact_incomplete),
+                        mapTruncated = ::compressionRejection,
+                    )
                     // Older agy emits no compaction updates. Only new, matching steps in this session count.
                     val confirmed = eventStatus == "completed" || (cursor != null && linuxDir != null &&
                         withContext(Dispatchers.IO) {
@@ -19667,7 +21665,7 @@ class ChatService(
             if (it.agentId == CliAgent.AGY) it else it.reset()
         }, chatSuggestions = emptyList())
         val version = conversationRepo.updateConversation(
-            candidate.projectForPersistence(transientReplyId = session.replyMessageId.value),
+            candidate.projectForPersistence(session),
             cancelConflictingAttached = cancelConflictingAttached,
         )
         session.updateState { current ->
@@ -19838,15 +21836,8 @@ class ChatService(
                 context.getString(R.string.chat_page_compress_tool_call_response),
             )
         } catch (truncated: CompressionSummaryTruncatedException) {
-            val (code, message) = when (truncated.stopReason) {
-                MessageStopReason.MAX_TOKENS -> CompressErrorCodes.SUMMARY_TRUNCATED to
-                    R.string.chat_page_compress_summary_truncated
-                MessageStopReason.CONTENT_FILTER -> CompressErrorCodes.SUMMARY_BLOCKED to
-                    R.string.chat_page_compress_summary_blocked
-                MessageStopReason.INCOMPLETE, MessageStopReason.STEP_LIMIT -> CompressErrorCodes.SUMMARY_INCOMPLETE to
-                    R.string.chat_page_compress_summary_incomplete
-            }
-            finished(CompressStatus.FAILED, code, context.getString(message))
+            val rejected = compressionRejection(truncated)
+            finished(CompressStatus.FAILED, rejected.code, rejected.message)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -21133,14 +23124,24 @@ class ChatService(
         expectedWorkspaceCwdScoped: Boolean? = null,
         onTransactionCommit: (suspend () -> Unit)? = null,
     ): PersistedMidTurnCheckpoint {
-        val clean = conversation.withoutInFlightTranslations(sessions[conversation.id])
-            .projectForPersistence(transientReplyId = null)
+        val session = sessions[conversation.id]
+        val (provisionalReplyId, deferStoppedReplyId) = session?.managedAgyProjectionIds() ?: (null to null)
+        val clean = conversation.withoutInFlightTranslations(session)
+            .projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
         val exists = if (expectedBase != null) true else conversationRepo.existsConversationById(conversation.id)
-        val translatingIds = sessions[conversation.id]?.let { s ->
+        val translatingIds = session?.let { s ->
             synchronized(s) { s.translatingMessageIds.toSet() }
         } ?: emptySet()
         suspend fun write(snapshot: Conversation, update: Boolean): Pair<Conversation, ConversationVersion> {
-            val projected = snapshot.projectForPersistence(transientReplyId = null)
+            val projected = snapshot.projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
             val saved = if (update) {
                 conversationRepo.updateConversationWithSendReturning(
                     projected,
@@ -21246,14 +23247,24 @@ class ChatService(
         expectedBase: Conversation? = null,
         deletedMessageIds: Set<Uuid> = emptySet(),
     ): PersistedMidTurnCheckpoint {
-        val clean = conversation.withoutInFlightTranslations(sessions[conversation.id])
-            .projectForPersistence(transientReplyId = null)
+        val session = sessions[conversation.id]
+        val (provisionalReplyId, deferStoppedReplyId) = session?.managedAgyProjectionIds() ?: (null to null)
+        val clean = conversation.withoutInFlightTranslations(session)
+            .projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
         val exists = if (expectedBase != null) true else conversationRepo.existsConversationById(conversation.id)
-        val translatingIds = sessions[conversation.id]?.let { s ->
+        val translatingIds = session?.let { s ->
             synchronized(s) { s.translatingMessageIds.toSet() }
         } ?: emptySet()
         suspend fun write(snapshot: Conversation, update: Boolean): Pair<Conversation, ConversationVersion> {
-            val projected = snapshot.projectForPersistence(transientReplyId = null)
+            val projected = snapshot.projectForPersistence(
+                transientReplyId = null,
+                provisionalReplyId = provisionalReplyId,
+                deferStoppedReplyId = deferStoppedReplyId,
+            )
             val saved = if (update) {
                 conversationRepo.updateConversationWithSendReturning(
                     projected,
@@ -23018,7 +25029,7 @@ class ChatService(
                 adoptDurableVersion(
                     conversationId,
                     conversationRepo.insertConversation(
-                        conversation.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                        conversation.projectForPersistence(session),
                     ),
                 )
             }
@@ -23488,7 +25499,6 @@ class ChatService(
                     val retained = conversationRepo.retentionForReleasedFiles(conversationId,
                         result.releasedFiles, "management-command")
                     val freeze = conflictsQueuedSends(current, result.conversation)
-                    val transientId = session.replyMessageId.value
                     val committed = when (command) {
                         is ConversationMutationCommand.EditPlainTextAsNewCandidate,
                         is ConversationMutationCommand.SelectCandidate,
@@ -23501,14 +25511,14 @@ class ChatService(
                                 node.messages.map { it.id }.filterNot { it in surviving }
                             }
                             conversationRepo.commitMessageChange(
-                                result.conversation.projectForPersistence(transientReplyId = transientId),
+                                result.conversation.withoutInFlightTranslations(session).projectForPersistence(session),
                                 operationId = operationId,
                                 retainedFiles = retained, deletedMessageIds = deleted,
                                 freezeUnwrittenSends = freeze, cancelConflictingAttached = freeze,
                             )
                         }
                         else -> result.conversation.copy(revision = conversationRepo.persistConversationCas(
-                            result.conversation.projectForPersistence(transientReplyId = transientId),
+                            result.conversation.withoutInFlightTranslations(session).projectForPersistence(session),
                             operationId = operationId,
                             retainedFiles = retained,
                             freezeUnwrittenSends = freeze,
@@ -23572,6 +25582,9 @@ class ChatService(
         suspend fun commit() = session.withPersistence {
             withContext(NonCancellable) {
                 if (missing != null && conversationRepo.currentVersion(conversationId) != null) return@withContext
+                if (missing == null && (session.replyPlan != null || cliReplacements.containsKey(session))) {
+                    throw ConversationBusyException(conversationId.toString(), listOf(activePlanBusyReason(session)))
+                }
                 val current = missing ?: session.state.value
                 val next = restore(current)
                 if (missing == null && next == current) return@withContext
@@ -23579,7 +25592,7 @@ class ChatService(
                     else current.localFileUrls() - next.localFileUrls()
                 val retained = conversationRepo.retentionForReleasedFiles(conversationId, released, "configuration-undo")
                 val revision = conversationRepo.persistConversationCas(
-                    next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                    next.withoutInFlightTranslations(session).projectForPersistence(session),
                     retainedFiles = retained,
                 )
                 session.updateState { latest ->
@@ -23611,6 +25624,13 @@ class ChatService(
         }
     }
 
+    private fun activePlanBusyReason(session: ConversationSession): String =
+        if (!session.isGenerating && session.commandAction == null && session.hasPendingToolApprovals()) {
+            "PENDING_APPROVAL"
+        } else {
+            "GENERATING"
+        }
+
     private fun requireIdle(
         session: ConversationSession,
         conversationId: Uuid,
@@ -23623,6 +25643,7 @@ class ChatService(
             session.savingReply != null -> "SUBMITTING"
             session.isGenerating || session.commandAction != null -> "GENERATING"
             session.hasPendingToolApprovals() -> "PENDING_APPROVAL"
+            session.replyPlan != null || cliReplacements.containsKey(session) -> "GENERATING"
             session.submittingMessage != null || session.acceptingWebSends.isNotEmpty() ||
                 session.inFlightAttachedId != null || session.pendingSendWrite != null ||
                 session.pendingSendReconcileJob != null -> "SUBMITTING"
@@ -24229,13 +26250,13 @@ class ChatService(
 
     private fun Conversation.requireReplyPath(epoch: Long?, stamp: String?) {
         if (epoch != null && replyEpoch != epoch || stamp != null && replyPathStamp != stamp) {
-            throw MutationConflictException(context.getString(R.string.history_edit_changed))
+            throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
         }
     }
 
     private fun Conversation.requireFollowing(message: UIMessage, expected: List<Uuid>?) {
         val index = messageNodes.indexOfFirst { it.currentMessage.id == message.id }
-        if (index < 0) throw MutationConflictException(context.getString(R.string.history_edit_changed))
+        if (index < 0) throw MutationConflictException(context.resources.getString(R.string.history_edit_changed))
         if (expected == null) return
         val following = messageNodes.getOrNull(index + 1)
         val answer = if (message.role == MessageRole.USER && following?.role == MessageRole.ASSISTANT &&
@@ -24245,7 +26266,7 @@ class ChatService(
     }
 
     private fun revisionUnavailable(): Nothing =
-        throw MutationConflictException(context.getString(R.string.agy_revision_unavailable))
+        throw MutationConflictException(context.resources.getString(R.string.agy_revision_unavailable))
 
     private suspend fun pruneAgyHistory(
         conversation: Conversation,
@@ -24653,12 +26674,15 @@ class ChatService(
         expectedDeletionImpact: String? = null,
         editedFrom: Uuid? = null,
     ): Conversation {
+        if (session.replyPlan != null || cliReplacements.containsKey(session)) {
+            throw ConversationBusyException(session.id.toString(), listOf(activePlanBusyReason(session)))
+        }
         val retained = if (deleted.isEmpty()) emptyList() else conversationRepo.retentionForReleasedFiles(
             original.id, original.localFileUrls() - changed.localFileUrls(), "message-delete",
         )
         val record = if (onDeletion != null) prepareDeletion(original, changed, deleted) else null
         suspend fun save(next: Conversation) = conversationRepo.commitMessageChange(
-            next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+            next.withoutInFlightTranslations(session).projectForPersistence(session),
             deletion = record?.first, undo = undo, deletedMessageIds = deleted,
             expectedDeletionImpact = expectedDeletionImpact, editedFrom = editedFrom,
             retainedFiles = retained, freezeUnwrittenSends = conflictsQueuedSends(original, next),
@@ -25049,6 +27073,9 @@ class ChatService(
         onSavedBranch: ((String) -> Unit)? = null,
     ) {
         if (textSlots == null && removedAttachmentSlots.isEmpty() && editedParts.isEmptyInputMessage()) return
+        sessions[conversationId]?.takeIf { it.replyPlan != null || cliReplacements.containsKey(it) }?.let { activeSession ->
+            throw ConversationBusyException(conversationId.toString(), listOf(activePlanBusyReason(activeSession)))
+        }
         if (sessions[conversationId]?.qubaguProgress?.value?.messageId == messageId) skipActiveQubaguRefine(conversationId)
         val currentConversation = getConversationFlow(conversationId).value
         fun requireSelection(chat: Conversation) {
@@ -25319,7 +27346,7 @@ class ChatService(
                     failure = e
                     if (e is CancellationException) throw e
                     if (cli?.agentId != CliAgent.AGY) session.messageQueue.pause()
-                    addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
+                    addError(e, conversationId, title = context.resources.getString(R.string.error_title_regenerate_message))
                 } finally {
                     restoreReplyAfterFailure(session, failure)
                 }
@@ -25816,7 +27843,7 @@ class ChatService(
                 withContext(NonCancellable) {
                     val commit = suspend {
                         conversationRepo.commitReplyChange(
-                            plan, prepared.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                            plan, prepared.projectForPersistence(session),
                             invalidatedAttachedIds = current.currentMessages.mapTo(hashSetOf()) { it.id } -
                                 target.currentMessages.mapTo(hashSetOf()) { it.id },
                         )
@@ -25911,7 +27938,9 @@ class ChatService(
         val targetId = expectedTargetId ?: initial.messages.getOrNull(selectIndex)?.id
             ?: throw BadRequestException("Invalid selectIndex")
         val switched = session.withPersistence {
-            if (cliReplacements.containsKey(session)) throw ConversationBusyException(conversationId.toString(), listOf("GENERATING"))
+            if (cliReplacements.containsKey(session) || session.replyPlan != null) {
+                throw ConversationBusyException(conversationId.toString(), listOf(activePlanBusyReason(session)))
+            }
             val targetNode = session.state.value.messageNodes.firstOrNull { it.id == nodeId }
                 ?: throw NotFoundException("Message node not found")
             val targetIndex = targetNode.messages.indexOfFirst { it.id == targetId }
@@ -25938,7 +27967,7 @@ class ChatService(
             withContext(NonCancellable) {
                 val saved = releaseWorkingCopy(latest, policy) {
                     conversationRepo.commitMessageChange(
-                        next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                        next.withoutInFlightTranslations(session).projectForPersistence(session),
                         invalidatedAttachedIds = setOf(fromId),
                         freezeUnwrittenSends = conflictsQueuedSends(latest, next),
                     )
@@ -26191,6 +28220,9 @@ class ChatService(
         expectedDeletionImpact: String? = null,
     ): Uuid? {
         val removed = mutableSetOf(messageId)
+        sessions[conversationId]?.takeIf { it.replyPlan != null || cliReplacements.containsKey(it) }?.let { activeSession ->
+            throw ConversationBusyException(conversationId.toString(), listOf(activePlanBusyReason(activeSession)))
+        }
         val flow = getConversationFlow(conversationId)
         flow.value.requireReplyPath(expectedReplyEpoch, expectedPathStamp)
         if (conversationRepo.messageDeletionImpact(conversationId, messageId)?.stamp != expectedDeletionImpact) {
@@ -26539,6 +28571,7 @@ class ChatService(
         try {
             session.withPersistence {
                 if (session.getJob() !== job || !session.stopped(job)) return@withPersistence
+                if (session.shouldDeferPersistStopped(job)) return@withPersistence
                 val current = session.state.value
                 val frozen = session.frozenReply(job)
                 val cli = current.cliSession
@@ -27617,6 +29650,277 @@ internal fun classifyCliStopReason(stopReason: String?): MessageStopReason? =
         else -> null
     }
 
+internal fun resolveNativeCliStopReason(agy: Boolean, result: AcpPromptResult): MessageStopReason? =
+    if (agy) {
+        val end = result.agyEnd
+        if (end != null) {
+            end.kind.toStopReason()
+        } else {
+            classifyCliStopReason(result.stopReason) ?: MessageStopReason.INCOMPLETE.takeIf {
+                !result.hasExplicitStopReason || result.stopReason != "end_turn" && result.stopReason != "cancelled"
+            }
+        }
+    } else {
+        classifyCliStopReason(result.stopReason)
+    }
+
+internal fun resolveAgyClosedStopReason(
+    existing: MessageStopReason?,
+    stopped: Boolean,
+    failure: Throwable?,
+): MessageStopReason? {
+    if (stopped) return existing
+    val classified = failure?.agyFailureStopReason()
+    return if (existing == null || existing == MessageStopReason.INCOMPLETE) {
+        classified ?: MessageStopReason.INCOMPLETE
+    } else {
+        existing
+    }
+}
+
+internal fun buildCompressionRejection(
+    e: CompressionSummaryTruncatedException,
+    getString: (Int) -> String,
+): CompressRejectedException {
+    val (code, messageRes) = when (e.stopReason) {
+        MessageStopReason.MAX_TOKENS -> CompressErrorCodes.SUMMARY_TRUNCATED to
+            R.string.chat_page_compress_summary_truncated
+        MessageStopReason.CONTENT_FILTER -> CompressErrorCodes.SUMMARY_BLOCKED to
+            R.string.chat_page_compress_summary_blocked
+        MessageStopReason.INCOMPLETE, MessageStopReason.STEP_LIMIT -> CompressErrorCodes.SUMMARY_INCOMPLETE to
+            R.string.chat_page_compress_summary_incomplete
+    }
+    return CompressRejectedException(code, getString(messageRes))
+}
+
+internal fun handleMidTurnCompressionError(
+    error: Exception,
+    tailReliable: Boolean,
+    mapTruncated: (CompressionSummaryTruncatedException) -> CompressRejectedException,
+    onReliableFailure: (Exception) -> Unit,
+) {
+    val mapped = if (error is CompressionSummaryTruncatedException) mapTruncated(error) else error
+    if (!tailReliable) throw mapped
+    onReliableFailure(mapped)
+}
+
+internal fun validateNativeCompactResult(
+    result: AcpPromptResult,
+    eventStatus: String?,
+    incompleteMessage: String,
+    mapTruncated: (CompressionSummaryTruncatedException) -> CompressRejectedException,
+) {
+    when (val stopReason = result.agyEnd?.kind?.toStopReason()) {
+        MessageStopReason.CONTENT_FILTER ->
+            throw mapTruncated(CompressionSummaryTruncatedException(stopReason, "content_filter"))
+        MessageStopReason.MAX_TOKENS ->
+            throw mapTruncated(CompressionSummaryTruncatedException(stopReason, "max_tokens"))
+        MessageStopReason.STEP_LIMIT ->
+            throw mapTruncated(CompressionSummaryTruncatedException(stopReason, "max_turn_requests"))
+        MessageStopReason.INCOMPLETE, null -> Unit
+    }
+    val nonComplete = !result.hasExplicitStopReason ||
+        (result.agyEnd?.let { it.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE } ?: (result.stopReason != "end_turn"))
+    if (nonComplete || eventStatus in setOf("failed", "cancelled")) {
+        throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, incompleteMessage)
+    }
+}
+
+private val AGY_SYSTEM_USER_INPUT_SOURCES = setOf("SYSTEM", "SYSTEM_SDK", "USER_IMPLICIT", "SYSTEM_IMPLICIT")
+
+internal suspend fun projectNativeCliTurnResultAndCheckHandoff(
+    agy: Boolean,
+    result: AcpPromptResult,
+    agent: CliAgent,
+    modelName: String?,
+    conversationId: Uuid,
+    modelSnapshot: ModelSnapshot,
+    contextLength: Int?,
+    contextUsed: Int?,
+    generationTimeMs: Long,
+    usageRecorder: UsageRecorder?,
+    workRun: WorkRun?,
+    publish: ((UIMessage) -> UIMessage) -> Unit,
+): Pair<TokenUsage?, MessageStopReason?> {
+    val tokenUsage = result.tokenUsage()
+    val stopReason = resolveNativeCliStopReason(agy, result)
+    if (tokenUsage != null || contextUsed != null) {
+        // The agent reports the whole turn at once; its context occupancy comes from usage_update.
+        publish {
+            it.copy(
+                modelSnapshot = modelSnapshot,
+                contextLength = contextLength,
+                generationTimeMs = generationTimeMs,
+                usage = tokenUsage ?: TokenUsage(),
+                lastUsage = contextUsed?.let { used -> TokenUsage(promptTokens = used, totalTokens = used) },
+                stepCount = 1,
+                usageComplete = tokenUsage != null,
+                stopReason = stopReason,
+            )
+        }
+    } else {
+        publish {
+            it.copy(
+                modelSnapshot = modelSnapshot,
+                contextLength = contextLength,
+                generationTimeMs = generationTimeMs,
+                stopReason = stopReason,
+            )
+        }
+    }
+    if (tokenUsage != null) {
+        withContext(NonCancellable) {
+            usageRecorder?.recordCliUsage(
+                agentId = agent.id,
+                agentName = agent.name,
+                modelName = modelName,
+                conversationId = conversationId,
+                usage = tokenUsage,
+            )
+        }
+    }
+    workRun?.checkAgy(result)
+    return tokenUsage to stopReason
+}
+
+internal fun stripAgyUserWrapper(raw: String): String {
+    if (raw.startsWith("<USER_REQUEST>\n")) {
+        val body = raw.removePrefix("<USER_REQUEST>\n")
+        val metaIdx = body.lastIndexOf("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>")
+        if (metaIdx >= 0) return body.substring(0, metaIdx)
+        if (body.endsWith("\n</USER_REQUEST>")) return body.removeSuffix("\n</USER_REQUEST>")
+        return body
+    }
+    if (raw.startsWith("<USER_REQUEST>")) {
+        val body = raw.removePrefix("<USER_REQUEST>")
+        val metaIdx = body.lastIndexOf("</USER_REQUEST>\n<ADDITIONAL_METADATA>")
+        if (metaIdx >= 0) return body.substring(0, metaIdx)
+        if (body.endsWith("</USER_REQUEST>")) return body.removeSuffix("</USER_REQUEST>")
+        return body
+    }
+    return raw
+}
+
+private fun JsonObject.hasTranscriptToolCalls(): Boolean {
+    fun JsonElement?.hasCalls(): Boolean = when (this) {
+        null, JsonNull -> false
+        is JsonArray -> isNotEmpty()
+        else -> true
+    }
+    val plannerResponse = obj("plannerResponse")
+    return this["tool_calls"].hasCalls() ||
+        this["toolCalls"].hasCalls() ||
+        plannerResponse?.get("toolCalls").hasCalls() ||
+        plannerResponse?.get("tool_calls").hasCalls()
+}
+
+internal fun matchesAgyUserStep(
+    step: JsonObject,
+    expectedText: String? = null,
+    expectedHash: String? = null,
+): Boolean {
+    if (step.str("type") != "USER_INPUT") return false
+    val raw = AgyProfileStore.extractTranscriptText(step)
+    val unwrapped = stripAgyUserWrapper(raw)
+    if (expectedText != null) {
+        if (expectedText.isEmpty()) return false
+        if (unwrapped == expectedText) return true
+        val stripped = expectedText.replace("\u200B", "").replace("\u2060", "")
+        if (stripped != expectedText && unwrapped == stripped) return true
+        return AgyGenerationEvidence.matchesClippedUserPrefix(raw, expectedText)
+    }
+    if (expectedHash != null) {
+        return CliPrompts.hash(unwrapped) == expectedHash
+    }
+    return false
+}
+
+internal suspend fun confirmedAgyQuote(
+    tail: AgyTail,
+    pending: AgyPendingTurn?,
+    linux: File?,
+): String? {
+    val candidate = tail.candidate ?: return null
+    val cursor = pending?.cursor ?: return null
+    val promptHash = pending.promptHash?.takeIf { it.isNotBlank() } ?: return null
+    if (linux == null || pending.media.isNotEmpty()) return null
+    return withContext(Dispatchers.IO) {
+        try {
+            val data = AgyProfileStore.cliDataDir(linux)
+            val steps = AgyProfileStore.transcriptSince(data, cursor, singleInput = false)?.steps
+                ?: return@withContext null
+            var userIndex = -1
+            var endIndex = steps.size
+            for (i in steps.indices) {
+                val step = steps[i]
+                val type = step.str("type")
+                if (userIndex < 0) {
+                    when (type) {
+                        "USER_INPUT" -> {
+                            if (step.str("source") != "USER_EXPLICIT" || step.str("status") != "DONE") {
+                                return@withContext null
+                            }
+                            if ("truncated_fields" in step) return@withContext null
+                            if (!matchesAgyUserStep(step, expectedHash = promptHash)) {
+                                return@withContext null
+                            }
+                            userIndex = i
+                        }
+                        "PLANNER_RESPONSE", "ERROR_MESSAGE", "GENERIC" -> return@withContext null
+                    }
+                } else if (type == "USER_INPUT") {
+                    val src = step.str("source")
+                    when {
+                        src == "USER_EXPLICIT" -> {
+                            endIndex = i
+                            break
+                        }
+                        src in AGY_SYSTEM_USER_INPUT_SOURCES -> Unit
+                        else -> return@withContext null
+                    }
+                }
+            }
+            if (userIndex < 0) return@withContext null
+            val turnSteps = steps.subList(userIndex, endIndex)
+            val last = turnSteps.lastOrNull() ?: return@withContext null
+            if (last.str("type") != "PLANNER_RESPONSE" ||
+                last.str("source") != "MODEL" ||
+                last.str("status") != "DONE" ||
+                last.hasTranscriptToolCalls() ||
+                "truncated_fields" in last
+            ) return@withContext null
+            fun matchesCandidate(text: String?): Boolean =
+                text != null && (text == candidate || (tail.stripped.isNotEmpty() && text == tail.stripped + candidate))
+            val content = last.str("content") ?: return@withContext null
+            if (!matchesCandidate(content)) return@withContext null
+            val occurrences = turnSteps.count { step ->
+                step.str("type") != "USER_INPUT" && matchesCandidate(step.str("content"))
+            }
+            if (occurrences != 1) return@withContext null
+            CliPrompts.hash(content)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+internal fun Conversation.projectForPersistence(
+    session: ConversationSession?,
+    preferredSelectId: Uuid? = null,
+    dropEmptyTransientEvenIfFinished: Boolean = false,
+): Conversation {
+    val (provisionalReplyId, deferStoppedReplyId) = session?.managedAgyProjectionIds() ?: (null to null)
+    return projectForPersistence(
+        transientReplyId = session?.replyMessageId?.value,
+        preferredSelectId = preferredSelectId,
+        dropEmptyTransientEvenIfFinished = dropEmptyTransientEvenIfFinished,
+        provisionalReplyId = provisionalReplyId,
+        deferStoppedReplyId = deferStoppedReplyId,
+    )
+}
+
 /**
  * 持久化出口无副作用投影：剥离带显式 `image_stage` 临时标记的预览图，
  * 绝不碰无标记裸 `data:`（完整保留 `ConversationRepository.conversationToConversationEntity`
@@ -27632,6 +29936,8 @@ internal fun Conversation.projectForPersistence(
     transientReplyId: Uuid? = null,
     preferredSelectId: Uuid? = null,
     dropEmptyTransientEvenIfFinished: Boolean = false,
+    provisionalReplyId: Uuid? = null,
+    deferStoppedReplyId: Uuid? = null,
 ): Conversation {
     var anyChanged = false
     val projectedNodes = ArrayList<MessageNode>(messageNodes.size)
@@ -27657,7 +29963,20 @@ internal fun Conversation.projectForPersistence(
                 if (i < newSelectIndex) newSelectIndex--
                 continue
             }
-            keptMessages.add(cleaned)
+            val projectedMessage = when {
+                deferStoppedReplyId != null && cleaned.id == deferStoppedReplyId && cleaned.stopped != null -> {
+                    cleaned.copy(
+                        stopped = null,
+                        stopReason = cleaned.stopReason ?: MessageStopReason.INCOMPLETE,
+                    )
+                }
+                provisionalReplyId != null && cleaned.id == provisionalReplyId && cleaned.stopReason == null -> {
+                    cleaned.copy(stopReason = MessageStopReason.INCOMPLETE)
+                }
+                else -> cleaned
+            }
+            if (projectedMessage !== cleaned) nodeChanged = true
+            keptMessages.add(projectedMessage)
         }
         if (keptMessages.isEmpty()) {
             anyChanged = true

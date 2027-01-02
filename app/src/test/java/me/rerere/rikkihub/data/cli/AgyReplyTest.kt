@@ -131,4 +131,23 @@ class AgyReplyTest {
         assertEquals("例子 <rk-title>标题</rk-title> 结尾",
             UIMessage.assistant("例子 <rk-title>标题</rk-title> 结尾").agyNotificationPreview())
     }
+
+    @Test fun contentSafetyWarningAndExplicitAgyEndFollowUnifiedDeliveryRules() {
+        val safety = UIMessage.assistant("\n$AGY_CONTENT_SAFETY_ERROR.\n")
+        assertEquals(AgyDelivery.INTERNAL_ERROR, safety.agyDelivery(ended))
+        assertNull(safety.agyNotificationPreview())
+        assertEquals(AgyDelivery.ANSWER, safety.agyDelivery(ended, verifiedModelText = true))
+        assertEquals(AGY_CONTENT_SAFETY_ERROR.take(50), safety.agyNotificationPreview(verifiedModelText = true))
+
+        // Online agyEnd dispatches BEFORE stopReason check
+        val blocked = UIMessage.assistant("先前部分正文").copy(stopReason = MessageStopReason.CONTENT_FILTER)
+        assertEquals(
+            AgyDelivery.INTERNAL_ERROR,
+            blocked.agyDelivery(ended.copy(agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.CONTENT_FILTER))),
+        )
+        assertEquals(
+            AgyDelivery.INCOMPLETE,
+            blocked.agyDelivery(ended.copy(agyEnd = AcpPromptResult.AgyEnd(AcpPromptResult.AgyEnd.Kind.COMPLETE))),
+        )
+    }
 }

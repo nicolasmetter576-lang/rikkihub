@@ -36,12 +36,15 @@ import me.rerere.rikkihub.data.ai.wrapOrSelf
 import me.rerere.rikkihub.data.cli.AcpException
 import me.rerere.rikkihub.data.cli.AgyDraftSlice
 import me.rerere.rikkihub.data.cli.AgyProviderAttempt
+import me.rerere.rikkihub.data.cli.CliContentSafetyException
+import me.rerere.rikkihub.data.cli.CliContextBudgetException
 import me.rerere.rikkihub.data.cli.CliHandoffException
 import me.rerere.rikkihub.data.cli.CliImageException
 import me.rerere.rikkihub.data.cli.CliInputTooLargeException
 import me.rerere.rikkihub.data.cli.CliOutputTruncatedException
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.CliSourceException
+import me.rerere.rikkihub.data.cli.CliStepLimitException
 import me.rerere.rikkihub.data.cli.CliToolsUnavailableException
 import me.rerere.rikkihub.data.cli.isAgyInputBudgetError
 import me.rerere.rikkihub.data.cli.isAgyOutputLimitError
@@ -963,6 +966,34 @@ object DistillGeneration {
     ): DistillGenerationOutcome {
         val stopReason = classifyProviderFinishReason(finishReasonRaw)
 
+        fun filtered() = DistillGenerationOutcome(
+            status = if (visibleText.isNotBlank()) DistillJobStatus.PARTIAL else DistillJobStatus.FAILED,
+            visibleText = visibleText,
+            finishReasonRaw = finishReasonRaw,
+            stopReason = MessageStopReason.CONTENT_FILTER,
+            outputConfirmed = false,
+            usage = usage,
+            receipt = receipt,
+            notices = notices,
+            transport = transport,
+            errorCode = DistillErrorCodes.CONTENT_FILTERED,
+            canRetryNonStream = false,
+        )
+
+        fun stepLimit() = DistillGenerationOutcome(
+            status = if (visibleText.isNotBlank()) DistillJobStatus.PARTIAL else DistillJobStatus.FAILED,
+            visibleText = visibleText,
+            finishReasonRaw = finishReasonRaw,
+            stopReason = MessageStopReason.STEP_LIMIT,
+            outputConfirmed = false,
+            usage = usage,
+            receipt = receipt,
+            notices = notices,
+            transport = transport,
+            errorCode = if (visibleText.isNotBlank()) null else DistillErrorCodes.STEP_LIMIT_REACHED,
+            canRetryNonStream = false,
+        )
+
         // 1. Explicit error thrown by provider or transport.
         if (error != null) {
             val classified = classifyError(
@@ -972,6 +1003,8 @@ object DistillGeneration {
                 hasPartialText = visibleText.isNotBlank(),
                 exchange = exchange,
             )
+            if (classified.errorCode == DistillErrorCodes.CONTENT_FILTERED) return filtered()
+            if (classified.errorCode == DistillErrorCodes.STEP_LIMIT_REACHED) return stepLimit()
             val status = when {
                 classified.isTruncation -> DistillJobStatus.TRUNCATED
                 classified.isUnconfirmed -> DistillJobStatus.NEEDS_VERIFICATION
@@ -1025,31 +1058,9 @@ object DistillGeneration {
                 errorCode = DistillErrorCodes.OUTPUT_TRUNCATED,
             )
 
-            MessageStopReason.CONTENT_FILTER -> return DistillGenerationOutcome(
-                status = if (visibleText.isNotBlank()) DistillJobStatus.PARTIAL else DistillJobStatus.FAILED,
-                visibleText = visibleText,
-                finishReasonRaw = finishReasonRaw,
-                stopReason = MessageStopReason.CONTENT_FILTER,
-                outputConfirmed = false,
-                usage = usage,
-                receipt = receipt,
-                notices = notices,
-                transport = transport,
-                errorCode = DistillErrorCodes.CONTENT_FILTERED,
-            )
+            MessageStopReason.CONTENT_FILTER -> return filtered()
 
-            MessageStopReason.STEP_LIMIT -> return DistillGenerationOutcome(
-                status = if (visibleText.isNotBlank()) DistillJobStatus.PARTIAL else DistillJobStatus.FAILED,
-                visibleText = visibleText,
-                finishReasonRaw = finishReasonRaw,
-                stopReason = MessageStopReason.STEP_LIMIT,
-                outputConfirmed = false,
-                usage = usage,
-                receipt = receipt,
-                notices = notices,
-                transport = transport,
-                errorCode = if (visibleText.isNotBlank()) null else DistillErrorCodes.STEP_LIMIT_REACHED,
-            )
+            MessageStopReason.STEP_LIMIT -> return stepLimit()
 
             MessageStopReason.INCOMPLETE -> return DistillGenerationOutcome(
                 status = if (visibleText.isNotBlank()) DistillJobStatus.PARTIAL else DistillJobStatus.FAILED,
@@ -1151,12 +1162,23 @@ object DistillGeneration {
     ): DistillClassifiedError {
         val chain = generateSequence(error) { it.cause }.take(8).toList()
 
-        // Output truncation via AGY CLI.
-        if (chain.any { it is CliOutputTruncatedException }) {
-            return DistillClassifiedError(
-                errorCode = DistillErrorCodes.OUTPUT_TRUNCATED,
-                isTruncation = true,
-            )
+        // Specific AGY CLI terminal failure subclasses (before generic context length / CliSourceException).
+        for (item in chain) {
+            when (item) {
+                is CliContentSafetyException -> return DistillClassifiedError(
+                    errorCode = DistillErrorCodes.CONTENT_FILTERED,
+                )
+                is CliOutputTruncatedException -> return DistillClassifiedError(
+                    errorCode = DistillErrorCodes.OUTPUT_TRUNCATED,
+                    isTruncation = true,
+                )
+                is CliStepLimitException -> return DistillClassifiedError(
+                    errorCode = DistillErrorCodes.STEP_LIMIT_REACHED,
+                )
+                is CliContextBudgetException -> return DistillClassifiedError(
+                    errorCode = DistillErrorCodes.CONTEXT_BUDGET_EXCEEDED,
+                )
+            }
         }
 
         // Spend guard block.

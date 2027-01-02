@@ -234,12 +234,13 @@ class AcpLocalBridge(
         val turn = activeTurn
         val expected = currentCoroutineContext()[FreehandPrompt]
         if (expected != null) check(turn.prompt === expected) { FREEHAND_CHECK_FAILED }
-        if (result.stopReason == "end_turn") {
+        val endOk = result.agyEnd == null || result.agyEnd.kind == AcpPromptResult.AgyEnd.Kind.COMPLETE
+        if (result.stopReason == "end_turn" && endOk) {
             turn.prompt?.confirm(result.takeIf { turn.job.isActive && turn.calls.isEmpty() && turn.issued.isEmpty() })
         } else turn.prompt?.revoke()
         val finished = turn.finish(result)
         // A rejected permission can end the prompt directly, without another inference or Stop hook.
-        if (finished.hasExplicitStopReason && finished.stopReason == "end_turn" &&
+        if (finished.hasExplicitStopReason && finished.stopReason == "end_turn" && endOk &&
             !finished.parked && !finished.handoffUncertain && turn === activeTurn && turn.job.isActive &&
             turn.calls.isEmpty() && turn.issued.isEmpty() && turn.nativeCalls.values.any { call ->
                 synchronized(call) { call.state == NativeCall.State.PAUSED }
@@ -918,7 +919,7 @@ class AcpLocalBridge(
                         if (matchesTurn()) context.onNativeTool?.invoke(ctx, payload)
                     } finally {
                         context.afterNativeTool?.invoke(payload)
-                        val ok = payload.str("error") == "" && (native != "run_command" || commandExited(payload))
+                        val ok = !payload["error"].isPresentAgyError() && (native != "run_command" || commandExited(payload))
                         work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
                     }
                 }

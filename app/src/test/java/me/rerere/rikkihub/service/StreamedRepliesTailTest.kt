@@ -395,4 +395,90 @@ class StreamedRepliesTailTest {
             // Expected.
         }
     }
+
+    @Test
+    fun `late predecessor or successor frames and selection switches are rejected while multi-version tail stays unshared`() {
+        val u1 = userMsg("q1")
+        val nextUser = userMsg("q2")
+        val a1 = assistantMsg("attempt-1")
+        val a2 = assistantMsg("attempt-2")
+        val a3 = assistantMsg("attempt-3")
+        val slotNode = MessageNode(id = Uuid.random(), messages = listOf(a1), selectIndex = 0)
+        val initial = Conversation(
+            assistantId = Uuid.random(),
+            messageNodes = listOf(u1.toMessageNode(), slotNode),
+        ).shareSingleReplyTail(slotNode.id, a1.id)
+        assertNotNull("single-version tail starts shared", initial.replyHistory)
+
+        val replies = StreamedReplies(listOf(u1), setOf(u1.id), insertBefore = null)
+
+        // Forward replacement a1 -> a2 produces a multi-version tail that must NOT share ReplyNodes.
+        val (afterA2, pickedA2) = replies.update(initial, listOf(a2), slotNode.id, a1.id, isReplacement = true)
+        assertEquals(a2.id, pickedA2?.id)
+        assertNull("multi-version tail must not use ReplyNodes fast path", afterA2.replyHistory)
+        assertEquals(listOf(a1.id, a2.id), afterA2.messageNodes.last().messages.map { it.id })
+        assertEquals(1, afterA2.messageNodes.last().selectIndex)
+
+        // Subsequent same-ID update on a2 preserves a1 intact and stays unshared.
+        val a2Updated = a2.copy(parts = listOf(UIMessagePart.Text("attempt-2-more")))
+        val (afterA2More, pickedA2More) = replies.update(afterA2, listOf(a2Updated), slotNode.id, a2.id, isReplacement = false)
+        assertEquals("attempt-2-more", pickedA2More?.toText())
+        assertNull(afterA2More.replyHistory)
+        assertEquals("attempt-1", afterA2More.messageNodes.last().messages[0].toText())
+        assertEquals("attempt-2-more", afterA2More.messageNodes.last().messages[1].toText())
+
+        // Late a1 frame while a2 is selected is rejected both as same-ID and replacement.
+        val (lateA1Same, pickedLateA1Same) = replies.update(
+            afterA2More,
+            listOf(a1.copy(parts = listOf(UIMessagePart.Text("late-a1")))),
+            slotNode.id,
+            a2.id,
+            isReplacement = false,
+        )
+        assertSame(afterA2More, lateA1Same)
+        assertNull(pickedLateA1Same)
+        val (lateA1Rep, pickedLateA1Rep) = replies.update(
+            afterA2More,
+            listOf(a1.copy(parts = listOf(UIMessagePart.Text("late-a1")))),
+            slotNode.id,
+            a2.id,
+            isReplacement = true,
+        )
+        assertSame(afterA2More, lateA1Rep)
+        assertNull(pickedLateA1Rep)
+
+        // User switches selection back to a1: incoming a2 update expecting a2 is rejected without changing selection.
+        val switchedToA1 = afterA2More.copy(
+            messageNodes = afterA2More.messageNodes.dropLast(1) + afterA2More.messageNodes.last().copy(selectIndex = 0),
+        )
+        val (afterSwitchUpdate, pickedAfterSwitch) = replies.update(
+            switchedToA1,
+            listOf(a2.copy(parts = listOf(UIMessagePart.Text("stale-after-switch")))),
+            slotNode.id,
+            a2.id,
+            isReplacement = false,
+        )
+        assertSame(switchedToA1, afterSwitchUpdate)
+        assertNull(pickedAfterSwitch)
+        assertEquals(0, afterSwitchUpdate.messageNodes.last().selectIndex)
+
+        // Forward replacement a2 -> a3 inside a middle slot bounded by insertBefore preserves trailing nodes.
+        val nextUserNode = nextUser.toMessageNode()
+        val bounded = Conversation(
+            assistantId = Uuid.random(),
+            messageNodes = listOf(u1.toMessageNode(), afterA2More.messageNodes.last(), nextUserNode),
+        )
+        val boundedReplies = StreamedReplies(listOf(u1), setOf(u1.id), insertBefore = nextUserNode.id)
+        val (afterA3, pickedA3) = boundedReplies.update(bounded, listOf(a3), slotNode.id, a2.id, isReplacement = true)
+        assertEquals(a3.id, pickedA3?.id)
+        assertEquals(3, afterA3.messageNodes.size)
+        assertEquals(nextUserNode.id, afterA3.messageNodes.last().id)
+        assertEquals(listOf(a1.id, a2.id, a3.id), afterA3.messageNodes[1].messages.map { it.id })
+        assertEquals(2, afterA3.messageNodes[1].selectIndex)
+
+        // Late a2 frame after a3 is selected is rejected.
+        val (lateA2, pickedLateA2) = boundedReplies.update(afterA3, listOf(a2), slotNode.id, a3.id, isReplacement = true)
+        assertSame(afterA3, lateA2)
+        assertNull(pickedLateA2)
+    }
 }

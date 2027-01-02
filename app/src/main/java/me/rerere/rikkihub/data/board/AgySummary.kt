@@ -5,16 +5,17 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.sum
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.CompressionRequestLimitException
 import me.rerere.rikkihub.data.ai.CompressionRunResult
+import me.rerere.rikkihub.data.ai.CompressionSummaryTruncatedException
 import me.rerere.rikkihub.data.ai.CompressionTimeoutException
 import me.rerere.rikkihub.data.ai.CompressionToolCallException
 import me.rerere.rikkihub.data.ai.UsageRecorder
@@ -24,6 +25,11 @@ import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
 import me.rerere.rikkihub.data.ai.prompts.builtInCompressStructure
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.hasVisibleAgyText
+import me.rerere.rikkihub.data.cli.isAgyErrorCandidate
+import me.rerere.rikkihub.data.cli.obj
+import me.rerere.rikkihub.data.cli.str
+import me.rerere.rikkihub.data.cli.toStopReason
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
@@ -138,7 +144,12 @@ internal class AgySummary(
             if (currentTarget(conversation) != target) {
                 throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, status.accessChanged)
             }
-            val transcript = AcpParts.Transcript()
+            val transcriptLock = Any()
+            var transcript = AcpParts.Transcript()
+            var lastTextId: String? = null
+            var pendingTextId: String? = null
+            val pendingText = StringBuilder()
+            val pendingEvents = mutableListOf<kotlinx.serialization.json.JsonObject>()
             val attemptedTool = AtomicBoolean()
             val (result, model) = withTimeoutOrNull(timeout * 1000L) {
                 host.isolatedTurn(
@@ -158,9 +169,45 @@ internal class AgySummary(
                     },
                     onPermission = { attemptedTool.set(true) },
                 ) { event ->
-                    when ((event["sessionUpdate"] as? JsonPrimitive)?.content) {
+                    when (event.str("sessionUpdate")) {
                         "tool_call", "tool_call_update", "plan" -> attemptedTool.set(true)
-                        else -> synchronized(transcript) { transcript.ingest(event) }
+                        "agent_message_chunk" -> synchronized(transcriptLock) {
+                            val content = event.obj("content")
+                            if (content?.str("type") == "text") {
+                                val text = content.str("text").orEmpty()
+                                val messageId = event.str("messageId")?.takeIf { it.isNotEmpty() }
+                                if (messageId != null && lastTextId != null && messageId != lastTextId) {
+                                    if (pendingTextId != messageId) {
+                                        pendingTextId = messageId
+                                        pendingText.clear()
+                                        pendingEvents.clear()
+                                    }
+                                    pendingText.append(text)
+                                    pendingEvents.add(event)
+                                    if (pendingText.toString().hasVisibleAgyText()) {
+                                        transcript = AcpParts.Transcript()
+                                        pendingEvents.forEach(transcript::ingest)
+                                        lastTextId = messageId
+                                        pendingTextId = null
+                                        pendingText.clear()
+                                        pendingEvents.clear()
+                                    }
+                                    return@synchronized
+                                }
+                                pendingTextId = null
+                                pendingText.clear()
+                                pendingEvents.clear()
+                                transcript.ingest(event)
+                                if (messageId != null && lastTextId == null &&
+                                    (text.hasVisibleAgyText() || transcript.snapshot().toText().hasVisibleAgyText())
+                                ) {
+                                    lastTextId = messageId
+                                }
+                                return@synchronized
+                            }
+                            transcript.ingest(event)
+                        }
+                        else -> synchronized(transcriptLock) { transcript.ingest(event) }
                     }
                 }
             } ?: throw CompressionTimeoutException(timeout)
@@ -184,8 +231,19 @@ internal class AgySummary(
             if (selectedModel != model.modelId) {
                 throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, status.summaryOptions)
             }
-            val response = synchronized(transcript) { transcript.snapshot() }
-            if (!completedAgyTurn(result, response)) {
+            when (val stopReason = result.agyEnd?.kind?.toStopReason()) {
+                MessageStopReason.CONTENT_FILTER ->
+                    throw CompressionSummaryTruncatedException(stopReason, "content_filter")
+                MessageStopReason.MAX_TOKENS ->
+                    throw CompressionSummaryTruncatedException(stopReason, "max_tokens")
+                MessageStopReason.STEP_LIMIT ->
+                    throw CompressionSummaryTruncatedException(stopReason, "max_turn_requests")
+                MessageStopReason.INCOMPLETE, null -> Unit
+            }
+            val response = synchronized(transcriptLock) { transcript.snapshot() }
+            if (!completedAgyTurn(result, response) ||
+                (result.agyEnd?.verifiedQuote != true && response.toText().isAgyErrorCandidate())
+            ) {
                 throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, status.summaryIncomplete)
             }
             summary = response.compressionSummaryOrNull()?.takeIf { it.isNotBlank() }

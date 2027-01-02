@@ -142,7 +142,9 @@ import me.rerere.rikkihub.data.cli.AgyDispatch
 import me.rerere.rikkihub.data.cli.AgySpecialistCalls
 import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.cliRequestModel
+import me.rerere.rikkihub.data.cli.hasVisibleAgyText
 import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.cli.withAgyFacts
@@ -2053,6 +2055,9 @@ class CompanionEngine(
                                 blocks.addAll(encoded)
                             }
                             val finalText = StringBuilder()
+                            var lastTextId: String? = null
+                            var pendingTextId: String? = null
+                            val pendingText = StringBuilder()
                             tools.requireCurrent()
                             val priorInput = session.channel.cliInput
                             val priorNotices = session.channel.cliNotices
@@ -2067,9 +2072,39 @@ class CompanionEngine(
                                         val next = AcpParts.fold(message, event)
                                         // A late tool result can replace an earlier card in place.
                                         when (event.str("sessionUpdate")) {
-                                            "tool_call", "tool_call_update" -> if (next.parts !== message.parts) finalText.clear()
+                                            "tool_call", "tool_call_update" -> if (next.parts !== message.parts) {
+                                                finalText.clear()
+                                                lastTextId = null
+                                                pendingTextId = null
+                                                pendingText.clear()
+                                            }
                                             "agent_message_chunk" -> event.obj("content")?.takeIf { it.str("type") == "text" }
-                                                ?.str("text")?.let(finalText::append)
+                                                ?.str("text")?.let { chunk ->
+                                                    val messageId = event.str("messageId")?.takeIf { it.isNotEmpty() }
+                                                    if (messageId != null && lastTextId != null && messageId != lastTextId) {
+                                                        if (pendingTextId != messageId) {
+                                                            pendingTextId = messageId
+                                                            pendingText.clear()
+                                                        }
+                                                        pendingText.append(chunk)
+                                                        if (pendingText.toString().hasVisibleAgyText()) {
+                                                            finalText.clear()
+                                                            finalText.append(pendingText)
+                                                            lastTextId = messageId
+                                                            pendingTextId = null
+                                                            pendingText.clear()
+                                                        }
+                                                    } else {
+                                                        pendingTextId = null
+                                                        pendingText.clear()
+                                                        finalText.append(chunk)
+                                                        if (messageId != null && lastTextId == null &&
+                                                            finalText.toString().hasVisibleAgyText()
+                                                        ) {
+                                                            lastTextId = messageId
+                                                        }
+                                                    }
+                                                }
                                         }
                                         next
                                     }
@@ -2102,18 +2137,23 @@ class CompanionEngine(
                             ContextJournal.usage(conversationId, "companion", session.channel.lastPromptUsed,
                                 runtime.contextTokens, currentModel, threshold = session.channel.agent.compactThreshold(runtime.contextTokens))
                             result.tokenUsage()?.let { usage ->
-                                usageRecorder?.recordCliUsage(
-                                    agentId = target.agent.id,
-                                    agentName = target.agent.name,
-                                    modelName = currentModel,
-                                    conversationId = conversationId,
-                                    usage = usage,
-                                    source = UsageSource.BOARD,
-                                    assistantId = assistantId,
-                                )
+                                withContext(NonCancellable) {
+                                    usageRecorder?.recordCliUsage(
+                                        agentId = target.agent.id,
+                                        agentName = target.agent.name,
+                                        modelName = currentModel,
+                                        conversationId = conversationId,
+                                        usage = usage,
+                                        source = UsageSource.BOARD,
+                                        assistantId = assistantId,
+                                    )
+                                }
                             }
                             if (result.stopReason == "cancelled") throw CancellationException(STOPPED_CALL)
                             work?.checkAgy(result)
+                            if (result.agyEnd != null && result.agyEnd.kind != AcpPromptResult.AgyEnd.Kind.COMPLETE) {
+                                throw IncompleteAgyReply(collaborationStatus.agyIncomplete)
+                            }
                             if (result.cliNotices.any { it.kind == "budget_error" }) throw IncompleteAgyReply(collaborationStatus.agyIncomplete)
                             if (result.parked) {
                                 tools.requireCurrent()
@@ -2131,7 +2171,7 @@ class CompanionEngine(
                                         throw IncompleteAgyReply(collaborationStatus.agyIncomplete)
                                     }
                                     if (index != prompts.lastIndex || prompt.commandCandidate ||
-                                        tail.isEmpty() || !snapshot.hasOnlyReadFailures(session.serverName, exposed, available)
+                                        tail.isEmpty() || !snapshot.hasOnlyReadFailures(session.serverName, exposed, available, result.agyEnd)
                                     ) {
                                         val problem = if (snapshot.getTools().any { AcpParts.status(it) == "failed" }) {
                                             collaborationStatus.toolProblem
@@ -2200,9 +2240,10 @@ class CompanionEngine(
         server: String,
         exposed: Map<String, BridgeTool>,
         available: List<Tool>,
+        end: AcpPromptResult.AgyEnd? = null,
     ): Boolean {
         var failed = false
-        val terminal = hasTerminalAgyReply { tool ->
+        val terminal = hasTerminalAgyReply(end) { tool ->
             when (AcpParts.status(tool)) {
                 "failed" -> failed = true
                 "completed" -> Unit

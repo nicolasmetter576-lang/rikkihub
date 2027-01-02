@@ -38,12 +38,12 @@ class ChatGenerationForegroundService : Service() {
         const val NOTIFICATION_ID = 2002
 
         fun acquire(context: Context, generationId: Uuid, conversationId: Uuid): Boolean {
-            val intent = Intent(context, ChatGenerationForegroundService::class.java).apply {
-                action = ACTION_ACQUIRE
-                putExtra(EXTRA_GENERATION_ID, generationId.toString())
-                putExtra(EXTRA_CONVERSATION_ID, conversationId.toString())
-            }
             return runCatching {
+                val intent = Intent(context, ChatGenerationForegroundService::class.java).apply {
+                    action = ACTION_ACQUIRE
+                    putExtra(EXTRA_GENERATION_ID, generationId.toString())
+                    putExtra(EXTRA_CONVERSATION_ID, conversationId.toString())
+                }
                 ContextCompat.startForegroundService(context, intent)
                 true
             }.onFailure {
@@ -52,11 +52,11 @@ class ChatGenerationForegroundService : Service() {
         }
 
         fun release(context: Context, generationId: Uuid) {
-            val intent = Intent(context, ChatGenerationForegroundService::class.java).apply {
-                action = ACTION_RELEASE
-                putExtra(EXTRA_GENERATION_ID, generationId.toString())
-            }
             runCatching {
+                val intent = Intent(context, ChatGenerationForegroundService::class.java).apply {
+                    action = ACTION_RELEASE
+                    putExtra(EXTRA_GENERATION_ID, generationId.toString())
+                }
                 context.startService(intent)
             }.onFailure {
                 Log.e(TAG, "Unable to release chat generation foreground service", it)

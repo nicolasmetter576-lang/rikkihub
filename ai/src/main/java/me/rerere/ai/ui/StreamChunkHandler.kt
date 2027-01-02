@@ -142,6 +142,39 @@ class StreamChunkHandler(private val model: Model? = null) {
     }
 
     /**
+     * 清理当前版本的临时缓冲、part 索引与双 ID 协议键，保留请求级 [usageAccumulator]。
+     */
+    private fun clearVersionBuffers() {
+        dirtySlotByPartIndex.clear()
+        textPartIndexes.clear()
+        reasoningPartIndexes.clear()
+        imagePartIndexes.clear()
+        endedImagePartIndexes.clear()
+        toolCallPartIndexes.clear()
+        serverToolPartIndexes.clear()
+        textBuffers.clear()
+        reasoningBuffers.clear()
+        imageBuffers.clear()
+        toolInputBuffers.clear()
+        toolNameBuffers.clear()
+        serverToolInputBuffers.clear()
+        strictToolStreamKeys.clear()
+        toolCallEndedKeys.clear()
+    }
+
+    /**
+     * 切换到同请求的新版本基线（如内部重试换版），清空旧版本缓冲与索引，
+     * 同时完整保留当前请求的 [usageAccumulator] 快照及其字段存在性。
+     */
+    internal fun restartVersion(base: UIMessage): List<UIMessage> {
+        clearVersionBuffers()
+        assistantBase = null
+        lastSnapshotList = null
+        resyncIfNeeded(listOf(base.copy(usage = usageAccumulator.snapshot)))
+        return snapshot()
+    }
+
+    /**
      * 将当前脏缓冲物化并返回不可变的消息列表快照（对 parts 与 annotations 做防御浅拷贝）。
      */
     fun snapshot(): List<UIMessage> {
@@ -778,27 +811,13 @@ class StreamChunkHandler(private val model: Model? = null) {
             }
 
             is StreamChunk.Reset -> {
-                dirtySlotByPartIndex.clear()
+                clearVersionBuffers()
                 while (workingParts.size > basePartCount) {
                     workingParts.removeAt(workingParts.lastIndex)
                 }
                 while (workingAnnotations.size > baseAnnotationCount) {
                     workingAnnotations.removeAt(workingAnnotations.lastIndex)
                 }
-                textPartIndexes.clear()
-                reasoningPartIndexes.clear()
-                imagePartIndexes.clear()
-                endedImagePartIndexes.clear()
-                toolCallPartIndexes.clear()
-                serverToolPartIndexes.clear()
-                textBuffers.clear()
-                reasoningBuffers.clear()
-                imageBuffers.clear()
-                toolInputBuffers.clear()
-                toolNameBuffers.clear()
-                serverToolInputBuffers.clear()
-                strictToolStreamKeys.clear()
-                toolCallEndedKeys.clear()
             }
 
             is StreamChunk.Finish -> {
@@ -814,20 +833,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                     finishedAt = finishInstant.toLocalDateTime(TimeZone.currentSystemDefault()),
                 )
                 // Finish 同时结束尚未显式结束的 reasoning，并释放本次响应流的索引状态。
-                textPartIndexes.clear()
-                reasoningPartIndexes.clear()
-                imagePartIndexes.clear()
-                endedImagePartIndexes.clear()
-                toolCallPartIndexes.clear()
-                serverToolPartIndexes.clear()
-                textBuffers.clear()
-                reasoningBuffers.clear()
-                imageBuffers.clear()
-                toolInputBuffers.clear()
-                toolNameBuffers.clear()
-                serverToolInputBuffers.clear()
-                strictToolStreamKeys.clear()
-                toolCallEndedKeys.clear()
+                clearVersionBuffers()
             }
         }
     }

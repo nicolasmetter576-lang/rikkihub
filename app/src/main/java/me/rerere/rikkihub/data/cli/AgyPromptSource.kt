@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.service.ContextJournal
@@ -39,8 +40,32 @@ internal class AgyPromptSource(
     private val conversationId: Uuid?,
     private val allowGlobalArchive: Boolean = false,
     private val transientChannel: TransientChannel? = null,
+    private val currentArchiveEpoch: () -> Long? = {
+        when {
+            conversationId != null -> ContextJournal.archiveEpoch(conversationId)
+            allowGlobalArchive -> ContextJournal.globalArchiveEpoch()
+            else -> null
+        }
+    },
+    private val inspectDelivery: (
+        scratch: File,
+        root: File,
+        dataDir: File,
+        sessionId: String,
+        after: Int,
+        expected: String,
+        trace: List<JsonObject>?,
+        allowMissingConversationId: Boolean,
+        media: List<String>,
+        active: () -> Boolean,
+    ) -> AgyGenerationEvidence.Scan? = { s, r, d, sid, after, exp, tr, allowMissing, m, active ->
+        AgyArchive.inspectDelivery(s, r, d, sid, after, exp, tr, allowMissing, m, active)
+    },
 ) : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<AgyPromptSource>
+    companion object Key : CoroutineContext.Key<AgyPromptSource> {
+        private val SYSTEM_USER_INPUT_SOURCES = setOf("SYSTEM", "SYSTEM_SDK", "USER_IMPLICIT", "SYSTEM_IMPLICIT")
+        private val TERMINAL_STEP_STATUSES = setOf("DONE", "ERROR", "INVALID")
+    }
 
     /** Verified ownership of one transient provider channel inside its active lease window. */
     internal class TransientChannel internal constructor(
@@ -66,13 +91,9 @@ internal class AgyPromptSource(
     // Transient $sid.db inspection requires active local archive authorization for this turn,
     // without persisting archive records into journal.db. Recording off or revocation stops reads
     // immediately while normal protocol execution and viewable originals remain unaffected.
-    private val epoch: Long? = when {
-        conversationId != null -> ContextJournal.archiveEpoch(conversationId)
-        allowGlobalArchive -> ContextJournal.globalArchiveEpoch()
-        else -> null
-    }
+    private val epoch: Long? = currentArchiveEpoch()
     @Volatile private var boundary: AgyProfileStore.Companion.TranscriptCursor? = null
-    private var transientVerified: Boolean = false
+    @Volatile private var transientVerified: Boolean = false
     private var initialWrite = true
     private val reader = Mutex()
     private var observedBoundary: AgyProfileStore.Companion.TranscriptCursor? = null
@@ -81,12 +102,54 @@ internal class AgyPromptSource(
 
     private fun authorized(): Boolean {
         val granted = epoch ?: return false
-        val current = when {
-            conversationId != null -> ContextJournal.archiveEpoch(conversationId)
-            allowGlobalArchive -> ContextJournal.globalArchiveEpoch()
-            else -> null
+        return currentArchiveEpoch() == granted
+    }
+
+    fun isAuthorizedFor(sessionId: String?, providerRequest: String? = null): Boolean {
+        if (!authorized()) return false
+        val owned = transientChannel ?: return true
+        return transientVerified && sessionId != null && owned.matches(providerRequest, sessionId, dataDir)
+    }
+
+    private fun clearObserved() {
+        observedBoundary = null
+        observed = null
+        observedDigest = null
+    }
+
+    private fun sliceTurnSteps(steps: List<JsonObject>, expected: String, finalRead: Boolean): List<JsonObject>? {
+        if (steps.isEmpty()) return null
+        var userIndex = -1
+        var endIndex = steps.size
+        for (i in steps.indices) {
+            val step = steps[i]
+            val type = step.str("type")
+            if (userIndex < 0) {
+                when (type) {
+                    "USER_INPUT" -> {
+                        if (step.str("source") != "USER_EXPLICIT" || step.str("status") != "DONE") return null
+                        if (!AgyGenerationEvidence.matchesUserLog(step, expected)) return null
+                        userIndex = i
+                    }
+                    "PLANNER_RESPONSE", "ERROR_MESSAGE", "GENERIC" -> return null
+                }
+            } else if (type == "USER_INPUT") {
+                val src = step.str("source")
+                when {
+                    src == "USER_EXPLICIT" -> {
+                        endIndex = i
+                        break
+                    }
+                    src in SYSTEM_USER_INPUT_SOURCES -> Unit
+                    else -> return null
+                }
+            }
         }
-        return current == granted
+        if (userIndex < 0) return null
+        // Preserve leading rows (0 until userIndex) so indices stay aligned with AgyArchive.inspectDelivery's rows.position.
+        val turn = steps.subList(0, endIndex)
+        if (finalRead && turn.last().str("status") !in TERMINAL_STEP_STATUSES) return null
+        return turn
     }
 
     fun beforeWrite(sessionId: String, providerRequest: String? = null) {
@@ -121,45 +184,72 @@ internal class AgyPromptSource(
         sessionId: String? = null,
         providerRequest: String? = null,
         media: List<String> = emptyList(),
+        finalRead: Boolean = false,
     ): AgyGenerationEvidence.Scan? = withContext(Dispatchers.IO) {
         val before = boundary ?: return@withContext null
         if (expected.isEmpty() && media.isEmpty()) return@withContext null
         if (sessionId != null && before.sessionId != sessionId) return@withContext null
         val owned = transientChannel
         val owner = coroutineContext
-        fun active() = owner.isActive && before === boundary && authorized() &&
-            (owned == null || transientVerified && sessionId != null && owned.matches(providerRequest, sessionId, dataDir))
+        fun active() = owner.isActive && before === boundary && isAuthorizedFor(sessionId, providerRequest)
         reader.withLock {
-            if (!active()) return@withLock null
+            if (!active()) {
+                clearObserved()
+                return@withLock null
+            }
             try {
                 val trace = AgyProfileStore.transcriptSince(dataDir, before, singleInput = false)
-                val steps = trace?.steps
-                val user = steps?.firstOrNull { it.str("type") == "USER_INPUT" && it.str("source") == "USER_EXPLICIT" }
-                if (steps != null && user == null) return@withLock null
-                val turn = steps?.takeWhile { step ->
-                    step === user || step.str("type") != "USER_INPUT" || step.str("source") != "USER_EXPLICIT"
-                }
+                val turn = if (trace != null) {
+                    sliceTurnSteps(trace.steps, expected, finalRead) ?: return@withLock null
+                } else null
+                val user = turn?.firstOrNull { it.str("type") == "USER_INPUT" && it.str("source") == "USER_EXPLICIT" }
                 // A log clip triggers inspection. It cannot by itself prove clipping in the model's input.
                 val inspect = requireEvidence || trace == null || turn.orEmpty().any {
-                    it.str("type") == "CHECKPOINT" || it.str("type") == "ERROR_MESSAGE"
+                    it.str("type") == "CHECKPOINT" || it.str("type") == "ERROR_MESSAGE" || it.str("status") == "ERROR"
                 } || user != null && ("truncated_fields" in user || AgyGenerationEvidence.hasClipMarker(user.str("content").orEmpty()))
                 if (!inspect) return@withLock null
-                if (!active()) return@withLock null
+                if (!active()) {
+                    clearObserved()
+                    return@withLock null
+                }
                 if (observedBoundary !== before) {
                     observedBoundary = before
                     observed = null
                     observedDigest = null
                 }
-                if (trace != null && observedDigest == trace.digest) return@withLock observed
-                val scan = AgyArchive.inspectDelivery(
+                if (!finalRead && trace != null && observedDigest == trace.digest) {
+                    if (!active()) {
+                        clearObserved()
+                        return@withLock null
+                    }
+                    return@withLock observed
+                }
+                val scan = inspectDelivery(
                     File(scratch, "agy-delivery-${Uuid.random()}"), root, dataDir, before.sessionId,
-                    before.step, expected, turn, allowMissingConversationId = owned != null, media = media,
-                    active = ::active,
+                    before.step, expected, turn, owned != null, media, ::active,
                 )
-                if (!active()) return@withLock null
-                observed = scan
-                observedDigest = trace?.digest?.takeIf { scan?.answer?.retained != null }
-                observed
+                if (!active()) {
+                    clearObserved()
+                    return@withLock null
+                }
+                val logLastStep = turn?.lastOrNull()?.let { row ->
+                    ((row["step_index"] ?: row["stepIndex"]) as? JsonPrimitive)?.intOrNull
+                }
+                val dbLastStep = scan?.let {
+                    it.lastStepIndex ?: listOfNotNull(it.input, it.answer?.step, it.finalModelStep, it.terminalError).maxOrNull()
+                }
+                val effectiveScan = if (finalRead && scan != null && logLastStep != null && dbLastStep != null && dbLastStep < logLastStep) {
+                    scan.copy(
+                        answer = scan.answer?.copy(answerHash = null),
+                        finalModelStep = null,
+                        terminalCause = null,
+                    )
+                } else {
+                    scan
+                }
+                observed = effectiveScan
+                observedDigest = trace?.digest?.takeIf { effectiveScan?.answer?.retained != null }
+                effectiveScan
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

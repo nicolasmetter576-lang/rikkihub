@@ -183,6 +183,23 @@ class CliLongTextTest {
             TranslationHandler(failManager).translateText(settings, "第一句。\n第二句。", Locale.CHINESE).toList()
         }.exceptionOrNull()
         assertTrue("Expected CliTruncated, got $err", err is CliTruncated)
+
+        val safetyProvider = ScriptedProvider(ArrayDeque(listOf(
+            ScriptedAttempt(
+                chunks = listOf(me.rerere.ai.ui.StreamChunk.TextDelta("1", "PARTIAL_BEFORE_SAFETY")),
+                errorAfter = me.rerere.rikkihub.data.cli.CliContentSafetyException(),
+            ),
+            textStepScript("MUST_NOT_RETRY_SMALLER", finishReason = "end_turn"),
+        )))
+        val safetyManager = ProviderManager(OkHttpClient(), temp.newFolder()).apply {
+            registerProvider("antigravity_cli", safetyProvider)
+        }
+        val safetyErr = runCatching {
+            TranslationHandler(safetyManager).translateText(settings, "第一句。\n第二句。", Locale.CHINESE).toList()
+        }.exceptionOrNull()
+        assertTrue("Content safety must propagate without shrinking/retrying, got $safetyErr",
+            safetyErr is me.rerere.rikkihub.data.cli.CliContentSafetyException)
+        assertEquals("Safety failure must not trigger smaller segment retry", 1, safetyProvider.streamAttempts.size)
     }
 
     @Test fun mixedSlotsSendLongSelectionsToEveryModel() = runBlocking {
