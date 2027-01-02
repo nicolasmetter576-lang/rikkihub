@@ -3938,6 +3938,7 @@ private fun ChatPageContent(
             translate = replies::translate,
             annotate = annotateReply,
             onSelectingChange = { token, active -> readingPosition?.setTextSelectionActive(token, active) },
+            hasMarks = replies::hasMarks,
         )
     }
     val locateReply: (ReplyNote) -> Unit = { note ->

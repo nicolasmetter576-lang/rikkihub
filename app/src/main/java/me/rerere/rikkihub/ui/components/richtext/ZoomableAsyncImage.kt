@@ -20,6 +20,8 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import me.rerere.rikkihub.ui.modifier.shimmer
+import me.rerere.rikkihub.ui.pages.chat.LocalChatReadingPosition
+import me.rerere.rikkihub.ui.pages.chat.rememberDeferWhileEnteringDrag
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
 
 @Composable
@@ -46,11 +48,13 @@ fun ZoomableAsyncImage(
         .allowHardware(!export)
         .build()
     var loading by remember { mutableStateOf(false) }
+    val reading = LocalChatReadingPosition.current
+    val suppressShimmer = rememberDeferWhileEnteringDrag(model, reading)
     AsyncImage(
         model = coilModel,
         contentDescription = contentDescription,
         modifier = modifier
-            .shimmer(isLoading = loading)
+            .shimmer(isLoading = loading && !suppressShimmer)
             .clickable { if (onClick == null) showImageViewer = true else onClick() },
         contentScale = contentScale,
         alpha = alpha,

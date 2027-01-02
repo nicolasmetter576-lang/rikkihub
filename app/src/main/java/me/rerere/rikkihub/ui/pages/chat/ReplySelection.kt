@@ -135,6 +135,23 @@ internal class ReplySelection(
         input.notes = input.notes + notes.filter { note -> input.notes.none { it.id == note.id } }
     }
 
+    private val markedMessageIds: Set<Uuid> by derivedStateOf {
+        val hasNotes = input.notes.isNotEmpty()
+        val cardMsg = card?.message
+        val locatedMsg = located?.message
+        if (!hasNotes && cardMsg == null && locatedMsg == null) {
+            emptySet()
+        } else {
+            buildSet {
+                input.notes.forEach { add(it.message) }
+                cardMsg?.let(::add)
+                locatedMsg?.let(::add)
+            }
+        }
+    }
+
+    fun hasMarks(message: Uuid): Boolean = message in markedMessageIds
+
     @Composable
     fun marks(message: Uuid): BodyMarks {
         val notes by remember(message) {

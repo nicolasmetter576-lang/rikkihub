@@ -164,6 +164,21 @@ private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
+internal class DragEntryGate(var active: Boolean)
+
+/**
+ * 仅在侧边刻度拖动期间首次入屏时返回 true；一旦首次观察到拖动结束（navigatorDragging == false），
+ * 立即单向闭锁为 false，此后不再读取或订阅 navigatorDragging，避免落稳行在下次碰刻度时反复重挂。
+ */
+@Composable
+internal fun rememberDeferWhileEnteringDrag(key: Any?, reading: ChatReadingPosition?): Boolean {
+    val gate = remember(key) { DragEntryGate(reading?.navigatorDragging == true) }
+    if (!gate.active) return false
+    if (reading?.navigatorDragging == true) return true
+    gate.active = false
+    return false
+}
+
 internal val LocalChatReadingPosition = compositionLocalOf<ChatReadingPosition?> { null }
 
 internal fun isAtChatBottom(
@@ -765,7 +780,7 @@ internal class ChatReadingPosition(
         if (timeline != null && timeline != current) cancel()
         timeline = current
         snapshotFlow {
-            if (state.isScrollInProgress || isProgrammaticScrolling || pendingPaddingRestore != null || navigatorDragging) null else {
+            if (navigatorDragging || state.isScrollInProgress || isProgrammaticScrolling || pendingPaddingRestore != null) null else {
                 val idx = state.firstVisibleItemIndex
                 val rowNode = if (nodeAtRow != null) nodeAtRow(idx) else nodes().getOrNull(idx)
                 val row = rowNode?.id?.let { rows[it] }
@@ -951,6 +966,27 @@ private data class TailSnapshot(
     val settleMinItems: Int,
     val settling: Boolean,
     val pinnedExternally: Boolean,
+    val blocked: Boolean = false,
+)
+
+private val BLOCKED_TAIL_SNAPSHOT = TailSnapshot(
+    hasItems = false,
+    atBottom = false,
+    canScrollForward = false,
+    scrolling = false,
+    canFollow = false,
+    viewportWidth = 0,
+    viewportHeight = 0,
+    imeBottom = 0,
+    totalItems = 0,
+    lastIndex = -1,
+    lastBottom = -1,
+    settleToken = 0,
+    releaseToken = 0,
+    settleMinItems = 0,
+    settling = false,
+    pinnedExternally = false,
+    blocked = true,
 )
 
 private const val SETTLE_QUIET_MS = 700L
@@ -1022,17 +1058,21 @@ internal fun FollowChatTail(
         var prevReleaseToken = currentReading?.bottomReleaseToken ?: 0
         var lastRequestedLayout: TailLayoutSignature? = null
         var suppressedAtBottomLayout: TailLayoutSignature? = null
+        var wasBlocked = false
 
         snapshotFlow {
+            val r = currentReading
+            if (r?.navigatorDragging == true || r?.hasTextSelection == true) {
+                return@snapshotFlow BLOCKED_TAIL_SNAPSHOT
+            }
             val layout = state.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()
-            val r = currentReading
             TailSnapshot(
                 hasItems = layout.totalItemsCount > 0 && last != null,
                 atBottom = state.isAtChatBottom(),
                 canScrollForward = state.canScrollForward,
                 scrolling = state.isScrollInProgress,
-                canFollow = canFollow() && r?.hasTextSelection != true && r?.navigatorDragging != true,
+                canFollow = canFollow(),
                 viewportWidth = layout.viewportSize.width,
                 viewportHeight = layout.viewportSize.height,
                 imeBottom = currentImeBottomProvider?.invoke() ?: ime.getBottom(density),
@@ -1047,6 +1087,27 @@ internal fun FollowChatTail(
             )
         }.collect { snap ->
             val r = currentReading
+            if (snap.blocked) {
+                wasBlocked = true
+                pinned = false
+                pendingRemountCatchUp = false
+                lastRequestedLayout = null
+                suppressedAtBottomLayout = null
+                if (r != null && (r.settlingToBottom || r.pinnedToBottom)) {
+                    r.releaseBottomPin(suppressCurrentLayout = false)
+                }
+                return@collect
+            }
+            if (wasBlocked) {
+                wasBlocked = false
+                prevReleaseToken = snap.releaseToken
+                suppressedAtBottomLayout = null
+                prevImeBottom = snap.imeBottom
+                if (snap.viewportWidth > 0 && snap.viewportHeight > 0) {
+                    prevWidth = snap.viewportWidth
+                    prevHeight = snap.viewportHeight
+                }
+            }
             val nowMs = r?.nowMs() ?: (System.nanoTime() / 1_000_000L)
             val imeChanged = snap.imeBottom != prevImeBottom
             if (imeChanged) {
@@ -2546,9 +2607,11 @@ private fun ChatListMessageRow(
         }
     }
     val tablet = LocalTablet.current
+    val homeTwoPane = LocalHomeTwoPaneDetail.current
+    val widePane = tablet?.permanentList == true || homeTwoPane
     val parts = currentMessage.parts
-    val roomy = remember(parts) {
-        parts.any { part ->
+    val roomy = remember(widePane, parts) {
+        widePane && parts.any { part ->
             part !is UIMessagePart.Text || part.text.contains("```") ||
                 part.text.contains("|") || part.text.contains("![")
         }
@@ -2607,8 +2670,7 @@ private fun ChatListMessageRow(
         onOpenWorkspaceLink = onOpenWorkspaceLink,
     )
     CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
-        val homeTwoPane = LocalHomeTwoPaneDetail.current
-        val itemModifier = if ((tablet?.permanentList == true || homeTwoPane) && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
+        val itemModifier = if (widePane && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
         val isLastNode = index == lastMessageIndex
         val isPinAnchor = reading != null && reading.pinAnchorNodeId == nodeId
         val originBorderColor = if (inExpandedCollapsedGroup) {
@@ -3584,13 +3646,14 @@ private fun ChatMessagePinEffect(
         var lastCorrection: PinCorrectionKey? = null
         var measuredTailHeight = defaultTailPx
         snapshotFlow {
+            val anchorNodeId = reading.pinAnchorNodeId ?: return@snapshotFlow null
             val nodes = currentNodes
             val lastIdx = chatRows?.lastMessageRowIndex() ?: nodes.lastIndex
             val lastId = chatRows?.nodeAtRowIndex(lastIdx)?.id ?: nodes.getOrNull(lastIdx)?.id
             PinAnchorLayoutSnapshot(
                 info = state.layoutInfo,
                 anchorIndex = anchorIndex,
-                anchorNodeId = reading.pinAnchorNodeId,
+                anchorNodeId = anchorNodeId,
                 lastNodeIndex = lastIdx,
                 lastNodeId = lastId,
                 anchorOffset = anchorOffset(),
@@ -3607,7 +3670,7 @@ private fun ChatMessagePinEffect(
                 imeShiftPx = reading.pinImeShiftPx,
             )
         }.collect { snap ->
-            if (snap.anchorNodeId == null) {
+            if (snap == null) {
                 if (reading.pinLastNodeMinHeight.intValue != 0) reading.pinLastNodeMinHeight.intValue = 0
                 lastCorrection = null
                 return@collect

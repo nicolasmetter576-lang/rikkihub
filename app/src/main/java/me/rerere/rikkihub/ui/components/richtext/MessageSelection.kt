@@ -43,6 +43,7 @@ internal class SelectionActions(
     /** 正在编辑旧消息时为 null。 */
     val annotate: ((SelectedText) -> Unit)?,
     val onSelectingChange: (Any, Boolean) -> Unit = { _, _ -> },
+    val hasMarks: ((Uuid) -> Boolean)? = null,
 )
 
 internal val LocalSelectionActions = compositionLocalOf<SelectionActions?> { null }

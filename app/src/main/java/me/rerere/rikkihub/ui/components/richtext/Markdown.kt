@@ -44,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -111,6 +112,7 @@ import me.rerere.rikkihub.ui.components.table.DataTable
 import me.rerere.rikkihub.ui.components.ui.LONG_LINE_CHARS
 import me.rerere.rikkihub.ui.components.ui.LocalExportContext
 import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
+import me.rerere.rikkihub.ui.pages.chat.LocalChatReadingPosition
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.components.ui.toast.ToasterState
 import me.rerere.rikkihub.ui.components.ui.withLongLineParagraphs
@@ -1170,7 +1172,7 @@ internal fun OriginalBlockTheme(content: @Composable () -> Unit) {
 internal class MessageTextLayout(val message: kotlin.uuid.Uuid) {
     var item: LayoutCoordinates? = null
     val paragraphs = mutableSetOf<Paragraph>()
-    var revision by mutableStateOf(Any())
+    var revision by mutableIntStateOf(0)
     val parsing = mutableSetOf<Int>()
 
     inner class Paragraph(val part: Int, val start: Int, val sourceHash: Int) {
@@ -1179,7 +1181,7 @@ internal class MessageTextLayout(val message: kotlin.uuid.Uuid) {
 
         fun measured(layout: TextLayoutResult) {
             lines = ReadingLines.from(layout)
-            revision = Any()
+            revision++
         }
     }
 }
@@ -1391,9 +1393,13 @@ fun MarkdownBlock(
     }
     val effectiveOwner = owner ?: remember { Any() }
     val exporting = LocalExportContext.current
+    val readingPosition = LocalChatReadingPosition.current
+    val enteredDuringDrag = remember(effectiveOwner, content) {
+        readingPosition?.navigatorDragging == true
+    }
     val syncPlan = remember(content, isStreaming, exporting, effectiveOwner) {
         val cached = SettledMarkdownAstCache.get(content)
-        val parsed = cached ?: if (exporting || (!isStreaming && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
+        val parsed = cached ?: if (exporting || (!isStreaming && !enteredDuringDrag && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
             runCatching { parseMarkdown(content) }.getOrNull()?.also { result ->
                 if (!isStreaming) {
                     SettledMarkdownAstCache.put(content, result)
@@ -1408,6 +1414,7 @@ fun MarkdownBlock(
     var asyncPlan by remember(effectiveOwner) { mutableStateOf<StreamRenderPlan?>(null) }
     val updatedContent by rememberUpdatedState(content)
     val updatedStreaming by rememberUpdatedState(isStreaming)
+    val updatedSyncPlan by rememberUpdatedState(syncPlan)
 
     if (!exporting) {
         LaunchedEffect(effectiveOwner) {
@@ -1419,11 +1426,22 @@ fun MarkdownBlock(
                 .collect { (text, streaming) ->
                     val cached = SettledMarkdownAstCache.get(text)
                     if (cached != null) {
-                        asyncPlan = renderPlanFromParseResult(effectiveOwner, ++seq, text, cached, parsedCharsThisStep = 0)
+                        if (streaming || asyncPlan != null || updatedSyncPlan?.source != text) {
+                            asyncPlan = renderPlanFromParseResult(effectiveOwner, ++seq, text, cached, parsedCharsThisStep = 0)
+                        }
                         return@collect
                     }
+                    if (readingPosition?.navigatorDragging == true) {
+                        delay(16L)
+                    }
                     if (!streaming && text.length <= SYNC_SETTLED_PARSE_LIMIT) {
-                        val parsed = runCatching { parseMarkdown(text) }.getOrNull()
+                        val parsed = if (readingPosition?.navigatorDragging == true || enteredDuringDrag) {
+                            withContext(Dispatchers.Default) {
+                                runCatching { parseMarkdown(text) }.getOrNull()
+                            }
+                        } else {
+                            runCatching { parseMarkdown(text) }.getOrNull()
+                        }
                         if (parsed != null) {
                             SettledMarkdownAstCache.put(text, parsed)
                             asyncPlan = renderPlanFromParseResult(effectiveOwner, ++seq, text, parsed, parsedCharsThisStep = 0)
@@ -1466,7 +1484,7 @@ fun MarkdownBlock(
                     body.layout.parsing.add(body.part)
                     onDispose {
                         body.layout.parsing.remove(body.part)
-                        body.layout.revision = Any()
+                        body.layout.revision++
                     }
                 }
                 ProvideTextStyle(style) {

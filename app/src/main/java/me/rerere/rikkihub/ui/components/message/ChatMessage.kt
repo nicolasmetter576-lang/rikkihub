@@ -146,6 +146,7 @@ import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.service.agyBodyParts
 import me.rerere.rikkihub.ui.components.charts.ChartCard
 import me.rerere.rikkihub.ui.pages.chat.LocalChatReadingPosition
+import me.rerere.rikkihub.ui.pages.chat.rememberDeferWhileEnteringDrag
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
 import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
 import me.rerere.rikkihub.ui.components.richtext.LocalBodyMarks
@@ -720,10 +721,10 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
     val lineHeight = if (style.lineHeight.isSpecified) style.lineHeight else style.fontSize * 1.45f
     val bodyLineHeight = lineHeight * LocalSettings.current.displaySetting.chatLineHeightRatio
     val maxHeightPx = with(LocalDensity.current) { (bodyLineHeight * COLLAPSED_USER_TEXT_LINES).roundToPx() }
+    val suppressSizeAnim = rememberDeferWhileEnteringDrag(reading, reading)
     Column {
         Box(
-            modifier = Modifier
-                .animateContentSize()
+            modifier = (if (suppressSizeAnim) Modifier else Modifier.animateContentSize())
                 .clipToBounds()
                 .layout { measurable, constraints ->
                     val placeable = measurable.measure(constraints.copy(maxHeight = Constraints.Infinity))
@@ -1283,9 +1284,11 @@ private fun RenderMessagePartBlocks(
                             LocalTavernViewEnabled.current && "```" in displayText
                         ) remember(displayText) { messageViews(displayText) } else emptyList()
                         val textContent = @Composable {
+                            val deferInteractive = rememberDeferWhileEnteringDrag(textOwner, LocalChatReadingPosition.current)
+                            val sizeAnimModifier = if (!loading && !deferInteractive) Modifier.animateContentSize() else Modifier
                             if (user) {
                                 Surface(
-                                    modifier = if (!loading) Modifier.animateContentSize() else Modifier,
+                                    modifier = sizeAnimModifier,
                                     shape = MaterialTheme.shapes.medium,
                                     color = Color.Transparent,
                                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -1320,7 +1323,7 @@ private fun RenderMessagePartBlocks(
                                 val assistantStreaming = loading && role == MessageRole.ASSISTANT
                                 if (settings.displaySetting.showAssistantBubble) {
                                     Surface(
-                                        modifier = if (!loading) Modifier.animateContentSize() else Modifier,
+                                        modifier = sizeAnimModifier,
                                         shape = MaterialTheme.shapes.medium,
                                         color = bubbleBottom,
                                     ) {
@@ -1339,7 +1342,7 @@ private fun RenderMessagePartBlocks(
                                         content = displayText,
                                         readingPart = if (showingShortened) -1 else block.index,
                                         onClickCitation = handleClickCitation,
-                                        modifier = if (!loading) Modifier.animateContentSize() else Modifier,
+                                        modifier = sizeAnimModifier,
                                         isStreaming = assistantStreaming,
                                         owner = textOwner,
                                     )
@@ -1347,7 +1350,10 @@ private fun RenderMessagePartBlocks(
                             }
                         }
 
-                        // 流式生成期间不启用 SelectionContainer；正在看精简内容时不提供按原文位置记录的选段引用
+                        val readingForSelection = LocalChatReadingPosition.current
+                        val deferSelection = rememberDeferWhileEnteringDrag(textOwner, readingForSelection)
+
+                        // 流式生成期间或侧边刻度拖动期间新入屏行不启用 SelectionContainer；正在看精简内容时不提供按原文位置记录的选段引用
                         MessageTextTheme(paper) {
                             if (!textSettled) {
                                 textContent()
@@ -1357,9 +1363,27 @@ private fun RenderMessagePartBlocks(
                                     LocalBodyMarks provides null,
                                     LocalTextPath provides null,
                                 ) {
-                                    MessageSelectionContainer {
+                                    if (deferSelection) {
                                         textContent()
+                                    } else {
+                                        MessageSelectionContainer {
+                                            textContent()
+                                        }
                                     }
+                                }
+                            } else if (deferSelection) {
+                                val selectionActions = LocalSelectionActions.current
+                                val hasAnyMarks = role == MessageRole.ASSISTANT &&
+                                    messageId != null &&
+                                    selectionActions?.hasMarks?.invoke(messageId) == true
+                                val marks = if (hasAnyMarks) {
+                                    selectionActions?.marks?.invoke(messageId!!)
+                                } else null
+                                CompositionLocalProvider(
+                                    LocalBodyMarks provides marks,
+                                    LocalTextPath provides if (marks == null) null else listOf(block.index),
+                                ) {
+                                    textContent()
                                 }
                             } else {
                                 val marks = if (role == MessageRole.ASSISTANT && messageId != null) {

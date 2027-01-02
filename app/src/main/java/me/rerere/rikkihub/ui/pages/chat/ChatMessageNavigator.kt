@@ -1,6 +1,9 @@
 package me.rerere.rikkihub.ui.pages.chat
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.os.SystemClock
+import android.view.Choreographer
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -10,7 +13,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.MutatePriority
-import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -24,10 +26,9 @@ import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -55,14 +56,15 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -74,10 +76,11 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onLayoutRectChanged
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -92,6 +95,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -105,8 +109,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.MESSAGE_TITLE_CLOSE
+import me.rerere.ai.ui.MESSAGE_TITLE_OPEN
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
@@ -124,6 +129,7 @@ import me.rerere.rikkihub.ui.theme.hasReadingBackdrop
 import me.rerere.rikkihub.ui.theme.readableOn
 import java.text.NumberFormat
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
@@ -145,17 +151,292 @@ private val ADJACENT_TAP_HALF_HEIGHT = 44.dp
 private val IME_HEIGHT_ABORT_THRESHOLD = 48.dp
 private val SCRIM_WIDTH = 66.dp
 private val SCRIM_VERTICAL_BLEED = 18.dp
+private val TICK_CANVAS_WIDTH = 48.dp
+private val TICK_CANVAS_VERTICAL_PAD = 8.dp
 private const val EXPAND_COLLAPSE_DELAY_MS = 1500L
-private const val STEP_HAPTIC_MIN_INTERVAL_MS = 55L
+private const val TOOLTIP_FAST_SNIPPET_THROTTLE_MS = 32L
 private const val LONG_ROW_VIEWPORT_RATIO = 1.5f
 private const val LONG_SECTION_VIEWPORT_RATIO = 0.8f
 private const val MAX_SNIPPET_SCAN_CHARS = 512
 private const val MAX_SNIPPET_LENGTH = 64
 
+// Adaptive spatial-velocity crown haptic parameters (all zero-allocation scalar constants)
+private const val HAPTIC_MIN_SAMPLE_DT_MS = 4L
+private const val HAPTIC_IDLE_DECAY_GAP_MS = 80L
+private const val HAPTIC_TAU_UP_MS = 18f
+private const val HAPTIC_TAU_DOWN_MS = 32f
+private const val HAPTIC_TAU_INWARD_MS = 20f
+private const val HAPTIC_V_SLOW_ENTER_DP_S = 95f
+private const val HAPTIC_V_FAST_EXIT_DP_S = 175f
+private const val HAPTIC_V_INSTANT_ABORT_DP_S = 260f
+private const val HAPTIC_INSTANT_ABORT_STEP_DP = 2.2f
+private const val HAPTIC_SLOW_CONFIRM_MS = 28L
+private const val HAPTIC_SLOW_ONSET_READY_MS = 35L
+private const val HAPTIC_ITEM_LOCK_MIN_STEP_DP = 2.2f
+private const val HAPTIC_GROUP_TARGET_DP = 2.4f
+private const val HAPTIC_GROUP_MIN_STEP_DP = 1.1f
+private const val HAPTIC_VIRTUAL_CROWN_PITCH_DP = 4.5f
+private const val HAPTIC_REVERSE_HYST_SCALE = 1.25f
+private const val HAPTIC_FREQUENT_TICK_MIN_MS = 42L
+private const val HAPTIC_SEGMENT_TICK_MIN_MS = 50L
+private const val HAPTIC_HORIZ_SUPPRESS_MIN_DP_S = 45f
+private const val HAPTIC_HORIZ_DOMINANCE_RATIO = 1.15f
+private const val HAPTIC_STAGE_COOLDOWN_MS = 110L
+private const val HAPTIC_END_STOP_REARM_DP = 10f
+private const val HAPTIC_FRAME_BUDGET_ABORT_NS = 5_500_000L
+
 private val REST_CROWN_LENGTHS_DP = floatArrayOf(4f, 7f, 10f, 7f, 4f)
 private val REST_CROWN_THICKNESS_DP = floatArrayOf(1.65f, 1.85f, 2.15f, 1.85f, 1.65f)
 private val REST_CROWN_ALPHAS_BASE = floatArrayOf(0.24f, 0.42f, 0.72f, 0.42f, 0.24f)
 private val REST_CROWN_ALPHAS_RICH = floatArrayOf(0.32f, 0.52f, 0.84f, 0.52f, 0.32f)
+
+private val FOG_H_STOPS = floatArrayOf(0.00f, 0.18f, 0.45f, 0.78f, 1.00f)
+private val FOG_H_ALPHAS = floatArrayOf(0.94f, 0.90f, 0.72f, 0.24f, 0.00f)
+private val FOG_V_STOPS = floatArrayOf(0.00f, 0.06f, 0.14f, 0.20f, 0.80f, 0.86f, 0.94f, 1.00f)
+private val FOG_V_ALPHAS = floatArrayOf(0.00f, 0.30f, 0.88f, 1.00f, 1.00f, 0.88f, 0.30f, 0.00f)
+
+/**
+ * Pure zero-allocation haptic state machine for the side-edge ruler:
+ * - Fast scrubbing stays completely silent.
+ * - Slow precision aiming yields 1:1 target-locked ticks (when unit step >= 2.2dp),
+ *   grouped integer-row detents (1.1..2.2dp), or a 4.5dp virtual crown ratchet (< 1.1dp).
+ * - Stage shifts and top/bottom mechanical end-stops emit distinct threshold clicks with hysteresis.
+ */
+internal class NavigatorHapticEngine {
+    private var vyEma: Float = 0f
+    private var vxEma: Float = 0f
+    private var slowArmed: Boolean = false
+    private var slowBelowSinceMs: Long = -1L
+    private var horizDominant: Boolean = false
+
+    private var lastSampleYDp: Float = 0f
+    private var lastSampleInwardDp: Float = 0f
+    private var lastSampleMs: Long = Long.MIN_VALUE
+
+    private var lastHapticYDp: Float = 0f
+    private var lastHapticTarget: Int = Int.MIN_VALUE
+    private var lastHapticDir: Int = 0
+    private var lastStepHapticMs: Long = Long.MIN_VALUE / 4
+    private var lastStageHapticMs: Long = Long.MIN_VALUE / 4
+
+    private var topStopArmed: Boolean = true
+    private var bottomStopArmed: Boolean = true
+
+    val isFastScrubbing: Boolean
+        get() = !slowArmed
+
+    fun reset() {
+        vyEma = 0f
+        vxEma = 0f
+        slowArmed = false
+        slowBelowSinceMs = -1L
+        horizDominant = false
+        lastSampleYDp = 0f
+        lastSampleInwardDp = 0f
+        lastSampleMs = Long.MIN_VALUE
+        lastHapticYDp = 0f
+        lastHapticTarget = Int.MIN_VALUE
+        lastHapticDir = 0
+        lastStepHapticMs = Long.MIN_VALUE / 4
+        lastStageHapticMs = Long.MIN_VALUE / 4
+        topStopArmed = true
+        bottomStopArmed = true
+    }
+
+    fun beginDrag(
+        baselineYDp: Float,
+        baselineUptimeMs: Long,
+        startYDp: Float,
+        startInwardDp: Float,
+        startUptimeMs: Long,
+        startedAtTop: Boolean,
+        startedAtBottom: Boolean,
+    ) {
+        val dtStart = (startUptimeMs - baselineUptimeMs).coerceAtLeast(0L)
+        val vInit = abs(startYDp - baselineYDp) / (max(12L, dtStart) / 1000f)
+        vyEma = vInit
+        vxEma = 0f
+        slowArmed = vInit <= HAPTIC_V_SLOW_ENTER_DP_S && dtStart >= HAPTIC_SLOW_ONSET_READY_MS
+        slowBelowSinceMs = if (slowArmed) startUptimeMs else -1L
+        horizDominant = false
+        lastSampleYDp = startYDp
+        lastSampleInwardDp = startInwardDp
+        lastSampleMs = startUptimeMs
+        lastHapticYDp = startYDp
+        lastHapticTarget = Int.MIN_VALUE
+        lastHapticDir = 0
+        lastStepHapticMs = Long.MIN_VALUE / 4
+        lastStageHapticMs = Long.MIN_VALUE / 4
+        topStopArmed = !startedAtTop
+        bottomStopArmed = !startedAtBottom
+    }
+
+    fun onPointerSample(yDp: Float, inwardDp: Float, uptimeMs: Long) {
+        if (lastSampleMs == Long.MIN_VALUE) {
+            lastSampleYDp = yDp
+            lastSampleInwardDp = inwardDp
+            lastSampleMs = uptimeMs
+            return
+        }
+        val dtMs = uptimeMs - lastSampleMs
+        if (dtMs < HAPTIC_MIN_SAMPLE_DT_MS) {
+            return
+        }
+        if (dtMs > HAPTIC_IDLE_DECAY_GAP_MS) {
+            val decayGap = dtMs.coerceAtMost(1_000L).toFloat()
+            vyEma *= exp(-decayGap / HAPTIC_TAU_DOWN_MS)
+            vxEma *= exp(-decayGap / HAPTIC_TAU_INWARD_MS)
+        }
+
+        val dtClampedMs = dtMs.coerceAtMost(100L)
+        val dtEffSec = dtClampedMs / 1000f
+        val dyDp = abs(yDp - lastSampleYDp)
+        val dxDp = abs(inwardDp - lastSampleInwardDp)
+        val vyRaw = dyDp / dtEffSec
+        val vxRaw = dxDp / dtEffSec
+
+        val tauY = if (vyRaw > vyEma) HAPTIC_TAU_UP_MS else HAPTIC_TAU_DOWN_MS
+        val alphaY = 1f - exp(-dtClampedMs / tauY)
+        vyEma += alphaY * (vyRaw - vyEma)
+
+        val alphaX = 1f - exp(-dtClampedMs / HAPTIC_TAU_INWARD_MS)
+        vxEma += alphaX * (vxRaw - vxEma)
+
+        lastSampleYDp = yDp
+        lastSampleInwardDp = inwardDp
+        lastSampleMs = uptimeMs
+
+        val instantFastAbort = dtMs >= 6L && vyRaw >= HAPTIC_V_INSTANT_ABORT_DP_S && dyDp >= HAPTIC_INSTANT_ABORT_STEP_DP
+        if (vyEma >= HAPTIC_V_FAST_EXIT_DP_S || instantFastAbort) {
+            slowArmed = false
+            slowBelowSinceMs = -1L
+        } else if (!slowArmed) {
+            if (vyEma <= HAPTIC_V_SLOW_ENTER_DP_S) {
+                if (slowBelowSinceMs < 0L) {
+                    slowBelowSinceMs = uptimeMs
+                } else if (uptimeMs - slowBelowSinceMs >= HAPTIC_SLOW_CONFIRM_MS) {
+                    slowArmed = true
+                    lastHapticYDp = yDp
+                    lastHapticTarget = Int.MIN_VALUE
+                    lastHapticDir = 0
+                }
+            } else {
+                slowBelowSinceMs = -1L
+            }
+        }
+
+        horizDominant = vxEma > HAPTIC_HORIZ_SUPPRESS_MIN_DP_S && vxEma > HAPTIC_HORIZ_DOMINANCE_RATIO * vyEma
+        if (horizDominant) {
+            lastHapticYDp = yDp
+        }
+    }
+
+    fun onStageShifted(uptimeMs: Long, yDp: Float): HapticFeedbackType {
+        lastStageHapticMs = uptimeMs
+        lastHapticYDp = yDp
+        lastHapticTarget = Int.MIN_VALUE
+        lastHapticDir = 0
+        return HapticFeedbackType.GestureThresholdActivate
+    }
+
+    fun updateEndStopRearm(distFromTopDp: Float, distFromBottomDp: Float) {
+        if (!topStopArmed && distFromTopDp >= HAPTIC_END_STOP_REARM_DP) {
+            topStopArmed = true
+        }
+        if (!bottomStopArmed && distFromBottomDp >= HAPTIC_END_STOP_REARM_DP) {
+            bottomStopArmed = true
+        }
+    }
+
+    fun onEndStopReached(isBottom: Boolean, uptimeMs: Long, yDp: Float): HapticFeedbackType? {
+        val armed = if (isBottom) bottomStopArmed else topStopArmed
+        if (!armed) return null
+        if (isBottom) {
+            bottomStopArmed = false
+        } else {
+            topStopArmed = false
+        }
+        lastStageHapticMs = uptimeMs
+        lastHapticYDp = yDp
+        lastHapticTarget = Int.MIN_VALUE
+        lastHapticDir = 0
+        return HapticFeedbackType.GestureThresholdActivate
+    }
+
+    fun onStepChanged(
+        uptimeMs: Long,
+        yDp: Float,
+        targetKey: Int,
+        unitStepDp: Float,
+        isFinestPrecision: Boolean,
+        frameBudgetExceeded: Boolean = false,
+    ): HapticFeedbackType? {
+        if (frameBudgetExceeded) {
+            lastHapticYDp = yDp
+            return null
+        }
+        if (!slowArmed) return null
+        if (uptimeMs - lastStageHapticMs < HAPTIC_STAGE_COOLDOWN_MS) {
+            lastHapticYDp = yDp
+            return null
+        }
+        if (horizDominant) {
+            lastHapticYDp = yDp
+            return null
+        }
+
+        val type = if (isFinestPrecision) {
+            HapticFeedbackType.SegmentTick
+        } else {
+            HapticFeedbackType.SegmentFrequentTick
+        }
+        val minIntervalMs = if (isFinestPrecision) {
+            HAPTIC_SEGMENT_TICK_MIN_MS
+        } else {
+            HAPTIC_FREQUENT_TICK_MIN_MS
+        }
+        if (uptimeMs - lastStepHapticMs < minIntervalMs) return null
+
+        val deltaY = yDp - lastHapticYDp
+        val absDeltaY = abs(deltaY)
+        val dir = when {
+            deltaY > 0.001f -> 1
+            deltaY < -0.001f -> -1
+            else -> 0
+        }
+        val reversing = dir != 0 && lastHapticDir != 0 && dir != lastHapticDir
+
+        val shouldFire = when {
+            unitStepDp >= HAPTIC_ITEM_LOCK_MIN_STEP_DP -> {
+                val baseThresh = (0.50f * unitStepDp).coerceIn(1.2f, 2.4f)
+                val thresh = if (reversing) baseThresh * 1.30f else baseThresh
+                targetKey != lastHapticTarget && absDeltaY >= thresh
+            }
+            unitStepDp >= HAPTIC_GROUP_MIN_STEP_DP -> {
+                val groupRows = ceil(HAPTIC_GROUP_TARGET_DP / unitStepDp).toInt().coerceAtLeast(2)
+                val groupPitchDp = groupRows * unitStepDp
+                val thresh = if (reversing) groupPitchDp * HAPTIC_REVERSE_HYST_SCALE else groupPitchDp
+                val rowSpanOk = lastHapticTarget == Int.MIN_VALUE || abs(targetKey - lastHapticTarget) >= groupRows
+                rowSpanOk && absDeltaY >= thresh
+            }
+            else -> {
+                val thresh = if (reversing) {
+                    HAPTIC_VIRTUAL_CROWN_PITCH_DP * HAPTIC_REVERSE_HYST_SCALE
+                } else {
+                    HAPTIC_VIRTUAL_CROWN_PITCH_DP
+                }
+                absDeltaY >= thresh
+            }
+        }
+        if (!shouldFire) return null
+
+        lastStepHapticMs = uptimeMs
+        lastHapticYDp = yDp
+        lastHapticTarget = targetKey
+        if (dir != 0) lastHapticDir = dir
+        return type
+    }
+}
 
 private data class RailGeometry(
     val containerWidth: Float,
@@ -184,21 +465,32 @@ private data class ZoomStage(
     val isPerItem: Boolean,
 )
 
-private data class InternalStop(
+private class InternalStop(
     val offsetPx: Int,
     val isParagraph: Boolean,
     val paragraphIndex: Int,
     val paragraphTotal: Int,
     val percent: Int,
-    val preview: String,
-)
+    private val linesRef: ReadingLines? = null,
+    private val previewStart: Int = 0,
+    initialPreview: String? = null,
+) {
+    private var cachedPreview: String? = initialPreview
+
+    fun resolvePreview(): String {
+        cachedPreview?.let { return it }
+        val computed = linesRef?.let { extractFirstVisibleLine(it.text, startAt = previewStart) }.orEmpty()
+        cachedPreview = computed
+        return computed
+    }
+}
 
 private data class LongRowModel(
     val rowIndex: Int,
     val rowKey: Any,
     val nodeId: Uuid?,
     val messageId: Uuid?,
-    val layoutRevision: Any?,
+    val layoutRevision: Int?,
     val realHeightPx: Int,
     val maxOffsetPx: Int,
     val hasParagraphs: Boolean,
@@ -209,8 +501,36 @@ private data class LongLayoutObservation(
     val waitingRow: Int,
     val waitedItemSize: Int,
     val modelItemSize: Int,
-    val revision: Any?,
+    val revision: Int?,
 )
+
+private val IDLE_LONG_LAYOUT_OBS = LongLayoutObservation(-1, -1, -1, null)
+
+private class NavigatorStrings(context: Context) {
+    val roleMe: String = context.getString(R.string.chat_nav_role_me)
+    val roleAssistantFallback: String = context.getString(R.string.ctx_role_assistant)
+    val roleSystem: String = context.getString(R.string.ctx_role_system)
+    val roleTool: String = context.getString(R.string.ctx_role_tool)
+    val stageAll: String = context.getString(R.string.chat_nav_stage_all)
+    val stageStep: String = context.getString(R.string.chat_nav_stage_step)
+    val atBottom: String = context.getString(R.string.chat_nav_at_bottom)
+    val typeImage: String = context.getString(R.string.chat_nav_type_image)
+    val typeVideo: String = context.getString(R.string.chat_nav_type_video)
+    val typeAudio: String = context.getString(R.string.chat_nav_type_audio)
+    val typeDocument: String = context.getString(R.string.chat_nav_type_document)
+    val typeTool: String = context.getString(R.string.chat_nav_type_tool)
+    val typeThinking: String = context.getString(R.string.chat_nav_type_thinking)
+    val typeReplying: String = context.getString(R.string.chat_nav_type_replying)
+    val collapsedPart: String = context.getString(R.string.chat_context_collapsed_part)
+    val noteTitle: String = context.getString(R.string.chat_context_note_title)
+    val a11yLabel: String = context.getString(R.string.chat_nav_a11y_label)
+    val a11yTop: String = context.getString(R.string.chat_nav_action_top)
+    val a11yPrev: String = context.getString(R.string.chat_nav_action_previous)
+    val a11yNext: String = context.getString(R.string.chat_nav_action_next)
+    val a11yBottom: String = context.getString(R.string.chat_nav_action_bottom)
+    val a11yPrevSec: String = context.getString(R.string.chat_nav_action_previous_section)
+    val a11yNextSec: String = context.getString(R.string.chat_nav_action_next_section)
+}
 
 private sealed interface TapSlot {
     data object Expand : TapSlot
@@ -275,9 +595,13 @@ private class GestureSnapshot(
     val containerHeightPx: Float,
     val startRowIndex: Int,
     val startRowOffset: Int,
+    val startedAtBottom: Boolean,
+    val formattedTotal: String,
     val expandedOriginalParts: Map<Uuid, Set<Int>>,
     val expandedCollapsedRuns: Map<Uuid, Set<Int>>,
 ) {
+    val labelCache: Array<RowLabel?> = arrayOfNulls(totalRowCount.coerceAtLeast(0))
+
     fun rowKeyAt(index: Int): Any? {
         if (index !in 0 until totalRowCount) return null
         val proj = displayProjection
@@ -346,7 +670,11 @@ private class NavigatorController(
     var density: Density,
 ) {
     private val numberFormat: NumberFormat = NumberFormat.getIntegerInstance()
+    private val useAsciiGrouping: Boolean = numberFormat.format(123456) == "123,456"
+    private val counterSb: StringBuilder = StringBuilder(48)
     private var collapseJob: Job? = null
+    private var snippetFlushJob: Job? = null
+    var strings: NavigatorStrings = NavigatorStrings(context)
 
     // Live inputs updated from composition without restarting pointerInput
     var onLeft: Boolean = false
@@ -380,7 +708,6 @@ private class NavigatorController(
     var pointerDown by mutableStateOf(false)
     var a11yFocused by mutableStateOf(false)
     var tipY by mutableFloatStateOf(0f)
-    var inwardDx by mutableFloatStateOf(0f)
     var stageIndex by mutableIntStateOf(0)
     var isPerItemStage by mutableStateOf(false)
     var inInternalMode by mutableStateOf(false)
@@ -388,10 +715,11 @@ private class NavigatorController(
     var tooltipSnippet by mutableStateOf("")
     var tooltipDepthLevel by mutableIntStateOf(1)
     var tooltipPlacedBelow: Boolean = false
-    var targetRowIndex by mutableIntStateOf(0)
-    var targetToBottom by mutableStateOf(false)
 
-    // Non-snapshot gesture state
+    // Non-snapshot gesture state (zero Snapshot write overhead during 120Hz moves)
+    var inwardDx: Float = 0f
+    var targetRowIndex: Int = 0
+    var targetToBottom: Boolean = false
     var snapshot: GestureSnapshot? = null
     var stages: List<ZoomStage> = emptyList()
     var anchorY: Float = 0f
@@ -415,22 +743,99 @@ private class NavigatorController(
     var waitingLongLayoutForRow by mutableIntStateOf(-1)
     var waitingLongLayoutInwardDx: Float = 0f
 
-    // Haptics throttling
-    var lastStepHapticMs: Long = 0L
+    // Adaptive haptic engine & fast-scrub snippet throttle
+    val hapticEngine: NavigatorHapticEngine = NavigatorHapticEngine()
+    private var lastSnippetUpdateMs: Long = Long.MIN_VALUE / 4
+    private var snippetPendingFlush: Boolean = false
 
-    // Frame-coalesced scroll execution state
+    // Same-frame Choreographer coalescing + coroutine fallback for cross-frame pin/bottom paths
     val commandChannel = Channel<NavScrollCommand>(Channel.CONFLATED)
     var commandSeq: Long = 0L
     var latestCommand: NavScrollCommand? = null
     var lastDispatchedCommand: NavScrollCommand? = null
     var pendingReleaseFlush: Boolean = false
+    private var pendingFastCommand: NavScrollCommand? = null
+    private var frameCallbackScheduled: Boolean = false
+    private var asyncFlushInFlight: Boolean = false
+
+    private val scrollFrameCallback = Choreographer.FrameCallback {
+        frameCallbackScheduled = false
+        val cmd = pendingFastCommand ?: return@FrameCallback
+        pendingFastCommand = null
+        if (cmd != latestCommand || cmd == lastDispatchedCommand) return@FrameCallback
+        if (cmd.conversationId != conversationId ||
+            cmd.generation != conversationGeneration ||
+            cmd.replyPathKey != replyPathKey
+        ) {
+            return@FrameCallback
+        }
+        val r = reading
+        if (asyncFlushInFlight || pendingReleaseFlush || r?.hasPinPadding == true || cmd is NavScrollCommand.CommitBottom) {
+            commandChannel.trySend(cmd)
+            return@FrameCallback
+        }
+        when (cmd) {
+            is NavScrollCommand.ToTop -> {
+                r?.releaseBottomPin(suppressCurrentLayout = true)
+                listState.requestScrollToItem(0, 0)
+                lastDispatchedCommand = cmd
+            }
+            is NavScrollCommand.PreviewBottom -> {
+                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                listState.requestScrollToItem(target)
+                lastDispatchedCommand = cmd
+            }
+            is NavScrollCommand.ToRow -> {
+                val resolvedIdx = resolveValidatedRowIndex(
+                    expectedIndex = cmd.rowIndex,
+                    expectedKey = cmd.rowKey,
+                    expectedMessageId = cmd.messageId,
+                    visibleHistory = visibleHistory,
+                    displayProjection = displayProjection,
+                    activeLiveRow = activeLiveRow,
+                )
+                if (resolvedIdx >= 0) {
+                    r?.releaseBottomPin(suppressCurrentLayout = true)
+                    listState.requestScrollToItem(resolvedIdx, cmd.offsetPx)
+                    lastDispatchedCommand = cmd
+                } else if (active) {
+                    abortActiveGesture(clearExpanded = false)
+                }
+            }
+            is NavScrollCommand.CommitBottom -> {
+                commandChannel.trySend(cmd)
+            }
+        }
+    }
+
+    fun cancelFastFrameCallback() {
+        pendingFastCommand = null
+        if (frameCallbackScheduled) {
+            frameCallbackScheduled = false
+            Choreographer.getInstance().removeFrameCallback(scrollFrameCallback)
+        }
+    }
 
     fun emitCommand(cmd: NavScrollCommand) {
         latestCommand = cmd
-        commandChannel.trySend(cmd)
+        val fastEligible = !asyncFlushInFlight &&
+            !pendingReleaseFlush &&
+            cmd !is NavScrollCommand.CommitBottom &&
+            reading?.hasPinPadding != true
+        if (fastEligible) {
+            pendingFastCommand = cmd
+            if (!frameCallbackScheduled) {
+                frameCallbackScheduled = true
+                Choreographer.getInstance().postFrameCallback(scrollFrameCallback)
+            }
+        } else {
+            cancelFastFrameCallback()
+            commandChannel.trySend(cmd)
+        }
     }
 
     fun drainPendingCommands() {
+        cancelFastFrameCallback()
         latestCommand = null
         lastDispatchedCommand = null
         pendingReleaseFlush = false
@@ -442,7 +847,13 @@ private class NavigatorController(
         }
     }
 
+    fun cancelSnippetFlush() {
+        snippetFlushJob?.cancel()
+        snippetFlushJob = null
+    }
+
     fun clearDragState() {
+        cancelSnippetFlush()
         active = false
         pointerDown = false
         frozenGeometry = null
@@ -453,6 +864,8 @@ private class NavigatorController(
         tooltipMeta = ""
         tooltipSnippet = ""
         tooltipDepthLevel = 1
+        snippetPendingFlush = false
+        lastSnippetUpdateMs = Long.MIN_VALUE / 4
         snapshot = null
         stages = emptyList()
         longModel = null
@@ -461,6 +874,7 @@ private class NavigatorController(
         fromCurrent = false
         latched = false
         targetToBottom = false
+        hapticEngine.reset()
     }
 
     fun scheduleCollapse() {
@@ -480,6 +894,7 @@ private class NavigatorController(
 
     fun abortActiveGesture(clearExpanded: Boolean = false) {
         val wasDragging = active || takeoverDone || pendingReleaseFlush
+        cancelFastFrameCallback()
         pendingReleaseFlush = false
         latestCommand = null
         while (commandChannel.tryReceive().isSuccess) {
@@ -498,6 +913,19 @@ private class NavigatorController(
         }
     }
 
+    fun formatCount(value: Int): String {
+        if (!useAsciiGrouping) return numberFormat.format(value)
+        if (value in 0..999) return value.toString()
+        val raw = value.toString()
+        val len = raw.length
+        counterSb.setLength(0)
+        for (i in 0 until len) {
+            if (i > 0 && (len - i) % 3 == 0) counterSb.append(',')
+            counterSb.append(raw[i])
+        }
+        return counterSb.toString()
+    }
+
     fun captureSnapshot(geom: RailGeometry, includeScrollPosition: Boolean = true): GestureSnapshot {
         val proj = displayProjection
         val hist = visibleHistory
@@ -505,15 +933,17 @@ private class NavigatorController(
         val count = totalRowCount
         val startIdx: Int
         val startOff: Int
+        val atBottom: Boolean
         if (includeScrollPosition) {
-            val atBottom = reading?.isEffectivelyAtBottom(listState) ?: listState.isAtChatBottom()
-            startIdx = if (count <= 0) 0 else if (atBottom && listState.canScrollBackward) {
+            atBottom = (reading?.isEffectivelyAtBottom(listState) ?: listState.isAtChatBottom()) && listState.canScrollBackward
+            startIdx = if (count <= 0) 0 else if (atBottom) {
                 count - 1
             } else {
                 listState.firstVisibleItemIndex.coerceIn(0, count - 1)
             }
             startOff = if (atBottom) 0 else listState.firstVisibleItemScrollOffset
         } else {
+            atBottom = false
             startIdx = 0
             startOff = 0
         }
@@ -533,6 +963,8 @@ private class NavigatorController(
             containerHeightPx = geom.containerHeight,
             startRowIndex = startIdx,
             startRowOffset = startOff,
+            startedAtBottom = atBottom,
+            formattedTotal = formatCount(count.coerceAtLeast(1)),
             expandedOriginalParts = chatRows?.expandedOriginalPartsByMsg ?: emptyMap(),
             expandedCollapsedRuns = chatRows?.expandedCollapsedRunsByMsg ?: emptyMap(),
         )
@@ -544,31 +976,66 @@ private class NavigatorController(
         val r = reading
         r?.updateNavigatorDragging(true)
         r?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
-        scope.launch {
-            runCatching { listState.stopScroll(MutatePriority.UserInput) }
+        if (listState.isScrollInProgress) {
+            scope.launch {
+                runCatching { listState.stopScroll(MutatePriority.UserInput) }
+            }
         }
     }
 
-    fun triggerStageHaptic() {
-        haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+    fun triggerStageHaptic(uptimeMs: Long, yPx: Float) {
+        val type = hapticEngine.onStageShifted(uptimeMs, yPx / density.density)
+        haptic.performHapticFeedback(type)
     }
 
-    fun triggerSlowStepHaptic() {
-        val now = System.nanoTime() / 1_000_000L
-        if (now - lastStepHapticMs >= STEP_HAPTIC_MIN_INTERVAL_MS) {
-            lastStepHapticMs = now
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    fun triggerStepHaptic(
+        uptimeMs: Long,
+        yDp: Float,
+        targetKey: Int,
+        unitStepDp: Float,
+        isFinestPrecision: Boolean,
+        frameStartNanos: Long,
+    ) {
+        val budgetExceeded = (System.nanoTime() - frameStartNanos) > HAPTIC_FRAME_BUDGET_ABORT_NS
+        val type = hapticEngine.onStepChanged(
+            uptimeMs = uptimeMs,
+            yDp = yDp,
+            targetKey = targetKey,
+            unitStepDp = unitStepDp,
+            isFinestPrecision = isFinestPrecision,
+            frameBudgetExceeded = budgetExceeded,
+        )
+        if (type != null) {
+            haptic.performHapticFeedback(type)
         }
     }
 
-    fun updateTooltip(snap: GestureSnapshot) {
+    private fun resolveCachedRowLabel(snap: GestureSnapshot, idx: Int): RowLabel {
+        val cached = snap.labelCache.getOrNull(idx)
+        if (cached != null) return cached
+        val isLiveRow = snap.liveRowRef != null && idx == snap.totalRowCount - 1
+        val label = resolveRowLabel(context, strings, snap, idx, assistant, loading, replyMessageId)
+        if (!isLiveRow && !(loading && replyMessageId != null && snap.messageIdAt(idx) == replyMessageId)) {
+            if (idx in snap.labelCache.indices) {
+                snap.labelCache[idx] = label
+            }
+        }
+        return label
+    }
+
+    fun updateTooltip(
+        snap: GestureSnapshot,
+        uptimeMs: Long = SystemClock.uptimeMillis(),
+        forceSnippet: Boolean = false,
+    ) {
         val n = snap.totalRowCount.coerceAtLeast(1)
         val idx = targetRowIndex.coerceIn(0, n - 1)
-        val label = resolveRowLabel(context, snap, idx, assistant, loading, replyMessageId)
+        val label = resolveCachedRowLabel(snap, idx)
+        val formattedIdx = formatCount(idx + 1)
         val counter = if (snap.hasDecorativeRows) {
-            context.getString(R.string.chat_nav_counter_items, numberFormat.format(idx + 1), numberFormat.format(n))
+            context.getString(R.string.chat_nav_counter_items, formattedIdx, snap.formattedTotal)
         } else {
-            "${numberFormat.format(idx + 1)} / ${numberFormat.format(n)}"
+            "$formattedIdx / ${snap.formattedTotal}"
         }
 
         if (inInternalMode) {
@@ -584,7 +1051,10 @@ private class NavigatorController(
                 else -> context.getString(R.string.chat_nav_stage_body_percent, stop.percent)
             }
             tooltipMeta = if (label.role.isNotEmpty()) "$sectionPart · ${label.role}" else sectionPart
-            tooltipSnippet = stop?.preview?.takeIf { it.isNotEmpty() } ?: label.snippet
+            cancelSnippetFlush()
+            tooltipSnippet = stop?.resolvePreview()?.takeIf { it.isNotEmpty() } ?: label.snippet
+            lastSnippetUpdateMs = uptimeMs
+            snippetPendingFlush = false
             return
         }
 
@@ -596,21 +1066,59 @@ private class NavigatorController(
             else -> 2
         }
         val stagePrefix = when {
-            targetToBottom -> context.getString(R.string.chat_nav_at_bottom)
-            currentStage?.isGlobal != false -> context.getString(R.string.chat_nav_stage_all)
-            currentStage.isPerItem -> context.getString(R.string.chat_nav_stage_step)
+            targetToBottom -> strings.atBottom
+            currentStage?.isGlobal != false -> strings.stageAll
+            currentStage.isPerItem -> strings.stageStep
             else -> {
                 val span = currentStage.span
                 val res = if (snap.hasDecorativeRows) R.string.chat_nav_stage_nearby_items else R.string.chat_nav_stage_nearby
-                context.getString(res, numberFormat.format(span))
+                context.getString(res, formatCount(span))
             }
         }
-        tooltipMeta = buildList {
-            add(stagePrefix)
-            add(counter)
-            if (label.role.isNotEmpty()) add(label.role)
-        }.joinToString(" · ")
-        tooltipSnippet = label.snippet
+        tooltipMeta = if (label.role.isNotEmpty()) {
+            "$stagePrefix · $counter · ${label.role}"
+        } else {
+            "$stagePrefix · $counter"
+        }
+
+        val allowSnippetNow = forceSnippet ||
+            !hapticEngine.isFastScrubbing ||
+            (uptimeMs - lastSnippetUpdateMs >= TOOLTIP_FAST_SNIPPET_THROTTLE_MS)
+        if (allowSnippetNow) {
+            cancelSnippetFlush()
+            tooltipSnippet = label.snippet
+            lastSnippetUpdateMs = uptimeMs
+            snippetPendingFlush = false
+        } else {
+            snippetPendingFlush = true
+            if (snippetFlushJob?.isActive != true) {
+                val waitMs = (TOOLTIP_FAST_SNIPPET_THROTTLE_MS - (uptimeMs - lastSnippetUpdateMs))
+                    .coerceIn(1L, TOOLTIP_FAST_SNIPPET_THROTTLE_MS)
+                snippetFlushJob = scope.launch {
+                    delay(waitMs)
+                    val curSnap = snapshot
+                    if (active && snippetPendingFlush && curSnap != null) {
+                        val curN = curSnap.totalRowCount.coerceAtLeast(1)
+                        val curIdx = targetRowIndex.coerceIn(0, curN - 1)
+                        tooltipSnippet = resolveCachedRowLabel(curSnap, curIdx).snippet
+                        lastSnippetUpdateMs = SystemClock.uptimeMillis()
+                        snippetPendingFlush = false
+                    }
+                }
+            }
+        }
+    }
+
+    fun flushDeferredSnippetIfNeeded(snap: GestureSnapshot, uptimeMs: Long) {
+        if (!snippetPendingFlush) return
+        if (!hapticEngine.isFastScrubbing || (uptimeMs - lastSnippetUpdateMs >= TOOLTIP_FAST_SNIPPET_THROTTLE_MS)) {
+            cancelSnippetFlush()
+            val n = snap.totalRowCount.coerceAtLeast(1)
+            val idx = targetRowIndex.coerceIn(0, n - 1)
+            tooltipSnippet = resolveCachedRowLabel(snap, idx).snippet
+            lastSnippetUpdateMs = uptimeMs
+            snippetPendingFlush = false
+        }
     }
 
     fun queueRowScroll(
@@ -743,7 +1251,9 @@ private class NavigatorController(
         r?.updateNavigatorDragging(true)
         r?.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
         pendingReleaseFlush = true
-        scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+        if (listState.isScrollInProgress) {
+            scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+        }
         val token = ++commandSeq
         if (isTop) {
             emitCommand(NavScrollCommand.ToTop(token, snap.conversationId, snap.generation, snap.replyPathKey))
@@ -783,7 +1293,9 @@ private class NavigatorController(
                 TapSlot.Top -> dispatchDiscreteNonBottomScroll(snap, 0, 0)
                 TapSlot.Bottom -> {
                     r?.notifyNavigatorTakeover()
-                    scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+                    if (listState.isScrollInProgress) {
+                        scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+                    }
                     queueRowScroll(snap, 0, 0, toBottom = true, commitBottom = true)
                 }
                 TapSlot.Previous, TapSlot.Next -> {
@@ -823,7 +1335,9 @@ private class NavigatorController(
             TapSlot.Top -> dispatchDiscreteNonBottomScroll(snap, 0, 0)
             TapSlot.Bottom -> {
                 r?.notifyNavigatorTakeover()
-                scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+                if (listState.isScrollInProgress) {
+                    scope.launch { runCatching { listState.stopScroll(MutatePriority.UserInput) } }
+                }
                 queueRowScroll(snap, n - 1, 0, toBottom = true, commitBottom = true)
             }
             TapSlot.Previous -> {
@@ -853,15 +1367,12 @@ private class NavigatorController(
         val snap = captureSnapshot(geom, includeScrollPosition = false)
         if (snap.totalRowCount <= 0) return ""
         val clampedIdx = currentDiscreteIndex.coerceIn(0, snap.totalRowCount - 1)
-        val label = resolveRowLabel(context, snap, clampedIdx, assistant, loading, replyMessageId)
+        val label = resolveRowLabel(context, strings, snap, clampedIdx, assistant, loading, replyMessageId)
+        val formattedIdx = formatCount(clampedIdx + 1)
         val counter = if (snap.hasDecorativeRows) {
-            context.getString(
-                R.string.chat_nav_counter_items,
-                numberFormat.format(clampedIdx + 1),
-                numberFormat.format(snap.totalRowCount),
-            )
+            context.getString(R.string.chat_nav_counter_items, formattedIdx, snap.formattedTotal)
         } else {
-            "${numberFormat.format(clampedIdx + 1)} / ${numberFormat.format(snap.totalRowCount)}"
+            "$formattedIdx / ${snap.formattedTotal}"
         }
         return buildList {
             add(counter)
@@ -921,7 +1432,7 @@ private class NavigatorController(
         )
     }
 
-    fun checkLongLayoutUpdate(waitingRow: Int, revision: Any?, modelItemSize: Int) {
+    fun checkLongLayoutUpdate(waitingRow: Int, revision: Int?, modelItemSize: Int) {
         val snap = snapshot ?: return
         val geom = activeGeometry ?: return
         if (waitingRow >= 0 && !inInternalMode && waitingRow == targetRowIndex) {
@@ -930,7 +1441,7 @@ private class NavigatorController(
                 val enterPx = waitingLongLayoutInwardDx
                 val exitPx = (enterPx - with(density) { 15.dp.toPx() }).coerceAtLeast(with(density) { 14.dp.toPx() })
                 enterInternalMode(snap, model, tipY, stageIndex, enterPx, exitPx)
-                triggerStageHaptic()
+                triggerStageHaptic(SystemClock.uptimeMillis(), tipY)
             }
         } else if (inInternalMode) {
             val curModel = longModel ?: return
@@ -1010,93 +1521,103 @@ private class NavigatorController(
                 }
 
                 val r = reading
-                when (cmd) {
-                    is NavScrollCommand.ToTop -> {
-                        if (r?.hasPinPadding == true) r.clearPinPadding()
-                        r?.releaseBottomPin(suppressCurrentLayout = true)
-                        listState.requestScrollToItem(0, 0)
-                        lastDispatchedCommand = cmd
-                    }
-                    is NavScrollCommand.PreviewBottom -> {
-                        if (r?.hasPinPadding == true) {
-                            r.clearPinPadding()
-                            withFrameNanos { }
+                asyncFlushInFlight = true
+                try {
+                    when (cmd) {
+                        is NavScrollCommand.ToTop -> {
+                            if (r?.hasPinPadding == true) r.clearPinPadding()
+                            r?.releaseBottomPin(suppressCurrentLayout = true)
+                            listState.requestScrollToItem(0, 0)
+                            lastDispatchedCommand = cmd
                         }
-                        val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                        listState.requestScrollToItem(target)
-                        lastDispatchedCommand = cmd
-                    }
-                    is NavScrollCommand.CommitBottom -> {
-                        if (r != null) {
-                            val hadPadding = r.hasPinPadding
-                            r.onUserTakeover?.invoke()
-                            r.releaseActiveMessagePin()
-                            r.clearPinPadding()
-                            if (hadPadding) withFrameNanos { }
-                            if (active || (latestCommand != null && latestCommand != cmd)) {
-                                lastDispatchedCommand = cmd
-                                continue
-                            }
-                            pendingReleaseFlush = false
-                            r.updateNavigatorDragging(false)
-                            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                            r.requestScrollToBottom(target)
-                        } else {
-                            if (pendingReleaseFlush && !active) pendingReleaseFlush = false
-                            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                            listState.requestScrollToItem(target)
-                        }
-                        lastDispatchedCommand = cmd
-                    }
-                    is NavScrollCommand.ToRow -> {
-                        val resolvedIdx = resolveValidatedRowIndex(
-                            expectedIndex = cmd.rowIndex,
-                            expectedKey = cmd.rowKey,
-                            expectedMessageId = cmd.messageId,
-                            visibleHistory = visibleHistory,
-                            displayProjection = displayProjection,
-                            activeLiveRow = activeLiveRow,
-                        )
-                        if (resolvedIdx >= 0) {
+                        is NavScrollCommand.PreviewBottom -> {
                             if (r?.hasPinPadding == true) {
                                 r.clearPinPadding()
                                 withFrameNanos { }
-                                val afterIdx = resolveValidatedRowIndex(
-                                    expectedIndex = resolvedIdx,
-                                    expectedKey = cmd.rowKey,
-                                    expectedMessageId = cmd.messageId,
-                                    visibleHistory = visibleHistory,
-                                    displayProjection = displayProjection,
-                                    activeLiveRow = activeLiveRow,
-                                )
-                                if (afterIdx >= 0) {
-                                    r.releaseBottomPin(suppressCurrentLayout = true)
-                                    listState.requestScrollToItem(afterIdx, cmd.offsetPx)
+                            }
+                            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                            listState.requestScrollToItem(target)
+                            lastDispatchedCommand = cmd
+                        }
+                        is NavScrollCommand.CommitBottom -> {
+                            if (r != null) {
+                                val hadPadding = r.hasPinPadding
+                                r.onUserTakeover?.invoke()
+                                r.releaseActiveMessagePin()
+                                r.clearPinPadding()
+                                if (hadPadding) withFrameNanos { }
+                                if (active || (latestCommand != null && latestCommand != cmd)) {
+                                    lastDispatchedCommand = cmd
+                                    continue
+                                }
+                                pendingReleaseFlush = false
+                                r.updateNavigatorDragging(false)
+                                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                r.requestScrollToBottom(target)
+                            } else {
+                                if (pendingReleaseFlush && !active) pendingReleaseFlush = false
+                                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                listState.requestScrollToItem(target)
+                            }
+                            lastDispatchedCommand = cmd
+                        }
+                        is NavScrollCommand.ToRow -> {
+                            val resolvedIdx = resolveValidatedRowIndex(
+                                expectedIndex = cmd.rowIndex,
+                                expectedKey = cmd.rowKey,
+                                expectedMessageId = cmd.messageId,
+                                visibleHistory = visibleHistory,
+                                displayProjection = displayProjection,
+                                activeLiveRow = activeLiveRow,
+                            )
+                            if (resolvedIdx >= 0) {
+                                if (r?.hasPinPadding == true) {
+                                    r.clearPinPadding()
+                                    withFrameNanos { }
+                                    val afterIdx = resolveValidatedRowIndex(
+                                        expectedIndex = resolvedIdx,
+                                        expectedKey = cmd.rowKey,
+                                        expectedMessageId = cmd.messageId,
+                                        visibleHistory = visibleHistory,
+                                        displayProjection = displayProjection,
+                                        activeLiveRow = activeLiveRow,
+                                    )
+                                    if (afterIdx >= 0) {
+                                        r.releaseBottomPin(suppressCurrentLayout = true)
+                                        listState.requestScrollToItem(afterIdx, cmd.offsetPx)
+                                        lastDispatchedCommand = cmd
+                                    }
+                                } else {
+                                    r?.releaseBottomPin(suppressCurrentLayout = true)
+                                    listState.requestScrollToItem(resolvedIdx, cmd.offsetPx)
                                     lastDispatchedCommand = cmd
                                 }
-                            } else {
-                                r?.releaseBottomPin(suppressCurrentLayout = true)
-                                listState.requestScrollToItem(resolvedIdx, cmd.offsetPx)
-                                lastDispatchedCommand = cmd
+                            } else if (active) {
+                                abortActiveGesture(clearExpanded = false)
                             }
-                        } else if (active) {
-                            abortActiveGesture(clearExpanded = false)
                         }
                     }
-                }
 
-                if (pendingReleaseFlush && !active) {
-                    withFrameNanos { }
-                    if (!active && (latestCommand == null || latestCommand == cmd)) {
-                        pendingReleaseFlush = false
-                        if (cmd !is NavScrollCommand.CommitBottom) {
-                            r?.releaseBottomPin(suppressCurrentLayout = true)
+                    if (pendingReleaseFlush && !active) {
+                        withFrameNanos { }
+                        if (!active && (latestCommand == null || latestCommand == cmd)) {
+                            pendingReleaseFlush = false
+                            if (cmd !is NavScrollCommand.CommitBottom) {
+                                r?.releaseBottomPin(suppressCurrentLayout = true)
+                            }
+                            reading?.updateNavigatorDragging(false)
                         }
-                        reading?.updateNavigatorDragging(false)
                     }
+                } finally {
+                    asyncFlushInFlight = false
+                }
+                val newest = latestCommand
+                if (newest != null && newest != lastDispatchedCommand && newest != cmd) {
+                    commandChannel.trySend(newest)
                 }
             }
         } finally {
+            asyncFlushInFlight = false
             if (!active) {
                 pendingReleaseFlush = false
                 reading?.updateNavigatorDragging(false)
@@ -1107,8 +1628,11 @@ private class NavigatorController(
     fun beginDrag(
         geom: RailGeometry,
         downContainerY: Float,
+        baselineY: Float,
+        baselineUptimeMs: Long,
         initialY: Float,
         initialInward: Float,
+        startUptimeMs: Long,
         startedOnGrip: Boolean,
         perItemStepPx: Float,
         bottomEndZoneBasePx: Float,
@@ -1139,6 +1663,17 @@ private class NavigatorController(
         anchorY = downContainerY
         anchorRowIndex = snap.startRowIndex
 
+        val densityPx = density.density
+        hapticEngine.beginDrag(
+            baselineYDp = baselineY / densityPx,
+            baselineUptimeMs = baselineUptimeMs,
+            startYDp = initialY / densityPx,
+            startInwardDp = inwardDx / densityPx,
+            startUptimeMs = startUptimeMs,
+            startedAtTop = snap.startRowIndex == 0 && snap.startRowOffset == 0 && !snap.startedAtBottom,
+            startedAtBottom = snap.startedAtBottom,
+        )
+
         coordinator?.navigatorDragActive = true
         ensureTakeover()
 
@@ -1147,7 +1682,7 @@ private class NavigatorController(
             if (model != null) {
                 enterInternalMode(snap, model, downContainerY, returnStage = 0, enterPx = 0f, exitPx = -1f)
             } else {
-                updateTooltip(snap)
+                updateTooltip(snap, startUptimeMs, forceSnippet = true)
             }
         } else if (!startedOnGrip) {
             val bottomZone = min(bottomEndZoneBasePx, geom.trackHeight * 0.08f)
@@ -1159,9 +1694,9 @@ private class NavigatorController(
             anchorY = initialY
             currentRowOffset = 0
             queueRowScroll(snap, idx, 0, toBottom = false)
-            updateTooltip(snap)
+            updateTooltip(snap, startUptimeMs, forceSnippet = true)
         } else {
-            updateTooltip(snap)
+            updateTooltip(snap, startUptimeMs, forceSnippet = true)
         }
         return true
     }
@@ -1170,15 +1705,23 @@ private class NavigatorController(
         geom: RailGeometry,
         y: Float,
         inward: Float,
+        uptimeMs: Long,
+        frameStartNanos: Long,
         perItemStepPx: Float,
         minInwardFilterPx: Float,
         driftFilterInwardPx: Float,
         driftFilterVertPx: Float,
         bottomEndZoneBasePx: Float,
+        extraBottomPushCapPx: Float,
         topCapTolerancePx: Float,
         paraExtraInwardPx: Float,
         paraHystPx: Float,
         minExitPx: Float,
+        firstLongEnterFallbackPx: Float,
+        subStageDeltaPx: Float,
+        subStageHystPx: Float,
+        internalMinStepPx: Float,
+        internalMaxStepPx: Float,
     ): Boolean {
         val snap = snapshot ?: return false
         if (conversationId != snap.conversationId ||
@@ -1189,9 +1732,12 @@ private class NavigatorController(
             return false
         }
 
+        val densityPx = density.density
         val prevInward = inwardDx
         tipY = y
         inwardDx = inward.coerceIn(0f, geom.containerWidth)
+        val yDp = y / densityPx
+        hapticEngine.onPointerSample(yDp = yDp, inwardDp = inwardDx / densityPx, uptimeMs = uptimeMs)
 
         val n = snap.totalRowCount
         if (n == 1) {
@@ -1199,7 +1745,21 @@ private class NavigatorController(
                 enterInternalMode(snap, it, y, returnStage = 0, enterPx = 0f, exitPx = -1f)
             }
             if (model != null) {
-                stepInternalSelection(snap, model, geom, y, inwardDx)
+                stepInternalSelection(
+                    snap = snap,
+                    model = model,
+                    geom = geom,
+                    y = y,
+                    yDp = yDp,
+                    inward = inwardDx,
+                    uptimeMs = uptimeMs,
+                    frameStartNanos = frameStartNanos,
+                    perItemStepPx = perItemStepPx,
+                    subStageDeltaPx = subStageDeltaPx,
+                    subStageHystPx = subStageHystPx,
+                    internalMinStepPx = internalMinStepPx,
+                    internalMaxStepPx = internalMaxStepPx,
+                )
             }
             return true
         }
@@ -1217,18 +1777,32 @@ private class NavigatorController(
                 anchorRowIndex = targetRowIndex
                 latched = true
                 arrivedInwardDx = inwardDx
-                triggerStageHaptic()
-                updateTooltip(snap)
+                triggerStageHaptic(uptimeMs, y)
+                updateTooltip(snap, uptimeMs, forceSnippet = true)
                 return true
             }
-            stepInternalSelection(snap, model, geom, y, inwardDx)
+            stepInternalSelection(
+                snap = snap,
+                model = model,
+                geom = geom,
+                y = y,
+                yDp = yDp,
+                inward = inwardDx,
+                uptimeMs = uptimeMs,
+                frameStartNanos = frameStartNanos,
+                perItemStepPx = perItemStepPx,
+                subStageDeltaPx = subStageDeltaPx,
+                subStageHystPx = subStageHystPx,
+                internalMinStepPx = internalMinStepPx,
+                internalMaxStepPx = internalMaxStepPx,
+            )
             return true
         }
 
-        // Check horizontal stage changes & long-reply entry
+        // Check horizontal stage changes & long-reply entry (reusing candidateLongRow to avoid double build)
         val curStage = stageIndex.coerceIn(0, stages.lastIndex)
         var nextStage = curStage
-        var wantEnterInternal = false
+        var candidateLongRow: LongRowModel? = null
         var paraEnterThreshold = 0f
 
         if (curStage > 0) {
@@ -1240,31 +1814,36 @@ private class NavigatorController(
         if (nextStage == curStage && inwardDx >= prevInward - 0.5f) {
             val nextS = curStage + 1
             if (fromCurrent && curStage == 0) {
-                val firstEnter = stages.getOrNull(1)?.enterPx ?: with(density) { 34.dp.toPx() }
-                if (inwardDx >= firstEnter && buildLongModelIfEligible(snap, targetRowIndex, geom, true) != null) {
-                    wantEnterInternal = true
-                    paraEnterThreshold = firstEnter
+                val firstEnter = stages.getOrNull(1)?.enterPx ?: firstLongEnterFallbackPx
+                if (inwardDx >= firstEnter) {
+                    val found = buildLongModelIfEligible(snap, targetRowIndex, geom, true)
+                    if (found != null) {
+                        candidateLongRow = found
+                        paraEnterThreshold = firstEnter
+                    }
                 }
             }
-            if (!wantEnterInternal && nextS < stages.size && inwardDx >= stages[nextS].enterPx) {
+            if (candidateLongRow == null && nextS < stages.size && inwardDx >= stages[nextS].enterPx) {
                 val pauseThreshold = max(stages[nextS].enterPx, arrivedInwardDx + paraExtraInwardPx)
-                val pausedLong = curStage > 0 && inwardDx >= pauseThreshold && prevInward < pauseThreshold &&
-                    buildLongModelIfEligible(snap, targetRowIndex, geom, true) != null
-                if (pausedLong) {
-                    wantEnterInternal = true
+                val pausedLong = if (curStage > 0 && inwardDx >= pauseThreshold && prevInward < pauseThreshold) {
+                    buildLongModelIfEligible(snap, targetRowIndex, geom, true)
+                } else null
+                if (pausedLong != null) {
+                    candidateLongRow = pausedLong
                     paraEnterThreshold = pauseThreshold
                 } else {
                     var s = curStage
                     while (s + 1 < stages.size && inwardDx >= stages[s + 1].enterPx) s++
                     nextStage = s
                 }
-            } else if (!wantEnterInternal && curStage == stages.lastIndex) {
+            } else if (candidateLongRow == null && curStage == stages.lastIndex) {
                 val baseEnter = stages.last().enterPx
                 val maxCap = (geom.containerWidth * 0.58f).coerceAtLeast(baseEnter + paraExtraInwardPx)
                 val threshold = max(baseEnter + paraExtraInwardPx, arrivedInwardDx + paraExtraInwardPx).coerceAtMost(maxCap)
                 if (inwardDx >= threshold) {
-                    if (buildLongModelIfEligible(snap, targetRowIndex, geom, true) != null) {
-                        wantEnterInternal = true
+                    val found = buildLongModelIfEligible(snap, targetRowIndex, geom, true)
+                    if (found != null) {
+                        candidateLongRow = found
                         paraEnterThreshold = threshold
                     } else {
                         val targetKey = snap.rowKeyAt(targetRowIndex)
@@ -1282,14 +1861,11 @@ private class NavigatorController(
             }
         }
 
-        if (wantEnterInternal) {
-            val longRow = buildLongModelIfEligible(snap, targetRowIndex, geom, requireLongThreshold = true)
-            if (longRow != null) {
-                val exitPx = (paraEnterThreshold - paraHystPx).coerceAtLeast(minExitPx)
-                enterInternalMode(snap, longRow, y, curStage, paraEnterThreshold, exitPx)
-                triggerStageHaptic()
-                return true
-            }
+        if (candidateLongRow != null) {
+            val exitPx = (paraEnterThreshold - paraHystPx).coerceAtLeast(minExitPx)
+            enterInternalMode(snap, candidateLongRow, y, curStage, paraEnterThreshold, exitPx)
+            triggerStageHaptic(uptimeMs, y)
+            return true
         }
 
         // Pure horizontal stage change: preserve target and re-anchor on this frame
@@ -1302,8 +1878,8 @@ private class NavigatorController(
             fromCurrent = false
             targetToBottom = false
             waitingLongLayoutForRow = -1
-            triggerStageHaptic()
-            updateTooltip(snap)
+            triggerStageHaptic(uptimeMs, y)
+            updateTooltip(snap, uptimeMs, forceSnippet = true)
             return true
         }
 
@@ -1322,11 +1898,17 @@ private class NavigatorController(
             val f: Float
             val hitTopSnap: Boolean
             val hitBottomSnap: Boolean
+            val topSnapBoundaryY: Float
+            val bottomSnapBoundaryY: Float
+            val localStepPx: Float
 
             if (!latched) {
-                hitBottomSnap = y >= bottomSnapBaseY
-                hitTopSnap = !hitBottomSnap && y <= geom.trackTop + topCapTolerancePx
+                topSnapBoundaryY = geom.trackTop + topCapTolerancePx
+                bottomSnapBoundaryY = bottomSnapBaseY
+                hitBottomSnap = y >= bottomSnapBoundaryY
+                hitTopSnap = !hitBottomSnap && y <= topSnapBoundaryY
                 f = ((y - geom.trackTop) / effH).coerceIn(0f, 1f)
+                localStepPx = effH / (n - 1).coerceAtLeast(1)
             } else {
                 val anchorRatio = anchorRowIndex.toFloat() / (n - 1).coerceAtLeast(1)
                 val ay = anchorY
@@ -1337,17 +1919,31 @@ private class NavigatorController(
                     y > ay -> anchorRatio + (1f - anchorRatio) * ((y - ay) / downSpan).coerceIn(0f, 1f)
                     else -> anchorRatio
                 }
-                val extraBottomPush = min(bottomZone * 0.65f, with(density) { 8.dp.toPx() })
+                val extraBottomPush = min(bottomZone * 0.65f, extraBottomPushCapPx)
                 val reachLastRowY = if (anchorRowIndex >= n - 1) ay else ay + downSpan
-                val effectiveBottomSnapY = max(bottomSnapBaseY, reachLastRowY + extraBottomPush)
-                hitBottomSnap = y > ay && y >= effectiveBottomSnapY
+                bottomSnapBoundaryY = max(bottomSnapBaseY, reachLastRowY + extraBottomPush)
+                hitBottomSnap = y > ay && y >= bottomSnapBoundaryY
 
-                val effectiveTopSnapY = (ay - upSpan) + topCapTolerancePx
+                topSnapBoundaryY = if (anchorRowIndex == 0) {
+                    geom.trackTop + topCapTolerancePx
+                } else {
+                    (ay - upSpan) + topCapTolerancePx
+                }
                 hitTopSnap = !hitBottomSnap && (
-                    (anchorRowIndex == 0 && y <= geom.trackTop + topCapTolerancePx) ||
-                        (y < ay && y <= effectiveTopSnapY)
+                    (anchorRowIndex == 0 && y <= topSnapBoundaryY) ||
+                        (y < ay && y <= topSnapBoundaryY)
                     )
+                localStepPx = if (y < ay) {
+                    upSpan / max(1, anchorRowIndex)
+                } else {
+                    downSpan / max(1, n - 1 - anchorRowIndex)
+                }
             }
+
+            hapticEngine.updateEndStopRearm(
+                distFromTopDp = (y - topSnapBoundaryY) / densityPx,
+                distFromBottomDp = (bottomSnapBoundaryY - y) / densityPx,
+            )
 
             if (hitBottomSnap) {
                 if (!targetToBottom || targetRowIndex != n - 1) {
@@ -1357,8 +1953,10 @@ private class NavigatorController(
                     arrivedInwardDx = inwardDx
                     waitingLongLayoutForRow = -1
                     queueRowScroll(snap, n - 1, 0, toBottom = true, commitBottom = false)
-                    updateTooltip(snap)
-                    if (activeStage.isPerItem) triggerSlowStepHaptic()
+                    updateTooltip(snap, uptimeMs, forceSnippet = true)
+                }
+                hapticEngine.onEndStopReached(isBottom = true, uptimeMs = uptimeMs, yDp = yDp)?.let {
+                    haptic.performHapticFeedback(it)
                 }
                 return true
             }
@@ -1370,8 +1968,10 @@ private class NavigatorController(
                     arrivedInwardDx = inwardDx
                     waitingLongLayoutForRow = -1
                     queueRowScroll(snap, 0, 0, toBottom = false)
-                    updateTooltip(snap)
-                    if (activeStage.isPerItem) triggerSlowStepHaptic()
+                    updateTooltip(snap, uptimeMs, forceSnippet = true)
+                }
+                hapticEngine.onEndStopReached(isBottom = false, uptimeMs = uptimeMs, yDp = yDp)?.let {
+                    haptic.performHapticFeedback(it)
                 }
                 return true
             }
@@ -1384,8 +1984,17 @@ private class NavigatorController(
                 arrivedInwardDx = inwardDx
                 waitingLongLayoutForRow = -1
                 queueRowScroll(snap, target, 0, toBottom = false)
-                updateTooltip(snap)
-                if (activeStage.isPerItem) triggerSlowStepHaptic()
+                updateTooltip(snap, uptimeMs, forceSnippet = false)
+                triggerStepHaptic(
+                    uptimeMs = uptimeMs,
+                    yDp = yDp,
+                    targetKey = target,
+                    unitStepDp = localStepPx / densityPx,
+                    isFinestPrecision = activeStage.isPerItem,
+                    frameStartNanos = frameStartNanos,
+                )
+            } else {
+                flushDeferredSnippetIfNeeded(snap, uptimeMs)
             }
         } else {
             val exact = anchorRowIndex + (y - anchorY) * activeStage.span / geom.trackHeight
@@ -1402,8 +2011,18 @@ private class NavigatorController(
                 arrivedInwardDx = inwardDx
                 waitingLongLayoutForRow = -1
                 queueRowScroll(snap, candidate, 0, toBottom = false)
-                updateTooltip(snap)
-                if (activeStage.isPerItem) triggerSlowStepHaptic()
+                updateTooltip(snap, uptimeMs, forceSnippet = false)
+                val stageStepDp = (geom.trackHeight / activeStage.span.coerceAtLeast(1)) / densityPx
+                triggerStepHaptic(
+                    uptimeMs = uptimeMs,
+                    yDp = yDp,
+                    targetKey = candidate,
+                    unitStepDp = stageStepDp,
+                    isFinestPrecision = activeStage.isPerItem,
+                    frameStartNanos = frameStartNanos,
+                )
+            } else {
+                flushDeferredSnippetIfNeeded(snap, uptimeMs)
             }
         }
         return true
@@ -1414,16 +2033,24 @@ private class NavigatorController(
         model: LongRowModel,
         geom: RailGeometry,
         y: Float,
+        yDp: Float,
         inward: Float,
+        uptimeMs: Long,
+        frameStartNanos: Long,
+        perItemStepPx: Float,
+        subStageDeltaPx: Float,
+        subStageHystPx: Float,
+        internalMinStepPx: Float,
+        internalMaxStepPx: Float,
     ) {
         val stops = model.stops
         val count = stops.size
         if (count <= 1) return
 
-        val fineSpan = max(1, (geom.trackHeight / with(density) { PER_ITEM_STEP.toPx() }).roundToInt())
+        val fineSpan = max(1, (geom.trackHeight / perItemStepPx).roundToInt())
         if (count > 40 && count > fineSpan + 6) {
-            val subEnter = internalEnterPx + with(density) { 36.dp.toPx() }
-            val subExit = (subEnter - with(density) { 15.dp.toPx() }).coerceAtLeast(internalEnterPx + 4f)
+            val subEnter = internalEnterPx + subStageDeltaPx
+            val subExit = (subEnter - subStageHystPx).coerceAtLeast(internalEnterPx + 4f)
             val nextSub = when {
                 internalSubStage == 0 && inward >= subEnter -> 1
                 internalSubStage == 1 && inward < subExit -> 0
@@ -1433,12 +2060,14 @@ private class NavigatorController(
                 internalSubStage = nextSub
                 internalAnchorY = y
                 internalAnchorStop = internalStopIndex
-                triggerStageHaptic()
+                triggerStageHaptic(uptimeMs, y)
                 return
             }
         }
 
+        val stepPx: Float
         val nextIdx: Int = if (internalSubStage == 1) {
+            stepPx = geom.trackHeight / fineSpan
             val exact = internalAnchorStop + (y - internalAnchorY) * fineSpan / geom.trackHeight
             if (abs(exact - internalStopIndex) >= 0.58f) exact.roundToInt().coerceIn(0, count - 1) else internalStopIndex
         } else {
@@ -1449,9 +2078,7 @@ private class NavigatorController(
                 (geom.trackTop + geom.trackHeight - internalAnchorY).coerceAtLeast(1f)
             }
             val remainStops = if (goingUp) internalAnchorStop else (count - 1 - internalAnchorStop)
-            val minStep = with(density) { 2.dp.toPx() }
-            val maxStep = with(density) { 12.dp.toPx() }
-            val stepPx = (availSpace / max(1, remainStops)).coerceIn(minStep, maxStep)
+            stepPx = (availSpace / max(1, remainStops)).coerceIn(internalMinStepPx, internalMaxStepPx)
             val exact = internalAnchorStop + (y - internalAnchorY) / stepPx
             if (abs(exact - internalStopIndex) >= 0.55f) exact.roundToInt().coerceIn(0, count - 1) else internalStopIndex
         }
@@ -1461,8 +2088,15 @@ private class NavigatorController(
             val offsetPx = stops[nextIdx].offsetPx
             currentRowOffset = offsetPx
             queueRowScroll(snap, model.rowIndex, offsetPx, toBottom = false)
-            updateTooltip(snap)
-            triggerSlowStepHaptic()
+            updateTooltip(snap, uptimeMs, forceSnippet = true)
+            triggerStepHaptic(
+                uptimeMs = uptimeMs,
+                yDp = yDp,
+                targetKey = nextIdx,
+                unitStepDp = (stepPx / density.density).coerceAtLeast(HAPTIC_ITEM_LOCK_MIN_STEP_DP),
+                isFinestPrecision = true,
+                frameStartNanos = frameStartNanos,
+            )
         }
     }
 
@@ -1477,6 +2111,7 @@ private class NavigatorController(
                 val wasBottom = targetToBottom
                 val hasPendingCmd = latestCommand != null && latestCommand != lastDispatchedCommand
                 val hadTakeover = takeoverDone
+                cancelFastFrameCallback()
                 clearDragState()
                 if (wasBottom && snap != null) {
                     pendingReleaseFlush = true
@@ -1518,16 +2153,23 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
     touchSlop: Float,
 ) {
     val d = controller.density
+    val densityPx = d.density
     val dragStartSlop = min(touchSlop, with(d) { 6.dp.toPx() })
     val perItemStepPx = with(d) { PER_ITEM_STEP.toPx() }
     val minInwardFilterPx = with(d) { 7.dp.toPx() }
     val driftFilterInwardPx = with(d) { 12.dp.toPx() }
     val driftFilterVertPx = with(d) { 5.dp.toPx() }
     val bottomEndZoneBasePx = with(d) { 14.dp.toPx() }
+    val extraBottomPushCapPx = with(d) { 8.dp.toPx() }
     val topCapTolerancePx = with(d) { 2.dp.toPx() }
     val paraExtraInwardPx = with(d) { 28.dp.toPx() }
     val paraHystPx = with(d) { 15.dp.toPx() }
     val minExitPx = with(d) { 14.dp.toPx() }
+    val firstLongEnterFallbackPx = with(d) { 34.dp.toPx() }
+    val subStageDeltaPx = with(d) { 36.dp.toPx() }
+    val subStageHystPx = with(d) { 15.dp.toPx() }
+    val internalMinStepPx = with(d) { 2.dp.toPx() }
+    val internalMaxStepPx = with(d) { 12.dp.toPx() }
     val endTapZonePx = with(d) { END_TAP_ZONE.toPx() }
     val centerTapHalfPx = with(d) { CENTER_GRIP_HALF_HEIGHT.toPx() }
     val adjacentTapHalfPx = with(d) { ADJACENT_TAP_HALF_HEIGHT.toPx() }
@@ -1583,6 +2225,8 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
     var startedDrag = false
     var cancelledByOther = false
     var completedNormally = false
+    var preDragBaselineY = downContainerY
+    var preDragBaselineMs = down.uptimeMillis
 
     try {
         while (true) {
@@ -1591,6 +2235,7 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
                 break
             }
             val event = awaitPointerEvent(PointerEventPass.Main)
+            val frameStartNanos = System.nanoTime()
             if (!controller.canShow || controller.overlayBlocked || !controller.pointerDown) {
                 cancelledByOther = true
                 break
@@ -1631,19 +2276,59 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
             val dx = change.position.x - downLocalX
             val dy = containerY - downContainerY
             val inward = if (sideOnLeft) dx else -dx
+            val uptimeMs = change.uptimeMillis
 
             if (!startedDrag) {
                 val absX = abs(dx)
                 val absY = abs(dy)
+                // Refresh baseline only on true standstill (< 5.8 dp/s) so deliberate slow onset arms on frame 1.
+                if (abs(containerY - preDragBaselineY) < 0.35f * densityPx && (uptimeMs - preDragBaselineMs) > 60L) {
+                    preDragBaselineY = containerY
+                    preDragBaselineMs = uptimeMs
+                }
                 if (allowDirectInward) {
                     if (hypot(absX, absY) >= dragStartSlop) {
-                        if (!controller.beginDrag(geom, downContainerY, containerY, inward, startedOnGrip, perItemStepPx, bottomEndZoneBasePx)) {
+                        if (!controller.beginDrag(
+                                geom = geom,
+                                downContainerY = downContainerY,
+                                baselineY = preDragBaselineY,
+                                baselineUptimeMs = preDragBaselineMs,
+                                initialY = containerY,
+                                initialInward = inward,
+                                startUptimeMs = uptimeMs,
+                                startedOnGrip = startedOnGrip,
+                                perItemStepPx = perItemStepPx,
+                                bottomEndZoneBasePx = bottomEndZoneBasePx,
+                            )
+                        ) {
                             cancelledByOther = true
                             break
                         }
                         startedDrag = true
                         change.consume()
-                        if (!controller.handleDragMove(geom, containerY, inward, perItemStepPx, minInwardFilterPx, driftFilterInwardPx, driftFilterVertPx, bottomEndZoneBasePx, topCapTolerancePx, paraExtraInwardPx, paraHystPx, minExitPx)) {
+                        if (!controller.handleDragMove(
+                                geom = geom,
+                                y = containerY,
+                                inward = inward,
+                                uptimeMs = uptimeMs,
+                                frameStartNanos = frameStartNanos,
+                                perItemStepPx = perItemStepPx,
+                                minInwardFilterPx = minInwardFilterPx,
+                                driftFilterInwardPx = driftFilterInwardPx,
+                                driftFilterVertPx = driftFilterVertPx,
+                                bottomEndZoneBasePx = bottomEndZoneBasePx,
+                                extraBottomPushCapPx = extraBottomPushCapPx,
+                                topCapTolerancePx = topCapTolerancePx,
+                                paraExtraInwardPx = paraExtraInwardPx,
+                                paraHystPx = paraHystPx,
+                                minExitPx = minExitPx,
+                                firstLongEnterFallbackPx = firstLongEnterFallbackPx,
+                                subStageDeltaPx = subStageDeltaPx,
+                                subStageHystPx = subStageHystPx,
+                                internalMinStepPx = internalMinStepPx,
+                                internalMaxStepPx = internalMaxStepPx,
+                            )
+                        ) {
                             cancelledByOther = true
                             break
                         }
@@ -1654,13 +2339,47 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
                         break
                     }
                     if (absY > touchSlop && absY >= absX) {
-                        if (!controller.beginDrag(geom, downContainerY, containerY, 0f, startedOnGrip, perItemStepPx, bottomEndZoneBasePx)) {
+                        if (!controller.beginDrag(
+                                geom = geom,
+                                downContainerY = downContainerY,
+                                baselineY = preDragBaselineY,
+                                baselineUptimeMs = preDragBaselineMs,
+                                initialY = containerY,
+                                initialInward = 0f,
+                                startUptimeMs = uptimeMs,
+                                startedOnGrip = startedOnGrip,
+                                perItemStepPx = perItemStepPx,
+                                bottomEndZoneBasePx = bottomEndZoneBasePx,
+                            )
+                        ) {
                             cancelledByOther = true
                             break
                         }
                         startedDrag = true
                         change.consume()
-                        if (!controller.handleDragMove(geom, containerY, 0f, perItemStepPx, minInwardFilterPx, driftFilterInwardPx, driftFilterVertPx, bottomEndZoneBasePx, topCapTolerancePx, paraExtraInwardPx, paraHystPx, minExitPx)) {
+                        if (!controller.handleDragMove(
+                                geom = geom,
+                                y = containerY,
+                                inward = 0f,
+                                uptimeMs = uptimeMs,
+                                frameStartNanos = frameStartNanos,
+                                perItemStepPx = perItemStepPx,
+                                minInwardFilterPx = minInwardFilterPx,
+                                driftFilterInwardPx = driftFilterInwardPx,
+                                driftFilterVertPx = driftFilterVertPx,
+                                bottomEndZoneBasePx = bottomEndZoneBasePx,
+                                extraBottomPushCapPx = extraBottomPushCapPx,
+                                topCapTolerancePx = topCapTolerancePx,
+                                paraExtraInwardPx = paraExtraInwardPx,
+                                paraHystPx = paraHystPx,
+                                minExitPx = minExitPx,
+                                firstLongEnterFallbackPx = firstLongEnterFallbackPx,
+                                subStageDeltaPx = subStageDeltaPx,
+                                subStageHystPx = subStageHystPx,
+                                internalMinStepPx = internalMinStepPx,
+                                internalMaxStepPx = internalMaxStepPx,
+                            )
+                        ) {
                             cancelledByOther = true
                             break
                         }
@@ -1668,7 +2387,41 @@ private suspend fun AwaitPointerEventScope.handleNavigatorGesture(
                 }
             } else {
                 change.consume()
-                if (!controller.handleDragMove(geom, containerY, inward, perItemStepPx, minInwardFilterPx, driftFilterInwardPx, driftFilterVertPx, bottomEndZoneBasePx, topCapTolerancePx, paraExtraInwardPx, paraHystPx, minExitPx)) {
+                val historical = change.historical
+                for (i in 0 until historical.size) {
+                    val h = historical[i]
+                    val hContainerY = currentBoxTop + h.position.y
+                    val hDx = h.position.x - downLocalX
+                    val hInward = (if (sideOnLeft) hDx else -hDx).coerceIn(0f, geom.containerWidth)
+                    controller.hapticEngine.onPointerSample(
+                        yDp = hContainerY / densityPx,
+                        inwardDp = hInward / densityPx,
+                        uptimeMs = h.uptimeMillis,
+                    )
+                }
+                if (!controller.handleDragMove(
+                        geom = geom,
+                        y = containerY,
+                        inward = inward,
+                        uptimeMs = uptimeMs,
+                        frameStartNanos = frameStartNanos,
+                        perItemStepPx = perItemStepPx,
+                        minInwardFilterPx = minInwardFilterPx,
+                        driftFilterInwardPx = driftFilterInwardPx,
+                        driftFilterVertPx = driftFilterVertPx,
+                        bottomEndZoneBasePx = bottomEndZoneBasePx,
+                        extraBottomPushCapPx = extraBottomPushCapPx,
+                        topCapTolerancePx = topCapTolerancePx,
+                        paraExtraInwardPx = paraExtraInwardPx,
+                        paraHystPx = paraHystPx,
+                        minExitPx = minExitPx,
+                        firstLongEnterFallbackPx = firstLongEnterFallbackPx,
+                        subStageDeltaPx = subStageDeltaPx,
+                        subStageHystPx = subStageHystPx,
+                        internalMinStepPx = internalMinStepPx,
+                        internalMaxStepPx = internalMaxStepPx,
+                    )
+                ) {
                     cancelledByOther = true
                     break
                 }
@@ -1704,8 +2457,10 @@ internal fun BoxScope.ChatMessageNavigator(
     val coordinator = LocalChatDrawerCoordinator.current
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val strings = remember(context, configuration) { NavigatorStrings(context) }
 
     val isScrollable by remember(state) {
         derivedStateOf { state.canScrollForward || state.canScrollBackward }
@@ -1746,6 +2501,7 @@ internal fun BoxScope.ChatMessageNavigator(
     val effectiveGeometry = if (gestureHolding) controller.frozenGeometry ?: geometry else geometry
 
     controller.density = density
+    controller.strings = strings
     controller.onLeft = onLeft
     controller.conversationId = conversationId
     controller.conversationGeneration = conversationGeneration
@@ -1814,11 +2570,14 @@ internal fun BoxScope.ChatMessageNavigator(
             }
     }
 
-    LaunchedEffect(state, controller.active, controller.inInternalMode) {
+    LaunchedEffect(state, controller.active) {
         if (!controller.active) return@LaunchedEffect
         snapshotFlow {
             val waitingRow = controller.waitingLongLayoutForRow
             val model = controller.longModel
+            if (waitingRow < 0 && model == null) {
+                return@snapshotFlow IDLE_LONG_LAYOUT_OBS
+            }
             val info = state.layoutInfo
             val waitedItemSize = if (waitingRow >= 0) {
                 info.visibleItemsInfo.firstOrNull { it.index == waitingRow }?.size ?: -1
@@ -1829,7 +2588,9 @@ internal fun BoxScope.ChatMessageNavigator(
             val rev = model?.nodeId?.let { controller.reading?.rows?.get(it)?.revision }
             LongLayoutObservation(waitingRow, waitedItemSize, modelItemSize, rev)
         }.distinctUntilChanged().collect { obs ->
-            controller.checkLongLayoutUpdate(obs.waitingRow, obs.revision, obs.modelItemSize)
+            if (obs != IDLE_LONG_LAYOUT_OBS) {
+                controller.checkLongLayoutUpdate(obs.waitingRow, obs.revision, obs.modelItemSize)
+            }
         }
     }
 
@@ -1837,7 +2598,17 @@ internal fun BoxScope.ChatMessageNavigator(
         controller.runScrollCommandLoop(conversationId, conversationGeneration, replyPathKey)
     }
 
-    LaunchedEffect(canShow, overlayBlocked, effectiveGeometry, containerScreenOrigin, controller.expanded, controller.active, totalRowCount) {
+    LaunchedEffect(
+        canShow,
+        overlayBlocked,
+        effectiveGeometry,
+        containerScreenOrigin,
+        controller.expanded,
+        controller.active,
+        totalRowCount,
+        coordinator,
+        reading,
+    ) {
         if (!canShow || overlayBlocked || effectiveGeometry == null) {
             controller.publishCoordinatorRegion()
             return@LaunchedEffect
@@ -1854,11 +2625,23 @@ internal fun BoxScope.ChatMessageNavigator(
         }
     }
 
-    DisposableEffect(coordinator, reading) {
+    DisposableEffect(controller) {
         onDispose {
             controller.cancelCollapse()
+            controller.cancelSnippetFlush()
+            controller.cancelFastFrameCallback()
+        }
+    }
+
+    DisposableEffect(coordinator) {
+        onDispose {
             coordinator?.navigatorRegion = null
             coordinator?.navigatorDragActive = false
+        }
+    }
+
+    DisposableEffect(reading) {
+        onDispose {
             reading?.updateNavigatorDragging(false)
         }
     }
@@ -1868,83 +2651,25 @@ internal fun BoxScope.ChatMessageNavigator(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it }
-            .onGloballyPositioned { containerScreenOrigin = it.positionOnScreen() },
+            .onLayoutRectChanged(throttleMillis = 64L, debounceMillis = 0L) { bounds ->
+                val p = bounds.positionInScreen
+                val next = Offset(p.x.toFloat(), p.y.toFloat())
+                if (next != containerScreenOrigin) {
+                    containerScreenOrigin = next
+                }
+            },
     ) {
         if (!canShow || overlayBlocked || effectiveGeometry == null) return@Box
 
-        val isExpandedOrActive = controller.expanded || controller.active
-        val expandProgressState = animateFloatAsState(
-            targetValue = if (isExpandedOrActive) 1f else 0f,
-            animationSpec = if (isExpandedOrActive) {
-                spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = if (controller.active) 540f else 460f,
-                    visibilityThreshold = 0.002f,
-                )
-            } else {
-                tween(durationMillis = 220, easing = FastOutSlowInEasing)
-            },
-            label = "ChatNavigatorExpand",
-        )
-        val activeProgressState = animateFloatAsState(
-            targetValue = if (controller.active) 1f else 0f,
-            animationSpec = spring(
-                dampingRatio = 0.86f,
-                stiffness = 560f,
-                visibilityThreshold = 0.002f,
-            ),
-            label = "ChatNavigatorActive",
-        )
-        val idleActionProgressState = animateFloatAsState(
-            targetValue = if (controller.expanded && !controller.active) 1f else 0f,
-            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
-            label = "ChatNavigatorIdleActions",
-        )
-        val fineGridProgressState = animateFloatAsState(
-            targetValue = if (controller.active && controller.isPerItemStage) 1f else 0f,
-            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
-            label = "ChatNavigatorFineGrid",
-        )
-        val precisionDepthTarget = when {
-            !controller.active -> 0f
-            controller.inInternalMode -> 1f
-            controller.isPerItemStage -> 0.78f
-            controller.stageIndex > 0 -> 0.45f
-            else -> 0f
-        }
-        val precisionDepthState = animateFloatAsState(
-            targetValue = precisionDepthTarget,
-            animationSpec = spring(
-                dampingRatio = 0.88f,
-                stiffness = 480f,
-                visibilityThreshold = 0.002f,
-            ),
-            label = "ChatNavigatorPrecisionDepth",
-        )
-
-        NavigatorSoftFogScrim(
+        NavigatorVisualLayer(
+            controller = controller,
             geometry = effectiveGeometry,
             onLeft = onLeft,
+            state = state,
+            reading = reading,
+            totalRowCount = totalRowCount,
             palette = palette,
-            activeProgressState = activeProgressState,
         )
-
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawNavigatorTicks(
-                geom = effectiveGeometry,
-                onLeft = onLeft,
-                controller = controller,
-                expandProgress = expandProgressState.value,
-                activeProgress = activeProgressState.value,
-                idleActionProgress = idleActionProgressState.value,
-                fineGridProgress = fineGridProgressState.value,
-                precisionDepth = precisionDepthState.value,
-                state = state,
-                reading = reading,
-                totalRowCount = totalRowCount,
-                palette = palette,
-            )
-        }
 
         NavigatorTooltip(
             controller = controller,
@@ -1959,9 +2684,150 @@ internal fun BoxScope.ChatMessageNavigator(
             state = state,
             reading = reading,
             conversationId = conversationId,
+            conversationGeneration = conversationGeneration,
+            replyPathKey = replyPathKey,
             totalRowCount = totalRowCount,
+            loading = loading,
+            strings = strings,
         )
     }
+}
+
+@Composable
+private fun NavigatorVisualLayer(
+    controller: NavigatorController,
+    geometry: RailGeometry,
+    onLeft: Boolean,
+    state: LazyListState,
+    reading: ChatReadingPosition?,
+    totalRowCount: Int,
+    palette: NavigatorPalette,
+) {
+    val density = LocalDensity.current
+    val isExpandedOrActive = controller.expanded || controller.active
+    val expandProgressState = animateFloatAsState(
+        targetValue = if (isExpandedOrActive) 1f else 0f,
+        animationSpec = if (isExpandedOrActive) {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = if (controller.active) 540f else 460f,
+                visibilityThreshold = 0.002f,
+            )
+        } else {
+            tween(durationMillis = 220, easing = FastOutSlowInEasing)
+        },
+        label = "ChatNavigatorExpand",
+    )
+    val activeProgressState = animateFloatAsState(
+        targetValue = if (controller.active) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = 560f,
+            visibilityThreshold = 0.002f,
+        ),
+        label = "ChatNavigatorActive",
+    )
+    val idleActionProgressState = animateFloatAsState(
+        targetValue = if (controller.expanded && !controller.active) 1f else 0f,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "ChatNavigatorIdleActions",
+    )
+    val fineGridProgressState = animateFloatAsState(
+        targetValue = if (controller.active && controller.isPerItemStage) 1f else 0f,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "ChatNavigatorFineGrid",
+    )
+    val precisionDepthTarget = when {
+        !controller.active -> 0f
+        controller.inInternalMode -> 1f
+        controller.isPerItemStage -> 0.78f
+        controller.stageIndex > 0 -> 0.45f
+        else -> 0f
+    }
+    val precisionDepthState = animateFloatAsState(
+        targetValue = precisionDepthTarget,
+        animationSpec = spring(
+            dampingRatio = 0.88f,
+            stiffness = 480f,
+            visibilityThreshold = 0.002f,
+        ),
+        label = "ChatNavigatorPrecisionDepth",
+    )
+
+    NavigatorSoftFogScrim(
+        geometry = geometry,
+        onLeft = onLeft,
+        palette = palette,
+        activeProgressState = activeProgressState,
+    )
+
+    val canvasWidthPx = with(density) { TICK_CANVAS_WIDTH.toPx() }.coerceAtMost(geometry.containerWidth)
+    val canvasLeftPx = if (onLeft) 0f else (geometry.containerWidth - canvasWidthPx).coerceAtLeast(0f)
+    val vertPadPx = with(density) { TICK_CANVAS_VERTICAL_PAD.toPx() }
+    val canvasTopPx = (min(geometry.railTop, geometry.restTop) - vertPadPx).coerceAtLeast(0f)
+    val canvasBottomPx = (max(geometry.railTop + geometry.railHeight, geometry.restTop + geometry.restHeight) + vertPadPx)
+        .coerceAtMost(geometry.containerHeight)
+    val canvasHeightPx = (canvasBottomPx - canvasTopPx).coerceAtLeast(1f)
+
+    Canvas(
+        modifier = Modifier
+            .absoluteOffset { IntOffset(canvasLeftPx.roundToInt(), canvasTopPx.roundToInt()) }
+            .width(with(density) { canvasWidthPx.toDp() })
+            .height(with(density) { canvasHeightPx.toDp() }),
+    ) {
+        drawNavigatorTicks(
+            geom = geometry,
+            canvasLeftPx = canvasLeftPx,
+            canvasTopPx = canvasTopPx,
+            onLeft = onLeft,
+            controller = controller,
+            expandProgress = expandProgressState.value.coerceIn(0f, 1f),
+            activeProgress = activeProgressState.value.coerceIn(0f, 1f),
+            idleActionProgress = idleActionProgressState.value.coerceIn(0f, 1f),
+            fineGridProgress = fineGridProgressState.value.coerceIn(0f, 1f),
+            precisionDepth = precisionDepthState.value.coerceIn(0f, 1f),
+            state = state,
+            reading = reading,
+            totalRowCount = totalRowCount,
+            palette = palette,
+        )
+    }
+}
+
+private fun sampleLinearStops(t: Float, stops: FloatArray, values: FloatArray): Float {
+    if (t <= stops[0]) return values[0]
+    val last = stops.lastIndex
+    if (t >= stops[last]) return values[last]
+    for (i in 0 until last) {
+        val s0 = stops[i]
+        val s1 = stops[i + 1]
+        if (t <= s1) {
+            val frac = ((t - s0) / (s1 - s0).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+            return values[i] + (values[i + 1] - values[i]) * frac
+        }
+    }
+    return values[last]
+}
+
+private fun buildSoftFogBitmap(onLeft: Boolean, base: Color, alphaScale: Float): ImageBitmap {
+    val w = 64
+    val h = 128
+    val rgb = base.toArgb() and 0x00FFFFFF
+    val hCurve = FloatArray(w) { x ->
+        val u = x.toFloat() / (w - 1)
+        sampleLinearStops(if (onLeft) u else 1f - u, FOG_H_STOPS, FOG_H_ALPHAS) * alphaScale
+    }
+    val pixels = IntArray(w * h)
+    for (y in 0 until h) {
+        val v = y.toFloat() / (h - 1)
+        val vAlpha = sampleLinearStops(v, FOG_V_STOPS, FOG_V_ALPHAS)
+        val rowOffset = y * w
+        for (x in 0 until w) {
+            val a = (hCurve[x] * vAlpha * 255f).roundToInt().coerceIn(0, 255)
+            pixels[rowOffset + x] = (a shl 24) or rgb
+        }
+    }
+    return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888).asImageBitmap()
 }
 
 @Composable
@@ -1977,6 +2843,9 @@ private fun NavigatorSoftFogScrim(
     if (!visible) return
 
     val density = LocalDensity.current
+    val fogBitmap = remember(onLeft, palette.scrimBase, palette.scrimAlphaScale) {
+        buildSoftFogBitmap(onLeft, palette.scrimBase, palette.scrimAlphaScale)
+    }
     val bleedPx = with(density) { SCRIM_VERTICAL_BLEED.toPx() }
     val scrimWidthPx = with(density) { SCRIM_WIDTH.toPx() }.coerceAtMost(geometry.containerWidth * 0.4f)
     val scrimTopPx = (geometry.railTop - bleedPx).coerceAtLeast(0f)
@@ -1988,44 +2857,13 @@ private fun NavigatorSoftFogScrim(
         modifier = Modifier
             .absoluteOffset { IntOffset(scrimLeftPx.roundToInt(), scrimTopPx.roundToInt()) }
             .width(with(density) { scrimWidthPx.toDp() })
-            .height(with(density) { scrimHeightPx.toDp() })
-            .graphicsLayer {
-                compositingStrategy = CompositingStrategy.Offscreen
-                alpha = activeProgressState.value
-            },
+            .height(with(density) { scrimHeightPx.toDp() }),
     ) {
-        val base = palette.scrimBase
-        val s = palette.scrimAlphaScale
-        val horizontalBrush = if (onLeft) {
-            Brush.horizontalGradient(
-                0.00f to base.copy(alpha = 0.94f * s),
-                0.18f to base.copy(alpha = 0.90f * s),
-                0.45f to base.copy(alpha = 0.72f * s),
-                0.78f to base.copy(alpha = 0.24f * s),
-                1.00f to Color.Transparent,
-            )
-        } else {
-            Brush.horizontalGradient(
-                0.00f to Color.Transparent,
-                0.22f to base.copy(alpha = 0.24f * s),
-                0.55f to base.copy(alpha = 0.72f * s),
-                0.82f to base.copy(alpha = 0.90f * s),
-                1.00f to base.copy(alpha = 0.94f * s),
-            )
-        }
-        drawRect(brush = horizontalBrush)
-        drawRect(
-            brush = Brush.verticalGradient(
-                0.00f to Color.Transparent,
-                0.06f to Color.Black.copy(alpha = 0.30f),
-                0.14f to Color.Black.copy(alpha = 0.88f),
-                0.20f to Color.Black,
-                0.80f to Color.Black,
-                0.86f to Color.Black.copy(alpha = 0.88f),
-                0.94f to Color.Black.copy(alpha = 0.30f),
-                1.00f to Color.Transparent,
-            ),
-            blendMode = BlendMode.DstIn,
+        drawImage(
+            image = fogBitmap,
+            dstSize = IntSize(size.width.roundToInt().coerceAtLeast(1), size.height.roundToInt().coerceAtLeast(1)),
+            alpha = activeProgressState.value.coerceIn(0f, 1f),
+            filterQuality = FilterQuality.Low,
         )
     }
 }
@@ -2037,6 +2875,7 @@ private class TouchBoxCache(var topPx: Float, var heightPx: Float)
 private data class A11ySettledState(
     val index: Int,
     val isLongItem: Boolean,
+    val stateDescription: String = "",
 )
 
 private class TooltipDisplayCache {
@@ -2052,23 +2891,13 @@ private fun NavigatorTouchTarget(
     state: LazyListState,
     reading: ChatReadingPosition?,
     conversationId: Uuid,
+    conversationGeneration: Long,
+    replyPathKey: String,
     totalRowCount: Int,
+    loading: Boolean,
+    strings: NavigatorStrings,
 ) {
-    val density = LocalDensity.current
-    val context = LocalContext.current
-
     val boxCache = remember { TouchBoxCache(geometry.restTop, geometry.restHeight) }
-    if (!controller.pointerDown) {
-        if (controller.expanded || controller.active) {
-            boxCache.topPx = geometry.railTop
-            boxCache.heightPx = geometry.railHeight
-        } else {
-            boxCache.topPx = geometry.restTop
-            boxCache.heightPx = geometry.restHeight
-        }
-    }
-    val boxTopPx = boxCache.topPx
-    val boxHeightPx = boxCache.heightPx
 
     DisposableEffect(controller) {
         onDispose {
@@ -2086,7 +2915,17 @@ private fun NavigatorTouchTarget(
             )
         )
     }
-    LaunchedEffect(state, conversationId, reading, totalRowCount, geometry.readableHeight) {
+    LaunchedEffect(
+        state,
+        conversationId,
+        conversationGeneration,
+        replyPathKey,
+        reading,
+        totalRowCount,
+        geometry.readableHeight,
+        loading,
+        strings,
+    ) {
         snapshotFlow {
             if (controller.active || state.isScrollInProgress || reading?.navigatorDragging == true) {
                 null
@@ -2110,36 +2949,55 @@ private fun NavigatorTouchTarget(
                 } else {
                     curItem?.size ?: 0
                 }
-                A11ySettledState(
-                    index = idx,
-                    isLongItem = effectiveSize > geometry.readableHeight * LONG_ROW_VIEWPORT_RATIO,
-                )
+                idx to (effectiveSize > geometry.readableHeight * LONG_ROW_VIEWPORT_RATIO)
             }
         }
             .distinctUntilChanged()
             .collect { next ->
                 if (next != null) {
-                    settledA11y = next
+                    val (idx, isLong) = next
+                    settledA11y = A11ySettledState(
+                        index = idx,
+                        isLongItem = isLong,
+                        stateDescription = controller.buildA11yStateDescription(idx),
+                    )
                 }
             }
     }
     val currentDiscreteIndex = settledA11y.index.coerceIn(0, (totalRowCount - 1).coerceAtLeast(0))
     val currentItemIsLong = settledA11y.isLongItem
-
-    val a11yLabel = remember(context) { context.getString(R.string.chat_nav_a11y_label) }
-    val a11yTop = remember(context) { context.getString(R.string.chat_nav_action_top) }
-    val a11yPrev = remember(context) { context.getString(R.string.chat_nav_action_previous) }
-    val a11yNext = remember(context) { context.getString(R.string.chat_nav_action_next) }
-    val a11yBottom = remember(context) { context.getString(R.string.chat_nav_action_bottom) }
-    val a11yPrevSec = remember(context) { context.getString(R.string.chat_nav_action_previous_section) }
-    val a11yNextSec = remember(context) { context.getString(R.string.chat_nav_action_next_section) }
+    val cachedStateDesc = settledA11y.stateDescription
 
     Box(
         modifier = Modifier
-            .absoluteOffset { IntOffset(geometry.railLeft.roundToInt(), boxTopPx.roundToInt()) }
-            .width(with(density) { geometry.touchWidth.toDp() })
-            .height(with(density) { boxHeightPx.toDp() })
-            .onGloballyPositioned { coords ->
+            .absoluteOffset {
+                if (!controller.pointerDown) {
+                    if (controller.expanded || controller.active) {
+                        boxCache.topPx = geometry.railTop
+                        boxCache.heightPx = geometry.railHeight
+                    } else {
+                        boxCache.topPx = geometry.restTop
+                        boxCache.heightPx = geometry.restHeight
+                    }
+                }
+                IntOffset(geometry.railLeft.roundToInt(), boxCache.topPx.roundToInt())
+            }
+            .layout { measurable, _ ->
+                if (!controller.pointerDown) {
+                    if (controller.expanded || controller.active) {
+                        boxCache.topPx = geometry.railTop
+                        boxCache.heightPx = geometry.railHeight
+                    } else {
+                        boxCache.topPx = geometry.restTop
+                        boxCache.heightPx = geometry.restHeight
+                    }
+                }
+                val w = geometry.touchWidth.roundToInt().coerceAtLeast(1)
+                val h = boxCache.heightPx.roundToInt().coerceAtLeast(1)
+                val placeable = measurable.measure(Constraints.fixed(w, h))
+                layout(w, h) { placeable.place(0, 0) }
+            }
+            .onPlaced { coords ->
                 controller.touchTargetPlacedTopPx = coords.positionInParent().y
                 controller.touchTargetPlacedHeightPx = coords.size.height.toFloat()
             }
@@ -2169,8 +3027,8 @@ private fun NavigatorTouchTarget(
                 }
             }
             .semantics {
-                contentDescription = a11yLabel
-                stateDescription = controller.buildA11yStateDescription(currentDiscreteIndex)
+                contentDescription = strings.a11yLabel
+                stateDescription = cachedStateDesc
                 if (totalRowCount > 1) {
                     progressBarRangeInfo = ProgressBarRangeInfo(
                         current = (currentDiscreteIndex + 1).toFloat(),
@@ -2188,25 +3046,25 @@ private fun NavigatorTouchTarget(
                     }
                 }
                 val actions = mutableListOf(
-                    CustomAccessibilityAction(a11yTop) {
+                    CustomAccessibilityAction(strings.a11yTop) {
                         if (!controller.canShow || controller.overlayBlocked) return@CustomAccessibilityAction false
                         val geom = controller.activeGeometry ?: return@CustomAccessibilityAction false
                         controller.executeDiscreteJump(TapSlot.Top, geom)
                         true
                     },
-                    CustomAccessibilityAction(a11yPrev) {
+                    CustomAccessibilityAction(strings.a11yPrev) {
                         if (!controller.canShow || controller.overlayBlocked) return@CustomAccessibilityAction false
                         val geom = controller.activeGeometry ?: return@CustomAccessibilityAction false
                         controller.executeDiscreteJump(TapSlot.Previous, geom)
                         true
                     },
-                    CustomAccessibilityAction(a11yNext) {
+                    CustomAccessibilityAction(strings.a11yNext) {
                         if (!controller.canShow || controller.overlayBlocked) return@CustomAccessibilityAction false
                         val geom = controller.activeGeometry ?: return@CustomAccessibilityAction false
                         controller.executeDiscreteJump(TapSlot.Next, geom)
                         true
                     },
-                    CustomAccessibilityAction(a11yBottom) {
+                    CustomAccessibilityAction(strings.a11yBottom) {
                         if (!controller.canShow || controller.overlayBlocked) return@CustomAccessibilityAction false
                         val geom = controller.activeGeometry ?: return@CustomAccessibilityAction false
                         controller.executeDiscreteJump(TapSlot.Bottom, geom)
@@ -2214,8 +3072,8 @@ private fun NavigatorTouchTarget(
                     },
                 )
                 if (currentItemIsLong) {
-                    actions += CustomAccessibilityAction(a11yPrevSec) { controller.stepSectionA11y(currentDiscreteIndex, -1) }
-                    actions += CustomAccessibilityAction(a11yNextSec) { controller.stepSectionA11y(currentDiscreteIndex, 1) }
+                    actions += CustomAccessibilityAction(strings.a11yPrevSec) { controller.stepSectionA11y(currentDiscreteIndex, -1) }
+                    actions += CustomAccessibilityAction(strings.a11yNextSec) { controller.stepSectionA11y(currentDiscreteIndex, 1) }
                 }
                 customActions = actions
             }
@@ -2276,13 +3134,22 @@ private fun NavigatorTooltip(
     if (displayMeta.isEmpty() && displaySnippet.isEmpty()) return
 
     val density = LocalDensity.current
+    val typography = MaterialTheme.typography
+    val metaTextStyle = remember(typography) {
+        typography.labelSmall.copy(
+            fontFeatureSettings = "tnum",
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.25.sp,
+        )
+    }
     val edgeGapPx = with(density) { 50.dp.toPx() }
     val fingerGapAbovePx = with(density) { 46.dp.toPx() }
     val fingerGapBelowPx = with(density) { 50.dp.toPx() }
     val flipHystPx = with(density) { 14.dp.toPx() }
     val marginPx = with(density) { 10.dp.toPx() }
     val slideDistancePx = with(density) { 6.dp.toPx() }
-    val maxWidthDp = (with(density) { geometry.containerWidth.toDp() } - 66.dp).coerceIn(144.dp, 248.dp)
+    // Fixed width & steady 2-line height prevent HWUI 3D shadow retessellation and horizontal jitter while scrubbing.
+    val fixedWidthDp = (with(density) { geometry.containerWidth.toDp() } - 66.dp).coerceIn(144.dp, 236.dp)
 
     Box(
         modifier = Modifier
@@ -2320,7 +3187,7 @@ private fun NavigatorTooltip(
                 transformOrigin = TransformOrigin(if (onLeft) 0f else 1f, 0.5f)
                 translationX = (1f - a) * (if (onLeft) -slideDistancePx else slideDistancePx)
             }
-            .widthIn(max = maxWidthDp),
+            .width(fixedWidthDp),
     ) {
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -2343,25 +3210,20 @@ private fun NavigatorTooltip(
                     )
                     Text(
                         text = displayMeta,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFeatureSettings = "tnum",
-                            fontWeight = FontWeight.Medium,
-                            letterSpacing = 0.25.sp,
-                        ),
+                        style = metaTextStyle,
                         color = palette.tooltipSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (displaySnippet.isNotEmpty()) {
-                    Text(
-                        text = displaySnippet,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.tooltipPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = displaySnippet.ifEmpty { " " },
+                    style = typography.bodySmall,
+                    color = palette.tooltipPrimary,
+                    maxLines = 1,
+                    minLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -2373,22 +3235,24 @@ private fun PrecisionDepthDots(
     activeColor: Color,
     inactiveColor: Color,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-    ) {
+    Canvas(modifier = Modifier.size(width = 25.dp, height = 4.dp)) {
+        val densityPx = density
+        val dotSizePx = 3.5f * densityPx
+        val pillWidthPx = 7f * densityPx
+        val gapPx = 2.5f * densityPx
+        val topY = (size.height - dotSizePx) * 0.5f
+        val radius = CornerRadius(dotSizePx * 0.5f, dotSizePx * 0.5f)
+        var x = 0f
         for (tier in 1..4) {
             val lit = tier <= depthLevel
-            val isParagraphPill = tier == 4 && depthLevel >= 4
-            Box(
-                modifier = Modifier
-                    .width(if (isParagraphPill) 7.dp else 3.5.dp)
-                    .height(3.5.dp)
-                    .background(
-                        color = if (lit) activeColor else inactiveColor,
-                        shape = CircleShape,
-                    ),
+            val w = if (tier == 4 && depthLevel >= 4) pillWidthPx else dotSizePx
+            drawRoundRect(
+                color = if (lit) activeColor else inactiveColor,
+                topLeft = Offset(x, topY),
+                size = Size(w, dotSizePx),
+                cornerRadius = radius,
             )
+            x += w + gapPx
         }
     }
 }
@@ -2500,6 +3364,8 @@ private fun rememberNavigatorPalette(hasCustomBackdrop: Boolean): NavigatorPalet
 
 private fun DrawScope.drawNavigatorTicks(
     geom: RailGeometry,
+    canvasLeftPx: Float,
+    canvasTopPx: Float,
     onLeft: Boolean,
     controller: NavigatorController,
     expandProgress: Float,
@@ -2520,6 +3386,8 @@ private fun DrawScope.drawNavigatorTicks(
         if (restFade > 0.005f) {
             drawRestCrown(
                 geom = geom,
+                canvasLeftPx = canvasLeftPx,
+                canvasTopPx = canvasTopPx,
                 onLeft = onLeft,
                 palette = palette,
                 fade = restFade,
@@ -2555,6 +3423,8 @@ private fun DrawScope.drawNavigatorTicks(
     fun drawGrid(count: Int, weight: Float, zoom: Float, pass: TickDrawPass) {
         drawTickGrid(
             geom = geom,
+            canvasLeftPx = canvasLeftPx,
+            canvasTopPx = canvasTopPx,
             onLeft = onLeft,
             tickCount = count,
             centerFraction = centerFraction,
@@ -2593,6 +3463,8 @@ private fun DrawScope.drawNavigatorTicks(
 
 private fun DrawScope.drawRestCrown(
     geom: RailGeometry,
+    canvasLeftPx: Float,
+    canvasTopPx: Float,
     onLeft: Boolean,
     palette: NavigatorPalette,
     fade: Float,
@@ -2600,31 +3472,33 @@ private fun DrawScope.drawRestCrown(
     restTransition: Float,
     pressed: Boolean,
 ) {
-    val marginCapPx = AppSpacing.sm.toPx() - 0.5.dp.toPx()
-    val restEdgeInsetPx = 2.75.dp.toPx()
-    val edgeInsetPx = lerpF(2.75f, 4f, restTransition).dp.toPx()
-    val maxAvailPx = (marginCapPx - restEdgeInsetPx).coerceAtLeast(4.dp.toPx())
-    val baseScale = min(1f, maxAvailPx / 10.dp.toPx())
+    val densityPx = density
+    val marginCapPx = (AppSpacing.sm.value - 0.5f) * densityPx
+    val restEdgeInsetPx = 2.75f * densityPx
+    val edgeInsetPx = lerpF(2.75f, 4f, restTransition) * densityPx
+    val maxAvailPx = (marginCapPx - restEdgeInsetPx).coerceAtLeast(4f * densityPx)
+    val baseScale = min(1f, maxAvailPx / (10f * densityPx))
     val alphas = if (palette.isRichBackdrop) REST_CROWN_ALPHAS_RICH else REST_CROWN_ALPHAS_BASE
     val pressBoost = if (pressed) 0.12f else 0f
-    val gapPx = 3.05.dp.toPx() * (1f + expandProgress * 0.35f)
+    val gapPx = 3.05f * densityPx * (1f + expandProgress * 0.35f)
+    val rightEdgeX = geom.containerWidth - canvasLeftPx - edgeInsetPx
 
     var totalH = (REST_CROWN_LENGTHS_DP.size - 1) * gapPx
     for (i in REST_CROWN_THICKNESS_DP.indices) {
-        totalH += REST_CROWN_THICKNESS_DP[i].dp.toPx()
+        totalH += REST_CROWN_THICKNESS_DP[i] * densityPx
     }
-    var curY = geom.restCenterY - totalH / 2f
+    var curY = (geom.restCenterY - canvasTopPx) - totalH * 0.5f
 
     for (i in REST_CROWN_LENGTHS_DP.indices) {
-        val lenPx = REST_CROWN_LENGTHS_DP[i].dp.toPx() * baseScale
-        val thickPx = REST_CROWN_THICKNESS_DP[i].dp.toPx()
-        val left = if (onLeft) edgeInsetPx else geom.containerWidth - edgeInsetPx - lenPx
+        val lenPx = REST_CROWN_LENGTHS_DP[i] * densityPx * baseScale
+        val thickPx = REST_CROWN_THICKNESS_DP[i] * densityPx
+        val left = if (onLeft) edgeInsetPx - canvasLeftPx else rightEdgeX - lenPx
         val alpha = ((alphas[i] + pressBoost).coerceAtMost(1f)) * fade
         drawRoundRect(
             color = palette.accent.copy(alpha = alpha),
             topLeft = Offset(left, curY),
             size = Size(lenPx, thickPx),
-            cornerRadius = CornerRadius(thickPx / 2f, thickPx / 2f),
+            cornerRadius = CornerRadius(thickPx * 0.5f, thickPx * 0.5f),
         )
         curY += thickPx + gapPx
     }
@@ -2632,6 +3506,8 @@ private fun DrawScope.drawRestCrown(
 
 private fun DrawScope.drawTickGrid(
     geom: RailGeometry,
+    canvasLeftPx: Float,
+    canvasTopPx: Float,
     onLeft: Boolean,
     tickCount: Int,
     centerFraction: Float,
@@ -2646,9 +3522,12 @@ private fun DrawScope.drawTickGrid(
 ) {
     if (gridWeight <= 0.005f) return
 
+    val densityPx = density
     val centerFloat = centerFraction * tickCount
     val centerIndex = centerFloat.roundToInt().coerceIn(0, tickCount)
-    val edgeInsetPx = 4.dp.toPx()
+    val edgeInsetPx = 4f * densityPx
+    val leftEdgeX = edgeInsetPx - canvasLeftPx
+    val rightEdgeX = geom.containerWidth - canvasLeftPx - edgeInsetPx
     val baseSigma = lerpF(3.0f, 5.2f, activeProgress)
     val sigma = if (tickCount < 10) {
         val scaled = tickCount * 0.36f
@@ -2656,12 +3535,18 @@ private fun DrawScope.drawTickGrid(
     } else {
         baseSigma
     }
+    val invSigma = 1f / sigma
     val peakTargetLenDp = lerpF(21.5f, 32.5f, activeProgress) + 2.8f * precisionDepth * activeProgress
     val peakHeightDp = lerpF(2.55f, 3.15f, activeProgress)
     val baseTrackAlpha = lerpF(0.54f, 0.78f, activeProgress)
     val trackHeightSafe = geom.trackHeight.coerceAtLeast(1f)
+    val haloPadBasePx = lerpF(1.15f, 1.70f, activeProgress) * densityPx
 
-    for (i in 0..tickCount) {
+    // HALO only has non-zero support for lift > 0.50 -> d < sqrt(5.2 * ln 2) < 1.90.
+    val loopStart = if (pass == TickDrawPass.HALO) (centerFloat - 2f).toInt().coerceAtLeast(0) else 0
+    val loopEnd = if (pass == TickDrawPass.HALO) (centerFloat + 2f).toInt().coerceAtMost(tickCount) else tickCount
+
+    for (i in loopStart..loopEnd) {
         val rawFrac = i.toFloat() / tickCount
         val morphedFrac = centerFraction + (rawFrac - centerFraction) * zoomScaleAroundCenter
         if (morphedFrac < -0.02f || morphedFrac > 1.02f) continue
@@ -2673,28 +3558,61 @@ private fun DrawScope.drawTickGrid(
         if (tickReveal <= 0.005f) continue
 
         val originY = lerpF(targetY, geom.restCenterY, 0.22f)
-        val y = lerpF(originY, targetY, tickReveal)
+        val y = lerpF(originY, targetY, tickReveal) - canvasTopPx
 
         val d = abs(i - centerFloat)
-        val lift = exp(-(d * d) / sigma)
-        val haloWeight = smoothstep(((lift - 0.50f) / 0.50f).coerceIn(0f, 1f))
-        if (pass == TickDrawPass.HALO && haloWeight <= 0.01f) continue
+        val lift = if (d < 6f) exp(-(d * d) * invSigma) else 0f
+        if (pass == TickDrawPass.HALO) {
+            if (lift <= 0.50f) continue
+            val haloWeight = smoothstep(((lift - 0.50f) / 0.50f).coerceIn(0f, 1f))
+            if (haloWeight <= 0.01f) continue
+
+            val major = if (tickCount < 10) (i == 0 || i == tickCount) else (i % 5 == 0)
+            val isEndAction = (i == 0 || i == tickCount)
+            val isAdjAction = !isEndAction && i in 2..(tickCount - 2) && abs(i - centerIndex) == 3
+            val actionWeight = if (isEndAction || isAdjAction) idleActionProgress else 0f
+            val restBaseLenDp = if (major) 11.5f else 5.8f
+            val waveWidthDp = lerpF(restBaseLenDp, peakTargetLenDp, lift)
+            val fullWidthDp = if (actionWeight > 0.001f) {
+                lerpF(waveWidthDp, max(waveWidthDp, if (isEndAction) 17.5f else 17.0f), actionWeight)
+            } else {
+                waveWidthDp
+            }
+            val widthPx = fullWidthDp * densityPx * lerpF(0.45f, 1f, tickReveal)
+            val baseHeightDp = if (major) 1.90f else 1.45f
+            val actionHeightBonusDp = when {
+                isEndAction -> 0.25f * actionWeight
+                isAdjAction -> 0.20f * actionWeight
+                else -> 0f
+            }
+            val heightPx = lerpF(baseHeightDp + actionHeightBonusDp, peakHeightDp, lift) * densityPx
+            val left = if (onLeft) leftEdgeX else rightEdgeX - widthPx
+            val top = y - heightPx * 0.5f
+            val haloPad = haloPadBasePx * haloWeight
+            val haloAlpha = palette.hotHalo.alpha * haloWeight * tickReveal * gridWeight
+            val haloRadius = (heightPx + haloPad * 2f) * 0.5f
+            drawRoundRect(
+                color = palette.hotHalo.copy(alpha = haloAlpha),
+                topLeft = Offset(left - haloPad, top - haloPad),
+                size = Size(widthPx + haloPad * 2f, heightPx + haloPad * 2f),
+                cornerRadius = CornerRadius(haloRadius, haloRadius),
+            )
+            continue
+        }
 
         val major = if (tickCount < 10) (i == 0 || i == tickCount) else (i % 5 == 0)
-
         val isEndAction = (i == 0 || i == tickCount)
         val isAdjAction = !isEndAction && i in 2..(tickCount - 2) && abs(i - centerIndex) == 3
         val actionWeight = if (isEndAction || isAdjAction) idleActionProgress else 0f
 
         val restBaseLenDp = if (major) 11.5f else 5.8f
-        val waveWidthDp = lerpF(restBaseLenDp, peakTargetLenDp, lift)
-        val actionTargetDp = if (isEndAction) 17.5f else 17.0f
+        val waveWidthDp = if (lift > 0f) lerpF(restBaseLenDp, peakTargetLenDp, lift) else restBaseLenDp
         val fullWidthDp = if (actionWeight > 0.001f) {
-            lerpF(waveWidthDp, max(waveWidthDp, actionTargetDp), actionWeight)
+            lerpF(waveWidthDp, max(waveWidthDp, if (isEndAction) 17.5f else 17.0f), actionWeight)
         } else {
             waveWidthDp
         }
-        val widthPx = fullWidthDp.dp.toPx() * lerpF(0.45f, 1f, tickReveal)
+        val widthPx = fullWidthDp * densityPx * lerpF(0.45f, 1f, tickReveal)
 
         val baseHeightDp = if (major) 1.90f else 1.45f
         val actionHeightBonusDp = when {
@@ -2702,22 +3620,10 @@ private fun DrawScope.drawTickGrid(
             isAdjAction -> 0.20f * actionWeight
             else -> 0f
         }
-        val heightPx = lerpF(baseHeightDp + actionHeightBonusDp, peakHeightDp, lift).dp.toPx()
+        val heightPx = (if (lift > 0f) lerpF(baseHeightDp + actionHeightBonusDp, peakHeightDp, lift) else baseHeightDp + actionHeightBonusDp) * densityPx
 
-        val left = if (onLeft) edgeInsetPx else geom.containerWidth - edgeInsetPx - widthPx
-        val top = y - heightPx / 2f
-
-        if (pass == TickDrawPass.HALO) {
-            val haloPad = lerpF(1.15f, 1.70f, activeProgress).dp.toPx() * haloWeight
-            val haloAlpha = palette.hotHalo.alpha * haloWeight * tickReveal * gridWeight
-            drawRoundRect(
-                color = palette.hotHalo.copy(alpha = haloAlpha),
-                topLeft = Offset(left - haloPad, top - haloPad),
-                size = Size(widthPx + haloPad * 2f, heightPx + haloPad * 2f),
-                cornerRadius = CornerRadius((heightPx + haloPad * 2f) / 2f, (heightPx + haloPad * 2f) / 2f),
-            )
-            continue
-        }
+        val left = if (onLeft) leftEdgeX else rightEdgeX - widthPx
+        val top = y - heightPx * 0.5f
 
         val waveAlpha = min(1f, baseTrackAlpha + lift * 0.52f)
         val tickAlpha = if (actionWeight > 0.001f) {
@@ -2726,17 +3632,19 @@ private fun DrawScope.drawTickGrid(
             waveAlpha
         }
         val finalAlpha = tickAlpha * tickReveal * gridWeight
-        val radius = CornerRadius(heightPx / 2f, heightPx / 2f)
+        val radius = CornerRadius(heightPx * 0.5f, heightPx * 0.5f)
 
-        val waveColorBlend = smoothstep(((lift - 0.08f) / 0.72f).coerceIn(0f, 1f))
+        val waveColorBlend = if (lift > 0.08f) smoothstep(((lift - 0.08f) / 0.72f).coerceIn(0f, 1f)) else 0f
         val actionColorBlend = when {
             isEndAction -> 0.55f * actionWeight
             isAdjAction -> 0.72f * actionWeight
             else -> 0f
         }
         val colorBlend = max(waveColorBlend, actionColorBlend)
-        val baseBarColor = lerp(palette.tick, palette.accent, colorBlend)
-        val peakHighlightWeight = precisionDepth * activeProgress * smoothstep(((lift - 0.55f) / 0.45f).coerceIn(0f, 1f)) * 0.55f
+        val baseBarColor = if (colorBlend > 0.001f) lerp(palette.tick, palette.accent, colorBlend) else palette.tick
+        val peakHighlightWeight = if (lift > 0.55f && precisionDepth > 0f && activeProgress > 0f) {
+            precisionDepth * activeProgress * smoothstep(((lift - 0.55f) / 0.45f).coerceIn(0f, 1f)) * 0.55f
+        } else 0f
         val barColor = if (peakHighlightWeight > 0.005f) {
             lerp(baseBarColor, palette.accentPeak, peakHighlightWeight)
         } else {
@@ -3027,7 +3935,7 @@ private fun appendGapStopsTo(
         val off = (gapY - readingMarginPx).roundToInt().coerceIn(0, maxOffsetPx)
         if (stops.isEmpty() || off > stops.last().offsetPx + 8) {
             val pct = ((off.toFloat() / maxOffsetPx.coerceAtLeast(1)) * 100f).roundToInt().coerceIn(0, 100)
-            stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, preview = ""))
+            stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, initialPreview = ""))
         }
     }
 }
@@ -3063,7 +3971,7 @@ private fun buildInternalStops(
                 paragraphIndex = 0,
                 paragraphTotal = 0,
                 percent = (frac * 100f).roundToInt().coerceIn(0, 100),
-                preview = "",
+                initialPreview = "",
             )
         }
     }
@@ -3086,14 +3994,13 @@ private fun buildInternalStops(
             if (stops.isEmpty() || off > stops.last().offsetPx + 4) {
                 val pct = ((off.toFloat() / maxOffsetPx.coerceAtLeast(1)) * 100f).roundToInt().coerceIn(0, 100)
                 val lineStart = only.lines.getLineStart(line).coerceIn(0, only.lines.text.length)
-                val snippet = extractFirstVisibleLine(only.lines.text, startAt = lineStart)
-                stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, preview = snippet))
+                stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, linesRef = only.lines, previewStart = lineStart))
             }
             if (off >= maxOffsetPx) break
             y += chunkPx
         }
         if (stops.isEmpty() || stops.last().offsetPx < maxOffsetPx - 8) {
-            stops.add(InternalStop(maxOffsetPx, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 100, preview = ""))
+            stops.add(InternalStop(maxOffsetPx, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 100, initialPreview = ""))
         }
         return stops
     }
@@ -3102,7 +4009,7 @@ private fun buildInternalStops(
     val stops = ArrayList<InternalStop>(totalParagraphs + 4)
 
     if (deduped.first().topPx > readingMarginPx * 2f) {
-        stops.add(InternalStop(0, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 0, preview = ""))
+        stops.add(InternalStop(0, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 0, initialPreview = ""))
         if (deduped.first().topPx > gapThresholdPx) {
             appendGapStopsTo(stops, 0f, deduped.first().topPx, gapThresholdPx, chunkPx, readingMarginPx, maxOffsetPx)
         }
@@ -3122,7 +4029,8 @@ private fun buildInternalStops(
                 paragraphIndex = idx + 1,
                 paragraphTotal = totalParagraphs,
                 percent = basePct,
-                preview = extractFirstVisibleLine(entry.lines.text),
+                linesRef = entry.lines,
+                previewStart = 0,
             )
         )
         if (entry.lines.height > viewportHeightPx * LONG_ROW_VIEWPORT_RATIO) {
@@ -3141,7 +4049,8 @@ private fun buildInternalStops(
                             paragraphIndex = idx + 1,
                             paragraphTotal = totalParagraphs,
                             percent = pct,
-                            preview = extractFirstVisibleLine(entry.lines.text, startAt = lineStart),
+                            linesRef = entry.lines,
+                            previewStart = lineStart,
                         )
                     )
                 }
@@ -3163,32 +4072,38 @@ private fun buildInternalStops(
                 val off = (tailStartOff + remainingPx * (s.toFloat() / steps)).roundToInt().coerceIn(0, maxOffsetPx)
                 if (off > stops.last().offsetPx + 12 && off < maxOffsetPx - 12) {
                     val pct = ((off.toFloat() / maxOffsetPx.coerceAtLeast(1)) * 100f).roundToInt().coerceIn(0, 100)
-                    stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, preview = ""))
+                    stops.add(InternalStop(off, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = pct, initialPreview = ""))
                 }
             }
         }
-        stops.add(InternalStop(maxOffsetPx, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 100, preview = ""))
+        stops.add(InternalStop(maxOffsetPx, isParagraph = false, paragraphIndex = 0, paragraphTotal = 0, percent = 100, initialPreview = ""))
     }
 
     return stops
 }
 
 private fun findNearestStopIndex(stops: List<InternalStop>, currentOffsetPx: Int): Int {
-    if (stops.isEmpty()) return 0
-    var bestIdx = 0
-    var bestDist = abs(stops[0].offsetPx - currentOffsetPx)
-    for (i in 1 until stops.size) {
-        val d = abs(stops[i].offsetPx - currentOffsetPx)
-        if (d < bestDist) {
-            bestDist = d
-            bestIdx = i
+    val size = stops.size
+    if (size <= 1) return 0
+    if (currentOffsetPx <= stops[0].offsetPx) return 0
+    if (currentOffsetPx >= stops[size - 1].offsetPx) return size - 1
+    var lo = 0
+    var hi = size - 1
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (stops[mid].offsetPx < currentOffsetPx) {
+            lo = mid + 1
+        } else {
+            hi = mid
         }
     }
-    return bestIdx
+    val prev = (lo - 1).coerceAtLeast(0)
+    return if (abs(stops[prev].offsetPx - currentOffsetPx) <= abs(stops[lo].offsetPx - currentOffsetPx)) prev else lo
 }
 
 private fun resolveRowLabel(
     context: Context,
+    strings: NavigatorStrings,
     snap: GestureSnapshot,
     rowIndex: Int,
     assistant: Assistant?,
@@ -3207,11 +4122,11 @@ private fun resolveRowLabel(
                 snippet = "",
             )
             is ChatDisplayRow.Note -> RowLabel(
-                role = context.getString(R.string.chat_context_note_title),
+                role = strings.noteTitle,
                 snippet = extractFirstVisibleLine(displayRow.note.text),
             )
             is ChatDisplayRow.Message -> resolveMessageRowLabel(
-                context = context,
+                strings = strings,
                 node = displayRow.node,
                 partMarks = displayRow.partMarks,
                 expandedOriginalParts = snap.expandedOriginalParts[displayRow.node.currentMessage.id].orEmpty(),
@@ -3223,7 +4138,7 @@ private fun resolveRowLabel(
     }
     val node = snap.messageNodeAt(rowIndex) ?: return RowLabel("", "")
     return resolveMessageRowLabel(
-        context = context,
+        strings = strings,
         node = node,
         partMarks = null,
         expandedOriginalParts = emptySet(),
@@ -3234,7 +4149,7 @@ private fun resolveRowLabel(
 }
 
 private fun resolveMessageRowLabel(
-    context: Context,
+    strings: NavigatorStrings,
     node: MessageNode,
     partMarks: List<ContextDisplay.Part>?,
     expandedOriginalParts: Set<Int>,
@@ -3244,11 +4159,10 @@ private fun resolveMessageRowLabel(
 ): RowLabel {
     val message = node.currentMessage
     val roleLabel = when (message.role) {
-        MessageRole.USER -> context.getString(R.string.chat_nav_role_me)
-        MessageRole.ASSISTANT -> assistant?.name?.takeIf { it.isNotBlank() }
-            ?: context.getString(R.string.ctx_role_assistant)
-        MessageRole.SYSTEM -> context.getString(R.string.ctx_role_system)
-        MessageRole.TOOL -> context.getString(R.string.ctx_role_tool)
+        MessageRole.USER -> strings.roleMe
+        MessageRole.ASSISTANT -> assistant?.name?.takeIf { it.isNotBlank() } ?: strings.roleAssistantFallback
+        MessageRole.SYSTEM -> strings.roleSystem
+        MessageRole.TOOL -> strings.roleTool
     }
 
     val titleSnippet = message.title?.let { extractFirstVisibleLine(it) }.orEmpty()
@@ -3256,19 +4170,10 @@ private fun resolveMessageRowLabel(
         return RowLabel(roleLabel, titleSnippet)
     }
 
-    val collapsedPartToRun = if (partMarks != null) {
-        val segments = segmentMessageParts(message.parts, partMarks)
-        buildMap {
-            for (seg in segments) {
-                if (seg is PartDisplaySegment.Collapsed) {
-                    for (entry in seg.entries) put(entry.partIndex, seg.firstPartIndex)
-                }
-            }
-        }
-    } else emptyMap()
-
+    val isAssistant = message.role == MessageRole.ASSISTANT
     var fallbackType: String? = null
     var sawCollapsedOnly = false
+    var collapseRunStart = -1
 
     message.parts.forEachIndexed { index, part ->
         if (part is UIMessagePart.Notice) return@forEachIndexed
@@ -3276,49 +4181,108 @@ private fun resolveMessageRowLabel(
 
         val mark = partMarks?.getOrNull(index)
         if (mark?.kind == ContextDisplay.Kind.COLLAPSE) {
-            val runKey = collapsedPartToRun[index]
-            if (runKey == null || runKey !in expandedCollapsedRuns) {
+            if (collapseRunStart < 0) collapseRunStart = index
+            if (collapseRunStart !in expandedCollapsedRuns) {
                 sawCollapsedOnly = true
                 return@forEachIndexed
             }
+        } else {
+            collapseRunStart = -1
         }
 
         @Suppress("DEPRECATION")
         when (part) {
             is UIMessagePart.Text -> {
-                val visibleText = if (mark?.kind == ContextDisplay.Kind.TEXT && index !in expandedOriginalParts) {
-                    val shortened = mark.text.orEmpty()
-                    if (message.role == MessageRole.ASSISTANT) shortened.stripMessageTitle() else shortened
+                val rawText = if (mark?.kind == ContextDisplay.Kind.TEXT && index !in expandedOriginalParts) {
+                    mark.text.orEmpty()
                 } else {
-                    message.displayTextOf(part)
+                    part.text
                 }
-                val line = extractFirstVisibleLine(visibleText)
+                val line = extractNavigatorPreview(rawText, stripTitleTag = isAssistant)
                 if (line.isNotEmpty()) {
                     return RowLabel(roleLabel, line)
                 }
             }
-            is UIMessagePart.Image -> if (fallbackType == null) fallbackType = context.getString(R.string.chat_nav_type_image)
-            is UIMessagePart.Video -> if (fallbackType == null) fallbackType = context.getString(R.string.chat_nav_type_video)
-            is UIMessagePart.Audio -> if (fallbackType == null) fallbackType = context.getString(R.string.chat_nav_type_audio)
+            is UIMessagePart.Image -> if (fallbackType == null) fallbackType = strings.typeImage
+            is UIMessagePart.Video -> if (fallbackType == null) fallbackType = strings.typeVideo
+            is UIMessagePart.Audio -> if (fallbackType == null) fallbackType = strings.typeAudio
             is UIMessagePart.Document -> if (fallbackType == null) {
-                fallbackType = part.fileName.takeIf { it.isNotBlank() }
-                    ?: context.getString(R.string.chat_nav_type_document)
+                fallbackType = part.fileName.takeIf { it.isNotBlank() } ?: strings.typeDocument
             }
             is UIMessagePart.Tool, is UIMessagePart.ServerTool, is UIMessagePart.ToolCall, is UIMessagePart.ToolResult -> {
-                if (fallbackType == null) fallbackType = context.getString(R.string.chat_nav_type_tool)
+                if (fallbackType == null) fallbackType = strings.typeTool
             }
-            is UIMessagePart.Reasoning -> if (fallbackType == null) fallbackType = context.getString(R.string.chat_nav_type_thinking)
+            is UIMessagePart.Reasoning -> if (fallbackType == null) fallbackType = strings.typeThinking
             is UIMessagePart.Notice, UIMessagePart.Search -> Unit
         }
     }
 
     val finalSnippet = when {
-        isStreamingThis -> context.getString(R.string.chat_nav_type_replying)
+        isStreamingThis -> strings.typeReplying
         fallbackType != null -> fallbackType
-        sawCollapsedOnly -> context.getString(R.string.chat_context_collapsed_part)
+        sawCollapsedOnly -> strings.collapsedPart
         else -> ""
     }
     return RowLabel(roleLabel, finalSnippet)
+}
+
+/**
+ * Bounded O(MAX_SNIPPET_SCAN_CHARS) preview extraction that matches [stripMessageTitle]
+ * without scanning or copying multi-hundred-KB assistant replies when extracting the first line.
+ */
+internal fun extractNavigatorPreview(text: String, stripTitleTag: Boolean): String {
+    if (text.isEmpty()) return ""
+    if (!stripTitleTag) return extractFirstVisibleLine(text)
+    if (text.length <= MAX_SNIPPET_SCAN_CHARS) {
+        return extractFirstVisibleLine(text.stripMessageTitle())
+    }
+    val end = MAX_SNIPPET_SCAN_CHARS
+    var i = 0
+    while (i < end) {
+        var lineEnd = i
+        while (lineEnd < end && text[lineEnd] != '\n' && text[lineEnd] != '\r') {
+            lineEnd++
+        }
+        val cleaned = cleanPreviewSlice(text, i, lineEnd)
+        if (cleaned.isNotEmpty()) {
+            // Only a trailing <rk-title>...</rk-title> on the final line of the message is stripped;
+            // bounded scan within [i, lineEnd) avoids O(N) search on multi-hundred-KB replies.
+            if (lineEnd < end &&
+                containsInRange(text, MESSAGE_TITLE_OPEN, i, lineEnd) &&
+                containsInRange(text, MESSAGE_TITLE_CLOSE, i, lineEnd) &&
+                isOnlyWhitespaceAfter(text, lineEnd)
+            ) {
+                val strippedLine = text.substring(i, lineEnd).stripMessageTitle()
+                val strippedClean = cleanPreviewSlice(strippedLine, 0, strippedLine.length)
+                if (strippedClean.isNotEmpty()) return strippedClean
+            } else {
+                return cleaned
+            }
+        }
+        i = lineEnd + 1
+    }
+    return ""
+}
+
+private fun containsInRange(text: String, needle: String, start: Int, end: Int): Boolean {
+    val nLen = needle.length
+    if (nLen == 0) return true
+    val maxStart = end - nLen
+    if (maxStart < start) return false
+    val first = needle[0]
+    for (idx in start..maxStart) {
+        if (text[idx] == first && text.regionMatches(idx, needle, 0, nLen)) {
+            return true
+        }
+    }
+    return false
+}
+
+private fun isOnlyWhitespaceAfter(text: String, start: Int): Boolean {
+    for (k in start until text.length) {
+        if (!text[k].isWhitespace()) return false
+    }
+    return true
 }
 
 private fun extractFirstVisibleLine(text: String, startAt: Int = 0): String {

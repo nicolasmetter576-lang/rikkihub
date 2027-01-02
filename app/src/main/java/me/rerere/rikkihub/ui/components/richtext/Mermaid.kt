@@ -10,6 +10,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,8 @@ import me.rerere.rikkihub.ui.components.webview.WEB_VIEW_BASE_URL
 import me.rerere.rikkihub.ui.components.webview.WebView
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
 import me.rerere.rikkihub.ui.components.webview.rememberWebViewState
+import me.rerere.rikkihub.ui.pages.chat.LocalChatReadingPosition
+import me.rerere.rikkihub.ui.pages.chat.rememberDeferWhileEnteringDrag
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
@@ -284,21 +287,28 @@ fun Mermaid(
     }
 
     val showStaticSnapshot = cached != null && !interactive
-    val webViewState = rememberWebViewState(
-        data = html,
-        baseUrl = WEB_VIEW_BASE_URL,
-        mimeType = "text/html",
-        encoding = "UTF-8",
-        interfaces = mapOf(
-            "AndroidInterface" to jsInterface
-        ),
-        settings = {
-            builtInZoomControls = true
-            displayZoomControls = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
-        }
-    )
+    val reading = LocalChatReadingPosition.current
+    val deferDuringDrag = rememberDeferWhileEnteringDrag(code, reading)
+    val deferWebView = !showStaticSnapshot && deferDuringDrag
+    val webViewState = if (deferWebView) {
+        null
+    } else {
+        rememberWebViewState(
+            data = html,
+            baseUrl = WEB_VIEW_BASE_URL,
+            mimeType = "text/html",
+            encoding = "UTF-8",
+            interfaces = mapOf(
+                "AndroidInterface" to jsInterface
+            ),
+            settings = {
+                builtInZoomControls = true
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+        )
+    }
 
     Column(
         modifier = modifier
@@ -315,6 +325,14 @@ fun Mermaid(
                     .clip(RoundedCornerShape(4.dp))
                     .background(colorScheme.background)
                     .clickable { interactive = true },
+            )
+        } else if (webViewState == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(200.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(colorScheme.surfaceContainerLow),
             )
         } else {
             WebView(
@@ -355,7 +373,7 @@ fun Mermaid(
                 }
                 IconButton(
                     onClick = {
-                        val liveWebView = webViewState.webView
+                        val liveWebView = webViewState?.webView
                         if (!showStaticSnapshot && liveWebView != null) {
                             liveWebView.evaluateJavascript(
                                 "exportSvgToPng();",
