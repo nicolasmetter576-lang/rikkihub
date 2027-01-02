@@ -29,6 +29,8 @@ class PromptTexts private constructor(
         return null
     }
 
+    fun hasCustomEntry(key: String): Boolean = contentHash != "builtin" && key in chain.first()
+
     fun has(key: String): Boolean = raw(key) != null
 
     /** 出厂的原版·英（没有用户改动）：翻译层对它什么都不做，输出与历史版本逐字节一致。 */

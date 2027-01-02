@@ -71,7 +71,7 @@ function partOf(content: Element, place: Pick<Place, "message" | "part">): Eleme
 /** 位置对不上时按原话重新找，仍找不到或不止一处就不标，免得标错。 */
 function rangeOf(content: Element, place: Place): Range | undefined {
   const part = partOf(content, place);
-  if (!part) return undefined;
+  if (!part || part.getAttribute?.("data-context-shortened") === "true") return undefined;
   const nodes = textNodes(part);
   const text = nodes.map(node => node.data).join("");
   let start = place.start;
@@ -97,7 +97,7 @@ function captureSelection(content: Element, messages: Messages): Target | undefi
   if (!selection || selection.isCollapsed || !selection.rangeCount) return undefined;
   const range = selection.getRangeAt(0).cloneRange();
   const part = elementOf(range.startContainer)?.closest(BODY);
-  if (!part || !content.contains(part) || part.querySelector("iframe")) return undefined;
+  if (!part || !content.contains(part) || part.querySelector("iframe") || part.getAttribute?.("data-context-shortened") === "true") return undefined;
   const ending = elementOf(range.endContainer)?.closest(BODY);
   if (ending !== part) {
     // 三击选段落时，浏览器会把终点放到下一块的开头
@@ -638,7 +638,11 @@ function NotePresets({ presets, close }: { presets: QuickMessage[]; close: () =>
 }
 
 /** 输入栏里的「N 条批注」，点开逐条查看。没有批注时不占位置。 */
-export function ReplyNotesChip({ draftKey, messages }: { draftKey: string; messages: Messages }) {
+export function ReplyNotesChip({ draftKey, messages, onRevealMessage }: {
+  draftKey: string;
+  messages: Messages;
+  onRevealMessage?: (messageId: string) => boolean;
+}) {
   const { t } = useTranslation("message");
   const notes = useChatInputStore(state => state.drafts[draftKey]?.notes) ?? NO_NOTES;
   const [open, setOpen] = React.useState(false);
@@ -649,10 +653,18 @@ export function ReplyNotesChip({ draftKey, messages }: { draftKey: string; messa
       toast.info(t("notes.source_gone"));
       return;
     }
-    const content = document.querySelector('[data-testid="reply-notes-layer"]')?.parentElement;
-    const range = content && rangeOf(content, note);
-    if (range) elementOf(range.startContainer)?.scrollIntoView({ block: "center", behavior: "smooth" });
-    else scrollToConversationMessage(note.message);
+    const revealed = onRevealMessage?.(note.message) ?? false;
+    const scrollNow = () => {
+      const content = document.querySelector('[data-testid="reply-notes-layer"]')?.parentElement;
+      const range = content && rangeOf(content, note);
+      if (range) elementOf(range.startContainer)?.scrollIntoView({ block: "center", behavior: "smooth" });
+      else scrollToConversationMessage(note.message);
+    };
+    if (revealed && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(scrollNow));
+    } else {
+      scrollNow();
+    }
   };
   return (
     <div className="flex px-2 pt-1">

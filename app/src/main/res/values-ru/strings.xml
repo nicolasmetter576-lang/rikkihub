@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">Выполнение кода JavaScript с помощью движка QuickJS для вычислений и сценариев</string>
   <string name="assistant_page_local_tools_javascript_engine_title">Движок JavaScript</string>
   <string name="assistant_page_local_tools_manage_context_title">Упорядочивание контекста</string>
-  <string name="assistant_page_local_tools_manage_context_desc">Ассистент может сокращать то, что ему отправляется дальше. История чата не меняется, оригинал можно вернуть в составе контекста. Переключение посреди чата один раз пересоздаёт кэш промпта.</string>
+  <string name="assistant_page_local_tools_manage_context_desc">Ассистент может сокращать то, что ему отправляется дальше. Исходные сообщения не изменяются, оригинал можно вернуть в составе контекста. Переключение посреди чата один раз пересоздаёт кэш промпта.</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">Отражать в чате</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">Сворачивает скрытые сообщения, показывает сокращённый текст и заметки ассистента. Оригинал можно открыть в любой момент. Если выключить, чат останется без изменений.</string>
   <string name="assistant_page_local_tools_time_info_desc">Получить текущую дату, день недели, время и часовой пояс с устройства</string>
   <string name="assistant_page_local_tools_time_info_title">Информация о времени</string>
   <string name="assistant_page_local_tools_tts_desc">Позвольте ИИ озвучить текст с помощью выбранного вами сервиса TTS</string>
@@ -525,6 +527,64 @@
   <string name="chat_message_tool_context_tokens">Около %1$s → %2$s токенов. Только для следующих запросов.</string>
   <string name="chat_message_tool_context_reason">Контекст не изменён. Причина: %1$s</string>
   <string name="chat_message_tool_context_open">Открыть рабочую копию</string>
+  <string name="chat_message_tool_context_tokens_follow">Около %1$s → %2$s токенов</string>
+  <string name="chat_context_show_original">Показать оригинал</string>
+  <string name="chat_context_show_organized">Показать обработанный вид</string>
+  <string name="chat_context_note_title">Заметка ассистента</string>
+  <string name="chat_context_shortened_view_original">Сокращено · Оригинал</string>
+  <string name="chat_context_original_view_shortened">Оригинал · Сокращённый вид</string>
+  <string name="chat_context_collapsed_part">Свёрнуто</string>
+  <string name="chat_context_collapse_part">Свернуть</string>
+  <string name="chat_context_collapsed_part_a11y">Свёрнутый фрагмент, можно развернуть</string>
+  <string name="chat_context_expanded_part_a11y">Развёрнутый фрагмент, можно свернуть</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="one">Свёрнуто %1$d сообщение</item>
+    <item quantity="few">Свёрнуто %1$d сообщения</item>
+    <item quantity="many">Свёрнуто %1$d сообщений</item>
+    <item quantity="other">Свёрнуто %1$d сообщений</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="one">Свернуть %1$d сообщение</item>
+    <item quantity="few">Свернуть %1$d сообщения</item>
+    <item quantity="many">Свернуть %1$d сообщений</item>
+    <item quantity="other">Свернуть %1$d сообщений</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="one">Свёрнуто %1$d сообщение, можно развернуть</item>
+    <item quantity="few">Свёрнуто %1$d сообщения, можно развернуть</item>
+    <item quantity="many">Свёрнуто %1$d сообщений, можно развернуть</item>
+    <item quantity="other">Свёрнуто %1$d сообщений, можно развернуть</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="one">Развёрнуто %1$d сообщение, можно свернуть</item>
+    <item quantity="few">Развёрнуто %1$d сообщения, можно свернуть</item>
+    <item quantity="many">Развёрнуто %1$d сообщений, можно свернуть</item>
+    <item quantity="other">Развёрнуто %1$d сообщений, можно свернуть</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="one">Свёрнут %1$d шаг</item>
+    <item quantity="few">Свёрнуто %1$d шага</item>
+    <item quantity="many">Свёрнуто %1$d шагов</item>
+    <item quantity="other">Свёрнуто %1$d шагов</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="one">Свернуть %1$d шаг</item>
+    <item quantity="few">Свернуть %1$d шага</item>
+    <item quantity="many">Свернуть %1$d шагов</item>
+    <item quantity="other">Свернуть %1$d шагов</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="one">Свёрнут %1$d шаг, можно развернуть</item>
+    <item quantity="few">Свёрнуто %1$d шага, можно развернуть</item>
+    <item quantity="many">Свёрнуто %1$d шагов, можно развернуть</item>
+    <item quantity="other">Свёрнуто %1$d шагов, можно развернуть</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="one">Развёрнут %1$d шаг, можно свернуть</item>
+    <item quantity="few">Развёрнуто %1$d шага, можно свернуть</item>
+    <item quantity="many">Развёрнуто %1$d шагов, можно свернуть</item>
+    <item quantity="other">Развёрнуто %1$d шагов, можно свернуть</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">Собрать данные с сайта: %1$s</string>
   <string name="chat_message_tool_scrape_web">Собрать данные со страницы</string>
   <string name="chat_message_tool_search_prefix">Поиск: %1$s</string>
@@ -3231,6 +3291,7 @@
   <string name="freehand_memory_original">Отправляется исходный диалог</string>
   <string name="freehand_memory_counts">Пропущено: %1$d · Новых блоков: %2$d · Изображений: %3$d</string>
   <string name="freehand_memory_scope">Подготовлено моделью только для новых отправок. Исходный чат и файлы не меняются.</string>
+  <string name="freehand_memory_scope_following">Подготовлено моделью для новых отправок и так же отображается в чате. Исходные сообщения и файлы не меняются.</string>
   <string name="freehand_memory_undo">Отменить последнюю правку</string>
   <string name="freehand_memory_restore">Снова использовать исходный текст</string>
   <string name="freehand_command_pending">Ожидает подтверждения</string>
@@ -3252,6 +3313,8 @@
   <string name="freehand_context_busy">Прежде чем менять контекст, дождитесь конца ответа и обработайте запросы на подтверждение.</string>
   <string name="freehand_memory_no_undo">Предыдущей версии нет. Возврат к исходному тексту не изменит файлы рабочего пространства.</string>
   <string name="freehand_memory_pending">Со следующей отправки</string>
+  <string name="freehand_memory_retained">Свёрнутый вид сохранён</string>
+  <string name="freehand_memory_retained_scope">Обработка до сжатия больше не отправляется, но в чате сохраняется прежний свёрнутый вид. Восстановите оригинал, чтобы развернуть всё.</string>
   <string name="workspace_codemode_short_off">Выкл</string>
   <string name="workspace_codemode_short_hybrid">Гибрид</string>
   <string name="workspace_codemode_short_only">Скрипт</string>

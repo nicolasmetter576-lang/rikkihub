@@ -38,6 +38,7 @@ import me.rerere.rikkihub.data.ai.mcp.mcpRecipient
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
 import me.rerere.rikkihub.data.ai.tools.local.buildManageContextTool
+import me.rerere.rikkihub.data.ai.tools.local.originalChatDescription
 import me.rerere.rikkihub.data.freehand.ContextEditOutcome
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
@@ -1033,7 +1034,11 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, effectiveAssistant.id))
             }
         }.applyBuiltinConcurrency(settings.toolExecution)
-            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, texts = toolTexts) + listOfNotNull(genericWorker)
+            .applyBuiltinOverrides(overrides, nonWorkspacePlaceholders, defaultDescriptionOverride = { id ->
+                if (id == BuiltinToolIds.MANAGE_CONTEXT && !effectiveAssistant.followContextEdits) {
+                    toolTexts.originalChatDescription()
+                } else null
+            }, texts = toolTexts) + listOfNotNull(genericWorker)
 
         val skillTargets = workspaceSlice?.capabilities?.exposedTargets.orEmpty()
         val effectiveSkillPlaceholders = nonWorkspacePlaceholders + mapOf(

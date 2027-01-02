@@ -282,6 +282,21 @@ private fun LocalToolSwitches(
         )
         item(
             headlineContent = {
+                Text(stringResource(R.string.assistant_page_local_tools_follow_context_edits_title))
+            },
+            supportingContent = {
+                Text(stringResource(R.string.assistant_page_local_tools_follow_context_edits_desc))
+            },
+            trailingContent = {
+                Switch(
+                    contentDescription = stringResource(R.string.assistant_page_local_tools_follow_context_edits_title),
+                    checked = assistant.followContextEdits,
+                    onCheckedChange = { onUpdate(assistant.copy(followContextEdits = it)) }
+                )
+            }
+        )
+        item(
+            headlineContent = {
                 Text(stringResource(R.string.assistant_page_local_tools_time_info_title))
             },
             supportingContent = {

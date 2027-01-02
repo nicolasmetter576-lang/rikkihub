@@ -10,6 +10,7 @@ POST /v1/chat/completions (stream or not):
   * "[[mock:auth_echo_401]]" in the last user text: HTTP 401 whose message quotes the Authorization header.
   * "[[probe:creator]]" replies with the available configuration tools and how many
     applied changes were reported in the tool results.
+  * "[[probe:context]]" replies "context: " plus the role and first 60 characters of every message sent.
   * A 推敲 (tuiqiao) prompt ("需要推敲的原文：") gets N JSON lines rewriting the selection
     (N from "只输出 N 行"; markup kept). Put "[[tuiqiao:broken]]" in the document to get
     candidates with the Markdown markers stripped, "[[tuiqiao:plain]]" for plain lines,
@@ -90,6 +91,15 @@ RESET_DONE = set()
 QUBAGU_SKILL_PACK = {"id": "skill_test", "name": "技能测试", "description": "mock 技能写入的包", "rules": [
     {"kind": "replace", "id": "throat", "name": "喉结滚动", "sample": "他喉结滚动。", "find": "喉结(?:上下)?滚动", "regex": True,
      "replacements": ["顿了顿", "沉默片刻"], "refinePrompt": "写出人物此刻具体在做什么，不要用生理反应代替情绪"}]}
+
+def context_fold(mark, last):
+    drop = f"messages = messages.filter(m => !JSON.stringify(m.content).includes('{mark}')); 0"
+    return [
+        {"tool": "manage_context", "args": {"code": drop}},
+        {"tool": "manage_context", "args": {"code": "messages.length"}},
+        last,
+    ]
+
 
 SCRIPTS = {
     # workspace_write_file whose arguments arrive slowly (~10 s), to watch the write-file card fill up
@@ -225,6 +235,11 @@ SCRIPTS = {
     "slow_reply": [
         {"text": "streaming " * 30 + "done", "chunk_size": 10, "chunk_delay": 0.25},
     ],
+    # the model folds earlier turns out of its own context, calls the tool once more so the edit is accepted,
+    # then streams for ~6 s (the page may follow only after the turn ends) or fails
+    "context_fold_a": context_fold("FOLD_A", {"text": "streaming " * 24 + "done", "chunk_size": 10, "chunk_delay": 0.25}),
+    "context_fold_b": context_fold("FOLD_B", {"text": "streaming " * 60 + "done", "chunk_size": 10, "chunk_delay": 0.25}),
+    "context_fold_c_fail": context_fold("FOLD_C", {"http_error": 400}),
     # a long reply with reasoning streamed over ~45 s (background floating window: bubble, panel preview, quick reply)
     "floating_long": [
         {"reasoning": "thinking about the floating window",
@@ -1329,6 +1344,9 @@ class Handler(BaseHTTPRequestHandler):
             names = sorted(t.get("function", {}).get("name", "") for t in req.get("tools", []))
             applied = {item["proposalId"] for item in applied_changes(messages)}
             step = {"text": f"probe tools={','.join(n for n in names if n.startswith('creator_'))}; applied={len(applied)}"}
+        if step is None and "[[probe:context]]" in text:
+            step = {"text": "context: " + " | ".join(
+                f"{m.get('role')}:{last_user_text([{**m, 'role': 'user'}])[:60]}" for m in messages if m.get("role") != "system")}
         if step is None:
             step = compress_reply(messages, text)
         if step is None and "[[overflow]]" in text and not any(

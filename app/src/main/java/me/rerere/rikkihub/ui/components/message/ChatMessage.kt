@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.ui.pages.chat.ContextCollapsedStepsRow
+import me.rerere.rikkihub.ui.pages.chat.ContextShortenedTag
+import me.rerere.rikkihub.ui.pages.chat.PartDisplaySegment
+import me.rerere.rikkihub.ui.pages.chat.expandedCollapsedOriginBorder
+import me.rerere.rikkihub.ui.pages.chat.segmentMessageParts
+import me.rerere.rikkihub.ui.pages.chat.visibleMessageText
 import me.rerere.rikkihub.ui.pages.chat.RefineStatus
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
@@ -162,6 +168,7 @@ import me.rerere.rikkihub.ui.theme.extendColors
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.openUrl
 import me.rerere.rikkihub.utils.urlDecode
+import me.rerere.rikkihub.utils.writeClipboardText
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 import me.rerere.rikkihub.ui.theme.LocalReadingColors
@@ -254,6 +261,11 @@ fun ChatMessage(
     onCancelAttachedSend: (() -> Unit)? = null,
     onReconnectHistory: (() -> Unit)? = null,
     workspaceConnected: Boolean = false,
+    partMarks: List<me.rerere.rikkihub.data.freehand.ContextDisplay.Part>? = null,
+    expandedOriginalParts: Set<Int> = emptySet(),
+    onToggleOriginalPart: ((Int) -> Unit)? = null,
+    expandedCollapsedRuns: Set<Int> = emptySet(),
+    onToggleCollapsedRun: ((Int) -> Unit)? = null,
 ) {
     val message = node.currentMessage
     if (message.isNoticeOnly()) {
@@ -342,6 +354,11 @@ fun ChatMessage(
                 conversationId = conversationId,
                 onInsertDraft = onInsertDraft,
                 messageId = message.id,
+                partMarks = partMarks,
+                expandedOriginalParts = expandedOriginalParts,
+                onToggleOriginalPart = onToggleOriginalPart,
+                expandedCollapsedRuns = expandedCollapsedRuns,
+                onToggleCollapsedRun = onToggleCollapsedRun,
             )
 
             message.translation?.let { translation ->
@@ -492,7 +509,18 @@ fun ChatMessage(
                         menuActions = onFork to onDelete
                     },
                     onTranslate = onTranslate,
-                    onClearTranslation = onClearTranslation
+                    onClearTranslation = onClearTranslation,
+                    onCopyText = if (partMarks != null) ({
+                        context.writeClipboardText(
+                            visibleMessageText(
+                                message = message,
+                                partMarks = partMarks,
+                                expandedOriginalParts = expandedOriginalParts,
+                                expandedCollapsedRuns = expandedCollapsedRuns,
+                            )
+                        )
+                        Unit
+                    }) else null,
                 )
             }
         }
@@ -625,8 +653,23 @@ fun ChatMessage(
     }
 
     if (showSelectCopySheet) {
+        val visibleOverride = partMarks?.let { marks ->
+            val current = visibleMessageText(
+                message = message,
+                partMarks = marks,
+                expandedOriginalParts = expandedOriginalParts,
+                expandedCollapsedRuns = expandedCollapsedRuns,
+            )
+            current.takeIf { it != message.toText() }
+        }
+        val viewingShortenedText = partMarks != null && message.parts.indices.any { idx ->
+            partMarks.getOrNull(idx)?.kind == me.rerere.rikkihub.data.freehand.ContextDisplay.Kind.TEXT &&
+                idx !in expandedOriginalParts
+        }
         ChatMessageCopySheet(
             message = message,
+            displayTextOverride = visibleOverride,
+            allowAnnotate = !viewingShortenedText,
             onQuote = onQuote?.let { quote ->
                 { text ->
                     val source = message.takeIf {
@@ -863,6 +906,11 @@ internal fun MessagePartsBlock(
     messageId: kotlin.uuid.Uuid? = null,
     workspaceCwd: String? = null,
     onInsertDraft: ((String) -> Boolean)? = null,
+    partMarks: List<me.rerere.rikkihub.data.freehand.ContextDisplay.Part>? = null,
+    expandedOriginalParts: Set<Int> = emptySet(),
+    onToggleOriginalPart: ((Int) -> Unit)? = null,
+    expandedCollapsedRuns: Set<Int> = emptySet(),
+    onToggleCollapsedRun: ((Int) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -903,8 +951,185 @@ internal fun MessagePartsBlock(
             }
     }
 
-    // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts) { parts.groupMessageParts() }
+    if (partMarks == null) {
+        val groupedParts = remember(parts) { parts.groupMessageParts() }
+        RenderMessagePartBlocks(
+            groupedParts = groupedParts,
+            assistant = assistant,
+            role = role,
+            model = model,
+            loading = loading,
+            handleClickCitation = handleClickCitation,
+            onToolApproval = onToolApproval,
+            onToolAnswer = onToolAnswer,
+            onUserMessageClick = onUserMessageClick,
+            isCliSession = isCliSession,
+            conversationId = conversationId,
+            messageId = messageId,
+            workspaceCwd = workspaceCwd,
+            onInsertDraft = onInsertDraft,
+            expandedOriginalParts = emptySet(),
+            onToggleOriginalPart = null,
+        )
+    } else {
+        val segments = remember(parts, partMarks) {
+            segmentMessageParts(parts, partMarks)
+        }
+        val lineColor = LocalReadingColors.current?.ink?.copy(alpha = 0.25f) ?: MaterialTheme.colorScheme.outlineVariant
+        segments.fastForEachIndexed { segmentIndex, segment ->
+            when (segment) {
+                is PartDisplaySegment.Collapsed -> {
+                    val runKey = segment.firstPartIndex
+                    key("collapsed_part_run_$runKey") {
+                        val expanded = runKey in expandedCollapsedRuns
+                        ContextCollapsedStepsRow(
+                            stepCount = segment.stepCount,
+                            expanded = expanded,
+                            onToggle = { onToggleCollapsedRun?.invoke(runKey) },
+                        )
+                        if (expanded) {
+                            val collapsedBlocks = remember(segment.entries) {
+                                groupVisiblePartEntries(segment.entries, ignoreMarks = true)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .expandedCollapsedOriginBorder(lineColor),
+                                horizontalAlignment = if (role == MessageRole.USER) Alignment.End else Alignment.Start,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                RenderMessagePartBlocks(
+                                    groupedParts = collapsedBlocks,
+                                    assistant = assistant,
+                                    role = role,
+                                    model = model,
+                                    loading = loading,
+                                    handleClickCitation = handleClickCitation,
+                                    onToolApproval = onToolApproval,
+                                    onToolAnswer = onToolAnswer,
+                                    onUserMessageClick = onUserMessageClick,
+                                    isCliSession = isCliSession,
+                                    conversationId = conversationId,
+                                    messageId = messageId,
+                                    workspaceCwd = workspaceCwd,
+                                    onInsertDraft = onInsertDraft,
+                                    expandedOriginalParts = emptySet(),
+                                    onToggleOriginalPart = null,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is PartDisplaySegment.Visible -> {
+                    key("visible_part_seg_${segmentIndex}_${segment.entries.firstOrNull()?.partIndex ?: -1}") {
+                        val visibleBlocks = remember(segment.entries) {
+                            groupVisiblePartEntries(segment.entries, ignoreMarks = false)
+                        }
+                        RenderMessagePartBlocks(
+                            groupedParts = visibleBlocks,
+                            assistant = assistant,
+                            role = role,
+                            model = model,
+                            loading = loading,
+                            handleClickCitation = handleClickCitation,
+                            onToolApproval = onToolApproval,
+                            onToolAnswer = onToolAnswer,
+                            onUserMessageClick = onUserMessageClick,
+                            isCliSession = isCliSession,
+                            conversationId = conversationId,
+                            messageId = messageId,
+                            workspaceCwd = workspaceCwd,
+                            onInsertDraft = onInsertDraft,
+                            expandedOriginalParts = expandedOriginalParts,
+                            onToggleOriginalPart = onToggleOriginalPart,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Annotations (always rendered at the end)
+    if (annotations.isNotEmpty()) {
+        Column(
+            modifier = if (!loading) Modifier.animateContentSize() else Modifier,
+        ) {
+            var expand by remember { mutableStateOf(false) }
+            if (expand) {
+                ProvideTextStyle(
+                    MaterialTheme.typography.labelMedium.copy(
+                        color = LocalReadingColors.current?.link ?: MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .drawWithContent {
+                                drawContent()
+                                drawRoundRect(
+                                    color = contentColor.copy(alpha = 0.2f),
+                                    size = Size(width = 10f, height = size.height),
+                                )
+                            }
+                            .padding(start = 16.dp)
+                            .padding(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        annotations.fastForEachIndexed { index, annotation ->
+                            when (annotation) {
+                                is UIMessageAnnotation.UrlCitation -> {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Favicon(annotation.url, modifier = Modifier.size(20.dp))
+                                        Text(
+                                            text = buildAnnotatedString {
+                                                append("${index + 1}. ")
+                                                withLink(LinkAnnotation.Url(annotation.url)) {
+                                                    append(annotation.title.urlDecode())
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TextButton(
+                onClick = {
+                    expand = !expand
+                }
+            ) {
+                Text(stringResource(R.string.citations_count, annotations.size),
+                    color = LocalReadingColors.current?.link ?: Color.Unspecified)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenderMessagePartBlocks(
+    groupedParts: List<MessagePartBlock>,
+    assistant: Assistant?,
+    role: MessageRole,
+    model: Model?,
+    loading: Boolean,
+    handleClickCitation: (String) -> Unit,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)?,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)?,
+    onUserMessageClick: (() -> Unit)?,
+    isCliSession: Boolean,
+    conversationId: kotlin.uuid.Uuid?,
+    messageId: kotlin.uuid.Uuid?,
+    workspaceCwd: String?,
+    onInsertDraft: ((String) -> Boolean)?,
+    expandedOriginalParts: Set<Int>,
+    onToggleOriginalPart: ((Int) -> Unit)?,
+) {
+    val context = LocalContext.current
+    val settings = LocalSettings.current
     groupedParts.fastForEachIndexed { blockIndex, block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
@@ -991,6 +1216,7 @@ internal fun MessagePartsBlock(
                                         workspaceCwd = workspaceCwd,
                                         memoryId = assistant?.memoryId,
                                         conversationId = conversationId,
+                                        outputOverride = step.outputOverride,
                                     )
                                 }
                             }
@@ -1015,20 +1241,28 @@ internal fun MessagePartsBlock(
             is MessagePartBlock.ContentBlock -> key(block.index) {
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
-                        val text = if (role == MessageRole.ASSISTANT) part.text.stripMessageTitle(streaming = loading) else part.text
-                        val textOwner = remember(conversationId, messageId, block.index) {
-                            Triple(conversationId, messageId, block.index)
+                        val hasShortened = block.shortenedText != null
+                        val showingOriginal = !hasShortened || block.index in expandedOriginalParts
+                        val showingShortened = hasShortened && !showingOriginal
+                        val rawText = if (showingShortened) block.shortenedText.orEmpty() else part.text
+                        val text = if (role == MessageRole.ASSISTANT) {
+                            rawText.stripMessageTitle(streaming = loading && !showingShortened)
+                        } else {
+                            rawText
+                        }
+                        val textOwner = remember(conversationId, messageId, block.index, showingShortened) {
+                            Triple(conversationId, messageId, if (showingShortened) -1 - block.index else block.index)
                         }
                         val displayResult = rememberRegexedDisplay(
                             text = text,
                             role = if (role == MessageRole.USER) MessageRole.USER else MessageRole.ASSISTANT,
                             settings = settings,
                             assistant = assistant,
-                            streaming = loading && role == MessageRole.ASSISTANT,
+                            streaming = loading && !showingShortened && role == MessageRole.ASSISTANT,
                             owner = textOwner,
                         )
                         val displayText = displayResult.text
-                        val textSettled = !loading && displayResult.settled
+                        val textSettled = (!loading || showingShortened) && displayResult.settled
                         val face = LocalFinishes.current
                         val paper = LocalReadingColors.current
                         val opacity = settings.displaySetting.bubbleOpacity
@@ -1045,7 +1279,7 @@ internal fun MessagePartsBlock(
                             val end = accent.copy(alpha = accent.alpha * opacity)
                             paper?.bubbleGradient(start, end) ?: (start to end)
                         }
-                        val views = if (textSettled && role == MessageRole.ASSISTANT &&
+                        val views = if (!showingShortened && textSettled && role == MessageRole.ASSISTANT &&
                             LocalTavernViewEnabled.current && "```" in displayText
                         ) remember(displayText) { messageViews(displayText) } else emptyList()
                         val textContent = @Composable {
@@ -1066,12 +1300,12 @@ internal fun MessagePartsBlock(
                                         val body = @Composable {
                                             ChatMessageBody(
                                                 content = displayText,
-                                                readingPart = block.index,
+                                                readingPart = if (showingShortened) -1 else block.index,
                                                 onClickCitation = handleClickCitation,
                                                 owner = textOwner,
                                             )
                                         }
-                                        if (settings.displaySetting.collapseLongUserMessages &&
+                                        if (!showingShortened && settings.displaySetting.collapseLongUserMessages &&
                                             displayText.length > settings.displaySetting.collapseLongUserMessageChars.coerceAtLeast(50)
                                         ) {
                                             CollapsibleUserText(content = body)
@@ -1093,7 +1327,7 @@ internal fun MessagePartsBlock(
                                         Column(modifier = Modifier.padding(8.dp)) {
                                             ChatMessageBody(
                                                 content = displayText,
-                                                readingPart = block.index,
+                                                readingPart = if (showingShortened) -1 else block.index,
                                                 onClickCitation = handleClickCitation,
                                                 isStreaming = assistantStreaming,
                                                 owner = textOwner,
@@ -1103,7 +1337,7 @@ internal fun MessagePartsBlock(
                                 } else {
                                     ChatMessageBody(
                                         content = displayText,
-                                        readingPart = block.index,
+                                        readingPart = if (showingShortened) -1 else block.index,
                                         onClickCitation = handleClickCitation,
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
                                         isStreaming = assistantStreaming,
@@ -1113,13 +1347,20 @@ internal fun MessagePartsBlock(
                             }
                         }
 
-                        // 流式生成期间不启用 SelectionContainer：Markdown 在不断重渲染，
-                        // 内部可选择的 Text 会频繁注册/注销，与 Compose 选择工具栏在绘制阶段
-                        // 对 selectable 列表的排序产生并发修改，导致 ConcurrentModificationException。
-                        // 生成结束后内容稳定，再启用文本选择。
+                        // 流式生成期间不启用 SelectionContainer；正在看精简内容时不提供按原文位置记录的选段引用
                         MessageTextTheme(paper) {
                             if (!textSettled) {
                                 textContent()
+                            } else if (showingShortened) {
+                                CompositionLocalProvider(
+                                    LocalMessageTextLayout provides null,
+                                    LocalBodyMarks provides null,
+                                    LocalTextPath provides null,
+                                ) {
+                                    MessageSelectionContainer {
+                                        textContent()
+                                    }
+                                }
                             } else {
                                 val marks = if (role == MessageRole.ASSISTANT && messageId != null) {
                                     LocalSelectionActions.current?.marks?.invoke(messageId)
@@ -1133,6 +1374,12 @@ internal fun MessagePartsBlock(
                                     }
                                 }
                             }
+                        }
+                        if (hasShortened) {
+                            ContextShortenedTag(
+                                showingOriginal = showingOriginal,
+                                onToggle = { onToggleOriginalPart?.invoke(block.index) },
+                            )
                         }
                     }
 
@@ -1333,64 +1580,6 @@ internal fun MessagePartsBlock(
                         // Skip unknown part types (e.g., deprecated ToolCall, ToolResult, Search)
                     }
                 }
-            }
-        }
-    }
-
-    // Annotations (always rendered at the end)
-    if (annotations.isNotEmpty()) {
-        Column(
-            modifier = if (!loading) Modifier.animateContentSize() else Modifier,
-        ) {
-            var expand by remember { mutableStateOf(false) }
-            if (expand) {
-                ProvideTextStyle(
-                    MaterialTheme.typography.labelMedium.copy(
-                        color = LocalReadingColors.current?.link ?: MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .drawWithContent {
-                                drawContent()
-                                drawRoundRect(
-                                    color = contentColor.copy(alpha = 0.2f),
-                                    size = Size(width = 10f, height = size.height),
-                                )
-                            }
-                            .padding(start = 16.dp)
-                            .padding(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        annotations.fastForEachIndexed { index, annotation ->
-                            when (annotation) {
-                                is UIMessageAnnotation.UrlCitation -> {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Favicon(annotation.url, modifier = Modifier.size(20.dp))
-                                        Text(
-                                            text = buildAnnotatedString {
-                                                append("${index + 1}. ")
-                                                withLink(LinkAnnotation.Url(annotation.url)) {
-                                                    append(annotation.title.urlDecode())
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            TextButton(
-                onClick = {
-                    expand = !expand
-                }
-            ) {
-                Text(stringResource(R.string.citations_count, annotations.size),
-                    color = LocalReadingColors.current?.link ?: Color.Unspecified)
             }
         }
     }

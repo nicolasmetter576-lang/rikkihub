@@ -274,6 +274,7 @@ internal fun ContextUsageBreakdownSheet(
     onDestination: ((Screen) -> Unit)? = null,
     onReconnectHistory: (() -> Unit)? = null,
     historyStatus: String? = null,
+    contextDisplayToggle: me.rerere.rikkihub.ui.components.message.tools.ContextDisplayToggle? = null,
 ) {
     val chat = koinInject<ChatService>()
     val scope = rememberCoroutineScope()
@@ -753,7 +754,9 @@ internal fun ContextUsageBreakdownSheet(
                             4 -> omittedListState
                             else -> orderListState
                         }
-                        val activeFreehand = data.freehand?.takeIf { it.active || it.pending || it.canUndo }
+                        val activeFreehand = data.freehand?.takeIf {
+                            it.active || it.pending || it.canUndo || it.retainedDisplay
+                        }
 
                         key(mode) {
                             LazyColumn(
@@ -786,6 +789,7 @@ internal fun ContextUsageBreakdownSheet(
                                                 busy = busy || turnBusy,
                                                 onUndo = { changeMemory { chat.undoFreehandMemory(it) } },
                                                 onRestore = { changeMemory { chat.restoreFreehandOriginalMemory(it) } },
+                                                contextDisplayToggle = contextDisplayToggle.takeIf { role == "main" },
                                             )
                                         }
                                     }

@@ -89,6 +89,7 @@ import { ToolResultPanel } from "./tool-result-panel";
 
 import { InlineBackgroundTaskBlock } from "~/components/background-tasks-panel";
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
+import { ContextShortenedToggle } from "../context-display-blocks";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
 import {
   CodemodeCardBody,
@@ -113,6 +114,9 @@ interface ToolPartProps {
   waitReason?: string;
   isFirst?: boolean;
   isLast?: boolean;
+  contextOutput?: string | null;
+  showOriginalContextOutput?: boolean;
+  onToggleOriginalContextOutput?: (trigger: HTMLButtonElement) => void;
 }
 
 const TOOL_NAMES = {
@@ -421,6 +425,16 @@ function getToolTitle(
 /** Opens the context view of the current chat, where the working copy can be undone or dropped. */
 export const OpenWorkingCopyContext = React.createContext<(() => void) | undefined>(undefined);
 
+export interface ContextDisplayToggleValue {
+  following?: boolean;
+  hasChanges: boolean;
+  showOriginal: boolean;
+  toggleShowOriginal: () => void;
+}
+
+/** Shared transient toggle ("显示原文 / 显示整理后") for the active conversation visit. */
+export const ContextDisplayToggleContext = React.createContext<ContextDisplayToggleValue | undefined>(undefined);
+
 function getContextEditReason(output: unknown, metadata: Record<string, unknown> | null | undefined) {
   return getStringField(metadata?.freehand_dropped_edit, "detail") || getStringField(output, "error");
 }
@@ -428,6 +442,7 @@ function getContextEditReason(output: unknown, metadata: Record<string, unknown>
 function ContextEditDetail({ output, reason }: { output: unknown; reason?: string }) {
   const { t } = useTranslation("message");
   const open = React.useContext(OpenWorkingCopyContext);
+  const contextToggle = React.useContext(ContextDisplayToggleContext);
   if (reason) {
     return (
       <p className="select-text text-xs text-muted-foreground wrap-anywhere">
@@ -436,19 +451,40 @@ function ContextEditDetail({ output, reason }: { output: unknown; reason?: strin
     );
   }
   if (!isRecord(output)) return null;
+  const following = Boolean(contextToggle?.hasChanges);
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
       <span className="tabular-nums">
-        {t("tool_part.context_edit_tokens", {
+        {t(following ? "tool_part.context_edit_tokens_following" : "tool_part.context_edit_tokens", {
           before: Number(output.estimated_tokens_before).toLocaleString(),
           after: Number(output.estimated_tokens_after).toLocaleString(),
         })}
       </span>
-      {open && (
-        <Button type="button" size="xs" variant="outline" onClick={(event) => { event.stopPropagation(); open(); }}>
-          {t("tool_part.context_edit_open")}
-        </Button>
-      )}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {following && contextToggle && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="context-edit-toggle-original"
+            onClick={(event) => {
+              event.stopPropagation();
+              contextToggle.toggleShowOriginal();
+            }}
+          >
+            {t(
+              contextToggle.showOriginal
+                ? "context_display.show_organized"
+                : "context_display.show_original",
+            )}
+          </Button>
+        )}
+        {open && (
+          <Button type="button" size="xs" variant="outline" onClick={(event) => { event.stopPropagation(); open(); }}>
+            {t("tool_part.context_edit_open")}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
@@ -1641,6 +1677,9 @@ export function ToolPart({
   onToolApproval,
   isFirst,
   isLast,
+  contextOutput,
+  showOriginalContextOutput = false,
+  onToggleOriginalContextOutput,
 }: ToolPartProps) {
   const { t } = useTranslation("message");
   const isMobile = useIsMobile();
@@ -1925,8 +1964,22 @@ export function ToolPart({
   const contextEditReason = isContextEdit ? getContextEditReason(outputContent, tool.metadata) : undefined;
   const showContextEdit = Boolean(contextEditReason) ||
     (isContextEdit && !tool.metadata?.freehand_dropped_edit && getStringField(outputContent, "status") === "loaded");
+  const hasShortenedOutput = contextOutput !== undefined;
+  const showingShortenedOutput = hasShortenedOutput && !showOriginalContextOutput;
+  const hasBuiltinInlineOutputPreview =
+    (tool.toolName === TOOL_NAMES.MEMORY &&
+      (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
+      Boolean(getStringField(outputContent, "content"))) ||
+    (tool.toolName === TOOL_NAMES.SEARCH_WEB &&
+      (Boolean(getStringField(outputContent, "answer")) ||
+        getArrayField(outputContent, "items").length > 0)) ||
+    fileText !== undefined ||
+    (isAcp && (effectiveAcpDiffs.length > 0 || acpVisibleOutput.length > 0)) ||
+    isCodemode ||
+    isSubagent;
   const showPendingShellCommand = isWorkspaceShell && isPending && !isCommand;
   const hasExtraContent =
+    hasShortenedOutput ||
     !!waitReason || received || readFailed || showContextEdit ||
     !!contact?.text || !!contact?.error ||
     (tool.toolName === TOOL_NAMES.MEMORY &&
@@ -2132,20 +2185,36 @@ export function ToolPart({
                 work?.inspect(sender);
               }}>{workLabel("replyWaiting")}</Button>}
             </div>}
-            {tool.toolName === TOOL_NAMES.MEMORY &&
+            {showingShortenedOutput && (
+              <pre
+                data-testid="tool-shortened-output"
+                className="select-text whitespace-pre-wrap break-words rounded-md bg-muted/40 px-2 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                {contextOutput || t("tool_part.empty")}
+              </pre>
+            )}
+            {hasShortenedOutput && showOriginalContextOutput && !hasBuiltinInlineOutputPreview && outputText.trim().length > 0 && (
+              <pre
+                data-testid="tool-original-output-preview"
+                className="max-h-48 select-text overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                {outputText}
+              </pre>
+            )}
+            {!showingShortenedOutput && tool.toolName === TOOL_NAMES.MEMORY &&
               (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) && (
                 <div className="line-clamp-3 text-muted-foreground text-xs">
                   {getStringField(outputContent, "content")}
                 </div>
               )}
 
-            {tool.toolName === TOOL_NAMES.SEARCH_WEB && getStringField(outputContent, "answer") && (
+            {!showingShortenedOutput && tool.toolName === TOOL_NAMES.SEARCH_WEB && getStringField(outputContent, "answer") && (
               <div className="line-clamp-3 text-muted-foreground text-xs">
                 {getStringField(outputContent, "answer")}
               </div>
             )}
 
-            {tool.toolName === TOOL_NAMES.SEARCH_WEB &&
+            {!showingShortenedOutput && tool.toolName === TOOL_NAMES.SEARCH_WEB &&
               getArrayField(outputContent, "items").length > 0 && (
                 <div className="text-muted-foreground text-xs">
                   {t("tool_part.search_results_count", {
@@ -2160,15 +2229,15 @@ export function ToolPart({
               </div>
             )}
 
-            {fileText !== undefined && !(toolReview?.diff && !isExecuted) && (
+            {!showingShortenedOutput && fileText !== undefined && !(toolReview?.diff && !isExecuted) && (
               <FileContentSummary text={fileText} streaming={streamingArgs} />
             )}
 
-            {isAcp && effectiveAcpDiffs.length > 0 && (
+            {!showingShortenedOutput && isAcp && effectiveAcpDiffs.length > 0 && (
               <AcpDiffView diffs={effectiveAcpDiffs} maxLines={ACP_SUMMARY_MAX_LINES} />
             )}
 
-            {!contact && isAcp && effectiveAcpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
+            {!showingShortenedOutput && !contact && isAcp && effectiveAcpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
               <pre
                 data-acp-output
                 className="max-h-40 overflow-hidden whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 font-mono text-xs"
@@ -2249,8 +2318,16 @@ export function ToolPart({
               </div>
             )}
 
-            {isSubagent && (
+            {!showingShortenedOutput && isSubagent && (
               <SubagentSummary args={args} meta={subagentMeta} running={subagentRunning} />
+            )}
+
+            {hasShortenedOutput && onToggleOriginalContextOutput && (
+              <ContextShortenedToggle
+                showingOriginal={showOriginalContextOutput}
+                onToggle={onToggleOriginalContextOutput}
+                stopPropagation
+              />
             )}
 
             {toolReview && isReviewWriting && isExecuted && !isDenied && (

@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -379,10 +380,12 @@ object ManageContextToolUI : ToolUIRenderer {
     @Composable
     override fun Summary(context: ToolUIContext) {
         val openWorkingCopy = LocalOpenWorkingCopy.current
+        val displayToggle = LocalContextDisplayToggle.current
         Column {
             Text(
                 text = if (context.loaded()) stringResource(
-                    R.string.chat_message_tool_context_tokens,
+                    if (displayToggle?.following == true) R.string.chat_message_tool_context_tokens_follow
+                    else R.string.chat_message_tool_context_tokens,
                     context.number("estimated_tokens_before").formatNumber(), context.number("estimated_tokens_after").formatNumber(),
                 ) else stringResource(
                     R.string.chat_message_tool_context_reason,
@@ -391,8 +394,30 @@ object ManageContextToolUI : ToolUIRenderer {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (openWorkingCopy != null && context.loaded()) {
-                TextButton(onClick = openWorkingCopy) { Text(stringResource(R.string.chat_message_tool_context_open)) }
+            val showToggle = context.loaded() && displayToggle?.hasChanges == true
+            val showOpen = openWorkingCopy != null && context.loaded()
+            if (showToggle || showOpen) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (showToggle) {
+                        val toggle = displayToggle!!
+                        TextButton(
+                            onClick = toggle.onToggle,
+                            modifier = Modifier.testTag("manage_context_toggle_original"),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (toggle.showingOriginal) R.string.chat_context_show_organized
+                                    else R.string.chat_context_show_original
+                                )
+                            )
+                        }
+                    }
+                    if (showOpen) {
+                        TextButton(onClick = openWorkingCopy!!) { Text(stringResource(R.string.chat_message_tool_context_open)) }
+                    }
+                }
             }
         }
     }

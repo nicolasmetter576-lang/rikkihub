@@ -47,6 +47,16 @@ import me.rerere.rikkihub.utils.jsonPrimitiveOrNull
 /** 打开当前对话的「上下文构成」，在那里查看、撤销或恢复工作稿。聊天页以外为 null。 */
 val LocalOpenWorkingCopy = staticCompositionLocalOf<(() -> Unit)?> { null }
 
+/** 聊天页「显示原文 / 显示整理后」切换状态，由整理卡片与上下文构成的工作稿卡片共用，仅在本次打开期间有效。 */
+data class ContextDisplayToggle(
+    val following: Boolean,
+    val hasChanges: Boolean,
+    val showingOriginal: Boolean,
+    val onToggle: () -> Unit,
+)
+
+val LocalContextDisplayToggle = staticCompositionLocalOf<ContextDisplayToggle?> { null }
+
 /**
  * 工具调用的渲染上下文, 预解析好工具入参与输出, 避免各渲染器重复解析
  */

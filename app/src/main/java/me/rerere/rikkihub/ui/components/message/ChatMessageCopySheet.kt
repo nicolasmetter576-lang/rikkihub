@@ -53,6 +53,7 @@ import me.rerere.rikkihub.ui.components.richtext.SelectedText
 import me.rerere.rikkihub.ui.components.ui.LongLineOutput
 import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.utils.copyMessageToClipboard
+import me.rerere.rikkihub.utils.writeClipboardText
 
 private object QuoteSelectionKey
 private object TranslateSelectionKey
@@ -62,6 +63,8 @@ private object AnnotateSelectionKey
 fun ChatMessageCopySheet(
     message: UIMessage,
     onQuote: ((String) -> Boolean)? = null,
+    displayTextOverride: String? = null,
+    allowAnnotate: Boolean = true,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
@@ -104,7 +107,8 @@ fun ChatMessageCopySheet(
 
                 TextButton(
                     onClick = {
-                        context.copyMessageToClipboard(message)
+                        if (displayTextOverride != null) context.writeClipboardText(displayTextOverride)
+                        else context.copyMessageToClipboard(message)
                         onDismissRequest()
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
@@ -121,8 +125,11 @@ fun ChatMessageCopySheet(
             }
 
             // Content
-            val textParts =
+            val textParts = if (displayTextOverride != null) {
+                displayTextOverride.takeIf { it.isNotBlank() }?.let { listOf(UIMessagePart.Text(it)) }.orEmpty()
+            } else {
                 message.parts.filterIsInstance<UIMessagePart.Text>().map { it.copy(text = message.displayTextOf(it)) }.filter { it.text.isNotBlank() }
+            }
 
             if (textParts.isEmpty()) {
                 // No text content available
@@ -169,7 +176,7 @@ fun ChatMessageCopySheet(
                                 close()
                             }
                             val add = actions.annotate
-                            if (add != null && message.role == MessageRole.ASSISTANT) {
+                            if (allowAnnotate && add != null && message.role == MessageRole.ASSISTANT) {
                                 item(key = AnnotateSelectionKey, label = annotate) {
                                     choose(add)
                                     close()

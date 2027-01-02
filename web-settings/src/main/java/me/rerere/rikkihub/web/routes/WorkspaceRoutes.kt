@@ -28,7 +28,9 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -1931,6 +1933,9 @@ private suspend fun DefaultWebSocketServerSession.relayTerminal(
 ) {
     terminalManager.markAttached(live.id)
     try {
+        // 连接的每种结束方式都会关闭 outgoing. closeReason 不行: 发送失败时 Ktor 不会完成它.
+        val socketClosed = CompletableDeferred<Unit>()
+        outgoing.invokeOnClose { socketClosed.complete(Unit) }
         coroutineScope {
             val writer = launch {
                 for (frame in incoming) {
@@ -1950,31 +1955,20 @@ private suspend fun DefaultWebSocketServerSession.relayTerminal(
                     if (read == 0) continue
                     send(Frame.Binary(true, buffer.copyOf(read)))
                 }
-                // PTY EOF: 主动正常关闭 WS, 并停掉 incoming 消费循环,
-                // 否则客户端不关连接的话这条 WS 会一直挂着
-                runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
-                writer.cancel()
-            }
-            // 独立监听 WS 关闭: 即使 writer 卡在阻塞的 pty.write() 中, 也立刻幂等关闭 PTY
-            // 双向解除 read/write, 绝不卡死在 writer.join() 之后才 close.
-            val closeWatcher = launch {
-                runCatching { closeReason.await() }
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    runCatching { live.pty.close() }
-                }
-                writer.cancel()
-                reader.cancel()
+                // PTY EOF: 主动正常关闭 WS, 否则客户端不关连接的话这条 WS 会一直挂着
+                close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited"))
             }
             try {
-                writer.join()
+                socketClosed.await()
             } finally {
-                // 先在 IO 幂等关 PTY 解除 reader/writer 的阻塞句柄, 再 cancel, 否则 coroutineScope 永不返回
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    runCatching { live.pty.close() }
-                }
-                closeWatcher.cancel()
                 writer.cancel()
                 reader.cancel()
+                // 先交给管理器: 下面的 close 或阻塞的 write 万一不返回, 会话也已转入待退出
+                terminalManager.close(live.id)
+                // 只有关 PTY 能解除阻塞的 read/write, 否则 coroutineScope 永不返回
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { live.pty.close() }
+                }
             }
         }
     } catch (error: CancellationException) {

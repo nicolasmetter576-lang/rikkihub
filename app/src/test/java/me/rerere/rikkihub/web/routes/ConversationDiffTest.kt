@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
@@ -18,6 +19,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.service.ConversationSession
@@ -36,6 +38,24 @@ import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalTime::class)
 class ConversationDiffTest {
+    @Test
+    fun displayChangesAndRestoreEmitSnapshotsWithoutMutatingMessages() = runTest {
+        val original = UIMessage.user("original")
+        val chat = Conversation(assistantId = DEFAULT_ASSISTANT_ID, messageNodes = listOf(original.toMessageNode()))
+        val payload = ConversationStreamPayload.Conversation(chat, false)
+        val display = ContextDisplay(collapsed = setOf(original.id.toString()))
+        val snapshots = mutableListOf<String>()
+        emitConversationStream(chat.id, null, { null }, { 0L },
+            flowOf(payload, payload.copy(contextDisplay = display), payload)) { event, data ->
+            assertEquals("snapshot", event)
+            snapshots += data
+        }
+        assertEquals(3, snapshots.size)
+        val views = snapshots.map { JsonInstant.parseToJsonElement(it).jsonObject.getValue("conversation").jsonObject }
+        assertEquals(listOf(false, true, false), views.map { "contextDisplay" in it })
+        assertEquals(1, views.map { it.getValue("messages") }.distinct().size)
+    }
+
 
     @Test
     fun `finishGeneration preserves unchanged historical nodes and sameMetadataAs ignores updateAt`() = runBlocking {

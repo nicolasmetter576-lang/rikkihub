@@ -11,6 +11,7 @@ import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { ContextJournal, omissionLabel } from "~/components/context-journal";
 import { HistorySelection } from "~/components/history-choice";
+import type { ContextDisplayToggleValue } from "~/components/message/parts/tool-part";
 import { WorkspaceDestination } from "~/components/workspace-send";
 import { afterBinding, type useWorkspaceBinding } from "~/lib/workspace-binding";
 import { copyTextToClipboard } from "~/lib/clipboard";
@@ -59,6 +60,7 @@ export interface FreehandMemorySummary {
   active: boolean;
   pending?: boolean;
   canUndo: boolean;
+  retainedDisplay?: boolean;
   omittedTurnCount: number;
   customBlockCount: number;
   attachedImageCount: number;
@@ -142,6 +144,7 @@ interface ManagerProps {
   onCancelSend?: () => Promise<void>;
   historyItemChanged?: boolean;
   reviewingQuestion?: boolean;
+  contextDisplayToggle?: ContextDisplayToggleValue;
 }
 
 export function contextAdjustDraftKey(conversationId: string, role: string, branch = ""): string {
@@ -491,20 +494,23 @@ function Meter({ meter }: { meter: ContextMeter }) {
   );
 }
 
-function FreehandMemoryCard({ memory, busy, onChange }: {
+function FreehandMemoryCard({ memory, busy, onChange, contextDisplayToggle }: {
   memory: FreehandMemorySummary;
   busy: boolean;
   onChange: (action: "undo" | "restore-original") => void;
+  contextDisplayToggle?: ContextDisplayToggleValue;
 }) {
   const { t } = useTranslation("page", { keyPrefix: "context.freehand" });
   const pending = Boolean(memory.pending);
-  const visible = memory.active || pending || memory.canUndo;
+  const retainedDisplay = Boolean(memory.retainedDisplay);
+  const visible = memory.active || pending || memory.canUndo || retainedDisplay;
   if (!visible) return null;
 
-  const badgeKey = pending ? "pending" : memory.active ? "active" : "original";
-  const canRestore = memory.active || pending;
+  const badgeKey = pending ? "pending" : memory.active ? "active" : retainedDisplay ? "retained" : "original";
+  const canRestore = memory.active || pending || retainedDisplay;
   const undoUnavailable = busy || !memory.canUndo;
   const restoreUnavailable = busy || !canRestore;
+  const showDisplayToggle = Boolean(contextDisplayToggle?.hasChanges);
 
   return (
     <section className="space-y-1.5 rounded-lg border bg-muted/20 p-2.5" data-testid="freehand-memory">
@@ -523,8 +529,27 @@ function FreehandMemoryCard({ memory, busy, onChange }: {
           })}
         </p>
       )}
-      <p className="leading-snug text-muted-foreground">{t("scope")}</p>
+      <p className="leading-snug text-muted-foreground">
+        {t(
+          !memory.active && !pending && retainedDisplay
+            ? "retained_scope"
+            : contextDisplayToggle?.following
+              ? "scope_following"
+              : "scope",
+        )}
+      </p>
       <div className="flex flex-wrap gap-1.5 pt-0.5">
+        {showDisplayToggle && contextDisplayToggle && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="freehand-toggle-original"
+            onClick={contextDisplayToggle.toggleShowOriginal}
+          >
+            {t(contextDisplayToggle.showOriginal ? "show_organized" : "show_original")}
+          </Button>
+        )}
         <Button
           type="button"
           size="xs"
@@ -1360,6 +1385,7 @@ export function ContextManager({
   onCancelSend,
   historyItemChanged,
   reviewingQuestion,
+  contextDisplayToggle,
 }: ManagerProps) {
   const { t } = useTranslation("page", { keyPrefix: "context" });
   const { t: workspaceText } = useTranslation("input", { keyPrefix: "workspace" });
@@ -1599,7 +1625,10 @@ export function ContextManager({
   const showFreehandCard =
     !managed &&
     data?.freehand != null &&
-    (data.freehand.active || Boolean(data.freehand.pending) || data.freehand.canUndo);
+    (data.freehand.active ||
+      Boolean(data.freehand.pending) ||
+      data.freehand.canUndo ||
+      Boolean(data.freehand.retainedDisplay));
 
   if (reconnect && nodes && destination && onHistoryChoice) {
     const attached = held && "messageId" in held ? held.messageId : undefined;
@@ -1778,6 +1807,7 @@ export function ContextManager({
                         <FreehandMemoryCard
                           memory={data.freehand}
                           busy={busy || pending}
+                          contextDisplayToggle={contextDisplayToggle}
                           onChange={action =>
                             void run("memory", async () => {
                               await api.post<FreehandMemorySummary>(

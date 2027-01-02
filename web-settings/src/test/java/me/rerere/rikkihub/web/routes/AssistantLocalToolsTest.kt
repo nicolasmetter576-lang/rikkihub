@@ -26,6 +26,19 @@ import org.junit.Test
  * “客户端要把工具重置回默认”，从而覆盖掉已清空的配置。
  */
 class AssistantLocalToolsTest {
+    @Test
+    fun followSettingDefaultsOnAndSurvivesOldClientsAndRoundTrips() {
+        val old = JsonInstant.decodeFromString<Assistant>("{}")
+        assertTrue(old.followContextEdits)
+        val body = buildJsonObject { put("followContextEdits", false) }
+        val incoming = parseAssistantUpdate(body).first
+        val off = mergeAssistant(old, incoming, presentKeys = body.keys, removed = Assistant())
+        assertEquals(false, off.followContextEdits)
+        assertEquals(false, JsonInstant.decodeFromString<Assistant>(JsonInstant.encodeToString(off)).followContextEdits)
+        assertEquals(false, mergeAssistant(off, old, presentKeys = setOf("name")).followContextEdits)
+        assertTrue(mergeAssistant(off, old, presentKeys = body.keys).followContextEdits)
+    }
+
 
     @Test
     fun `default assistant serializes localTools with type discriminators`() {

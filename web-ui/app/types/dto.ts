@@ -212,7 +212,15 @@ export interface MessageDeletionImpact {
   stamp: string;
 }
 
+export interface ContextDisplay {
+  collapsed: string[];
+  parts: Record<string, { kind: "KEEP" | "COLLAPSE" | "TEXT" | "TOOL_OUTPUT"; text: string | null }[]>;
+  notes: { id: string; after: string | null; text: string }[];
+}
+
 export interface ConversationDto {
+  contextDisplay?: ContextDisplay | null;
+  contextPartDisplay?: Record<string, Record<string, string>> | null;
   id: string;
   replyEpoch?: number;
   pathStamp?: string;

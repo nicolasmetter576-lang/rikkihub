@@ -9,10 +9,17 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.freehand.CONTEXT_EDIT_LOADED
 import me.rerere.rikkihub.data.freehand.ContextEditOutcome
+
+internal fun PromptTexts.originalChatDescription(): String? {
+    val key = "tool.manage_context.description"
+    if (hasCustomEntry(key)) return null
+    return text(key).substringBeforeLast("\n\n") + "\n\n" + text("tool.manage_context.original_chat")
+}
 
 /** [edit] 绑定发起这次生成的主聊。 */
 internal fun buildManageContextTool(edit: suspend (code: String) -> ContextEditOutcome): Tool = Tool(

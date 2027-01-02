@@ -192,6 +192,24 @@
     "copy_selection": "复制选中内容",
     "insert_selection": "把选中内容放入草稿"
   },
+  "context_display": {
+    "collapsed_messages_one": "已收起 {{count}} 条",
+    "collapsed_messages_other": "已收起 {{count}} 条",
+    "collapse_messages_one": "收起这 {{count}} 条",
+    "collapse_messages_other": "收起这 {{count}} 条",
+    "collapsed_steps_one": "已收起 {{count}} 步",
+    "collapsed_steps_other": "已收起 {{count}} 步",
+    "collapse_steps_one": "收起这 {{count}} 步",
+    "collapse_steps_other": "收起这 {{count}} 步",
+    "collapsed_parts": "已收起",
+    "collapse_parts": "收起",
+    "shortened_show_original": "已精简 · 看原文",
+    "original_show_shortened": "原文 · 看精简后",
+    "show_original": "显示原文",
+    "show_organized": "显示整理后",
+    "note_title": "助手的整理笔记",
+    "copy_note": "复制笔记"
+  },
   "tool_part": {
     "decision_received": "已收到选择，等待继续",
     "builtin": {
@@ -247,6 +265,7 @@
     "not_executed": "工具尚未执行",
     "context_edit_reason": "上下文保持不变。原因：{{reason}}",
     "context_edit_tokens": "约 {{before}} → {{after}} token，仅影响后续发送",
+    "context_edit_tokens_following": "约 {{before}} → {{after}} token",
     "context_edit_open": "查看工作稿",
     "ask_user_title": "询问用户",
     "ask_user_questions_count": "询问 {{count}} 个问题",

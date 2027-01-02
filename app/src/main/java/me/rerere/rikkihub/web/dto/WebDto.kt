@@ -19,6 +19,7 @@ import me.rerere.ai.util.ImageSend
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.HistoryChoice
@@ -371,6 +372,16 @@ data class ConversationDto(
     val replyPathKey: String = "",
     val pathStamp: String? = null,
     val canRetryFork: Boolean = false,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val contextDisplay: ContextDisplay? = null,
+    /**
+     * 「仅显示」正则处理后的 `contextDisplay` 精简正文，外层键是消息 ID，内层键是 part 下标（只含被改过的 TEXT 项）。
+     * `contextDisplay.parts` 里的 `text` 保持未经过「仅显示」正则的原精简文字，供单条复制使用；无改写时为 null。
+     */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val contextPartDisplay: Map<String, Map<Int, String>>? = null,
 )
 
 @Serializable

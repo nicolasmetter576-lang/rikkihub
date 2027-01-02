@@ -775,6 +775,7 @@ function AssistantEditor({ id }: { id?: string }) {
     diceIds: asIdList(assistant.diceIds),
     quickMessageIds: asIdList(assistant.quickMessageIds),
     localTools: normalizeLocalTools(assistant.localTools) ?? [],
+    followContextEdits: assistant.followContextEdits !== false,
   };
   // Reapply only unsaved edits over each incoming settings snapshot.
   const draft = { ...latest };
@@ -2034,23 +2035,47 @@ function AssistantEditor({ id }: { id?: string }) {
             {LOCAL_TOOL_TYPES.map((toolType) => {
               const enabled = hasLocalTool(draft.localTools, toolType);
               return (
-                <div key={toolType} className="flex items-center justify-between gap-3 rounded-sm px-1 py-1.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm">{t(`assistants.local_tools.${toolType}.label`)}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {t(`assistants.local_tools.${toolType}.desc`)}
+                <React.Fragment key={toolType}>
+                  <div className="flex items-center justify-between gap-3 rounded-sm px-1 py-1.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm">{t(`assistants.local_tools.${toolType}.label`)}</div>
+                      <div className="text-xs text-muted-foreground">
+                        {t(`assistants.local_tools.${toolType}.desc`)}
+                      </div>
                     </div>
+                    <Switch
+                      aria-label={t(`assistants.local_tools.${toolType}.label`)}
+                      checked={enabled}
+                      onCheckedChange={(checked) =>
+                        updateDraft({
+                          localTools: toggleLocalToolOption(draft.localTools, toolType, checked === true),
+                        })
+                      }
+                    />
                   </div>
-                  <Switch
-                    aria-label={t(`assistants.local_tools.${toolType}.label`)}
-                    checked={enabled}
-                    onCheckedChange={(checked) =>
-                      updateDraft({
-                        localTools: toggleLocalToolOption(draft.localTools, toolType, checked === true),
-                      })
-                    }
-                  />
-                </div>
+                  {toolType === "manage_context" ? (
+                    <div
+                      data-testid="assistant-follow-context-edits"
+                      className="ml-3 flex items-center justify-between gap-3 border-l-2 border-border/70 py-1.5 pr-1 pl-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm">{t("assistants.local_tools.follow_context_edits.label")}</div>
+                        <div className="text-xs text-muted-foreground">
+                          {t("assistants.local_tools.follow_context_edits.desc")}
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={t("assistants.local_tools.follow_context_edits.label")}
+                        checked={draft.followContextEdits !== false}
+                        onCheckedChange={(checked) =>
+                          updateDraft({
+                            followContextEdits: checked === true,
+                          })
+                        }
+                      />
+                    </div>
+                  ) : null}
+                </React.Fragment>
               );
             })}
           </div>

@@ -189,6 +189,7 @@ export interface AssistantProfile {
   enableTimeReminder?: boolean;
   timeReminderIntervalMinutes?: number;
   localTools?: LocalToolOption[];
+  followContextEdits?: boolean;
   /** Names of enabled skills; the server drops names that no longer exist. */
   enabledSkills?: string[];
   /** Projected by Android when the assistant has distill style copies: entryId -> literal flag (false still marks a distill entry). */

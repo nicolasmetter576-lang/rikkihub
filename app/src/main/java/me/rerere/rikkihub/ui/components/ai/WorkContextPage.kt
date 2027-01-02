@@ -98,8 +98,9 @@ internal fun FreehandWorkingMemory(
     busy: Boolean,
     onUndo: () -> Unit,
     onRestore: () -> Unit,
+    contextDisplayToggle: me.rerere.rikkihub.ui.components.message.tools.ContextDisplayToggle? = null,
 ) {
-    if (!memory.active && !memory.pending && !memory.canUndo) return
+    if (!memory.active && !memory.pending && !memory.canUndo && !memory.retainedDisplay) return
     val colors = MaterialTheme.colorScheme
     val toaster = LocalToaster.current
     val busyReason = stringResource(R.string.freehand_context_busy)
@@ -108,6 +109,7 @@ internal fun FreehandWorkingMemory(
     val badgeText = when {
         memory.pending -> stringResource(R.string.freehand_memory_pending)
         memory.active -> stringResource(R.string.freehand_memory_active)
+        memory.retainedDisplay -> stringResource(R.string.freehand_memory_retained)
         else -> originalReason
     }
     val badgeBg = when {
@@ -120,9 +122,14 @@ internal fun FreehandWorkingMemory(
         memory.active -> colors.onPrimaryContainer
         else -> colors.onSurfaceVariant
     }
-    val note = if (busy) R.string.freehand_context_busy else R.string.freehand_memory_scope
+    val note = when {
+        busy -> R.string.freehand_context_busy
+        !memory.active && !memory.pending && memory.retainedDisplay -> R.string.freehand_memory_retained_scope
+        contextDisplayToggle?.following == true -> R.string.freehand_memory_scope_following
+        else -> R.string.freehand_memory_scope
+    }
     val canUndoNow = !busy && memory.canUndo
-    val canRestoreNow = !busy && (memory.active || memory.pending)
+    val canRestoreNow = !busy && (memory.active || memory.pending || memory.retainedDisplay)
     Card(
         modifier = Modifier.fillMaxWidth().testTag("freehand_memory"),
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
@@ -189,6 +196,17 @@ internal fun FreehandWorkingMemory(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (contextDisplayToggle?.hasChanges == true) {
+                        FreehandActionButton(
+                            label = stringResource(
+                                if (contextDisplayToggle.showingOriginal) R.string.chat_context_show_organized
+                                else R.string.chat_context_show_original
+                            ),
+                            available = true,
+                            onClick = contextDisplayToggle.onToggle,
+                            onUnavailableClick = {},
+                        )
+                    }
                     FreehandActionButton(
                         label = stringResource(R.string.freehand_memory_undo),
                         available = canUndoNow,

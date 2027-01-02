@@ -886,6 +886,7 @@ internal fun mergeAssistantWithCoordination(
     var merged = withWorkspaces.copy(
         localTools = if (removed == null) localTools ?: existing.localTools
             else listSelection(existing.localTools, localTools.orEmpty(), removed.localTools),
+        followContextEdits = if (present("followContextEdits")) incoming.followContextEdits else existing.followContextEdits,
         enabledSkills = if (removed == null) enabledSkills ?: existing.enabledSkills
             else selection(existing.enabledSkills, enabledSkills.orEmpty(), removed.enabledSkills),
         name = if (update("name")) incoming.name else existing.name,

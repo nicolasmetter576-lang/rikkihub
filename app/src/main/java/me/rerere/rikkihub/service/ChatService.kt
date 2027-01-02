@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -260,6 +261,7 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.freehand.FreehandMemorySummary
 import me.rerere.rikkihub.data.freehand.FreehandTranscriptStore
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.freehand.ManagedContext
 import me.rerere.rikkihub.data.ai.tools.ToolCategory
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
@@ -1629,7 +1631,10 @@ class ChatService(
             }
         }
         // Notify only AFTER the registry has installed the session, never inside its factory.
-        if (created) _sessionsVersion.update { it + 1 }
+        if (created) {
+            _sessionsVersion.update { it + 1 }
+            session.contextDisplayJob = observeContextDisplay(session)
+        }
         return session
     }
 
@@ -1759,6 +1764,96 @@ class ChatService(
 
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> {
         return getOrCreateSession(conversationId).state
+    }
+
+    fun getContextDisplayFlow(conversationId: Uuid): StateFlow<ContextDisplay> =
+        getOrCreateSession(conversationId).contextDisplay.asStateFlow()
+
+    private fun observeContextDisplay(session: ConversationSession) = appScope.launch(Dispatchers.IO) {
+        // With no file, only the first successful proposal needs to wake this session.
+        if (!FreehandTranscriptStore.hasManagedState(context.noBackupFilesDir, session.id)) {
+            session.contextDisplayReady = true
+            session.contextDisplayUpdates.first { it != 0L }
+        }
+        session.generationJob.collectLatest { job ->
+            if (job != null && session.contextDisplayReady) return@collectLatest
+            val changes = combine(
+                session.state, settingsStore.settingsFlow, session.modelOverride, session.contextDisplayUpdates,
+                ContextJournal.changes.map { ContextJournal.policy(session.id) }.distinctUntilChanged(),
+            ) { chat, settings, _, _, _ -> chat to settings }
+            // A chat opened mid-reply still needs the result from before this turn.
+            if (job != null) changes.first { (chat, settings) -> updateContextDisplay(session, chat, settings) }
+            else changes.collectLatest { (chat, settings) -> updateContextDisplay(session, chat, settings) }
+        }
+    }
+
+    private suspend fun updateContextDisplay(session: ConversationSession, chat: Conversation, settings: Settings): Boolean {
+        // 等待审批时这一轮还没有结束。
+        if (session.contextDisplayReady && chat.hasPendingApproval) return false
+        val display = loadContextDisplay(chat, settings)
+        currentCoroutineContext().ensureActive()
+        return synchronized(session) {
+            val current = !session.contextDisplayReady || session.getJob() == null && session.state.value === chat
+            if (current) {
+                session.contextDisplay.value = display
+                if (chat.messageNodes.isNotEmpty()) session.contextDisplayReady = true
+            }
+            current && session.contextDisplayReady
+        }
+    }
+
+    internal suspend fun contextDisplaySnapshot(chat: Conversation, settings: Settings): ContextDisplay {
+        val session = sessions[chat.id]
+        if (session?.contextDisplayReady == true && (session.getJob() != null || chat.hasPendingApproval)) {
+            return session.contextDisplay.value
+        }
+        return loadContextDisplay(chat, settings)
+    }
+
+    private suspend fun loadContextDisplay(chat: Conversation, settings: Settings): ContextDisplay = withContext(Dispatchers.IO) {
+        val assistant = chat.effectiveAssistant(settings) ?: return@withContext ContextDisplay()
+        if (!assistant.followContextEdits || chat.cliSession != null || chat.messageNodes.isEmpty() ||
+            !FreehandTranscriptStore.hasManagedState(context.noBackupFilesDir, chat.id) || freehandWorkspace(chat, settings) != null
+        ) return@withContext ContextDisplay()
+        val model = settings.findModelById(sessions[chat.id]?.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId)
+            ?: return@withContext ContextDisplay()
+        try {
+            managedContext(chat, assistant, model, settings, readOnly = true)?.display(chat)
+        } catch (failure: Exception) {
+            // 只影响显示。抛出去会停掉手机的更新，网页也打不开这个对话。
+            Log.w(TAG, "loadContextDisplay: ${chat.id}", failure)
+            null
+        } ?: ContextDisplay()
+    }
+
+    private fun refreshContextDisplay(id: Uuid) {
+        sessions[id]?.contextDisplayUpdates?.update { it + 1 }
+    }
+
+    /**
+     * 切换版本、编辑或删除消息时处理工作稿。要在持久化锁里调用，切换版本时还要早于内存状态更新，否则新版本
+     * 会发送上一个版本的整理结果。切换版本用 [commit] 落库：工作稿在落库之前就按所属的回答存好，中途被系统
+     * 结束也不会用错，落库失败则原来的版本照旧能用。Freehand 工作区照旧清掉。普通聊天里原文没变、并且仍属于
+     * 当前这条回答的才接着用，[policy] 是改动之前的上下文设置。
+     */
+    private suspend fun releaseWorkingCopy(
+        previous: Conversation, policy: ContextPolicy, commit: suspend () -> Conversation,
+    ): Conversation {
+        val root = context.noBackupFilesDir
+        val settings = settingsStore.settingsFlow.value
+        suspend fun update(chat: Conversation, policy: ContextPolicy, change: ManagedContext.() -> Unit) = withContext(Dispatchers.IO) {
+            runCatching {
+                if (FreehandTranscriptStore.hasManagedState(root, chat.id)) {
+                    ManagedContext(root, chat, checkNotNull(chat.effectiveAssistant(settings)), policy).change()
+                }
+            }.onFailure { Log.w(TAG, "releaseWorkingCopy: ${chat.id}", it) }.isSuccess
+        }
+        val parked = update(previous, policy) { park() }
+        val next = commit()
+        val kept = parked && update(next, ContextJournal.policy(next.id)) { adopt() }
+        withContext(Dispatchers.IO) { FreehandTranscriptStore.clear(root, next.id.toString(), keepManagedChat = kept) }
+        refreshContextDisplay(next.id)
+        return next
     }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
@@ -6124,7 +6219,9 @@ class ChatService(
     ): ManagedContext? {
         if (conversation.cliSession != null || model.findProvider(settings.providers) is ProviderSetting.AntigravityCli) return null
         val policy = ContextJournal.policy(conversation.id)
-        return ManagedContext(context.noBackupFilesDir, conversation, assistant, policy, readOnly, model.knownContextWindow()) {
+        return ManagedContext(context.noBackupFilesDir, conversation, assistant, policy, readOnly, model.knownContextWindow(),
+            onProposed = { refreshContextDisplay(conversation.id) },
+        ) {
             val live = sessions[conversation.id]?.state?.value ?: conversation
             live.assistantId == conversation.assistantId && live.cliSession == null &&
                 ContextJournal.policy(conversation.id) == policy &&
@@ -11363,6 +11460,11 @@ class ChatService(
                                     }
                                 }
 
+                                // 摘要已经落库，显示结果没存上也不能让压缩失败。
+                                if (managed != null) withContext(Dispatchers.IO) {
+                                    runCatching { managed.retainBeforeCheckpoint(session.state.value, candidate, checkpointMessageId) }
+                                        .onFailure { Log.w(TAG, "retainBeforeCheckpoint: $conversationId", it) }
+                                }
                                 persisted.persistedConversation?.let { committed ->
                                     generationBase = committed.projectForPersistence(transientReplyId = null)
                                 }
@@ -20108,13 +20210,16 @@ class ChatService(
                     throw MutationConflictException(context.getString(R.string.chat_page_compress_conversation_changed))
                 }
                 val prepared = latest.copy(messageNodes = plan.target.messageNodes)
+                val policy = ContextJournal.policy(conversationId)
                 withContext(NonCancellable) {
-                    val committed = conversationRepo.commitReplyChange(
-                        plan,
-                        prepared.projectForPersistence(transientReplyId = null),
-                        invalidatedAttachedIds = current.currentMessages.mapTo(hashSetOf()) { it.id } -
-                            plan.target.currentMessages.mapTo(hashSetOf()) { it.id },
-                    )
+                    val committed = releaseWorkingCopy(current, policy) {
+                        conversationRepo.commitReplyChange(
+                            plan,
+                            prepared.projectForPersistence(transientReplyId = null),
+                            invalidatedAttachedIds = current.currentMessages.mapTo(hashSetOf()) { it.id } -
+                                plan.target.currentMessages.mapTo(hashSetOf()) { it.id },
+                        )
+                    }
                     synchronized(session) {
                         invalidateOverflowRetryLocked(session)
                         session.updateState { committed }
@@ -20126,7 +20231,6 @@ class ChatService(
             }
         }
         session.tavernChat?.historyChanged("message_swiped", target.targetNodeId)
-        withContext(Dispatchers.IO) { FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString()) }
         revalidateCacheWarm(conversationId)
         return saved
     }
@@ -21682,6 +21786,18 @@ class ChatService(
                 }
             }
         }
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (FreehandTranscriptStore.hasManagedState(context.noBackupFilesDir, session.id)) {
+                runCatching {
+                    val settings = settingsStore.settingsFlow.value
+                    val assistant = preCommitBase.effectiveAssistant(settings)
+                    if (assistant != null && freehandWorkspace(preCommitBase, settings) == null) {
+                        ManagedContext(context.noBackupFilesDir, preCommitBase, assistant, ContextJournal.policy(session.id))
+                            .retainBeforeCheckpoint(preCommitBase, candidate, checkpointMessageId)
+                    }
+                }.onFailure { Log.w(TAG, "retainBeforeCheckpoint: ${session.id}", it) }
+            }
+        }
         synchronized(session) {
             val latest = session.state.value
             val syncSelectionFields = persisted.mergedMetadata && persisted.workspaceSelectionChanged
@@ -21855,6 +21971,7 @@ class ChatService(
                 }
                 if (updated.cliSession == null) withContext(Dispatchers.IO) {
                     FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString())
+                    refreshContextDisplay(conversationId)
                 }
                 toolResults.invalidate(conversationId)
                 revalidateCacheWarm(conversationId)
@@ -22106,9 +22223,9 @@ class ChatService(
                 )
                 val visible = companionVisible(conversation, assistant)
                 val working = managed?.takeIf { it.hasWorkingCopy(all) }?.project(all)
-                if (working != null) {
+                if (managed != null && (working != null || withContext(Dispatchers.IO) { managed.editable.hasRetainedDisplay(all) })) {
                     memory = withContext(Dispatchers.IO) { managed.summary(all) }
-                    if (memory?.active == true || memory?.pending == true) {
+                    if (working != null && (memory?.active == true || memory?.pending == true)) {
                         freehandRetainedIds = working.mapTo(hashSetOf()) { it.id.toString() }
                     }
                 }
@@ -22225,10 +22342,10 @@ class ChatService(
         freehandMemory(conversationId)
 
     internal suspend fun undoFreehandMemory(conversationId: Uuid) =
-        freehandMemory(conversationId) { store, history -> store.undo(history) }
+        freehandMemory(conversationId) { store, history, path -> store.undo(history, path) }
 
     internal suspend fun restoreFreehandOriginalMemory(conversationId: Uuid) =
-        freehandMemory(conversationId) { store, _ -> store.restore() }
+        freehandMemory(conversationId) { store, _, _ -> store.restore() }
 
     private fun updateFreehandMemory(id: Uuid, base: Conversation, update: () -> Unit) {
         check(sessions[id]?.isGenerating != true && !base.hasPendingApproval) { "请先停止生成或完成审批。" }
@@ -22237,25 +22354,26 @@ class ChatService(
     }
 
     private suspend fun freehandMemory(
-        id: Uuid, update: ((FreehandTranscriptStore, List<UIMessage>) -> Unit)? = null,
+        id: Uuid, update: ((FreehandTranscriptStore, history: List<UIMessage>, path: List<UIMessage>) -> Unit)? = null,
     ): FreehandMemorySummary = withContext(Dispatchers.IO) {
         val base = loadConversationReadOnly(id) ?: throw NotFoundException("Conversation not found")
         val settings = settingsStore.settingsFlow.first()
+        val workspace = freehandWorkspace(base, settings)
+        if (workspace == null) return@withContext if (update == null) managedMemory(id, base, settings) else {
+            // 和切换版本用同一把锁，拿到锁再读对话，否则会改到另一个版本的工作稿。
+            withConversationSession(id) { session ->
+                session.withPersistence { managedMemory(id, checkNotNull(loadConversationReadOnly(id)), settings, update) }
+            }
+        }
         val policy = ContextJournal.policy(id)
         val assistant = policy.assistant(checkNotNull(base.effectiveAssistant(settings)))
         check(base.cliSession == null) { "仅原生 API 聊天支持整理工作稿。" }
         val model = checkNotNull(settings.findModelById(sessions[id]?.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId))
-        val workspace = freehandWorkspace(base, settings)
-        if (workspace == null) {
-            val managed = checkNotNull(managedContext(base, assistant, model, settings)) { "仅原生 API 聊天支持整理工作稿。" }
-            val messages = policy.project(base).currentMessages
-            if (update != null) updateFreehandMemory(id, base) { update(managed.editable, messages.limitContext(assistant.contextMessageLimit)) }
-            return@withContext managed.summary(messages)
-        }
         val runtime = freehandExecutor(workspace, base, assistant, model)
         val store = runtime.store
-        val history = policy.project(base).currentMessages.limitContext(assistant.contextMessageLimit)
-        if (update != null) updateFreehandMemory(id, base) { update(store, history) }
+        val path = policy.project(base).currentMessages
+        val history = path.limitContext(assistant.contextMessageLimit)
+        if (update != null) updateFreehandMemory(id, base) { update(store, history, path) }
         val snapshot = toolSnapshotProviderFor(
             conversationId = id,
             assistantId = assistant.id,
@@ -22270,6 +22388,22 @@ class ChatService(
             .withSafeProviderRenamesAndFilter(model, settings, policy)
         val name = snapshot.freehandWireName()
         store.summary(history, runtime.project(history, name, readOnly = true))
+    }
+
+    private fun managedMemory(
+        id: Uuid, base: Conversation, settings: Settings,
+        update: ((FreehandTranscriptStore, history: List<UIMessage>, path: List<UIMessage>) -> Unit)? = null,
+    ): FreehandMemorySummary {
+        val policy = ContextJournal.policy(id)
+        val assistant = policy.assistant(checkNotNull(base.effectiveAssistant(settings)))
+        val model = checkNotNull(settings.findModelById(sessions[id]?.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId))
+        val managed = checkNotNull(managedContext(base, assistant, model, settings)) { "仅原生 API 聊天支持整理工作稿。" }
+        val messages = policy.project(base).currentMessages
+        if (update != null) updateFreehandMemory(id, base) {
+            update(managed.editable, messages.limitContext(assistant.contextMessageLimit), messages)
+            refreshContextDisplay(id)
+        }
+        return managed.summary(messages)
     }
 
     internal suspend fun editContext(conversationId: Uuid, edit: ContextEdit) = withConversationSession(conversationId) { session ->
@@ -22312,6 +22446,7 @@ class ChatService(
                 }
                 if (changed && "main" in roles && base.cliSession == null) withContext(Dispatchers.IO) {
                     FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString())
+                    refreshContextDisplay(conversationId)
                 }
                 if (changed && "main" in roles && session.attachedSend.value != null) refreshAttachedSend(session)
             }
@@ -23593,6 +23728,7 @@ class ChatService(
     ) {
         val saved = withConversationSession(conversationId) { session ->
             session.withPersistence {
+                val policy = ContextJournal.policy(conversationId)
                 if (messageChange || onDeletion != null || undo != null) {
                     val previous = session.state.value
                     val next = update(previous)?.fillModelSnapshots(settingsStore.settingsFlow.value)
@@ -23610,9 +23746,7 @@ class ChatService(
                         }
                         freezeConflictingQueueInMemory(session)
                         refreshAttachedSend(session)
-                        if (invalidateOverflow) withContext(Dispatchers.IO) {
-                            FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString())
-                        }
+                        if (invalidateOverflow) releaseWorkingCopy(previous, policy) { saved }
                         revalidateCacheWarm(conversationId)
                     }
                     return@withPersistence true
@@ -23655,8 +23789,8 @@ class ChatService(
                 if (queued == null && (session.attachedSend.value != null || invalidatedAttachedIds.isNotEmpty())) {
                     refreshAttachedSend(session)
                 }
-                if (updated.messageNodes !== previous.messageNodes && invalidateOverflow) withContext(Dispatchers.IO) {
-                    FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString())
+                if (updated.messageNodes !== previous.messageNodes && invalidateOverflow) {
+                    releaseWorkingCopy(previous, policy) { updated }
                 }
                 checkFilesDelete(updated, previous)
                 revalidateCacheWarm(conversationId)
@@ -25678,6 +25812,7 @@ class ChatService(
                     latest.workspaceCwdScoped != current.workspaceCwdScoped
                 ) revisionUnavailable()
                 val prepared = latest.copy(messageNodes = target.messageNodes, cliSession = target.cliSession)
+                val policy = ContextJournal.policy(conversationId)
                 withContext(NonCancellable) {
                     val commit = suspend {
                         conversationRepo.commitReplyChange(
@@ -25686,11 +25821,13 @@ class ChatService(
                                 target.currentMessages.mapTo(hashSetOf()) { it.id },
                         )
                     }
-                    val saved = if (!agy) commit() else settingsStore.withWorkspaceBindingSnapshot(
-                        latest, latest.effectiveWorkspaceBindingId(settings) ?: revisionUnavailable(),
-                    ) { active ->
-                        if (active.agyAuthGeneration != settings.agyAuthGeneration) revisionUnavailable()
-                        commit()
+                    val saved = releaseWorkingCopy(current, policy) {
+                        if (!agy) commit() else settingsStore.withWorkspaceBindingSnapshot(
+                            latest, latest.effectiveWorkspaceBindingId(settings) ?: revisionUnavailable(),
+                        ) { active ->
+                            if (active.agyAuthGeneration != settings.agyAuthGeneration) revisionUnavailable()
+                            commit()
+                        }
                     }
                     synchronized(session) {
                         invalidateOverflowRetryLocked(session)
@@ -25702,7 +25839,6 @@ class ChatService(
             }
         }
         session.tavernChat?.historyChanged("message_swiped", nodeId)
-        withContext(Dispatchers.IO) { FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString()) }
         revalidateCacheWarm(conversationId)
         scheduleStaleCliCleanup(conversationId)
         scheduleWorkspacePendingRepair(conversationId, "reply selected")
@@ -25798,19 +25934,23 @@ class ChatService(
             val next = latest.copy(messageNodes = latest.messageNodes.map { node ->
                 if (node.id == nodeId) node.copy(selectIndex = targetIndex) else node
             })
-            val saved = conversationRepo.commitMessageChange(
-                next.projectForPersistence(transientReplyId = session.replyMessageId.value),
-                invalidatedAttachedIds = setOf(fromId),
-                freezeUnwrittenSends = conflictsQueuedSends(latest, next),
-            )
-            session.updateState { saved }
+            val policy = ContextJournal.policy(conversationId)
+            withContext(NonCancellable) {
+                val saved = releaseWorkingCopy(latest, policy) {
+                    conversationRepo.commitMessageChange(
+                        next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                        invalidatedAttachedIds = setOf(fromId),
+                        freezeUnwrittenSends = conflictsQueuedSends(latest, next),
+                    )
+                }
+                session.updateState { saved }
+            }
             if (session.attachedSend.value != null || fromId != targetId) refreshAttachedSend(session)
             freezeConflictingQueueInMemory(session)
             true
         }
         if (!switched) return
         session.tavernChat?.historyChanged("message_swiped", nodeId)
-        withContext(Dispatchers.IO) { FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString()) }
         // claudelife：切换分支 → 旧基线不再适用即停止保活。
         revalidateCacheWarm(conversationId)
 

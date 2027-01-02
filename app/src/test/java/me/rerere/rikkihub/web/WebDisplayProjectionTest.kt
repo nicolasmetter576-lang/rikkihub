@@ -13,6 +13,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.Conversation
@@ -99,6 +100,35 @@ class WebDisplayProjectionTest {
         assertEquals(mapOf(0 to "thinking about a dog", 1 to "a dog sat"), reply.display)
         // 下发的 parts 还是存储里的原文
         assertEquals("a cat sat", (reply.parts[1] as UIMessagePart.Text).text)
+    }
+
+    @Test
+    fun `display only scripts put shortened TEXT display in contextPartDisplay and leave contextDisplay text intact`() = runBlocking {
+        val assistant = Assistant(name = "a")
+        val u1 = message(MessageRole.USER, UIMessagePart.Text("cat user"))
+        val a1 = message(MessageRole.ASSISTANT, UIMessagePart.Text("cat reply"), UIMessagePart.Text("keep"))
+        val conversation = conversation(assistant, u1, a1)
+        val projector = store().projector(
+            assistant,
+            TavernSettings(regexScripts = listOf(displayScript("cat", "dog", minDepth = 0, maxDepth = 0))),
+        )
+        val rawDisplay = ContextDisplay(
+            parts = mapOf(
+                u1.id.toString() to listOf(ContextDisplay.Part(ContextDisplay.Kind.TEXT, "short cat user")),
+                a1.id.toString() to listOf(
+                    ContextDisplay.Part(ContextDisplay.Kind.TEXT, "short cat reply"),
+                    ContextDisplay.Part(ContextDisplay.Kind.TOOL_OUTPUT, "cat tool"),
+                ),
+            ),
+        )
+        val projected = projector.project(conversation.toDto().copy(contextDisplay = rawDisplay), conversation)
+        // contextDisplay.parts 保持未经「仅显示」正则处理的原精简文字，供网页复制使用
+        val outParts = projected.contextDisplay!!.parts
+        assertEquals("short cat user", outParts[u1.id.toString()]!![0].text)
+        assertEquals("short cat reply", outParts[a1.id.toString()]!![0].text)
+        assertEquals("cat tool", outParts[a1.id.toString()]!![1].text)
+        // 仅显示正则结果放在独立的 contextPartDisplay：u1 depth=1 超出 maxDepth=0，a1 TOOL_OUTPUT 不受影响
+        assertEquals(mapOf(a1.id.toString() to mapOf(0 to "short dog reply")), projected.contextPartDisplay)
     }
 
     @Test

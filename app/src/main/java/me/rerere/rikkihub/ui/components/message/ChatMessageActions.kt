@@ -87,6 +87,7 @@ fun ColumnScope.ChatMessageActionButtons(
     onOpenActionSheet: () -> Unit,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
+    onCopyText: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
@@ -103,7 +104,10 @@ fun ColumnScope.ChatMessageActionButtons(
             contentDescription = stringResource(R.string.copy),
             modifier = Modifier
                 .clip(CircleShape)
-                .clickable { context.copyMessageToClipboard(message) }
+                .clickable {
+                    if (onCopyText != null) onCopyText()
+                    else context.copyMessageToClipboard(message)
+                }
                 .padding(8.dp)
                 .size(16.dp),
             tint = actionIconColor

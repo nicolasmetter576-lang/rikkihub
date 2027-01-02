@@ -24,13 +24,16 @@ internal class FreehandTranscript(
     private val taskId: Uuid? = original.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }?.id,
     /** 本次允许读取的原始消息。和工作稿共用一套编号，内容相同的步骤用同一个编号，可以直接放回工作稿。 */
     private val reference: List<UIMessage>? = null,
+    private val workingOrigins: List<List<Int?>> = emptyList(),
 ) {
     data class Edit(
         val messages: List<UIMessage>, val omittedTurnCount: Int, val customBlockCount: Int, val attachedImageCount: Int,
         val loaded: FreehandEditLoaded,
+        val origins: List<List<Int?>> = emptyList(),
     )
 
     private val sources = mutableMapOf<String, UIMessage>()
+    private val sourceOrigins = mutableMapOf<String, List<Int?>>()
     private val refs = mutableMapOf<String, UIMessagePart>()
     private val steps = mutableMapOf<String, List<UIMessagePart>>()
     private val originalEntries = mutableMapOf<String, JsonObject>()
@@ -43,14 +46,16 @@ internal class FreehandTranscript(
     val referenceEntries by lazy { entriesOf(reference.orEmpty(), reuse = true) }
 
     private fun entriesOf(list: List<UIMessage>, reuse: Boolean = false) = buildJsonArray {
-        for (message in list) {
+        for ((messageIndex, message) in list.withIndex()) {
             if (message.role == MessageRole.SYSTEM || message.isSynthetic && message.parts.none { it.isFreehandDelivery }) continue
             val parts = mutableListOf<UIMessagePart>()
+            val positions = mutableListOf<Int?>()
             fun flush() {
                 if (parts.isEmpty()) return
                 val origin = message.id to parts.toList()
                 if (reuse) issued[origin]?.removeFirstOrNull()?.let { same ->
                     same.forEach(::add)
+                    positions.clear()
                     parts.clear()
                     return
                 }
@@ -60,6 +65,10 @@ internal class FreehandTranscript(
                 val step = "step_${steps.size + 1}"
                 if (assistant) steps[step] = parts.toList()
                 sources[id] = message.copy(parts = parts.toList())
+                if (reference != null) {
+                    sourceOrigins[id] = positions.toList()
+                    positions.clear()
+                }
                 val calls = parts.filterIsInstance<UIMessagePart.Tool>()
                 val counts = calls.groupingBy { it.toolCallId }.eachCount()
                 fun JsonObjectBuilder.reference(call: UIMessagePart.Tool, position: Int) {
@@ -120,9 +129,12 @@ internal class FreehandTranscript(
                 if (!reuse) issued.getOrPut(origin) { ArrayDeque() } += produced
                 parts.clear()
             }
-            for (part in message.parts) {
+            for ((index, part) in message.parts.withIndex()) {
                 if (parts.lastOrNull() is UIMessagePart.Tool && (part !is UIMessagePart.Tool || part.startsStep)) flush()
-                if (part !is UIMessagePart.Tool || part.isExecuted) parts += part
+                if (part !is UIMessagePart.Tool || part.isExecuted) {
+                    parts += part
+                    if (reference != null) positions += if (reuse || workingOrigins.isEmpty()) index else workingOrigins[messageIndex][index]
+                }
             }
             flush()
         }
@@ -200,6 +212,7 @@ internal class FreehandTranscript(
         require(doc["version"] == JsonPrimitive(1))
         val messages = doc.getValue("messages").jsonArray
         val result = mutableListOf<UIMessage>()
+        val origins = mutableListOf<List<Int?>>()
         val ids = mutableSetOf<String>()
         val images = mutableMapOf<String, UIMessagePart>()
         var custom = 0
@@ -330,17 +343,31 @@ internal class FreehandTranscript(
                 parts += retained
                 parts += anchorImages.distinct()
             }
-            if (parts.isNotEmpty()) result += source?.copy(parts = parts) ?: UIMessage(role = role, parts = parts)
+            if (parts.isNotEmpty()) {
+                result += source?.copy(parts = parts) ?: UIMessage(role = role, parts = parts)
+                if (reference != null) {
+                    val slots = sourceOrigins[id].orEmpty()
+                    val callSlots = originalStep.indices.filter { originalStep[it] is UIMessagePart.Tool }
+                    val kept = uses.map { callSlots[it.callIndex()] }
+                    origins += matchContextParts(source?.parts.orEmpty(), parts, kept).map { it?.let(slots::get) }
+                }
+            }
             if (extraImages.isNotEmpty()) result += UIMessage(role = MessageRole.USER, parts = extraImages)
         }
         if (reference != null) {
             // 更早的内容已经压缩进这条摘要，不在原始消息里，删掉就找不回来了。
             val summary = workingIds.firstOrNull { sources.getValue(it).isContextCheckpoint }
-            if (summary != null && result.none { it.isContextCheckpoint }) result.add(0, sources.getValue(summary))
+            if (summary != null && result.none { it.isContextCheckpoint }) {
+                result.add(0, sources.getValue(summary))
+                origins.add(0, sourceOrigins.getValue(summary))
+            }
         }
         if (anchor != null && anchors.none { it in ids }) {
             val task = sources.getValue(anchor)
             result += task.copy(parts = task.parts.filterNot { it.metadata?.get("freehandImage") == JsonPrimitive(true) })
+            if (reference != null) origins += sourceOrigins.getValue(anchor).filterIndexed { i, _ ->
+                task.parts[i].metadata?.get("freehandImage") != JsonPrimitive(true)
+            }
         }
         val before = workingIds.map(sources::getValue)
         if (result == before) return null
@@ -355,7 +382,7 @@ internal class FreehandTranscript(
                 msg.parts.count { part -> part is UIMessagePart.Image &&
                     (part in images.values || part.metadata?.get("freehandImage") == JsonPrimitive(true)) }
             }, FreehandEditLoaded(before.size, result.size,
-                before.sumOf { it.estimatedTokens() }, result.sumOf { it.estimatedTokens() }))
+                before.sumOf { it.estimatedTokens() }, result.sumOf { it.estimatedTokens() }), origins)
     }
 
 }

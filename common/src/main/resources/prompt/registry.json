@@ -10,6 +10,11 @@
   "title": "manage_context · 说明"
  },
  {
+  "key": "tool.manage_context.original_chat",
+  "group": "04-本地工具",
+  "title": "manage_context · 聊天页不跟随时的末段"
+ },
+ {
   "key": "tool.get_time_info.description",
   "group": "04-本地工具",
   "title": "get_time_info · 说明"

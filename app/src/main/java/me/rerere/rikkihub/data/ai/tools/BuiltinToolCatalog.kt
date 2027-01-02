@@ -126,7 +126,7 @@ object BuiltinToolCatalog {
 
                 `console.log` output and the value of the last expression are returned. If the code fails or the structure is invalid, the context stays as it was. The result says whether the edit was loaded. The model API may still reject it on the next request, and you will be told if that happens.
 
-                The chat the user sees does not change. The prompt cache is rebuilt from the first change on, and earlier reasoning after that point may not be kept.
+                The chat view follows your edits. Removed content is collapsed, rewritten content shows your version, and new entries appear as your notes. The user can reveal the originals at any time. The prompt cache is rebuilt from the first change on, and earlier reasoning after that point may not be kept.
             """.trimIndent(),
         ),
         BuiltinToolSpec(

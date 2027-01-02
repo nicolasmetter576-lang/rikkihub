@@ -75,6 +75,7 @@ export interface AttachReadingPositionOptions {
   onRestorePinPad?: (nodeId: string | undefined, messageId?: string) => void;
   onRestorePinPadSettled?: () => void;
   isManualMode?: () => boolean;
+  resolveCollapsedAnchor?: (saved: ReadingAnchor) => ReadingPositionElement | null;
   store: ReadingPositionStore;
   previous: { current: { id: string; branch?: string; anchor: ReadingAnchor } | null };
   readPanelDraft?: (key: string) => ReadingAnchor | undefined;
@@ -181,6 +182,7 @@ export function attachReadingPosition(
     onRestorePinPad,
     onRestorePinPadSettled,
     isManualMode,
+    resolveCollapsedAnchor,
     store,
     previous,
     readPanelDraft,
@@ -324,14 +326,18 @@ export function attachReadingPosition(
 
   const commitSavedAnchor = (saved: ReadingAnchor): boolean => {
     if (!saved.anchorId || store.getState().jump?.id === id || userScrolled) return false;
-    const anchor = findAnchor(saved);
+    const direct = findAnchor(saved);
+    const collapsedFallback = direct ? null : resolveCollapsedAnchor?.(saved) ?? null;
+    const anchor =
+      direct ?? (collapsedFallback && viewport.contains(collapsedFallback) ? collapsedFallback : null);
     if (!anchor) return false;
+    const targetOffset = direct ? saved.offset : 0;
     clearScrollCaptureTimer();
     bottom = null;
     const token = beginProgrammaticScroll();
     stopScroll();
     viewport.scrollTop +=
-      anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - saved.offset;
+      anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - targetOffset;
     stickState.ignoreScrollToTop = viewport.scrollTop;
     height = viewport.clientHeight;
     restored = true;

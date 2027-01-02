@@ -11,7 +11,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
@@ -21,6 +20,7 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import kotlin.uuid.Uuid
 
 /** 一次整理脚本的结果。[loaded] 表示它留下了待确认的修改。 */
 class ContextEditOutcome(val output: String, val loaded: Boolean)
@@ -32,18 +32,24 @@ class ContextEditOutcome(val output: String, val loaded: Boolean)
  * 关闭工具后仍要创建，已有的工作稿才会继续使用。
  */
 internal class ManagedContext(
-    root: File,
-    conversation: Conversation,
+    private val root: File,
+    private val conversation: Conversation,
     assistant: Assistant,
-    policy: ContextPolicy,
+    private val policy: ContextPolicy,
     /** 静默生成和协作修订的历史与主聊不同，只读取工作稿，不改动它。 */
     private val readOnly: Boolean = false,
     private val window: Int? = null,
+    private val onProposed: () -> Unit = {},
     private val isCurrent: () -> Boolean = { true },
 ) {
     private val limit = assistant.contextMessageLimit
-    private val stored = FreehandTranscriptStore(root, "chat", conversation.id.toString(), "chat", freehandDigest(listOf(
-        assistant.id, limit, conversation.generation,
+    private val assistantId = assistant.id
+    private val follow = assistant.followContextEdits
+    private var stored = storeFor(conversation)
+    private var replyId: Uuid? = null
+
+    private fun storeFor(conversation: Conversation) = FreehandTranscriptStore(root, "chat", conversation.id.toString(), "chat", freehandDigest(listOf(
+        assistantId, limit, conversation.generation,
         conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id, JsonInstant.encodeToString(policy),
     ).toString()))
 
@@ -53,6 +59,7 @@ internal class ManagedContext(
     /** 用户在上下文构成里撤销或恢复。 */
     val editable get() = stored
     private var source: List<UIMessage>? = null
+    private var path: List<UIMessage> = emptyList()
     private var outbound: List<UIMessage> = emptyList()
     private var tokens: Int? = null
 
@@ -63,8 +70,9 @@ internal class ManagedContext(
     /** 应用工作稿，先按助手的条数限制截取。 */
     suspend fun project(messages: List<UIMessage>): List<UIMessage> = withContext(Dispatchers.IO) {
         val history = messages.limitContext(limit)
-        stored.project(history, readOnly).also {
+        stored.project(history, readOnly, messages).also {
             source = history
+            path = messages
             outbound = it
             savedTokens = 0
         }
@@ -75,12 +83,36 @@ internal class ManagedContext(
         stored.hasRevision(messages.limitContext(limit))
     }
 
-    fun summary(messages: List<UIMessage>) = stored.summary(messages.limitContext(limit))
+    fun summary(messages: List<UIMessage>) = stored.summary(messages.limitContext(limit)).copy(
+        retainedDisplay = follow && stored.hasRetainedDisplay(messages),
+    )
+
+    fun display(conversation: Conversation): ContextDisplay {
+        if (!follow) return ContextDisplay()
+        return stored.display(conversation.currentMessages, historyOf(conversation))
+    }
+
+    fun retainBeforeCheckpoint(before: Conversation, after: Conversation, checkpoint: Uuid) {
+        val past = stored
+        stored = storeFor(after)
+        source = null
+        outbound = emptyList()
+        val cut = after.messageNodes.indexOfFirst { it.currentMessage.id == checkpoint }
+        past.retainBeforeCheckpoint(before.currentMessages, historyOf(before), cut, checkpoint)
+    }
+
+    /** 切换版本、编辑或删除消息时，先从改动前的对话调用，再从改动后的对话调用 [adopt]。 */
+    fun park() = stored.park(historyOf(conversation), policy.project(conversation).currentMessages)
+
+    fun adopt() = stored.adopt(historyOf(conversation))
+
+    private fun historyOf(conversation: Conversation) = policy.project(conversation).currentMessages.limitContext(limit)
 
     /** 每批工具开始前调用。审批后继续时这次运行还没有发过请求，要先取好基准。 */
     suspend fun beginBatch(messages: List<UIMessage>) {
         val last = messages.last()
         tokens = last.contextTokens()
+        replyId = last.id
         if (source != null) return
         val prior = last.parts.indexOfLast { it is UIMessagePart.Tool && it.isExecuted }
         project(if (prior < 0) messages.dropLast(1) else messages.dropLast(1) + last.copy(parts = last.parts.take(prior + 1)))
@@ -91,11 +123,8 @@ internal class ManagedContext(
         val history = source
         if (readOnly || history == null || !isCurrent()) return result("unavailable") { put("error", "Context editing is not available now.") }
         // 当前任务只认聊天里真实的用户消息。工作稿里排在最后的可能是模型自己写的笔记。
-        val task = history.lastOrNull {
-            it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint && !it.isNoticeOnly() &&
-                it.parts.none { part -> part.isFreehandDelivery }
-        }?.id
-        val transcript = FreehandTranscript(outbound, task, history)
+        val task = history.lastOrNull { it.isContextTask() }?.id
+        val transcript = FreehandTranscript(outbound, task, history, stored.editOrigins(history, outbound))
         var edited: String? = null
         val output = JsonInstant.parseToJsonElement(evaluateJavascript(code, before = BEFORE, after = AFTER) {
             function("__contextLoad") { args ->
@@ -119,7 +148,10 @@ internal class ManagedContext(
             return result("rejected", output) { put("error", "messages has an invalid structure: ${e.message.orEmpty().take(300)}") }
         } ?: return result("unchanged", output)
         if (!isCurrent()) return result("unavailable") { put("error", "Context settings changed while the code was running.") }
-        withContext(Dispatchers.IO) { stored.propose(history, edit) }
+        val onPath = path.mapTo(hashSetOf(replyId)) { it.id }
+        val hasOtherVersions = conversation.messageNodes.any { node -> node.messages.any { it.id !in onPath } }
+        withContext(Dispatchers.IO) { stored.propose(history, edit, replyId, path, hasOtherVersions) }
+        onProposed()
         outbound = edit.messages
         savedTokens += edit.loaded.tokensBefore - edit.loaded.tokensAfter
         return result("loaded", output) {

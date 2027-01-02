@@ -21,7 +21,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.delay
 import me.rerere.ai.ui.OpenAIReasoningMetadata
 import me.rerere.ai.ui.ReasoningType
@@ -69,6 +68,7 @@ sealed interface ThinkingStep {
     data class ToolStep(
         val tool: UIMessagePart.Tool,
         val partIndex: Int = -1,
+        val outputOverride: String? = null,
     ) : ThinkingStep
 
     data class ServerToolStep(
@@ -262,7 +262,11 @@ private fun ThinkingStep.isRunning(): Boolean = when (this) {
  */
 sealed interface MessagePartBlock {
     data class ThinkingBlock(val steps: List<ThinkingStep>) : MessagePartBlock
-    data class ContentBlock(val part: UIMessagePart, val index: Int) : MessagePartBlock
+    data class ContentBlock(
+        val part: UIMessagePart,
+        val index: Int,
+        val shortenedText: String? = null,
+    ) : MessagePartBlock
     /** View-only projection of a verified execution; never changes stored parts or tool approval. */
     data class ChartBlock(val spec: ChartSpec, val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
 }
@@ -345,11 +349,13 @@ internal fun extractStreamingThinkingTitle(
 }
 
 /**
- * 将 parts 分组成 ThinkingBlock 和 ContentBlock。
- * 连续的 Reasoning 会合并为一个逻辑 [ThinkingStep.ReasoningStep]（仅用于展示投影，不改原始 parts），
- * 连续的 Reasoning、客户端 Tool 和 ServerTool 会被分组到一个 ThinkingBlock 中。
+ * 将已附带原始下标与显示标记的可见部件分组成 ThinkingBlock 和 ContentBlock，
+ * 保证每个 step / ContentBlock 仍携带其在原始 [UIMessage.parts] 中的真实下标。
  */
-fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
+internal fun groupVisiblePartEntries(
+    entries: List<me.rerere.rikkihub.ui.pages.chat.VisiblePartEntry>,
+    ignoreMarks: Boolean = false,
+): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
     var currentThinkingSteps = mutableListOf<ThinkingStep>()
     var pendingReasoningParts = mutableListOf<UIMessagePart.Reasoning>()
@@ -395,7 +401,10 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
         }
     }
 
-    this.fastForEachIndexed { index, part ->
+    for (entry in entries) {
+        val index = entry.partIndex
+        val part = entry.part
+        val mark = if (ignoreMarks) null else entry.mark
         when (part) {
             is UIMessagePart.Reasoning -> {
                 if (pendingReasoningParts.isEmpty()) {
@@ -405,15 +414,17 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
             }
 
             is UIMessagePart.Tool -> {
-                // 伪工具读写的 read 只是等待用户输入的协议步骤，不显示
-                if (PseudoIo.isRead(part)) return@fastForEachIndexed
+                if (PseudoIo.isRead(part)) continue
                 val chart = ChartSpec.fromTool(part)
                 if (chart != null) {
                     flushThinkingSteps()
                     result.add(MessagePartBlock.ChartBlock(chart, part, index))
                 } else {
                     flushReasoningRun()
-                    currentThinkingSteps.add(ThinkingStep.ToolStep(part, partIndex = index))
+                    val outputOverride = if (mark?.kind == me.rerere.rikkihub.data.freehand.ContextDisplay.Kind.TOOL_OUTPUT) {
+                        mark.text.orEmpty()
+                    } else null
+                    currentThinkingSteps.add(ThinkingStep.ToolStep(part, partIndex = index, outputOverride = outputOverride))
                 }
             }
 
@@ -422,14 +433,32 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                 currentThinkingSteps.add(ThinkingStep.ServerToolStep(part))
             }
 
-            is UIMessagePart.Notice -> return@fastForEachIndexed
+            is UIMessagePart.Notice -> continue
 
             else -> {
                 flushThinkingSteps()
-                result.add(MessagePartBlock.ContentBlock(part, index))
+                val shortened = if (part is UIMessagePart.Text &&
+                    mark?.kind == me.rerere.rikkihub.data.freehand.ContextDisplay.Kind.TEXT
+                ) {
+                    mark.text.orEmpty()
+                } else null
+                result.add(MessagePartBlock.ContentBlock(part, index, shortenedText = shortened))
             }
         }
     }
     flushThinkingSteps()
     return result
 }
+
+/**
+ * 将 parts 分组成 ThinkingBlock 和 ContentBlock。
+ * 连续的 Reasoning 会合并为一个逻辑 [ThinkingStep.ReasoningStep]（仅用于展示投影，不改原始 parts），
+ * 连续的 Reasoning、客户端 Tool 和 ServerTool 会被分组到一个 ThinkingBlock 中。
+ */
+fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> =
+    groupVisiblePartEntries(
+        entries = mapIndexed { index, part ->
+            me.rerere.rikkihub.ui.pages.chat.VisiblePartEntry(index, part)
+        },
+        ignoreMarks = true,
+    )

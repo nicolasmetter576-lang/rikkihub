@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">QuickJSエンジンでJavaScriptコードを実行し、計算とスクリプト処理を行います</string>
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScriptエンジン</string>
   <string name="assistant_page_local_tools_manage_context_title">コンテキストの整理</string>
-  <string name="assistant_page_local_tools_manage_context_desc">今後アシスタントに送る内容を、アシスタント自身が短くまとめられます。会話の履歴は変わらず、「コンテキストの構成」で元に戻せます。会話の途中で切り替えると、プロンプトキャッシュが一度作り直されます。</string>
+  <string name="assistant_page_local_tools_manage_context_desc">今後アシスタントに送る内容を、アシスタント自身が短くまとめられます。元のメッセージは変更されず、「コンテキストの構成」で元に戻せます。会話の途中で切り替えると、プロンプトキャッシュが一度作り直されます。</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">チャット表示にも反映</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">整理が反映されると、省いた内容を折りたたみ、短縮後の内容やアシスタントの整理メモを表示します。元の内容はいつでも開けます。オフにするとチャット表示は変わりません。</string>
   <string name="assistant_page_local_tools_time_info_desc">デバイスから現在の日付、曜日、時刻、タイムゾーン情報を取得</string>
   <string name="assistant_page_local_tools_time_info_title">時刻情報</string>
   <string name="assistant_page_local_tools_tts_desc">AIが選択したTTSサービスを使ってテキストを読み上げます</string>
@@ -525,6 +527,40 @@
   <string name="chat_message_tool_context_tokens">約 %1$s → %2$s トークン。今後の送信のみに使われます。</string>
   <string name="chat_message_tool_context_reason">コンテキストは変わっていません。理由: %1$s</string>
   <string name="chat_message_tool_context_open">作業版を表示</string>
+  <string name="chat_message_tool_context_tokens_follow">約 %1$s → %2$s トークン</string>
+  <string name="chat_context_show_original">原文を表示</string>
+  <string name="chat_context_show_organized">整理後を表示</string>
+  <string name="chat_context_note_title">アシスタントの整理メモ</string>
+  <string name="chat_context_shortened_view_original">短縮済み · 原文を見る</string>
+  <string name="chat_context_original_view_shortened">原文 · 短縮後を見る</string>
+  <string name="chat_context_collapsed_part">折りたたみ済み</string>
+  <string name="chat_context_collapse_part">折りたたむ</string>
+  <string name="chat_context_collapsed_part_a11y">折りたたまれた内容、展開できます</string>
+  <string name="chat_context_expanded_part_a11y">展開された内容、折りたためます</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="other">%1$d 件を折りたたみ</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="other">%1$d 件を折りたたむ</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="other">%1$d 件折りたたみ済み、展開できます</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="other">%1$d 件展開済み、折りたためます</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="other">%1$d ステップ折りたたみ</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="other">%1$d ステップ折りたたむ</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="other">%1$d ステップ折りたたみ済み、展開できます</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="other">%1$d ステップ展開済み、折りたためます</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">ウェブサイトをスクレイピング: %1$s</string>
   <string name="chat_message_tool_scrape_web">ウェブページを取得</string>
   <string name="chat_message_tool_search_prefix">検索: %1$s</string>
@@ -3231,6 +3267,7 @@
   <string name="freehand_memory_original">元の会話を送信します</string>
   <string name="freehand_memory_counts">省略 %1$d ターン · 追加 %2$d 件 · 画像 %3$d 枚</string>
   <string name="freehand_memory_scope">モデルが整理した内容です。今後の送信のみに使われ、元の会話やファイルは変わりません。</string>
+  <string name="freehand_memory_scope_following">モデルが整理した内容です。今後の送信に使われ、チャット表示にも反映されます。元のメッセージやファイルは変わりません。</string>
   <string name="freehand_memory_undo">直前の整理を取り消す</string>
   <string name="freehand_memory_restore">元の会話を送信対象に戻す</string>
   <string name="freehand_command_pending">確認待ち</string>
@@ -3252,6 +3289,8 @@
   <string name="freehand_context_busy">応答と承認待ちの処理が終わってからコンテキストを変更してください。</string>
   <string name="freehand_memory_no_undo">戻せる前の版はありません。元の会話に戻してもワークスペースのファイルは変わりません。</string>
   <string name="freehand_memory_pending">次回送信で反映</string>
+  <string name="freehand_memory_retained">圧縮前の折りたたみを保持</string>
+  <string name="freehand_memory_retained_scope">圧縮前の整理はもう送信に使われませんが、チャット表示には当時の折りたたみ状態が残っています。原文に戻すとすべて展開されます。</string>
   <string name="workspace_codemode_short_off">オフ</string>
   <string name="workspace_codemode_short_hybrid">併用</string>
   <string name="workspace_codemode_short_only">専用</string>

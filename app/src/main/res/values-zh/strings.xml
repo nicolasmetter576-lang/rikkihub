@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">使用 QuickJS 引擎执行 JavaScript 代码，进行计算和脚本处理</string>
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScript 引擎</string>
   <string name="assistant_page_local_tools_manage_context_title">整理上下文</string>
-  <string name="assistant_page_local_tools_manage_context_desc">让助手精简后续发送给它的内容。聊天记录不变，可在「上下文构成」恢复原文。对话中途开关会让提示词缓存重建一次。</string>
+  <string name="assistant_page_local_tools_manage_context_desc">让助手精简后续发送给它的内容。原消息不会改动，可在「上下文构成」恢复原文。对话中途开关会让提示词缓存重建一次。</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">聊天页跟着变</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">整理生效后，聊天页会收起略去的内容，显示精简结果和助手笔记，随时可点开原文。关掉后聊天页保持原样。</string>
   <string name="assistant_page_local_tools_time_info_desc">从设备获取当前日期、星期、时间和时区信息</string>
   <string name="assistant_page_local_tools_time_info_title">时间信息</string>
   <string name="assistant_page_local_tools_tts_desc">使用你选择的文字转语音服务朗读文本</string>
@@ -527,6 +529,40 @@
   <string name="chat_message_tool_context_tokens">约 %1$s → %2$s token，仅影响后续发送</string>
   <string name="chat_message_tool_context_reason">上下文保持不变。原因：%1$s</string>
   <string name="chat_message_tool_context_open">查看工作稿</string>
+  <string name="chat_message_tool_context_tokens_follow">约 %1$s → %2$s token</string>
+  <string name="chat_context_show_original">显示原文</string>
+  <string name="chat_context_show_organized">显示整理后</string>
+  <string name="chat_context_note_title">助手的整理笔记</string>
+  <string name="chat_context_shortened_view_original">已精简 · 看原文</string>
+  <string name="chat_context_original_view_shortened">原文 · 看精简后</string>
+  <string name="chat_context_collapsed_part">已收起</string>
+  <string name="chat_context_collapse_part">收起</string>
+  <string name="chat_context_collapsed_part_a11y">已收起部分内容，可展开</string>
+  <string name="chat_context_expanded_part_a11y">已展开部分内容，可收起</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="other">已收起 %1$d 条</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="other">收起这 %1$d 条</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="other">已收起 %1$d 条，可展开</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="other">已展开 %1$d 条，可收起</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="other">已收起 %1$d 步</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="other">收起这 %1$d 步</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="other">已收起 %1$d 步，可展开</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="other">已展开 %1$d 步，可收起</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">抓取网页：%1$s</string>
   <string name="chat_message_tool_scrape_web">抓取网页</string>
   <string name="chat_message_tool_search_prefix">搜索: %1$s</string>
@@ -3268,6 +3304,7 @@
   <string name="freehand_memory_original">当前按原始对话发送</string>
   <string name="freehand_memory_counts">略去 %1$d 轮 · 新增 %2$d 段 · 附图 %3$d 张</string>
   <string name="freehand_memory_scope">由模型整理，仅用于后续发送，不改原聊天和文件。</string>
+  <string name="freehand_memory_scope_following">由模型整理，用于后续发送，聊天页也按它显示。原消息和文件不变。</string>
   <string name="freehand_memory_undo">撤销本次整理</string>
   <string name="freehand_memory_restore">恢复原文参与发送</string>
   <string name="freehand_command_pending">等待确认</string>
@@ -3289,6 +3326,8 @@
   <string name="freehand_context_busy">请先结束本轮回复或处理待确认的命令，再调整上下文。</string>
   <string name="freehand_memory_no_undo">没有可撤销的上一版。恢复原文不会改动工作区文件。</string>
   <string name="freehand_memory_pending">待下轮生效</string>
+  <string name="freehand_memory_retained">保留压缩前收起样式</string>
+  <string name="freehand_memory_retained_scope">压缩前的整理已不再参与发送，聊天页仍保留当时收起的样子。恢复原文后全部展开。</string>
   <string name="workspace_codemode_short_off">关闭</string>
   <string name="workspace_codemode_short_hybrid">混合</string>
   <string name="workspace_codemode_short_only">纯脚本</string>

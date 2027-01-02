@@ -39,6 +39,11 @@ import { isNoticeOnly } from "~/types/helpers";
 import { toast } from "sonner";
 import { agyEditableBody } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import {
+  buildVisiblePartsForCopy,
+  contextPartKey,
+  type ContextDisplayPartMark,
+} from "~/lib/context-display";
 import type { InsertDraft } from "~/lib/draft-insertion";
 import { getImageStage, isRemoteHttpUrl, isTemporaryImagePart } from "~/lib/files";
 import { stripTitleFromParts } from "~/lib/message-title";
@@ -70,6 +75,7 @@ import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { ChatMessageCheckpoint } from "./chat-message-checkpoint";
 import { ChatMessageTranslation, TranslateActionsButton } from "./chat-message-translation";
 import { CliDeliveryStatus, hasCliDeliveryStatus, stoppedReplyQuote } from "./cli-delivery-status";
+import { ContextShortenedToggle } from "./context-display-blocks";
 import { MessageParts } from "./message-part";
 import type { ToolApprovalHandler } from "./parts/codemode-tool-part";
 
@@ -112,6 +118,12 @@ interface ChatMessageProps {
   onRerollDice?: (messageId: string) => Promise<void>;
   onToolApproval?: ToolApprovalHandler;
   toolWait?: { index: number; reason: string };
+  contextMarks?: readonly ContextDisplayPartMark[] | null;
+  contextPartDisplay?: Record<string, string> | null;
+  expandedCollapsedPartKeys?: ReadonlySet<string>;
+  onToggleCollapsedPartGroup?: (segmentKey: string, trigger?: HTMLButtonElement) => void;
+  originalPartKeys?: ReadonlySet<string>;
+  onToggleOriginalPart?: (partIndex: number, trigger?: HTMLButtonElement) => void;
 }
 
 const NO_QUBAGU_RECORDS: QubaguPartRecord[] = [];
@@ -411,6 +423,8 @@ const ChatMessageActionsRow = React.memo(
     onTranslate,
     onClearTranslation,
     onOpenContextUsage,
+    copyParts,
+    originalQuoteText,
   }: {
     conversationId?: string;
     node: MessageNodeDto;
@@ -432,6 +446,8 @@ const ChatMessageActionsRow = React.memo(
     onTranslate?: (language: string) => void | Promise<void>;
     onClearTranslation?: () => void | Promise<void>;
     onOpenContextUsage?: (messageId: string) => void;
+    copyParts?: UIMessagePart[];
+    originalQuoteText?: string;
   }) => {
     const { t } = useTranslation("message");
     const canQubagu = useSettingsStore((state) => hasCapability(state.settings, "qubagu"));
@@ -449,7 +465,7 @@ const ChatMessageActionsRow = React.memo(
     const [favoriting, setFavoriting] = React.useState(false);
     const quoting = React.useRef(false);
     const [menuText, setMenuText] = React.useState<{ body: string; selected?: string }>({ body: "" });
-    const citation = menuText.selected ?? menuText.body;
+    const citation = menuText.selected ?? originalQuoteText ?? menuText.body;
     const [copied, setCopied] = React.useState(false);
     const copyTimer = React.useRef(0);
     const [manualCopy, setManualCopy] = React.useState<{ title: string; text: string }>();
@@ -482,10 +498,15 @@ const ChatMessageActionsRow = React.memo(
       if (selection && !selection.isCollapsed) {
         const range = selection.getRangeAt(0);
         if (container?.contains(range.commonAncestorContainer)) {
-          const part = parts.find(part => part.contains(range.commonAncestorContainer));
-          selected = part && !part.querySelector(nonBodyContent)
-            ? selection.toString()
-            : readBodyText(parts, range);
+          const touchesShortened = parts.some(
+            (part) => part.getAttribute?.("data-context-shortened") === "true" && range.intersectsNode(part),
+          );
+          if (!touchesShortened) {
+            const part = parts.find(part => part.contains(range.commonAncestorContainer));
+            selected = part && !part.querySelector(nonBodyContent)
+              ? selection.toString()
+              : readBodyText(parts, range);
+          }
         }
       }
       setMenuText({ body: readBodyText(parts), selected });
@@ -666,7 +687,7 @@ const ChatMessageActionsRow = React.memo(
             aria-label={t("chat_message.copy_message")}
             disabled={actionDisabled}
             onClick={() => {
-              const text = buildCopyText(stripTitleFromParts(message.parts, message.role), t);
+              const text = buildCopyText(stripTitleFromParts(copyParts ?? message.parts, message.role), t);
               void handleCopy(text, t("chat_message.copy_message"));
             }}
             size="icon-xs"
@@ -1023,6 +1044,12 @@ export const ChatMessage = React.memo(
     onRerollDice,
     onToolApproval,
     toolWait,
+    contextMarks,
+    contextPartDisplay,
+    expandedCollapsedPartKeys,
+    onToggleCollapsedPartGroup,
+    originalPartKeys,
+    onToggleOriginalPart,
   }: ChatMessageProps) => {
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
@@ -1059,6 +1086,49 @@ export const ChatMessage = React.memo(
       () => (onClearTranslation ? () => onClearTranslation(message.id) : undefined),
       [message.id, onClearTranslation],
     );
+    const singleUserShortenedIndex = React.useMemo(() => {
+      if (!isUser || !contextMarks || contextMarks.length === 0) return null;
+      let textIndex: number | null = null;
+      for (let index = 0; index < message.parts.length; index++) {
+        const mark = contextMarks[index];
+        if (!mark) continue;
+        if (mark.kind === "COLLAPSE") return null;
+        if (mark.kind === "TEXT" && message.parts[index]?.type === "text") {
+          if (textIndex !== null) return null;
+          textIndex = index;
+        }
+      }
+      return textIndex;
+    }, [isUser, contextMarks, message.parts]);
+    const singleUserShowingOriginal =
+      singleUserShortenedIndex !== null &&
+      Boolean(originalPartKeys?.has(contextPartKey(message.id, singleUserShortenedIndex)));
+    const copyParts = React.useMemo(
+      () =>
+        contextMarks && contextMarks.length > 0
+          ? buildVisiblePartsForCopy(
+              message.parts,
+              contextMarks,
+              expandedCollapsedPartKeys,
+              originalPartKeys,
+              message.id,
+            )
+          : undefined,
+      [contextMarks, expandedCollapsedPartKeys, message.id, message.parts, originalPartKeys],
+    );
+    const originalQuoteText = React.useMemo(() => {
+      if (!contextMarks || contextMarks.length === 0) return undefined;
+      const hasShortenedOrCollapsed = contextMarks.some(
+        (mark) => mark.kind === "TEXT" || mark.kind === "COLLAPSE",
+      );
+      if (!hasShortenedOrCollapsed) return undefined;
+      return stripTitleFromParts(message.parts, message.role)
+        .filter((part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text")
+        .map((part) => part.text)
+        .filter((text) => text.trim().length > 0)
+        .join("\n\n")
+        .trim();
+    }, [contextMarks, message.parts, message.role]);
 
     if (isNoticeOnly(message)) {
       return null;
@@ -1113,6 +1183,13 @@ export const ChatMessage = React.memo(
                 expectedWorkspace={expectedWorkspace}
                 onInsertDraft={onInsertDraft}
                 onClickCitation={handleClickCitation}
+                contextMarks={contextMarks}
+                contextPartDisplay={contextPartDisplay}
+                expandedCollapsedPartKeys={expandedCollapsedPartKeys}
+                onToggleCollapsedPartGroup={onToggleCollapsedPartGroup}
+                originalPartKeys={originalPartKeys}
+                onToggleOriginalPart={onToggleOriginalPart}
+                hideTextToggleForIndex={singleUserShortenedIndex}
               />
 
               {result && <ConfigurationChanges key={message.id} result={result} />}
@@ -1198,6 +1275,14 @@ export const ChatMessage = React.memo(
               ) : null}
             </div>
           </div>
+          {singleUserShortenedIndex !== null && onToggleOriginalPart && (
+            <div className="flex w-full justify-end">
+              <ContextShortenedToggle
+                showingOriginal={singleUserShowingOriginal}
+                onToggle={(trigger) => onToggleOriginalPart(singleUserShortenedIndex, trigger)}
+              />
+            </div>
+          )}
         </div>
 
         {diceResults && diceResults.length > 0 ? (
@@ -1231,6 +1316,8 @@ export const ChatMessage = React.memo(
               onOpenContextUsage={onOpenContextUsage}
               onTranslate={handleTranslate}
               onClearTranslation={handleClearTranslation}
+              copyParts={copyParts}
+              originalQuoteText={originalQuoteText}
             />
           </div>
         )}

@@ -108,10 +108,18 @@ internal class SshPtySession(
         }
     }
 
+    @Volatile
+    private var writing = false
+
     override suspend fun write(bytes: ByteArray) = withContext(Dispatchers.IO) {
         if (closed.get() || bytes.isEmpty()) return@withContext
-        output.write(bytes)
-        output.flush()
+        writing = true
+        try {
+            output.write(bytes)
+            output.flush()
+        } finally {
+            writing = false
+        }
     }
 
     override fun available(): Int {
@@ -216,6 +224,10 @@ internal class SshPtySession(
         // output.write() (e.g. full remote SSH window) or input.read() unblocks immediately
         // instead of deadlocking behind output.close().
         closeBridgeSocket()
+        // With unread input pending, sshd keeps the remote PTY open after the channel closes, so the
+        // foreground program would live on. Only then: signalling a channel that has just ended makes
+        // OpenSSH drop the whole shared connection.
+        if (writing) runCatching { channel.sendSignal("HUP") }
         runCatching { channel.disconnect() }
         runCatching { output.close() }
         runCatching { input.close() }

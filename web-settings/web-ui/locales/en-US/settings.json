@@ -235,7 +235,11 @@
       },
       "manage_context": {
         "label": "Organize context",
-        "desc": "The assistant can shorten what is sent to it in long chats. Your chat stays as it is, and you can restore the original under Context breakdown. Turning this on or off during a chat rebuilds the prompt cache once."
+        "desc": "The assistant can shorten what is sent to it in long chats. Original messages are never modified, and you can restore the original under Context breakdown. Turning this on or off during a chat rebuilds the prompt cache once."
+      },
+      "follow_context_edits": {
+        "label": "Chat follows context edits",
+        "desc": "Show accepted context edits in chat with originals expandable anytime. Turn off to keep the chat page unchanged without affecting what is sent."
       },
       "time_info": {
         "label": "Time info",

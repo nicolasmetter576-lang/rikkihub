@@ -192,6 +192,24 @@
     "copy_selection": "Copy selection",
     "insert_selection": "Insert selection into draft"
   },
+  "context_display": {
+    "collapsed_messages_one": "Collapsed {{count}} message",
+    "collapsed_messages_other": "Collapsed {{count}} messages",
+    "collapse_messages_one": "Collapse this message",
+    "collapse_messages_other": "Collapse these {{count}} messages",
+    "collapsed_steps_one": "Collapsed {{count}} step",
+    "collapsed_steps_other": "Collapsed {{count}} steps",
+    "collapse_steps_one": "Collapse this step",
+    "collapse_steps_other": "Collapse these {{count}} steps",
+    "collapsed_parts": "Collapsed",
+    "collapse_parts": "Collapse",
+    "shortened_show_original": "Shortened · View original",
+    "original_show_shortened": "Original · View shortened",
+    "show_original": "Show original",
+    "show_organized": "Show organized",
+    "note_title": "Assistant's context note",
+    "copy_note": "Copy note"
+  },
   "tool_part": {
     "decision_received": "Choice received. Waiting to continue.",
     "builtin": {
@@ -247,6 +265,7 @@
     "not_executed": "Tool has not run yet",
     "context_edit_reason": "Your context stayed as it was. Reason: {{reason}}",
     "context_edit_tokens": "About {{before}} → {{after}} tokens. Used for later requests only.",
+    "context_edit_tokens_following": "About {{before}} → {{after}} tokens",
     "context_edit_open": "View working copy",
     "ask_user_title": "Ask User",
     "ask_user_questions_count": "Ask {{count}} questions",

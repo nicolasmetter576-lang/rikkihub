@@ -158,6 +158,8 @@ class ChatVM internal constructor(
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
+    val contextDisplay: StateFlow<me.rerere.rikkihub.data.freehand.ContextDisplay> =
+        chatService.getContextDisplayFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
     internal var lastMainAnchor: String? = null
 

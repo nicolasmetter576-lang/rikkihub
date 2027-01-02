@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">QuickJS 엔진으로 자바스크립트 코드를 실행하여 계산 및 스크립팅 수행</string>
   <string name="assistant_page_local_tools_javascript_engine_title">자바스크립트 엔진</string>
   <string name="assistant_page_local_tools_manage_context_title">컨텍스트 정리</string>
-  <string name="assistant_page_local_tools_manage_context_desc">어시스턴트가 이후 자신에게 전송될 내용을 줄일 수 있습니다. 대화 기록은 바뀌지 않으며 컨텍스트 구성에서 원문으로 되돌릴 수 있습니다. 대화 중에 켜거나 끄면 프롬프트 캐시가 한 번 다시 만들어집니다.</string>
+  <string name="assistant_page_local_tools_manage_context_desc">어시스턴트가 이후 자신에게 전송될 내용을 줄일 수 있습니다. 원래 메시지는 변경되지 않으며 컨텍스트 구성에서 원문으로 되돌릴 수 있습니다. 대화 중에 켜거나 끄면 프롬프트 캐시가 한 번 다시 만들어집니다.</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">채팅 화면에도 반영</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">정리가 적용되면 생략된 내용을 접고 줄인 내용과 어시스턴트 정리 메모를 표시합니다. 원문은 언제든 펼칠 수 있습니다. 끄면 채팅 화면은 그대로 유지됩니다.</string>
   <string name="assistant_page_local_tools_time_info_desc">기기에서 현재 날짜, 요일, 시간, 시간대 정보 가져오기</string>
   <string name="assistant_page_local_tools_time_info_title">시간 정보</string>
   <string name="assistant_page_local_tools_tts_desc">AI가 선택한 TTS 서비스를 사용해 텍스트를 음성으로 읽어줍니다</string>
@@ -525,6 +527,40 @@
   <string name="chat_message_tool_context_tokens">약 %1$s → %2$s 토큰. 이후 전송에만 쓰입니다.</string>
   <string name="chat_message_tool_context_reason">컨텍스트는 그대로입니다. 이유: %1$s</string>
   <string name="chat_message_tool_context_open">작업본 보기</string>
+  <string name="chat_message_tool_context_tokens_follow">약 %1$s → %2$s 토큰</string>
+  <string name="chat_context_show_original">원문 보기</string>
+  <string name="chat_context_show_organized">정리된 내용 보기</string>
+  <string name="chat_context_note_title">어시스턴트 정리 메모</string>
+  <string name="chat_context_shortened_view_original">줄임 · 원문 보기</string>
+  <string name="chat_context_original_view_shortened">원문 · 줄인 내용 보기</string>
+  <string name="chat_context_collapsed_part">접힘</string>
+  <string name="chat_context_collapse_part">접기</string>
+  <string name="chat_context_collapsed_part_a11y">접힌 내용, 펼칠 수 있음</string>
+  <string name="chat_context_expanded_part_a11y">펼쳐진 내용, 접을 수 있음</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="other">%1$d개 접힘</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="other">%1$d개 접기</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="other">%1$d개 메시지 접힘, 펼칠 수 있음</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="other">%1$d개 메시지 펼쳐짐, 접을 수 있음</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="other">%1$d단계 접힘</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="other">%1$d단계 접기</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="other">%1$d단계 접힘, 펼칠 수 있음</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="other">%1$d단계 펼쳐짐, 접을 수 있음</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">웹사이트 긁어오기: %1$s</string>
   <string name="chat_message_tool_scrape_web">웹 페이지 긁어오기</string>
   <string name="chat_message_tool_search_prefix">검색: %1$s</string>
@@ -3231,6 +3267,7 @@
   <string name="freehand_memory_original">원래 대화를 전송합니다</string>
   <string name="freehand_memory_counts">생략 %1$d턴 · 추가 %2$d개 · 이미지 %3$d장</string>
   <string name="freehand_memory_scope">모델이 정리한 내용입니다. 이후 전송에만 쓰이며 원래 대화와 파일은 그대로 유지됩니다.</string>
+  <string name="freehand_memory_scope_following">모델이 정리한 내용입니다. 이후 전송에 쓰이며 채팅 화면에도 반영됩니다. 원래 메시지와 파일은 바뀌지 않습니다.</string>
   <string name="freehand_memory_undo">마지막 정리 취소</string>
   <string name="freehand_memory_restore">다시 원문을 전송에 사용</string>
   <string name="freehand_command_pending">확인 대기 중</string>
@@ -3252,6 +3289,8 @@
   <string name="freehand_context_busy">현재 응답과 대기 중인 승인이 끝나면 컨텍스트를 변경할 수 있습니다.</string>
   <string name="freehand_memory_no_undo">되돌릴 이전 버전이 없습니다. 원문을 복원해도 작업 공간 파일은 변경되지 않습니다.</string>
   <string name="freehand_memory_pending">다음 전송부터 적용</string>
+  <string name="freehand_memory_retained">압축 전 접힘 유지</string>
+  <string name="freehand_memory_retained_scope">압축 전 정리는 더 이상 전송되지 않지만, 채팅 화면에는 당시 접힌 모습이 남아 있습니다. 원문으로 복원하면 모두 펼쳐집니다.</string>
   <string name="workspace_codemode_short_off">끄기</string>
   <string name="workspace_codemode_short_hybrid">혼합</string>
   <string name="workspace_codemode_short_only">스크립트</string>

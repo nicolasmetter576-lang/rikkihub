@@ -1,10 +1,19 @@
 package me.rerere.rikkihub.e2e
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.DEFAULT_MODEL_CONTEXT_LENGTH
 import me.rerere.ai.provider.Model
@@ -43,6 +52,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.koin.core.context.GlobalContext
+import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.uuid.Uuid
 
 /**
@@ -633,6 +644,246 @@ class LocalMockEndToEndTest {
             assertEquals(listOf(record.nodeId), removed)
             assertTrue(chat.contextRecords(id).isEmpty())
             assertEquals(4, checkNotNull(repo.getConversationById(id)).currentMessages.size)
+        }
+    }
+
+    private suspend fun awaitDisplay(chat: ChatService, id: Uuid, expected: Set<Uuid>) {
+        val ids = expected.mapTo(hashSetOf()) { it.toString() }
+        val shown = withTimeoutOrNull(20_000) { chat.getContextDisplayFlow(id).first { it.collapsed == ids } }
+        assertEquals("collapsed messages", ids, shown?.collapsed ?: chat.getContextDisplayFlow(id).value.collapsed)
+    }
+
+    /** The edit is accepted in the second request. The page may only follow once the whole turn is over. */
+    @Test(timeout = 240_000) fun contextDisplayFollowsOnlyWhenTheTurnEnds() = runBlocking {
+        withMock(assistant = Assistant(name = "Local mock", localTools = listOf(LocalToolOption.ManageContext))) { chat, repo, id ->
+            sendAndAwait(id, "FOLD_A question", 2)
+            sendAndAwait(id, "FOLD_B question", 4)
+            sendAndAwait(id, "FOLD_C question", 6)
+            val originals = chat.getConversationFlow(id).value.currentMessages
+            assertTrue(chat.getContextDisplayFlow(id).value.isEmpty)
+            suspend fun start(name: String, regenerate: Boolean = false) {
+                val before = chat.getConversationFlow(id).value.currentMessages.size
+                chat.sendMessage(id, listOf(UIMessagePart.Text("please tidy [[script:$name]]")), answer = !regenerate)
+                if (regenerate) {
+                    withTimeout(20_000) { chat.getConversationFlow(id).first { it.currentMessages.size == before + 1 } }
+                    awaitReply(id) { chat.getGenerationJobStateFlow(id).first() == null }
+                    chat.regenerateAtMessage(id, chat.getConversationFlow(id).value.currentMessages.last())
+                }
+                withTimeout(60_000) {
+                    chat.getConversationFlow(id).first {
+                        it.currentMessages.size == before + 2 && it.currentMessages.last().toText().contains("streaming")
+                    }
+                }
+            }
+
+            // Finished normally.
+            start("context_fold_a")
+            assertTrue("no change while streaming", chat.getContextDisplayFlow(id).value.isEmpty)
+            assertTrue(chat.getGenerationJobStateFlow(id).first() != null)
+            awaitReply(id) { chat.getGenerationJobStateFlow(id).first() == null }
+            awaitDisplay(chat, id, originals.take(2).mapTo(hashSetOf()) { it.id })
+
+            // Stopped by the user. Stopping a reply started by sendMessage aborts ART in debug builds on the
+            // x86_64 API 36 emulator, with or without this feature, so this one starts as a regenerated reply.
+            start("context_fold_b", regenerate = true)
+            assertEquals(2, chat.getContextDisplayFlow(id).value.collapsed.size)
+            chat.stopGeneration(id)
+            awaitDisplay(chat, id, originals.take(4).mapTo(hashSetOf()) { it.id })
+
+            // Failed after the edit was accepted.
+            chat.sendMessage(id, listOf(UIMessagePart.Text("please tidy [[script:context_fold_c_fail]]")))
+            withTimeout(60_000) { while (chat.errors.value.none { it.conversationId == id }) delay(100) }
+            awaitDisplay(chat, id, originals.mapTo(hashSetOf()) { it.id })
+            chat.clearConversationErrors(id)
+            assertEquals("the chat itself is untouched", originals.map { it.id to it.toText() },
+                checkNotNull(repo.getConversationById(id)).currentMessages.take(6).map { it.id to it.toText() })
+
+            // Turning the setting off shows the originals, and the edit keeps being sent.
+            fun follow(on: Boolean) = settings.settingsFlow.value.assistantId.let { current ->
+                runBlocking { settings.update { s -> s.copy(assistants = s.assistants.map { if (it.id == current) it.copy(followContextEdits = on) else it }) } }
+            }
+            follow(false)
+            awaitDisplay(chat, id, emptySet())
+            val sent = probeContext(chat, id)
+            assertFalse(sent, "FOLD_A" in sent || "FOLD_B" in sent || "FOLD_C" in sent)
+            follow(true)
+            withTimeout(20_000) { chat.getContextDisplayFlow(id).first { it.collapsed.size >= 6 } }
+        }
+    }
+
+    /** Sends a turn whose reply lists what the mock model was sent. */
+    private suspend fun probeContext(chat: ChatService, id: Uuid): String {
+        val before = chat.getConversationFlow(id).value.currentMessages.size
+        chat.sendMessage(id, listOf(UIMessagePart.Text("[[probe:context]]")))
+        awaitReply(id) {
+            val messages = chat.getConversationFlow(id).value.currentMessages
+            chat.getGenerationJobStateFlow(id).first() == null && messages.size == before + 2 &&
+                messages.last().toText().startsWith("context:")
+        }
+        return chat.getConversationFlow(id).value.currentMessages.last().toText()
+    }
+
+    @Test(timeout = 300_000) fun contextDisplayBelongsToEachVersionAndSurvivesCompression() = runBlocking {
+        withMock(assistant = Assistant(name = "Local mock", localTools = listOf(LocalToolOption.ManageContext))) { chat, _, id ->
+            suspend fun settled() = awaitReply(id) { chat.getGenerationJobStateFlow(id).first() == null }
+            sendAndAwait(id, "FOLD_A question", 2)
+            sendAndAwait(id, "FOLD_B question", 4)
+            val originals = chat.getConversationFlow(id).value.currentMessages
+            val folded = originals.take(2).mapTo(hashSetOf()) { it.id }
+            sendAndAwait(id, "please tidy [[script:context_fold_a]]", 6)
+            val tidied = chat.getConversationFlow(id).value.currentMessages.last().id
+            awaitDisplay(chat, id, folded)
+
+            // A new version of the question is not covered by the edit, for the page and for the model.
+            val asked = chat.getConversationFlow(id).value.messageNodes[4]
+            chat.editMessage(id, asked.currentMessage.id, listOf(UIMessagePart.Text("other question [[probe:context]]")))
+            awaitDisplay(chat, id, emptySet())
+            val edited = chat.getConversationFlow(id).value.messageNodes[4]
+            assertEquals(asked.id, edited.id)
+            chat.regenerateAtMessage(id, edited.currentMessage)
+            awaitReply(id) {
+                chat.getGenerationJobStateFlow(id).first() == null &&
+                    chat.getConversationFlow(id).value.currentMessages.last().toText().startsWith("context:")
+            }
+            assertTrue("FOLD_A" in chat.getConversationFlow(id).value.currentMessages.last().toText())
+            awaitDisplay(chat, id, emptySet())
+
+            // The old question alone still has the new answer below it, which never folded anything.
+            val versions = chat.getConversationFlow(id).value.messageNodes[4]
+            chat.selectMessageNode(id, versions.id, versions.messages.indexOfFirst { it.id == asked.currentMessage.id })
+            settled()
+            val answers = chat.getConversationFlow(id).value.messageNodes[5]
+            assertTrue(answers.currentMessage.toText().startsWith("context:"))
+            delay(1_000)
+            awaitDisplay(chat, id, emptySet())
+            // With the answer that made the edit selected again, both follow it again.
+            chat.selectMessageNode(id, answers.id, answers.messages.indexOfFirst { it.id == tidied })
+            settled()
+            awaitDisplay(chat, id, folded)
+            val sent = probeContext(chat, id)
+            assertTrue(sent, "FOLD_A" !in sent && "FOLD_B" in sent)
+
+            // Compression voids the edit, but the page before the summary stays as it was.
+            chat.startCompression(id, CompressRequest(), CompressOrigin.APP)
+            withTimeout(60_000) { while (chat.currentCompressState(id)?.status == CompressStatus.RUNNING) delay(100) }
+            assertEquals(chat.currentCompressState(id)?.errorMessage, CompressStatus.SUCCEEDED, chat.currentCompressState(id)?.status)
+            delay(1_000)
+            awaitDisplay(chat, id, folded)
+            val memory = chat.getFreehandMemorySummary(id)
+            assertFalse(memory.active)
+            assertTrue(memory.retainedDisplay)
+            probeContext(chat, id)
+            awaitDisplay(chat, id, folded)
+            chat.restoreFreehandOriginalMemory(id)
+            awaitDisplay(chat, id, emptySet())
+        }
+    }
+
+    private fun workingCopy(id: Uuid) =
+        File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir, "freehand-memory/chat/$id.json")
+
+    private fun hasWorkingCopy(id: Uuid) = workingCopy(id).takeIf { it.isFile }
+        ?.let { Json.parseToJsonElement(it.readText()).jsonObject["current"] is JsonObject } == true
+
+    /** Whoever sees the new version must already find the working copy that belongs to it. */
+    @Test(timeout = 300_000) fun theWorkingCopyIsReadyBeforeTheNewVersionIsVisible() = runBlocking {
+        withMock(assistant = Assistant(name = "Local mock", localTools = listOf(LocalToolOption.ManageContext))) { chat, _, id ->
+            sendAndAwait(id, "FOLD_A question", 2)
+            val folded = chat.getConversationFlow(id).value.currentMessages.mapTo(hashSetOf()) { it.id }
+            sendAndAwait(id, "please tidy [[script:context_fold_a]]", 4)
+            val asked = chat.getConversationFlow(id).value.messageNodes[2]
+            val tidied = chat.getConversationFlow(id).value.currentMessages.last().id
+            awaitDisplay(chat, id, folded)
+            chat.editMessage(id, asked.currentMessage.id, listOf(UIMessagePart.Text("other question [[probe:context]]")))
+            val edited = chat.getConversationFlow(id).value.messageNodes[2].currentMessage
+            chat.regenerateAtMessage(id, edited)
+            awaitReply(id) {
+                chat.getGenerationJobStateFlow(id).first() == null &&
+                    chat.getConversationFlow(id).value.currentMessages.last().toText().startsWith("context:")
+            }
+            val probed = chat.getConversationFlow(id).value.currentMessages.last().id
+
+            // Runs inside the state update itself, before any other reader can get at the new version.
+            val seen = ConcurrentLinkedQueue<Pair<List<Uuid>, Boolean>>()
+            val watch = launch(Dispatchers.Unconfined) {
+                chat.getConversationFlow(id).collect { now -> seen += now.currentMessages.drop(2).map { it.id } to hasWorkingCopy(id) }
+            }
+            try {
+                suspend fun select(node: Int, message: Uuid) {
+                    val current = chat.getConversationFlow(id).value.messageNodes[node]
+                    chat.selectMessageNode(id, current.id, current.messages.indexOfFirst { it.id == message })
+                    awaitReply(id) { chat.getGenerationJobStateFlow(id).first() == null }
+                }
+                fun firstSeen(question: Uuid, answer: Uuid) = seen.firstOrNull { it.first == listOf(question, answer) }?.second
+                select(2, asked.currentMessage.id)
+                val answers = chat.getConversationFlow(id).value.messageNodes[3]
+                if (answers.currentMessage.id != tidied) select(3, tidied)
+                assertEquals("its own edit is back", true, firstSeen(asked.currentMessage.id, tidied))
+                awaitDisplay(chat, id, folded)
+                seen.clear()
+                select(3, probed)
+                assertEquals("another answer", false, firstSeen(asked.currentMessage.id, probed))
+                awaitDisplay(chat, id, emptySet())
+                select(3, tidied)
+                seen.clear()
+                select(2, edited.id)
+                assertTrue(seen.toString(), seen.any { it.first.first() == edited.id })
+                assertTrue("another question: $seen", seen.filter { it.first.first() == edited.id }.none { it.second })
+            } finally {
+                watch.cancel()
+            }
+        }
+    }
+
+    @Test(timeout = 240_000) fun restoringTheOriginalsWaitsForARunningVersionSwitch() = runBlocking {
+        withMock(assistant = Assistant(name = "Local mock", localTools = listOf(LocalToolOption.ManageContext))) { chat, _, id ->
+            sendAndAwait(id, "FOLD_A question", 2)
+            sendAndAwait(id, "please tidy [[script:context_fold_a]]", 4)
+            sendAndAwait(id, "last", 6)
+            val last = chat.getConversationFlow(id).value.currentMessages.last()
+            var early = false
+            val watch = launch(Dispatchers.Unconfined) {
+                chat.getConversationFlow(id).first { now -> now.currentMessages.none { it.id == last.id } }
+                // Still inside the write lock of the deletion.
+                val restore = async(Dispatchers.IO) { chat.restoreFreehandOriginalMemory(id) }
+                Thread.sleep(2_000)
+                early = restore.isCompleted
+            }
+            chat.deleteMessage(id, last)
+            watch.join()
+            assertFalse("restored in the middle of the change", early)
+            assertFalse(workingCopy(id).exists())
+        }
+    }
+
+    @Test(timeout = 240_000) fun aBrokenWorkingCopyShowsTheOriginalsAndKeepsThePageUpdating() = runBlocking {
+        withMock(assistant = Assistant(name = "Local mock", localTools = listOf(LocalToolOption.ManageContext))) { chat, _, id ->
+            sendAndAwait(id, "FOLD_A question", 2)
+            val folded = chat.getConversationFlow(id).value.currentMessages.mapTo(hashSetOf()) { it.id }
+            sendAndAwait(id, "FOLD_B question", 4)
+            sendAndAwait(id, "please tidy [[script:context_fold_a]]", 6)
+            awaitDisplay(chat, id, folded)
+            val file = workingCopy(id)
+            val good = file.readText()
+            val state = Json.parseToJsonElement(good).jsonObject
+            val current = JsonObject(state.getValue("current").jsonObject + ("origins" to JsonArray(listOf(JsonArray(emptyList())))))
+            file.writeText(JsonObject(state + ("current" to current)).toString())
+            assertTrue(chat.contextDisplaySnapshot(chat.getConversationFlow(id).value, settings.settingsFlow.value).isEmpty)
+
+            suspend fun follow(on: Boolean) {
+                val owner = settings.settingsFlow.value.assistantId
+                settings.update { s -> s.copy(assistants = s.assistants.map { if (it.id == owner) it.copy(followContextEdits = on) else it }) }
+            }
+            follow(false)
+            awaitDisplay(chat, id, emptySet())
+            follow(true)
+            delay(1_000)
+            awaitDisplay(chat, id, emptySet())
+            file.writeText(good)
+            follow(false)
+            delay(500)
+            follow(true)
+            awaitDisplay(chat, id, folded)
         }
     }
 

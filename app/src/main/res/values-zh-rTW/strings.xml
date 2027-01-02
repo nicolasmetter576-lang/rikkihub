@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">使用 QuickJS 引擎執行 JavaScript 代碼，進行計算和腳本處理</string>
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScript 引擎</string>
   <string name="assistant_page_local_tools_manage_context_title">整理上下文</string>
-  <string name="assistant_page_local_tools_manage_context_desc">讓助手精簡後續傳送給它的內容。聊天記錄不變，可在「上下文構成」恢復原文。對話中途開關會讓提示詞快取重建一次。</string>
+  <string name="assistant_page_local_tools_manage_context_desc">讓助手精簡後續傳送給它的內容。原訊息不會改動，可在「上下文構成」恢復原文。對話中途開關會讓提示詞快取重建一次。</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">聊天頁跟著變</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">整理生效後，聊天頁會收起略去的內容，顯示精簡結果與助手筆記，隨時可點開原文。關掉後聊天頁保持原樣。</string>
   <string name="assistant_page_local_tools_time_info_desc">從裝置取得目前日期、星期、時間與時區資訊</string>
   <string name="assistant_page_local_tools_time_info_title">時間資訊</string>
   <string name="assistant_page_local_tools_tts_desc">讓 AI 使用您所選的 TTS 服務為您朗讀文字</string>
@@ -525,6 +527,40 @@
   <string name="chat_message_tool_context_tokens">約 %1$s → %2$s token，僅影響後續傳送</string>
   <string name="chat_message_tool_context_reason">上下文保持不變。原因：%1$s</string>
   <string name="chat_message_tool_context_open">查看工作稿</string>
+  <string name="chat_message_tool_context_tokens_follow">約 %1$s → %2$s token</string>
+  <string name="chat_context_show_original">顯示原文</string>
+  <string name="chat_context_show_organized">顯示整理後</string>
+  <string name="chat_context_note_title">助手的整理筆記</string>
+  <string name="chat_context_shortened_view_original">已精簡 · 看原文</string>
+  <string name="chat_context_original_view_shortened">原文 · 看精簡後</string>
+  <string name="chat_context_collapsed_part">已收起</string>
+  <string name="chat_context_collapse_part">收起</string>
+  <string name="chat_context_collapsed_part_a11y">已收起部分內容，可展開</string>
+  <string name="chat_context_expanded_part_a11y">已展開部分內容，可收起</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="other">已收起 %1$d 則</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="other">收起這 %1$d 則</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="other">已收起 %1$d 則，可展開</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="other">已展開 %1$d 則，可收起</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="other">已收起 %1$d 步</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="other">收起這 %1$d 步</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="other">已收起 %1$d 步，可展開</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="other">已展開 %1$d 步，可收起</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">爬取網站：%1$s</string>
   <string name="chat_message_tool_scrape_web">爬取網頁</string>
   <string name="chat_message_tool_search_prefix">搜尋: %1$s</string>
@@ -3233,6 +3269,7 @@
   <string name="freehand_memory_original">目前按原始對話傳送</string>
   <string name="freehand_memory_counts">略過 %1$d 輪 · 新增 %2$d 段 · 附圖 %3$d 張</string>
   <string name="freehand_memory_scope">由模型整理，僅用於後續傳送，不改原聊天與檔案。</string>
+  <string name="freehand_memory_scope_following">由模型整理，用於後續傳送，聊天頁也按它顯示。原訊息與檔案不變。</string>
   <string name="freehand_memory_undo">復原這次整理</string>
   <string name="freehand_memory_restore">恢復使用原文傳送</string>
   <string name="freehand_command_pending">等待確認</string>
@@ -3254,6 +3291,8 @@
   <string name="freehand_context_busy">請先結束本輪回覆或處理待確認的指令，再調整上下文。</string>
   <string name="freehand_memory_no_undo">沒有可復原的上一版。恢復原文不會變更工作區檔案。</string>
   <string name="freehand_memory_pending">待下輪生效</string>
+  <string name="freehand_memory_retained">保留壓縮前收起樣式</string>
+  <string name="freehand_memory_retained_scope">壓縮前的整理已不再參與傳送，聊天頁仍保留當時收起的樣子。恢復原文後全部展開。</string>
   <string name="workspace_codemode_short_off">關閉</string>
   <string name="workspace_codemode_short_hybrid">混合</string>
   <string name="workspace_codemode_short_only">純腳本</string>

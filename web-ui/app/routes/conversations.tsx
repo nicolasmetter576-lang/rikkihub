@@ -54,6 +54,7 @@ import {
   computePinTurnMinHeightCss,
   findTurnUserForRegenerate,
   groupConversationTurns,
+  isPinnableMessage,
   rememberPendingHomeFirstSend,
   takePendingHomeFirstSend,
   type ActivePinPadState,
@@ -72,7 +73,28 @@ import { useDraftHandoffs } from "~/lib/draft-handoff";
 import { EditRecovery, rawMessageText } from "~/components/edit-recovery";
 import { CliPicker } from "~/components/cli-picker";
 import { compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/lib/compress-helpers";
-import { OpenWorkingCopyContext } from "~/components/message/parts/tool-part";
+import {
+  ContextDisplayToggleContext,
+  OpenWorkingCopyContext,
+  type ContextDisplayToggleValue,
+} from "~/components/message/parts/tool-part";
+import {
+  ContextCollapsedMessages,
+  ContextNoteCard,
+} from "~/components/message/context-display-blocks";
+import {
+  buildContextDisplayRows,
+  contextCollapsedPartKey,
+  contextPartKey,
+  getEffectiveContextDisplay,
+  groupContextDisplayBlocks,
+  hasContextDisplayChanges,
+  planContextDisplayReveal,
+  resolveContextScrollTarget,
+  type ContextDisplayRow,
+  type ContextDisplayTimelineBlock,
+  type ContextScrollAnchorSnapshot,
+} from "~/lib/context-display";
 import type { ContextTarget } from "~/components/context-manager";
 import {
   Dialog,
@@ -142,8 +164,10 @@ import { downloadMarkdown, exportConversationToMarkdownAsync } from "~/lib/expor
 import { isImeComposingEnter, useDesktopShortcuts } from "~/lib/desktop-shortcuts";
 import {
   attachReadingPosition,
+  READING_BOTTOM_THRESHOLD_PX,
   type ReadingAnchor,
   type ReadingPositionController,
+  type ReadingPositionElement,
 } from "~/lib/reading-position";
 import { hasCapability, hasLoadedCapability, isDesktopHost } from "~/lib/runtime-capabilities";
 import { readSidebarOpen, writeSidebarOpen } from "~/lib/sidebar-state";
@@ -175,6 +199,7 @@ import {
 } from "~/components/workbench/workbench-context";
 import {
   type AgyProfileMode,
+  type ContextDisplay,
   type ConversationTurnResultEventDto,
   resolveChatScrollMode,
   type AttachedSendDto,
@@ -2011,6 +2036,7 @@ function ReadingPosition({
   onRestorePinPad,
   onRestorePinPadSettled,
   isManualMode,
+  resolveCollapsedAnchor,
   cancelRestoreRef,
 }: {
   busy: boolean;
@@ -2024,6 +2050,7 @@ function ReadingPosition({
   onRestorePinPad: (nodeId: string | undefined, messageId?: string) => void;
   onRestorePinPadSettled: () => void;
   isManualMode: () => boolean;
+  resolveCollapsedAnchor?: (saved: ReadingAnchor) => ReadingPositionElement | null;
   cancelRestoreRef: React.MutableRefObject<(() => void) | null>;
 }) {
   const { scrollRef, stopScroll, state } = useStickToBottomContext();
@@ -2037,6 +2064,9 @@ function ReadingPosition({
   const restorePinPad = React.useEffectEvent(onRestorePinPad);
   const restorePinPadSettled = React.useEffectEvent(onRestorePinPadSettled);
   const checkManual = React.useEffectEvent(isManualMode);
+  const lookupCollapsedAnchor = React.useEffectEvent(
+    (saved: ReadingAnchor) => resolveCollapsedAnchor?.(saved) ?? null,
+  );
   React.useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
@@ -2055,6 +2085,7 @@ function ReadingPosition({
       onRestorePinPad: restorePinPad,
       onRestorePinPadSettled: restorePinPadSettled,
       isManualMode: checkManual,
+      resolveCollapsedAnchor: lookupCollapsedAnchor,
       store: useChatInputStore,
       previous,
       readPanelDraft: (key) => getPanelDraft<ReadingAnchor>(key),
@@ -2088,6 +2119,163 @@ function ReadingPosition({
 }
 
 const EMPTY_TIMELINE_NODES: readonly MessageNodeDto[] = [];
+const EMPTY_CONTEXT_ROWS: readonly ContextDisplayRow<SelectedNodeMessage>[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+interface ContextScrollState {
+  pendingTrigger: HTMLElement | null;
+  skipNext: boolean;
+}
+
+function escapeAttrValue(value: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, "\\$&");
+}
+
+function readCurrentContextAnchor(viewport: HTMLElement): ContextScrollAnchorSnapshot | null {
+  const atBottom =
+    Math.max(0, viewport.scrollHeight - 1 - viewport.clientHeight) - viewport.scrollTop <=
+    READING_BOTTOM_THRESHOLD_PX;
+  if (atBottom) return { kind: "bottom" };
+  const viewportTop = viewport.getBoundingClientRect().top;
+  const anchors = viewport.querySelectorAll<HTMLElement>("[data-context-scroll-anchor]");
+  for (const element of anchors) {
+    const rect = element.getBoundingClientRect();
+    if (rect.bottom <= viewportTop) continue;
+    const token = element.dataset.contextScrollAnchor ?? "";
+    const offset = rect.top - viewportTop;
+    if (token.startsWith("collapsed:")) {
+      const groupKey = element.dataset.contextCollapsedGroup ?? token.slice("collapsed:".length);
+      const messageIds = (element.dataset.contextCollapsedIds ?? "").split(",").filter(Boolean);
+      return { kind: "collapsed", groupKey, messageIds, offset };
+    }
+    if (token.startsWith("note:")) {
+      const noteId = element.dataset.contextNoteId ?? token.slice("note:".length);
+      const after = element.dataset.contextNoteAfter || null;
+      return { kind: "note", noteId, after, offset };
+    }
+    if (token) return { kind: "message", messageId: token, offset };
+  }
+  return null;
+}
+
+type ContextScrollSnapshot =
+  | { kind: "clicked"; element: HTMLElement; top: number }
+  | { kind: "anchor"; anchor: ContextScrollAnchorSnapshot };
+
+interface ContextDisplayScrollAnchorInnerProps {
+  activeId: string;
+  transitionKey: string;
+  rows: readonly ContextDisplayRow<SelectedNodeMessage>[];
+  expandedCollapsedGroups: ReadonlySet<string>;
+  scrollStateRef: React.MutableRefObject<ContextScrollState>;
+  scrollRef: React.RefObject<HTMLElement | null>;
+  stopScroll: () => void;
+  stickState: ReturnType<typeof useStickToBottomContext>["state"];
+}
+
+class ContextDisplayScrollAnchorInner extends React.Component<
+  ContextDisplayScrollAnchorInnerProps,
+  Record<string, never>,
+  ContextScrollSnapshot | null
+> {
+  getSnapshotBeforeUpdate(prevProps: ContextDisplayScrollAnchorInnerProps): ContextScrollSnapshot | null {
+    if (prevProps.activeId !== this.props.activeId || prevProps.transitionKey === this.props.transitionKey) {
+      return null;
+    }
+    const state = this.props.scrollStateRef.current;
+    const trigger = state.pendingTrigger;
+    state.pendingTrigger = null;
+    if (state.skipNext) {
+      state.skipNext = false;
+      return null;
+    }
+    const viewport = this.props.scrollRef.current;
+    if (!viewport) return null;
+    if (trigger && viewport.contains(trigger)) {
+      return { kind: "clicked", element: trigger, top: trigger.getBoundingClientRect().top };
+    }
+    const anchor = readCurrentContextAnchor(viewport);
+    return anchor ? { kind: "anchor", anchor } : null;
+  }
+
+  componentDidUpdate(
+    prevProps: ContextDisplayScrollAnchorInnerProps,
+    _prevState: Record<string, never>,
+    snapshot: ContextScrollSnapshot | null,
+  ) {
+    if (prevProps.activeId !== this.props.activeId) {
+      this.props.scrollStateRef.current.pendingTrigger = null;
+      this.props.scrollStateRef.current.skipNext = false;
+      return;
+    }
+    if (!snapshot) return;
+    const viewport = this.props.scrollRef.current;
+    if (!viewport) return;
+    const { stopScroll, stickState } = this.props;
+    if (snapshot.kind === "clicked") {
+      if (viewport.contains(snapshot.element)) {
+        const delta = snapshot.element.getBoundingClientRect().top - snapshot.top;
+        if (Math.abs(delta) > 0.5) {
+          stopScroll();
+          viewport.scrollTop += delta;
+          stickState.ignoreScrollToTop = viewport.scrollTop;
+        }
+      }
+      return;
+    }
+    const target = resolveContextScrollTarget(
+      snapshot.anchor,
+      this.props.rows,
+      this.props.expandedCollapsedGroups,
+    );
+    if (!target) return;
+    if (target.kind === "bottom") {
+      viewport.scrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      stickState.scrollTop = stickState.calculatedTargetScrollTop;
+      return;
+    }
+    if (!target.id) return;
+    const element =
+      target.kind === "message"
+        ? document.getElementById(getConversationMessageAnchorId(target.id))
+        : target.kind === "collapsed"
+          ? viewport.querySelector<HTMLElement>(
+              `[data-context-collapsed-group="${escapeAttrValue(target.id)}"]`,
+            )
+          : viewport.querySelector<HTMLElement>(
+              `[data-context-note-id="${escapeAttrValue(target.id)}"]`,
+            );
+    if (element && viewport.contains(element)) {
+      stopScroll();
+      const delta =
+        element.getBoundingClientRect().top - viewport.getBoundingClientRect().top - target.offset;
+      if (Math.abs(delta) > 0.5) {
+        viewport.scrollTop += delta;
+        stickState.ignoreScrollToTop = viewport.scrollTop;
+      }
+    }
+  }
+
+  render() {
+    return null;
+  }
+}
+
+function ContextDisplayScrollAnchor(
+  props: Omit<ContextDisplayScrollAnchorInnerProps, "scrollRef" | "stopScroll" | "stickState">,
+) {
+  const { scrollRef, stopScroll, state: stickState } = useStickToBottomContext();
+  return (
+    <ContextDisplayScrollAnchorInner
+      {...props}
+      scrollRef={scrollRef}
+      stopScroll={stopScroll}
+      stickState={stickState}
+    />
+  );
+}
 
 const ConversationTimeline = React.memo(
   ({
@@ -2135,6 +2323,18 @@ const ConversationTimeline = React.memo(
     onToolApproval,
     onOpenContextUsage,
     ambientBackground,
+    effectiveContextDisplay,
+    contextPartDisplay,
+    projectedContextRows,
+    contextDisplayTransitionKey,
+    expandedCollapsedGroups,
+    onToggleCollapsedGroup,
+    expandedPartGroups,
+    onToggleCollapsedPartGroup,
+    originalParts,
+    onToggleOriginalPart,
+    onQuickJumpMessage,
+    contextScrollStateRef,
   }: {
     activeId: string | null;
     readingKey?: string;
@@ -2183,6 +2383,18 @@ const ConversationTimeline = React.memo(
     onToolApproval: ToolApprovalHandler;
     onOpenContextUsage?: (messageId: string) => void;
     ambientBackground?: (state: { showImage: boolean; pureBlack: boolean }) => React.ReactNode;
+    effectiveContextDisplay: ContextDisplay | null;
+    contextPartDisplay?: Record<string, Record<string, string>> | null;
+    projectedContextRows: readonly ContextDisplayRow<SelectedNodeMessage>[];
+    contextDisplayTransitionKey: string;
+    expandedCollapsedGroups: ReadonlySet<string>;
+    onToggleCollapsedGroup: (groupKey: string, trigger: HTMLButtonElement) => void;
+    expandedPartGroups: ReadonlySet<string>;
+    onToggleCollapsedPartGroup: (messageId: string, segmentKey: string, trigger?: HTMLButtonElement) => void;
+    originalParts: ReadonlySet<string>;
+    onToggleOriginalPart: (messageId: string, partIndex: number, trigger?: HTMLButtonElement) => void;
+    onQuickJumpMessage: (messageId: string) => void;
+    contextScrollStateRef: React.MutableRefObject<ContextScrollState>;
   }) => {
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
@@ -2229,9 +2441,51 @@ const ConversationTimeline = React.memo(
         (useChatInputStore.getState().readingPositions[branchKey]?.anchorId ||
           (legacyReadingKey && useChatInputStore.getState().readingPositions[legacyReadingKey]?.anchorId)),
     );
-    const groupedTimeline = React.useMemo(
-      () => groupConversationTurns(selectedNodeMessages),
-      [selectedNodeMessages],
+    const timelineBlocks = React.useMemo<ContextDisplayTimelineBlock<SelectedNodeMessage>[]>(() => {
+      if (effectiveContextDisplay) {
+        return groupContextDisplayBlocks(projectedContextRows, isPinnableMessage);
+      }
+      const grouped = groupConversationTurns(selectedNodeMessages);
+      const blocks: ContextDisplayTimelineBlock<SelectedNodeMessage>[] = [];
+      if (grouped.leading.length > 0) {
+        blocks.push({
+          kind: "leading",
+          firstNodeId: grouped.leading[0].entry.node.id,
+          items: grouped.leading,
+        });
+      }
+      for (const turn of grouped.turns) {
+        blocks.push({ kind: "turn", ...turn });
+      }
+      return blocks;
+    }, [effectiveContextDisplay, projectedContextRows, selectedNodeMessages]);
+    const collapsedGroupByMessageId = React.useMemo(() => {
+      if (!effectiveContextDisplay) return null;
+      const map = new Map<string, string>();
+      for (const row of projectedContextRows) {
+        if (row.kind === "collapsed") {
+          for (const id of row.messageIds) map.set(id, row.key);
+        }
+      }
+      return map;
+    }, [effectiveContextDisplay, projectedContextRows]);
+    const resolveQuickJumpAnchorElement = React.useCallback(
+      (messageId: string): HTMLElement | null => {
+        const groupKey = collapsedGroupByMessageId?.get(messageId);
+        if (!groupKey) return null;
+        return document.querySelector<HTMLElement>(
+          `[data-context-collapsed-group="${escapeAttrValue(groupKey)}"]`,
+        );
+      },
+      [collapsedGroupByMessageId],
+    );
+    const resolveCollapsedReadingAnchor = React.useCallback(
+      (saved: ReadingAnchor): HTMLElement | null => {
+        const prefix = "message-anchor-";
+        const messageId = saved.anchorId.startsWith(prefix) ? saved.anchorId.slice(prefix.length) : "";
+        return messageId ? resolveQuickJumpAnchorElement(messageId) : null;
+      },
+      [resolveQuickJumpAnchorElement],
     );
     const results = useConfigurationResults(activeId);
     const visibleQuickJumpMessages = React.useMemo(
@@ -2337,7 +2591,12 @@ const ConversationTimeline = React.memo(
           {!detailLoading &&
             !detailError &&
             activeId && (() => {
-              const renderTimelineItem = (node: MessageNodeDto, message: MessageDto, index: number) => {
+              const renderTimelineItem = (
+                node: MessageNodeDto,
+                message: MessageDto,
+                index: number,
+                options?: { disableContextMarks?: boolean },
+              ) => {
                 if (isNoticeOnly(message)) {
                   return null;
                 }
@@ -2349,11 +2608,15 @@ const ConversationTimeline = React.memo(
                       part.approvalState.type !== "denied" && (waiting.reason === "write" || part.approvalState.type === "pending")
                     ? [partIndex] : []) : [];
                 const toolWait = waiting && waitingTools.length === 1 ? { index: waitingTools[0], reason: waiting.reason } : undefined;
+                const partMarks = options?.disableContextMarks
+                  ? null
+                  : (effectiveContextDisplay?.parts[message.id] ?? null);
 
                 return (
                   <div
                     key={message.id}
                     data-chat-node={node.id}
+                    data-context-scroll-anchor={message.id}
                     id={getConversationMessageAnchorId(message.id)}
                     className="scroll-mt-24"
                   >
@@ -2397,6 +2660,22 @@ const ConversationTimeline = React.memo(
                         onClearTranslation={onClearTranslation}
                         onToolApproval={onToolApproval}
                         toolWait={toolWait}
+                        contextMarks={partMarks}
+                        contextPartDisplay={partMarks ? contextPartDisplay?.[message.id] : undefined}
+                        expandedCollapsedPartKeys={partMarks ? expandedPartGroups : undefined}
+                        onToggleCollapsedPartGroup={
+                          partMarks
+                            ? (segmentKey, trigger) =>
+                                onToggleCollapsedPartGroup(message.id, segmentKey, trigger)
+                            : undefined
+                        }
+                        originalPartKeys={partMarks ? originalParts : undefined}
+                        onToggleOriginalPart={
+                          partMarks
+                            ? (partIndex, trigger) =>
+                                onToggleOriginalPart(message.id, partIndex, trigger)
+                            : undefined
+                        }
                       />
                     </PreviewMessageContext>
                     {waiting && !toolWait && message.id === (waiting.messageId ?? waiting.replyId) && (
@@ -2412,18 +2691,54 @@ const ConversationTimeline = React.memo(
                 );
               };
 
+              let lastTurnIndex = -1;
+              for (let i = timelineBlocks.length - 1; i >= 0; i--) {
+                if (timelineBlocks[i].kind === "turn") {
+                  lastTurnIndex = i;
+                  break;
+                }
+              }
               return (
                 <>
-                  {groupedTimeline.leading.map(({ entry, index }) =>
-                    renderTimelineItem(entry.node, entry.message, index),
-                  )}
-                  {groupedTimeline.turns.map((turn, turnIndex) => {
-                    const isLastTurn = turnIndex === groupedTimeline.turns.length - 1;
-                    const isPadded = activePad?.nodeId === turn.userNodeId;
+                  {timelineBlocks.map((block, blockIndex) => {
+                    if (block.kind === "collapsed") {
+                      const isExpanded = expandedCollapsedGroups.has(block.key);
+                      return (
+                        <ContextCollapsedMessages
+                          key={`collapsed:${block.key}`}
+                          groupKey={block.key}
+                          messageIds={block.messageIds}
+                          count={block.entries.length}
+                          expanded={isExpanded}
+                          onToggle={(trigger) => onToggleCollapsedGroup(block.key, trigger)}
+                        >
+                          {isExpanded &&
+                            block.entries.map(({ entry, index }) =>
+                              renderTimelineItem(entry.node, entry.message, index, {
+                                disableContextMarks: true,
+                              }),
+                            )}
+                        </ContextCollapsedMessages>
+                      );
+                    }
+                    if (block.kind === "note") {
+                      return <ContextNoteCard key={`note:${block.note.id}`} note={block.note} />;
+                    }
+                    if (block.kind === "leading") {
+                      return (
+                        <React.Fragment key={`leading:${block.firstNodeId}`}>
+                          {block.items.map(({ entry, index }) =>
+                            renderTimelineItem(entry.node, entry.message, index),
+                          )}
+                        </React.Fragment>
+                      );
+                    }
+                    const isLastTurn = blockIndex === lastTurnIndex;
+                    const isPadded = activePad?.nodeId === block.userNodeId;
                     return (
                       <div
-                        key={turn.userNodeId}
-                        data-chat-turn={turn.userNodeId}
+                        key={block.userNodeId}
+                        data-chat-turn={block.userNodeId}
                         className="flex flex-col gap-4"
                         style={
                           isPadded && activePad
@@ -2436,7 +2751,7 @@ const ConversationTimeline = React.memo(
                             : undefined
                         }
                       >
-                        {turn.items.map(({ entry, index }) =>
+                        {block.items.map(({ entry, index }) =>
                           renderTimelineItem(entry.node, entry.message, index),
                         )}
                         {isLastTurn && isGenerating && (
@@ -2447,7 +2762,7 @@ const ConversationTimeline = React.memo(
                       </div>
                     );
                   })}
-                  {groupedTimeline.turns.length === 0 && isGenerating && (
+                  {lastTurnIndex === -1 && isGenerating && (
                     <div className="flex items-start py-2">
                       <TypingIndicator className="px-1 py-2" />
                     </div>
@@ -2457,6 +2772,15 @@ const ConversationTimeline = React.memo(
             })()}
         </ConversationContent>
 
+        {visible && activeId && (
+          <ContextDisplayScrollAnchor
+            activeId={activeId}
+            transitionKey={contextDisplayTransitionKey}
+            rows={projectedContextRows}
+            expandedCollapsedGroups={expandedCollapsedGroups}
+            scrollStateRef={contextScrollStateRef}
+          />
+        )}
         {visible && activeId && readingKey && (
           <ReadingPosition
             id={activeId}
@@ -2470,6 +2794,7 @@ const ConversationTimeline = React.memo(
             onRestorePinPad={handleRestorePinPad}
             onRestorePinPadSettled={handleRestorePinPadSettled}
             isManualMode={() => scrollMode === "MANUAL"}
+            resolveCollapsedAnchor={effectiveContextDisplay ? resolveCollapsedReadingAnchor : undefined}
             cancelRestoreRef={cancelReadingRestoreRef}
           />
         )}
@@ -2483,6 +2808,8 @@ const ConversationTimeline = React.memo(
               preview: getQuickJumpPreview(message, t),
               checkpointKind: getQuickJumpCheckpointKind(message),
             }))}
+            onJumpToMessage={effectiveContextDisplay ? onQuickJumpMessage : undefined}
+            resolveAnchorElement={effectiveContextDisplay ? resolveQuickJumpAnchorElement : undefined}
           />
         ) : null}
 
@@ -3276,6 +3603,205 @@ function ConversationsPageInner() {
   );
 
   const openWorkingCopy = React.useCallback(() => setContextTarget({ tab: "preview" }), [setContextTarget]);
+  const [showOriginalContext, setShowOriginalContext] = React.useState(false);
+  const [expandedCollapsedGroups, setExpandedCollapsedGroups] = React.useState<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const [expandedPartGroups, setExpandedPartGroups] = React.useState<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const [originalParts, setOriginalParts] = React.useState<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const contextScrollStateRef = React.useRef<ContextScrollState>({ pendingTrigger: null, skipNext: false });
+  const rawContextDisplay = detail?.id === activeId ? (detail.contextDisplay ?? null) : null;
+  const rawContextPartDisplay = detail?.id === activeId ? (detail.contextPartDisplay ?? null) : null;
+  const hasContextDisplay = hasContextDisplayChanges(rawContextDisplay);
+  const effectiveContextDisplay = getEffectiveContextDisplay(rawContextDisplay, showOriginalContext);
+  const effectiveContextPartDisplay = effectiveContextDisplay ? rawContextPartDisplay : null;
+  const primaryWorkspaceId = expectedWorkspace
+    ? expectedWorkspace.workspaceId
+    : detail?.workspaceTarget
+      ? detail.workspaceTarget.workspaceId
+      : conversationAssistant?.workspaceId;
+  const activeWorkspace = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: () => workspaceApi.list(),
+    enabled: canWorkspacesQuery && Boolean(activeId) && Boolean(primaryWorkspaceId),
+    staleTime: 30_000,
+    select: (items) => items.find((item) => item.id === primaryWorkspaceId),
+  }).data;
+  const isFollowingContextEdits =
+    hasContextDisplay ||
+    (!effectiveFreehand &&
+      activeWorkspace?.mode !== "freehand" &&
+      !isCliSession &&
+      conversationAssistant?.followContextEdits !== false);
+  React.useEffect(() => {
+    if (!hasContextDisplay) {
+      setShowOriginalContext(false);
+    }
+  }, [hasContextDisplay]);
+  const toggleShowOriginalContext = React.useCallback(() => {
+    contextScrollStateRef.current.pendingTrigger = null;
+    setShowOriginalContext((prev) => !prev);
+  }, []);
+  const contextDisplayToggle = React.useMemo<ContextDisplayToggleValue>(
+    () => ({
+      following: isFollowingContextEdits,
+      hasChanges: hasContextDisplay,
+      showOriginal: showOriginalContext,
+      toggleShowOriginal: toggleShowOriginalContext,
+    }),
+    [hasContextDisplay, isFollowingContextEdits, showOriginalContext, toggleShowOriginalContext],
+  );
+  const toggleContextKey = React.useCallback(
+    (
+      setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
+      key: string,
+      trigger?: HTMLButtonElement | null,
+    ) => {
+      contextScrollStateRef.current.pendingTrigger = trigger ?? null;
+      setter((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next.size === 0 ? EMPTY_STRING_SET : next;
+      });
+    },
+    [],
+  );
+  const handleToggleCollapsedGroup = React.useCallback(
+    (groupKey: string, trigger: HTMLButtonElement) =>
+      toggleContextKey(setExpandedCollapsedGroups, groupKey, trigger),
+    [toggleContextKey],
+  );
+  const handleToggleCollapsedPartGroup = React.useCallback(
+    (messageId: string, segmentKey: string, trigger?: HTMLButtonElement) =>
+      toggleContextKey(setExpandedPartGroups, contextCollapsedPartKey(messageId, segmentKey), trigger),
+    [toggleContextKey],
+  );
+  const handleToggleOriginalPart = React.useCallback(
+    (messageId: string, partIndex: number, trigger?: HTMLButtonElement) =>
+      toggleContextKey(setOriginalParts, contextPartKey(messageId, partIndex), trigger),
+    [toggleContextKey],
+  );
+  const projectedContextRows = React.useMemo(
+    () =>
+      effectiveContextDisplay
+        ? buildContextDisplayRows(selectedNodeMessages, effectiveContextDisplay)
+        : EMPTY_CONTEXT_ROWS,
+    [selectedNodeMessages, effectiveContextDisplay],
+  );
+  const contextDisplayTransitionKey = React.useMemo(() => {
+    if (
+      !effectiveContextDisplay &&
+      !showOriginalContext &&
+      expandedCollapsedGroups.size === 0 &&
+      expandedPartGroups.size === 0 &&
+      originalParts.size === 0
+    ) {
+      return "original";
+    }
+    const displayKey = effectiveContextDisplay
+      ? JSON.stringify([
+          effectiveContextDisplay.collapsed,
+          Object.keys(effectiveContextDisplay.parts).map((id) => [
+            id,
+            effectiveContextDisplay.parts[id].map((mark) => [mark.kind, mark.text?.length ?? 0]),
+          ]),
+          effectiveContextDisplay.notes.map((note) => [note.id, note.after]),
+        ])
+      : "original";
+    return [
+      showOriginalContext ? "1" : "0",
+      displayKey,
+      [...expandedCollapsedGroups].sort().join(","),
+      [...expandedPartGroups].sort().join(","),
+      [...originalParts].sort().join(","),
+    ].join("|");
+  }, [
+    effectiveContextDisplay,
+    expandedCollapsedGroups,
+    expandedPartGroups,
+    originalParts,
+    showOriginalContext,
+  ]);
+  const revealMessageForJump = React.useCallback(
+    (
+      messageId: string,
+      options?: { revealShortened?: boolean; revealCollapsedParts?: boolean },
+    ): boolean => {
+      const entry = selectedNodeMessages.find(({ message }) => message.id === messageId);
+      const plan = planContextDisplayReveal(projectedContextRows, effectiveContextDisplay, messageId, {
+        parts: entry?.message.parts,
+        revealShortened: options?.revealShortened,
+        revealCollapsedParts: options?.revealCollapsedParts,
+      });
+      let mutated = false;
+      if (plan.collapsedGroupKey && !expandedCollapsedGroups.has(plan.collapsedGroupKey)) {
+        mutated = true;
+        setExpandedCollapsedGroups((prev) => {
+          const next = new Set(prev);
+          next.add(plan.collapsedGroupKey!);
+          return next;
+        });
+      }
+      if (plan.collapsedPartKeys.some((key) => !expandedPartGroups.has(key))) {
+        mutated = true;
+        setExpandedPartGroups((prev) => {
+          const next = new Set(prev);
+          for (const key of plan.collapsedPartKeys) next.add(key);
+          return next;
+        });
+      }
+      if (plan.originalPartKeys.some((key) => !originalParts.has(key))) {
+        mutated = true;
+        setOriginalParts((prev) => {
+          const next = new Set(prev);
+          for (const key of plan.originalPartKeys) next.add(key);
+          return next;
+        });
+      }
+      return mutated;
+    },
+    [
+      effectiveContextDisplay,
+      expandedCollapsedGroups,
+      expandedPartGroups,
+      originalParts,
+      projectedContextRows,
+      selectedNodeMessages,
+    ],
+  );
+  const revealAndScrollToMessage = React.useCallback(
+    (
+      messageId: string,
+      scrollOptions?: Parameters<typeof scrollToConversationMessage>[1],
+      revealOptions?: { revealShortened?: boolean; revealCollapsedParts?: boolean },
+    ) => {
+      const mutated = revealMessageForJump(messageId, revealOptions);
+      if (mutated) {
+        contextScrollStateRef.current.skipNext = true;
+        contextScrollStateRef.current.pendingTrigger = null;
+        if (typeof window !== "undefined") {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              scrollToConversationMessage(messageId, scrollOptions);
+            });
+          });
+          return;
+        }
+      }
+      scrollToConversationMessage(messageId, scrollOptions);
+    },
+    [revealMessageForJump],
+  );
+  const handleRevealReplyNoteMessage = React.useCallback(
+    (messageId: string) => {
+      const mutated = revealMessageForJump(messageId);
+      if (mutated) {
+        contextScrollStateRef.current.skipNext = true;
+        contextScrollStateRef.current.pendingTrigger = null;
+      }
+      return mutated;
+    },
+    [revealMessageForJump],
+  );
 
   function openContextCompression() {
     if (isCliSession) {
@@ -3660,6 +4186,10 @@ function ConversationsPageInner() {
     setContextRecordsFor(null);
     setClearConfirmOpen(false);
     setWorkspaceDrawerOpen(false);
+    setShowOriginalContext(false);
+    setExpandedCollapsedGroups(EMPTY_STRING_SET);
+    setExpandedPartGroups(EMPTY_STRING_SET);
+    setOriginalParts(EMPTY_STRING_SET);
     clearTranslating();
   }, [activeId, clearTranslating]);
 
@@ -3680,11 +4210,11 @@ function ConversationsPageInner() {
       return;
     }
     if (hit.id !== current.id) setPreview({ ...jump, nodeId: node!.id, messageId: hit.id });
-    scrollToConversationMessage(current.id, {
+    revealAndScrollToMessage(current.id, {
       query: hit === current ? jump.query : undefined,
       matchOffset: hit === current ? jump.matchOffset : undefined,
     });
-  }, [activeId, detail, jump, t]);
+  }, [activeId, detail, jump, revealAndScrollToMessage, t]);
 
   // A finished translation lands via node updates; release the pending flag.
   React.useEffect(() => {
@@ -5714,6 +6244,18 @@ function ConversationsPageInner() {
                 onToolApproval={handleToolApproval}
                 onOpenContextUsage={detail && contextAvailable ? inspectReply : undefined}
                 ambientBackground={ambientBackground}
+                effectiveContextDisplay={effectiveContextDisplay}
+                contextPartDisplay={effectiveContextPartDisplay}
+                projectedContextRows={projectedContextRows}
+                contextDisplayTransitionKey={contextDisplayTransitionKey}
+                expandedCollapsedGroups={expandedCollapsedGroups}
+                onToggleCollapsedGroup={handleToggleCollapsedGroup}
+                expandedPartGroups={expandedPartGroups}
+                onToggleCollapsedPartGroup={handleToggleCollapsedPartGroup}
+                originalParts={originalParts}
+                onToggleOriginalPart={handleToggleOriginalPart}
+                onQuickJumpMessage={revealAndScrollToMessage}
+                contextScrollStateRef={contextScrollStateRef}
               />
             </ActiveCharacterContext.Provider>
         </div>
@@ -5906,7 +6448,15 @@ function ConversationsPageInner() {
           insertDraftRef={insertDraftRef}
           value={inputText}
           attachments={inputAttachments}
-          notes={!editingSession && mainKey ? <ReplyNotesChip draftKey={mainKey} messages={selectedNodeMessages} /> : undefined}
+          notes={
+            !editingSession && mainKey ? (
+              <ReplyNotesChip
+                draftKey={mainKey}
+                messages={selectedNodeMessages}
+                onRevealMessage={handleRevealReplyNoteMessage}
+              />
+            ) : undefined
+          }
           hasNotes={!editingSession && hasNotes}
           conversation={inputConversation}
           homeCliAgentId={homeCliAgent}
@@ -6019,13 +6569,14 @@ function ConversationsPageInner() {
               onCompress={canCompress || canCompact ? openContextCompression : undefined}
               onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
               onUsage={() => { setContextTarget(null); setContextUsageOpen(true); }}
+              contextDisplayToggle={contextDisplayToggle}
               onJump={id => {
                 if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
                   toast.info(t("context.otherVersion"));
                   return;
                 }
                 setContextTarget(null);
-                scrollToConversationMessage(id);
+                revealAndScrollToMessage(id);
               }}
             />
           </LazyBoundary>
@@ -6068,7 +6619,7 @@ function ConversationsPageInner() {
               isBusy={Boolean(detail.isGenerating) || compressRunning}
               onJumpToMessage={(_nodeId, messageId) => {
                 setContextTarget(null);
-                scrollToConversationMessage(messageId);
+                revealAndScrollToMessage(messageId);
               }}
             />
           </LazyBoundary>
@@ -6630,6 +7181,7 @@ function ConversationsPageInner() {
       <WorkContactContext.Provider value={work}>
       <BackgroundTasksContext.Provider value={backgroundTasks}>
       <OpenWorkingCopyContext.Provider value={openWorkingCopy}>
+      <ContextDisplayToggleContext.Provider value={contextDisplayToggle}>
       <CompanionFrame
         progress={canWork ? <WorkProgress work={work} /> : null}
         controller={companion}
@@ -6638,6 +7190,7 @@ function ConversationsPageInner() {
       >
         {chatContent}
       </CompanionFrame>
+      </ContextDisplayToggleContext.Provider>
       </OpenWorkingCopyContext.Provider>
       </BackgroundTasksContext.Provider>
       </WorkContactContext.Provider>

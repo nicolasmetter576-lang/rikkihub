@@ -121,7 +121,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">JavaScript-Code mit der QuickJS-Engine für Berechnungen und Skripte ausführen</string>
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScript-Engine</string>
   <string name="assistant_page_local_tools_manage_context_title">Kontext ordnen</string>
-  <string name="assistant_page_local_tools_manage_context_desc">Der Assistent kann kürzen, was ihm künftig gesendet wird. Der Chatverlauf bleibt unverändert, das Original lässt sich in der Kontextübersicht wiederherstellen. Umschalten während eines Chats baut den Prompt-Cache einmal neu auf.</string>
+  <string name="assistant_page_local_tools_manage_context_desc">Der Assistent kann kürzen, was ihm künftig gesendet wird. Die Originalnachrichten werden nicht verändert, und das Original lässt sich in der Kontextübersicht wiederherstellen. Umschalten während eines Chats baut den Prompt-Cache einmal neu auf.</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">Chat folgt der Bearbeitung</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">Blendet ausgelassene Nachrichten im Chat aus, zeigt gekürzte Texte und Notizen des Assistenten. Das Original lässt sich jederzeit aufklappen. Ausgeschaltet bleibt der Chat unverändert.</string>
   <string name="assistant_page_local_tools_screen_time_desc">Erlaube der KI, deine App-Nutzungszeit zu lesen</string>
   <string name="assistant_page_local_tools_screen_time_permission_required">Bitte erteile in den Einstellungen die Berechtigung für den Nutzungszugriff, um die Bildschirmzeit nutzen zu können</string>
   <string name="assistant_page_local_tools_screen_time_title">Bildschirmzeit</string>
@@ -659,6 +661,48 @@
   <string name="chat_message_tool_context_tokens">Etwa %1$s → %2$s Token. Nur für spätere Anfragen.</string>
   <string name="chat_message_tool_context_reason">Der Kontext ist unverändert. Grund: %1$s</string>
   <string name="chat_message_tool_context_open">Arbeitskopie ansehen</string>
+  <string name="chat_message_tool_context_tokens_follow">Etwa %1$s → %2$s Token</string>
+  <string name="chat_context_show_original">Original zeigen</string>
+  <string name="chat_context_show_organized">Geordnet zeigen</string>
+  <string name="chat_context_note_title">Notiz des Assistenten</string>
+  <string name="chat_context_shortened_view_original">Gekürzt · Original</string>
+  <string name="chat_context_original_view_shortened">Original · Gekürzt</string>
+  <string name="chat_context_collapsed_part">Eingeklappt</string>
+  <string name="chat_context_collapse_part">Einklappen</string>
+  <string name="chat_context_collapsed_part_a11y">Eingeklappter Inhalt, zum Aufklappen tippen</string>
+  <string name="chat_context_expanded_part_a11y">Aufgeklappter Inhalt, zum Einklappen tippen</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="one">%1$d Nachricht eingeklappt</item>
+    <item quantity="other">%1$d Nachrichten eingeklappt</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="one">%1$d Nachricht einklappen</item>
+    <item quantity="other">%1$d Nachrichten einklappen</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="one">%1$d Nachricht eingeklappt, zum Aufklappen tippen</item>
+    <item quantity="other">%1$d Nachrichten eingeklappt, zum Aufklappen tippen</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="one">%1$d Nachricht aufgeklappt, zum Einklappen tippen</item>
+    <item quantity="other">%1$d Nachrichten aufgeklappt, zum Einklappen tippen</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="one">%1$d Schritt eingeklappt</item>
+    <item quantity="other">%1$d Schritte eingeklappt</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="one">%1$d Schritt einklappen</item>
+    <item quantity="other">%1$d Schritte einklappen</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="one">%1$d Schritt eingeklappt, zum Aufklappen tippen</item>
+    <item quantity="other">%1$d Schritte eingeklappt, zum Aufklappen tippen</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="one">%1$d Schritt aufgeklappt, zum Einklappen tippen</item>
+    <item quantity="other">%1$d Schritte aufgeklappt, zum Einklappen tippen</item>
+  </plurals>
   <string name="chat_message_tool_list_memory">Erinnerungen aufgelistet</string>
   <string name="chat_message_tool_read_memory">Erinnerung gelesen</string>
   <string name="chat_message_tool_recent_chats">Letzte Chats anzeigen</string>
@@ -5351,6 +5395,7 @@
   <string name="freehand_memory_original">Der ursprüngliche Chat wird gesendet</string>
   <string name="freehand_memory_counts">Ausgelassen: %1$d · Neu: %2$d · Bilder: %3$d</string>
   <string name="freehand_memory_scope">Vom Modell nur fürs weitere Senden bearbeitet. Chat und Dateien bleiben unverändert.</string>
+  <string name="freehand_memory_scope_following">Vom Modell fürs weitere Senden bearbeitet, und der Chat folgt dieser Ansicht. Originalnachrichten und Dateien bleiben unverändert.</string>
   <string name="freehand_memory_undo">Letzte Änderung rückgängig</string>
   <string name="freehand_memory_restore">Wieder Originaltext verwenden</string>
   <string name="freehand_command_pending">Wartet auf Bestätigung</string>
@@ -5372,6 +5417,8 @@
   <string name="freehand_context_busy">Schließe die aktuelle Antwort und ausstehende Freigaben ab, bevor du den Kontext änderst.</string>
   <string name="freehand_memory_no_undo">Keine frühere Fassung zum Wiederherstellen. Beim Wechsel zum Original bleiben die Dateien unverändert.</string>
   <string name="freehand_memory_pending">Ab nächstem Senden</string>
+  <string name="freehand_memory_retained">Eingeklappte Ansicht behalten</string>
+  <string name="freehand_memory_retained_scope">Die Bearbeitung vor dem Komprimieren wird nicht mehr gesendet, aber der Chat behält die eingeklappte Ansicht. Tippe auf „Wieder Originaltext verwenden“, um wieder alles aufzuklappen.</string>
   <string name="workspace_codemode_short_off">Aus</string>
   <string name="workspace_codemode_short_hybrid">Hybrid</string>
   <string name="workspace_codemode_short_only">Skript</string>

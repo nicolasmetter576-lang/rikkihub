@@ -71,6 +71,7 @@ import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.data.cli.CliRemoteWorkspaceUnsupportedException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.NodeFavoriteTarget
 import me.rerere.rikkihub.data.model.effectivePrimaryWorkspaceId
@@ -200,7 +201,10 @@ fun Route.conversationRoutes(
             workspaceTarget = view.workspaceTarget(settings),
             historyStatus = status,
             canRetryFork = canRetry,
-        ).copy(replyMessageId = if (generating) chatService.getReplyMessageIdFlow(chat.id).value?.toString() else null)
+        ).copy(
+            replyMessageId = if (generating) chatService.getReplyMessageIdFlow(chat.id).value?.toString() else null,
+            contextDisplay = chatService.contextDisplaySnapshot(chat, settings).takeUnless { it.isEmpty },
+        )
         respond(HttpStatusCode.OK, displayProjector?.project(dto, view) ?: dto)
     }
 
@@ -1966,7 +1970,8 @@ fun Route.conversationRoutes(
                         val history = combine(
                             chatService.getAttachedSendFlow(uuid).map { it?.holdReason }.distinctUntilChanged(),
                             ContextJournal.changes.map { ContextJournal.policy(uuid) }.distinctUntilChanged(),
-                        ) { hold, policy -> hold to policy }
+                            chatService.getContextDisplayFlow(uuid),
+                        ) { hold, policy, display -> Triple(hold, policy, display) }
                         val conversationEvents = combine(
                             chatService.getConversationFlow(uuid),
                             chatService
@@ -1976,12 +1981,12 @@ fun Route.conversationRoutes(
                             chatService.getReplyMessageIdFlow(uuid),
                             settingsStore.settingsFlow,
                             history,
-                        ) { conversation, isGenerating, replyId, settings, (holdReason, policy) ->
+                        ) { conversation, isGenerating, replyId, settings, (holdReason, policy, display) ->
                             val view = chatService.workspaceView(conversation, settings)
                             val (status, canRetry) = historyState(view, holdReason)
                             ConversationStreamPayload.Conversation(
                                 view, isGenerating, replyId?.takeIf { isGenerating }?.toString(),
-                                view.workspaceTarget(settings), status, policy, canRetry,
+                                view.workspaceTarget(settings), status, policy, canRetry, display.takeUnless { it.isEmpty },
                             )
                         }
 
@@ -2166,6 +2171,7 @@ internal sealed interface ConversationStreamPayload {
         val historyStatus: String? = null,
         val policy: ContextPolicy = ContextJournal.policy(conversation.id),
         val canRetryFork: Boolean = false,
+        val contextDisplay: ContextDisplay? = null,
     ) : ConversationStreamPayload
 
     data object FlushPendingConversation : ConversationStreamPayload
@@ -2205,6 +2211,7 @@ internal suspend fun emitConversationStream(
     var workspaceTarget: WorkspaceTarget? = null
     var historyStatus: String? = null
     var canRetryFork = false
+    var contextDisplay: ContextDisplay? = null
     var policy = ContextJournal.policy(uuid)
     var pathStamp: String? = null
     var replyPathKey = ""
@@ -2234,7 +2241,7 @@ internal suspend fun emitConversationStream(
             historyStatus = historyStatus,
             forkPrefixes = prefixes,
             canRetryFork = canRetryFork,
-        ).copy(replyMessageId = replyMessageId)
+        ).copy(replyMessageId = replyMessageId, contextDisplay = contextDisplay)
         pathStamp = dto.pathStamp
         replyPathKey = dto.replyPathKey
         val json = JsonInstant.encodeToString(
@@ -2284,10 +2291,11 @@ internal suspend fun emitConversationStream(
         val isGenerating = payload.isGenerating
         val replyChanged = replyMessageId != payload.replyMessageId
         replyMessageId = payload.replyMessageId
-        val targetChanged = workspaceTarget != payload.workspaceTarget ||
+        val targetChanged = workspaceTarget != payload.workspaceTarget || contextDisplay != payload.contextDisplay ||
             historyStatus != payload.historyStatus || policy != payload.policy || canRetryFork != payload.canRetryFork
         policy = payload.policy
         canRetryFork = payload.canRetryFork
+        contextDisplay = payload.contextDisplay
         workspaceTarget = payload.workspaceTarget
         historyStatus = payload.historyStatus
         val emitted = emittedConversation
@@ -2403,6 +2411,7 @@ internal suspend fun emitConversationStream(
                         payload.historyStatus != historyStatus ||
                         payload.policy != policy ||
                         payload.canRetryFork != canRetryFork ||
+                        payload.contextDisplay != contextDisplay ||
                         !payload.isGenerating ||
                         payload.conversation.messageNodes.size != baseline.messageNodes.size ||
                         !baseline.sameMetadataAs(payload.conversation) ||

@@ -28,6 +28,7 @@ import me.rerere.rikkihub.data.assistive.AssistivePostAction
 import me.rerere.rikkihub.data.board.StewardLetters
 import me.rerere.rikkihub.data.model.ChatWorkspaceSelection
 import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.MutationConflictException
@@ -133,6 +134,11 @@ class ConversationSession(
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
+    internal val contextDisplay = MutableStateFlow(ContextDisplay())
+    /** 打开对话后已经算过一次。此后一轮没结束就不再变。 */
+    @Volatile internal var contextDisplayReady = false
+    internal val contextDisplayUpdates = MutableStateFlow(0L)
+    internal var contextDisplayJob: Job? = null
     @Volatile internal var replyPlan: ReplyPlan? = null
     @Volatile internal var savingReply: Uuid? = null
     @Volatile internal var appliedWorkspaceBinding: String? = null
@@ -965,6 +971,7 @@ class ConversationSession(
         messageQueue.cancelWait()
         commandAction?.cancel()
         cleanedUp = true
+        contextDisplayJob?.cancel()
         pendingCodexRegenerate = null
         activeRegenerateTurn?.let { bound ->
             activeRegenerateTurn = null

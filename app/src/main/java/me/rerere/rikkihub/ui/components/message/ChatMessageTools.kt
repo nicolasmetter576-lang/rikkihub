@@ -187,6 +187,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     messageId: Uuid? = null,
     partIndex: Int = -1,
     onInsertDraft: ((String) -> Boolean)? = null,
+    outputOverride: String? = null,
 ) {
     val settings = LocalSettings.current
     val toolId = resolveBuiltinToolId(tool.toolName, settings.toolOverrides)
@@ -212,6 +213,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     }
     var showResult by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
+    var showOriginalOutput by remember(messageId, partIndex, outputOverride) { mutableStateOf(false) }
+    val showingShortenedOutput = outputOverride != null && !showOriginalOutput
     // 文本样式下工具摘要默认收起，卡片样式保持默认展开
     var expanded by remember(style) { mutableStateOf(style == ChainOfThoughtStyle.CARD) }
     val context = remember(tool, tool.metadata, loading, memoryId, outputJson, onToolApproval, workspaceCwd, conversationId) {
@@ -271,7 +274,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val commandResult = receipt != null && result?.str("kind") == "command"
     val commandOutput = commandResult && result?.get("verified") == JsonPrimitive(true)
     val fileCoverage = receipt != null && result?.str("kind") in setOf("read", "write")
-    val hasExtraContent = (!suppressAcpRendererSummary && renderer.hasSummary(context)) ||
+    val hasExtraContent = outputOverride != null || (!suppressAcpRendererSummary && renderer.hasSummary(context)) ||
         review != null || contact?.text != null || contact?.error != null ||
         isDenied || images.isNotEmpty() || commandOutput
     val failed = isDenied ||
@@ -279,9 +282,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         AcpParts.status(tool) == "failed" ||
         contact?.error != null ||
         isToolOutputFailed(outputJson)
-    // 文本样式下普通摘要收起，但待审批、被拒绝、有图片输出、协作同步等待或未知命令提示须保持可见
+    // 文本样式下普通摘要收起，但待审批、被拒绝、有图片输出、协作同步等待、未知命令或已精简输出须保持可见
     val alwaysShowContent = isPending || isDenied || images.isNotEmpty() || waiting ||
-        command == R.string.freehand_command_unknown
+        command == R.string.freehand_command_unknown || outputOverride != null
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
@@ -380,69 +383,94 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         content = if (hasExtraContent) {
             {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (nonCommandReview != null) {
-                        ToolReviewMetaBlock(review = nonCommandReview, isPending = isPending)
-                        val rendererShowsDiff = renderer === EditFileToolUI ||
-                            (renderer === AcpToolUI && effectiveAcpDiff != null)
-                        if (nonCommandReview.diff != null && !rendererShowsDiff) {
-                            ToolReviewDiffBlock(diff = nonCommandReview.diff, excerpt = nonCommandReview.excerpt, maxLines = 10)
-                        } else if (isPending && nonCommandReview.operation == "edit" &&
-                            nonCommandReview.diff == null && effectiveAcpDiff == null
-                        ) {
-                            Text(
-                                text = stringResource(R.string.agy_approval_edit_unlocated),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    if (contact == null) {
-                        if (!suppressAcpRendererSummary) renderer.Summary(context)
-                    } else ContactSummary(contact, conversationId, detail = false) { selectedWork = it }
-                    if (commandOutput) {
-                        TextButton(onClick = { showResult = true }) {
-                            Text(stringResource(if (result?.str("preview") == "ends") R.string.tool_result_ends
-                                else R.string.tool_result_output))
-                        }
-                    }
-                    if (reviewProvidesPendingActions && onToolApproval != null) {
-                        ToolReviewApprovalButtons(
-                            onDeny = { showDenyDialog = true },
-                            onApprove = { onToolApproval(true, "") },
-                        )
-                    }
-                    if (review != null) {
-                        ToolReviewChangeSection(
-                            tool = tool,
-                            review = review,
-                            controller = changeController,
-                            full = false,
-                        )
-                    }
-                    if (images.isNotEmpty()) {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.wrapContentWidth(),
-                        ) {
-                            items(images) { image ->
-                                ZoomableAsyncImage(
-                                    model = image.url,
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .height(64.dp)
-                                        .wrapContentWidth(),
+                    if (showingShortenedOutput) {
+                        val shortened = outputOverride.orEmpty()
+                        if (shortened.isNotBlank()) {
+                            SelectionContainer {
+                                Text(
+                                    text = rememberLongLineText(shortened),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 10,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                    }
-                    if (isDenied && command == null) {
-                        val reason = (tool.approvalState as ToolApprovalState.Denied).reason
-                        Text(
-                            text = stringResource(R.string.chat_message_tool_denied) +
-                                if (reason.isNotBlank()) ": $reason" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                        me.rerere.rikkihub.ui.pages.chat.ContextShortenedTag(
+                            showingOriginal = false,
+                            onToggle = { showOriginalOutput = true },
                         )
+                    } else {
+                        if (nonCommandReview != null) {
+                            ToolReviewMetaBlock(review = nonCommandReview, isPending = isPending)
+                            val rendererShowsDiff = renderer === EditFileToolUI ||
+                                (renderer === AcpToolUI && effectiveAcpDiff != null)
+                            if (nonCommandReview.diff != null && !rendererShowsDiff) {
+                                ToolReviewDiffBlock(diff = nonCommandReview.diff, excerpt = nonCommandReview.excerpt, maxLines = 10)
+                            } else if (isPending && nonCommandReview.operation == "edit" &&
+                                nonCommandReview.diff == null && effectiveAcpDiff == null
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.agy_approval_edit_unlocated),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (contact == null) {
+                            if (!suppressAcpRendererSummary) renderer.Summary(context)
+                        } else ContactSummary(contact, conversationId, detail = false) { selectedWork = it }
+                        if (commandOutput) {
+                            TextButton(onClick = { showResult = true }) {
+                                Text(stringResource(if (result?.str("preview") == "ends") R.string.tool_result_ends
+                                    else R.string.tool_result_output))
+                            }
+                        }
+                        if (reviewProvidesPendingActions && onToolApproval != null) {
+                            ToolReviewApprovalButtons(
+                                onDeny = { showDenyDialog = true },
+                                onApprove = { onToolApproval(true, "") },
+                            )
+                        }
+                        if (review != null) {
+                            ToolReviewChangeSection(
+                                tool = tool,
+                                review = review,
+                                controller = changeController,
+                                full = false,
+                            )
+                        }
+                        if (images.isNotEmpty()) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.wrapContentWidth(),
+                            ) {
+                                items(images) { image ->
+                                    ZoomableAsyncImage(
+                                        model = image.url,
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .height(64.dp)
+                                            .wrapContentWidth(),
+                                    )
+                                }
+                            }
+                        }
+                        if (isDenied && command == null) {
+                            val reason = (tool.approvalState as ToolApprovalState.Denied).reason
+                            Text(
+                                text = stringResource(R.string.chat_message_tool_denied) +
+                                    if (reason.isNotBlank()) ": $reason" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        if (outputOverride != null) {
+                            me.rerere.rikkihub.ui.pages.chat.ContextShortenedTag(
+                                showingOriginal = true,
+                                onToggle = { showOriginalOutput = false },
+                            )
+                        }
                     }
                 }
             }

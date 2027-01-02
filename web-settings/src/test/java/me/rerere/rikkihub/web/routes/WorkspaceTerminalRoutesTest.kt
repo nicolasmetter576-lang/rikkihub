@@ -14,7 +14,12 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import io.ktor.server.websocket.WebSockets
+import io.ktor.util.AttributeKey
 import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.WebSocketExtension
+import io.ktor.websocket.WebSocketExtensionFactory
+import io.ktor.websocket.WebSocketExtensionHeader
 import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.send
@@ -27,6 +32,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -56,9 +62,11 @@ import org.junit.rules.Timeout
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 
@@ -92,8 +100,16 @@ class WorkspaceTerminalRoutesTest(private val target: TerminalRoute) {
     private lateinit var settings: SettingsStore
     private lateinit var manager: WebWorkspaceTerminalManager
 
-    /** [read] parks its thread like the native PTY: only the command ending or [close] releases it. */
-    private class BlockingPty : WorkspacePty {
+    /**
+     * [read] parks its thread like the native PTY: only the command ending or [close] releases it.
+     * With [blockWrites], [write] parks too, like a foreground program that never reads its input.
+     */
+    private class BlockingPty(
+        blockWrites: Boolean = false,
+        private val closeReleasesWrite: Boolean = true,
+    ) : WorkspacePty {
+        val writeGate = CountDownLatch(if (blockWrites) 1 else 0)
+        val writeEntered = CompletableDeferred<Unit>()
         private val output = LinkedBlockingQueue<ByteArray>()
         private val exit = CompletableDeferred<Int>()
         val readEntered = CompletableDeferred<Unit>()
@@ -112,7 +128,11 @@ class WorkspaceTerminalRoutesTest(private val target: TerminalRoute) {
 
         override val exitCode: Int? get() = if (exit.isCompleted) 0 else null
 
-        override suspend fun write(bytes: ByteArray) = input.send(bytes.decodeToString())
+        override suspend fun write(bytes: ByteArray) {
+            writeEntered.complete(Unit)
+            withContext(Dispatchers.IO) { writeGate.await() }
+            input.send(bytes.decodeToString())
+        }
 
         override fun available(): Int = 0
 
@@ -142,6 +162,7 @@ class WorkspaceTerminalRoutesTest(private val target: TerminalRoute) {
         /** Like the native PTY, unread output is gone once it is closed. */
         override fun close() {
             output.clear()
+            if (closeReleasesWrite) writeGate.countDown()
             exitCommand()
         }
     }
@@ -185,8 +206,8 @@ class WorkspaceTerminalRoutesTest(private val target: TerminalRoute) {
             .get(manager) as T
 
     /** The shared host can only be opened through native code, so sessions go straight into the manager. */
-    private fun openTerminal(owner: TerminalRoute = target): Terminal {
-        val pty = BlockingPty().also { ptys += it }
+    private fun openTerminal(owner: TerminalRoute = target, pty: BlockingPty = BlockingPty()): Terminal {
+        ptys += pty
         val live = WebWorkspaceTerminalManager.LiveSession(
             id = UUID.randomUUID().toString(),
             workspaceId = owner.ownerId,
@@ -351,6 +372,80 @@ class WorkspaceTerminalRoutesTest(private val target: TerminalRoute) {
             server.stop(0, 500)
         }
     }
+
+    /** Fails every terminal output frame, as a send on a lost connection does. */
+    private class FailingOutput : WebSocketExtension<Unit> {
+        companion object : WebSocketExtensionFactory<Unit, FailingOutput> {
+            override val key = AttributeKey<FailingOutput>("failing-output")
+            override val rsv1 = false
+            override val rsv2 = false
+            override val rsv3 = false
+            override fun install(config: Unit.() -> Unit) = FailingOutput()
+        }
+
+        override val factory = Companion
+        override val protocols = listOf(WebSocketExtensionHeader("failing-output", emptyList()))
+        override fun clientNegotiation(negotiatedProtocols: List<WebSocketExtensionHeader>) = true
+        override fun serverNegotiation(requestedProtocols: List<WebSocketExtensionHeader>) = protocols
+        override fun processIncomingFrame(frame: Frame) = frame
+        override fun processOutgoingFrame(frame: Frame): Frame =
+            if (frame is Frame.Binary) throw IOException("connection lost") else frame
+    }
+
+    private fun Socket.sendFrame(opcode: Int, payload: ByteArray) = getOutputStream().write(
+        byteArrayOf((0x80 or opcode).toByte(), (0x80 or payload.size).toByte(), 0, 0, 0, 0) + payload,
+    )
+
+    /** Leaves [pty] blocked in a write, runs [end], and expects the session to go while the socket stays open. */
+    private fun blockedWriteTest(
+        pty: BlockingPty = BlockingPty(blockWrites = true),
+        webSockets: WebSockets.WebSocketOptions.() -> Unit = {},
+        end: (Socket) -> Unit,
+    ) = runBlocking<Unit> {
+        val terminal = openTerminal(pty = pty)
+        val server = embeddedServer(Netty, port = 0, host = "127.0.0.1") {
+            install(WebSockets, webSockets)
+            terminalApi()
+        }.start(wait = false)
+        try {
+            val port = server.engine.resolvedConnectors().single().port
+            Socket("127.0.0.1", port).use { socket ->
+                socket.upgrade(terminal)
+                socket.sendFrame(opcode = 0x2, payload = "pasted".toByteArray())
+                waitFor("the blocked write") { pty.writeEntered.await() }
+                end(socket)
+                assertReleased(terminal)
+            }
+        } finally {
+            pty.writeGate.countDown()
+            pty.close()
+            server.stop(0, 500)
+        }
+    }
+
+    private fun Socket.sendClose() = sendFrame(opcode = 0x8, payload = byteArrayOf(0x03, 0xE8.toByte()))
+
+    @Test
+    fun `failed send releases a terminal blocked in write`() {
+        val pty = BlockingPty(blockWrites = true)
+        blockedWriteTest(pty, webSockets = { extensions { install(FailingOutput) } }) { pty.print("echo") }
+    }
+
+    @Test
+    fun `peer that stops answering pings releases a terminal blocked in write`() = blockedWriteTest(
+        webSockets = {
+            pingPeriodMillis = 200
+            timeoutMillis = 200
+        },
+    ) {}
+
+    @Test
+    fun `client closing first releases a terminal blocked in write`() = blockedWriteTest { it.sendClose() }
+
+    @Test
+    fun `write that outlives the close does not keep the session`() = blockedWriteTest(
+        BlockingPty(blockWrites = true, closeReleasesWrite = false),
+    ) { it.sendClose() }
 
     private fun Socket.upgrade(terminal: Terminal) {
         soTimeout = 10_000

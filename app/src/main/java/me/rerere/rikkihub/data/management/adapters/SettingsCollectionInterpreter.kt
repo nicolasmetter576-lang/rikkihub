@@ -26,7 +26,7 @@ object SettingsCollectionInterpreter {
     val assistantFields = setOf("name", "enabled", "avatar", "useAssistantAvatar", "tags",
         "messageTemplate", "presetMessages", "temperature", "topP", "topK", "frequencyPenalty", "presencePenalty",
         "repetitionPenalty", "minP", "topA", "seed", "maxTokens", "reasoningLevel",
-        "contextMessageLimit", "streamOutput", "chatModelId", "workspaceId", "localTools",
+        "contextMessageLimit", "streamOutput", "chatModelId", "workspaceId", "localTools", "followContextEdits",
         "mcpServers", "enabledSkills", "modeInjectionIds", "lorebookIds", "diceIds", "quickMessageIds",
         "enableMemory", "useGlobalMemory", "autoConsolidateMemory", "enableRecentChatsReference", "enableWebSearch",
         "background", "backgroundOpacity", "useGradientBackground", "enableTimeReminder",

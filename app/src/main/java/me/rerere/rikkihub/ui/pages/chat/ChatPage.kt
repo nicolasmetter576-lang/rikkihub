@@ -137,7 +137,10 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalHomeTwoPaneDetail
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
+import me.rerere.rikkihub.ui.components.message.tools.ContextDisplayToggle
+import me.rerere.rikkihub.ui.components.message.tools.LocalContextDisplayToggle
 import me.rerere.rikkihub.ui.components.message.tools.LocalOpenWorkingCopy
 import me.rerere.rikkihub.ui.components.message.LocalTavernViewEnabled
 import me.rerere.rikkihub.data.ai.tavern.linkedTavernSources
@@ -390,11 +393,33 @@ internal class ChatRows(
     initial: Conversation,
     initialLoadingJob: Job? = null,
     initialReplyMessageId: Uuid? = null,
+    initialContextDisplay: ContextDisplay = ContextDisplay(),
 ) {
     @Volatile
     private var latestFull: Conversation = initial
 
     private var prevHistoryCount: Int = 0
+
+    var contextDisplay: ContextDisplay by mutableStateOf(initialContextDisplay)
+        private set
+
+    var showOriginalContext: Boolean by mutableStateOf(false)
+        private set
+
+    var expandedCollapsedGroups: Set<Uuid> by mutableStateOf(emptySet())
+        private set
+
+    var expandedOriginalPartsByMsg: Map<Uuid, Set<Int>> by mutableStateOf(emptyMap())
+        private set
+
+    var expandedCollapsedRunsByMsg: Map<Uuid, Set<Int>> by mutableStateOf(emptyMap())
+        private set
+
+    var displayProjection: ChatDisplayProjection? by mutableStateOf(null)
+        private set
+
+    val effectiveContextDisplay: ContextDisplay
+        get() = if (showOriginalContext) ContextDisplay() else contextDisplay
 
     var header: Conversation by mutableStateOf(projectChatHeader(initial))
         private set
@@ -488,6 +513,275 @@ internal class ChatRows(
             ArrayList<MessageNode>(visibleHistory.size + 1).apply {
                 addAll(visibleHistory)
                 add(currentLive.state.value)
+            }
+        }
+    }
+
+    fun totalRowCount(): Int {
+        val proj = displayProjection
+        if (proj != null) return proj.totalRowCount
+        val currentLive = liveRow
+        return visibleHistory.size + if (currentLive != null && !currentLive.isNotice) 1 else 0
+    }
+
+    fun lastMessageRowIndex(): Int {
+        val proj = displayProjection
+        if (proj != null) return proj.lastMessageRowIndex
+        return totalRowCount() - 1
+    }
+
+    data class ResolvedRowTarget(val rowIndex: Int, val isCollapsedHeader: Boolean)
+
+    fun nodeAtRowIndex(rowIndex: Int): MessageNode? {
+        val proj = displayProjection
+        if (proj != null) {
+            return proj.nodeAtRowIndex(rowIndex, liveRow?.takeUnless { it.isNotice }?.state?.value)
+        }
+        return structuralVisibleNodes.getOrNull(rowIndex)
+    }
+
+    fun anchorForSave(rowIndex: Int, expectedKey: Any?): Pair<MessageNode, Boolean>? {
+        if (expectedKey == null) return null
+        val proj = displayProjection
+        if (proj != null) {
+            return proj.anchorNodeForRow(rowIndex, expectedKey, liveRow?.takeUnless { it.isNotice }?.state?.value)
+        }
+        return structuralVisibleNodes.getOrNull(rowIndex)
+            ?.takeIf { it.id == expectedKey }
+            ?.let { it to true }
+    }
+
+    fun sampleNodeAtRow(rowIndex: Int): MessageNode? {
+        val proj = displayProjection
+        if (proj != null) {
+            return proj.sampleNodeAtRow(rowIndex, liveRow?.takeUnless { it.isNotice }?.state?.value)
+        }
+        return structuralVisibleNodes.getOrNull(rowIndex)
+    }
+
+    fun rowIndexOfNode(nodeId: Uuid): Int {
+        val proj = displayProjection
+        if (proj != null) return proj.rowIndexByNodeId[nodeId] ?: -1
+        return structuralVisibleNodes.indexOfFirst { it.id == nodeId }
+    }
+
+    fun rowIndexOfMessage(messageId: Uuid): Int {
+        val proj = displayProjection
+        if (proj != null) return proj.rowIndexByMessageId[messageId] ?: -1
+        return structuralVisibleNodes.indexOfFirst { it.currentMessage.id == messageId }
+    }
+
+    fun resolveNodeRow(nodeId: Uuid, fallbackIndex: Int = -1): ResolvedRowTarget {
+        val proj = displayProjection
+        if (proj != null) {
+            val rowIdx = proj.rowIndexByNodeId[nodeId] ?: fallbackIndex
+            val isCollapsed = rowIdx >= 0 && proj.historyRows.getOrNull(rowIdx) is ChatDisplayRow.CollapsedGroupHeader
+            return ResolvedRowTarget(rowIdx, isCollapsed)
+        }
+        val idx = structuralVisibleNodes.indexOfFirst { it.id == nodeId }
+        return ResolvedRowTarget(if (idx >= 0) idx else fallbackIndex, false)
+    }
+
+    fun resolveNodeRow(nodes: List<MessageNode>, nodeIndex: Int): ResolvedRowTarget {
+        val nodeId = nodes.getOrNull(nodeIndex)?.id ?: return ResolvedRowTarget(nodeIndex, false)
+        return resolveNodeRow(nodeId, fallbackIndex = nodeIndex)
+    }
+
+    private fun buildProjectionFor(
+        nodes: List<MessageNode>,
+        historyCount: Int,
+        activeLive: LiveRow?,
+        display: ContextDisplay,
+        expandedGroups: Set<Uuid>,
+    ): ChatDisplayProjection? {
+        if (display.isEmpty) return null
+        val live = activeLive?.takeUnless { it.isNotice }
+        return buildChatDisplayProjection(
+            allNodes = nodes,
+            historyCount = historyCount,
+            display = display,
+            expandedGroups = expandedGroups,
+            liveNode = live?.state?.value,
+            liveOriginalIndex = if (live != null) nodes.lastIndex else -1,
+        )
+    }
+
+    fun toggleCollapsedGroup(anchorNodeId: Uuid) {
+        val nextExpanded = if (anchorNodeId in expandedCollapsedGroups) {
+            expandedCollapsedGroups - anchorNodeId
+        } else {
+            expandedCollapsedGroups + anchorNodeId
+        }
+        val nodes = latestFull.messageNodes
+        val nextProj = buildProjectionFor(nodes, prevHistoryCount, liveRow, effectiveContextDisplay, nextExpanded)
+        val nextVisibleMap = nextProj?.rowIndexByOriginalIndex ?: computeVisibleIndexMap(nodes)
+        Snapshot.withMutableSnapshot {
+            expandedCollapsedGroups = nextExpanded
+            displayProjection = nextProj
+            if (visibleIndexByOriginalIndex != nextVisibleMap) visibleIndexByOriginalIndex = nextVisibleMap
+        }
+    }
+
+    fun toggleOriginalPart(messageId: Uuid, partIndex: Int) {
+        val current = expandedOriginalPartsByMsg[messageId].orEmpty()
+        val next = if (partIndex in current) current - partIndex else current + partIndex
+        expandedOriginalPartsByMsg = if (next.isEmpty()) {
+            expandedOriginalPartsByMsg - messageId
+        } else {
+            expandedOriginalPartsByMsg + (messageId to next)
+        }
+    }
+
+    fun toggleCollapsedPartRun(messageId: Uuid, firstPartIndex: Int) {
+        val current = expandedCollapsedRunsByMsg[messageId].orEmpty()
+        val next = if (firstPartIndex in current) current - firstPartIndex else current + firstPartIndex
+        expandedCollapsedRunsByMsg = if (next.isEmpty()) {
+            expandedCollapsedRunsByMsg - messageId
+        } else {
+            expandedCollapsedRunsByMsg + (messageId to next)
+        }
+    }
+
+    /**
+     * 搜索命中、目录、引用跳转目标落在收起处或已精简正文里时，自动展开/切回原文，并返回目标屏幕行下标。
+     */
+    fun revealForJump(
+        nodeId: Uuid? = null,
+        messageId: Uuid? = null,
+        partIndex: Int? = null,
+        revealAllParts: Boolean = false,
+    ): Int {
+        val proj = displayProjection
+        if (proj == null) {
+            val visible = currentVisibleNodes()
+            if (nodeId != null) {
+                val byNode = visible.indexOfFirst { it.id == nodeId }
+                if (byNode >= 0) return byNode
+            }
+            if (messageId != null) {
+                return visible.indexOfFirst { it.currentMessage.id == messageId }
+            }
+            return -1
+        }
+
+        val groupAnchor = nodeId?.let { proj.collapsedGroupByNodeId[it] }
+            ?: messageId?.let { proj.collapsedGroupByMessageId[it] }
+        var nextExpandedGroups = expandedCollapsedGroups
+        var nextProj = proj
+        var changedProjection = false
+        if (groupAnchor != null && groupAnchor !in nextExpandedGroups) {
+            nextExpandedGroups = nextExpandedGroups + groupAnchor
+            val nodes = latestFull.messageNodes
+            nextProj = buildProjectionFor(nodes, prevHistoryCount, liveRow, effectiveContextDisplay, nextExpandedGroups) ?: proj
+            changedProjection = true
+        }
+
+        val targetNode = latestFull.messageNodes.firstOrNull { n ->
+            (nodeId != null && n.id == nodeId) || (messageId != null && n.currentMessage.id == messageId)
+        }
+        var nextOrigParts = expandedOriginalPartsByMsg
+        var nextCollapsedRuns = expandedCollapsedRunsByMsg
+        var changedParts = false
+        if (targetNode != null) {
+            val msg = targetNode.currentMessage
+            val marks = effectiveContextDisplay.parts[msg.id.toString()]
+            if (marks != null) {
+                val decision = resolvePartRevealForJump(
+                    parts = msg.parts,
+                    partMarks = marks,
+                    targetPartIndex = partIndex,
+                    revealAll = revealAllParts,
+                )
+                if (decision.originalTextParts.isNotEmpty()) {
+                    val merged = nextOrigParts[msg.id].orEmpty() + decision.originalTextParts
+                    if (merged != nextOrigParts[msg.id]) {
+                        nextOrigParts = nextOrigParts + (msg.id to merged)
+                        changedParts = true
+                    }
+                }
+                if (decision.collapsedRuns.isNotEmpty()) {
+                    val merged = nextCollapsedRuns[msg.id].orEmpty() + decision.collapsedRuns
+                    if (merged != nextCollapsedRuns[msg.id]) {
+                        nextCollapsedRuns = nextCollapsedRuns + (msg.id to merged)
+                        changedParts = true
+                    }
+                }
+            }
+        }
+
+        if (changedProjection || changedParts) {
+            Snapshot.withMutableSnapshot {
+                if (changedProjection) {
+                    expandedCollapsedGroups = nextExpandedGroups
+                    displayProjection = nextProj
+                    if (visibleIndexByOriginalIndex != nextProj.rowIndexByOriginalIndex) {
+                        visibleIndexByOriginalIndex = nextProj.rowIndexByOriginalIndex
+                    }
+                }
+                if (changedParts) {
+                    expandedOriginalPartsByMsg = nextOrigParts
+                    expandedCollapsedRunsByMsg = nextCollapsedRuns
+                }
+            }
+        }
+
+        return (nodeId?.let { nextProj.rowIndexByNodeId[it] }
+            ?: messageId?.let { nextProj.rowIndexByMessageId[it] })
+            ?: -1
+    }
+
+    fun applyContextDisplayWithAnchor(
+        nextDisplay: ContextDisplay,
+        nextShowOriginal: Boolean,
+        listState: LazyListState,
+        reading: ChatReadingPosition?,
+    ) {
+        val normalizedShowOriginal = if (nextDisplay.isEmpty) false else nextShowOriginal
+        if (nextDisplay == contextDisplay && normalizedShowOriginal == showOriginalContext) return
+
+        val oldProj = displayProjection
+        val layoutInfo = listState.layoutInfo
+        val firstItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == listState.firstVisibleItemIndex }
+        val anchor = if (firstItem != null && reading?.hasPinOrPadding != true) {
+            captureChatScrollAnchor(
+                atBottom = reading?.isEffectivelyAtBottom(listState) ?: listState.isAtChatBottom(),
+                canScrollBackward = listState.canScrollBackward,
+                firstVisibleKey = firstItem.key,
+                firstVisibleOffset = listState.firstVisibleItemScrollOffset,
+                oldProjection = oldProj,
+            )
+        } else null
+
+        val nodes = latestFull.messageNodes
+        val nextEffective = if (normalizedShowOriginal) ContextDisplay() else nextDisplay
+        val nextExpandedGroups = if (nextDisplay.isEmpty) emptySet() else expandedCollapsedGroups
+        val nextOrigParts = if (nextDisplay.isEmpty) emptyMap() else expandedOriginalPartsByMsg
+        val nextCollapsedRuns = if (nextDisplay.isEmpty) emptyMap() else expandedCollapsedRunsByMsg
+        val nextProj = buildProjectionFor(nodes, prevHistoryCount, liveRow, nextEffective, nextExpandedGroups)
+        val nextVisibleMap = nextProj?.rowIndexByOriginalIndex ?: computeVisibleIndexMap(nodes)
+
+        Snapshot.withMutableSnapshot {
+            contextDisplay = nextDisplay
+            showOriginalContext = normalizedShowOriginal
+            expandedCollapsedGroups = nextExpandedGroups
+            expandedOriginalPartsByMsg = nextOrigParts
+            expandedCollapsedRunsByMsg = nextCollapsedRuns
+            displayProjection = nextProj
+            if (visibleIndexByOriginalIndex != nextVisibleMap) visibleIndexByOriginalIndex = nextVisibleMap
+        }
+
+        if (anchor != null) {
+            val target = resolveScrollTargetAfterDisplayChange(
+                anchor = anchor,
+                newProjection = nextProj,
+                plainVisibleNodes = currentVisibleNodes(),
+            )
+            if (target != null) {
+                if (target.toBottom) {
+                    listState.requestScrollToItem(target.rowIndex + 5)
+                } else {
+                    listState.requestScrollToItem(target.rowIndex, target.offset)
+                }
             }
         }
     }
@@ -596,7 +890,14 @@ internal class ChatRows(
                 add(tail)
             }
         }
-        val nextVisibleMap = computeVisibleIndexMap(nodes)
+        val nextProjection = buildProjectionFor(
+            nodes = nodes,
+            historyCount = historyCount,
+            activeLive = nextLiveRow,
+            display = effectiveContextDisplay,
+            expandedGroups = expandedCollapsedGroups,
+        )
+        val nextVisibleMap = nextProjection?.rowIndexByOriginalIndex ?: computeVisibleIndexMap(nodes)
         val nextPathIds = nodes.map { it.id to it.currentMessage.id }
         val nextDraftOwner = full.draftOwner
         val nextPendingApproval = full.hasPendingApproval
@@ -628,6 +929,7 @@ internal class ChatRows(
             if (liveRow !== nextLiveRow) liveRow = nextLiveRow
             structuralVisibleNodes = nextStructuralVisible
             structuralConversation = full
+            if (displayProjection != nextProjection) displayProjection = nextProjection
             if (visibleIndexByOriginalIndex != nextVisibleMap) visibleIndexByOriginalIndex = nextVisibleMap
             if (structuralPathIds != nextPathIds) structuralPathIds = nextPathIds
             if (hasPendingApproval != nextPendingApproval) hasPendingApproval = nextPendingApproval
@@ -742,6 +1044,7 @@ private data class LastVisibleChatSnapshot(
     val conversation: Conversation,
     val visibleNodes: List<MessageNode>,
     val reading: ChatReadingPosition,
+    val chatRows: ChatRows,
 )
 
 @Composable
@@ -791,7 +1094,13 @@ fun ChatPage(
         val index = chatListState.firstVisibleItemIndex
         val visibleItems = chatListState.layoutInfo.visibleItemsInfo
         val firstItem = visibleItems.firstOrNull { it.index == index }
-        val firstNode = nodes.getOrNull(index)?.takeIf { it.id == firstItem?.key }
+        val savedAnchor = if (snap != null) {
+            snap.chatRows.anchorForSave(index, firstItem?.key)
+        } else {
+            nodes.getOrNull(index)?.takeIf { it.id == firstItem?.key }?.let { it to true }
+        }
+        val firstNode = savedAnchor?.first
+        val firstOffset = if (savedAnchor?.second == true) chatListState.firstVisibleItemScrollOffset else 0
         val atBottom = r?.isEffectivelyAtBottom(chatListState) ?: chatListState.isAtChatBottom()
         val pinAnchor = r?.persistedPinAnchorNodeId()
         val pinAnchorMsg = r?.persistedPinAnchorMessageId()
@@ -801,7 +1110,7 @@ fun ChatPage(
                 val current = ChatDraft.Position(
                     firstNode.id,
                     firstNode.currentMessage.id,
-                    chatListState.firstVisibleItemScrollOffset,
+                    firstOffset,
                     atBottom,
                     pinAnchorNodeId = pinAnchor,
                     pinAnchorMessageId = pinAnchorMsg,
@@ -821,7 +1130,7 @@ fun ChatPage(
         if (persistTablet && draftHost?.enabled == true && !skipDirectRegenSourceSave && (firstNode != null || atBottom)) {
             draftHost.session.locations[id] = TabletSession.ChatLocation(
                 key = firstNode?.id?.toString().orEmpty(),
-                offset = if (firstNode != null) chatListState.firstVisibleItemScrollOffset else 0,
+                offset = if (firstNode != null) firstOffset else 0,
                 atBottom = atBottom,
                 generation = conv.generation,
                 replyPathKey = conv.replyPathKey,
@@ -890,11 +1199,21 @@ fun ChatPage(
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
+    val rawContextDisplay by vm.contextDisplay.collectAsStateWithLifecycle()
     val chatRows = remember(id, vm) {
         ChatRows(
             initial = vm.workspaceView(vm.conversation.value, vm.settings.value),
             initialLoadingJob = vm.conversationJob.value,
             initialReplyMessageId = vm.replyMessageId.value,
+            initialContextDisplay = vm.contextDisplay.value,
+        )
+    }
+    LaunchedEffect(chatRows, rawContextDisplay) {
+        chatRows.applyContextDisplayWithAnchor(
+            nextDisplay = rawContextDisplay,
+            nextShowOriginal = if (rawContextDisplay.isEmpty) false else chatRows.showOriginalContext,
+            listState = chatListState,
+            reading = activeReading.value,
         )
     }
     LaunchedEffect(vm, chatRows, lifecycleOwner) {
@@ -1254,6 +1573,7 @@ fun ChatPage(
             conversation = chatRows.currentFullConversation(),
             visibleNodes = chatRows.currentVisibleNodes(),
             reading = reading,
+            chatRows = chatRows,
         )
     }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
@@ -1264,14 +1584,21 @@ fun ChatPage(
             reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true)
             reading.clearPinPadding()
             skipSavedRestoreAnchor = mainAnchor
-            val index = nodes.indexOfFirst {
+            val targetNode = nodes.firstOrNull {
                 it.id == jump.node && (jump.message == null || it.currentMessage.id.toString() == jump.message)
             }
-            if (index >= 0) {
-                chatListState.scrollToItem(index)
+            if (targetNode != null) {
+                val targetRow = chatRows.revealForJump(
+                    nodeId = targetNode.id,
+                    messageId = targetNode.currentMessage.id,
+                    revealAllParts = jump.matchText.isNotBlank(),
+                )
+                if (targetRow >= 0) {
+                    chatListState.scrollToItem(targetRow)
+                }
                 reading.requestSearchLocate(
                     nodeId = jump.node,
-                    messageId = nodes[index].currentMessage.id,
+                    messageId = targetNode.currentMessage.id,
                     matchText = jump.matchText,
                     matchOffset = jump.matchOffset,
                 )
@@ -1303,8 +1630,8 @@ fun ChatPage(
                 nodeId != null -> {
                     reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                     reading.clearPinPadding()
-                    val index = nodes.indexOfFirst { it.id == nodeId }
-                    if (index >= 0) chatListState.scrollToItem(index, 0)
+                    val rowIndex = chatRows.revealForJump(nodeId = nodeId)
+                    if (rowIndex >= 0) chatListState.scrollToItem(rowIndex, 0)
                     vm.chatListInitialized = true
                 }
                 locationMatches && !location!!.atBottom -> {
@@ -1313,6 +1640,8 @@ fun ChatPage(
                             (location.messageId == null || it.currentMessage.id == location.messageId)
                     }
                     if (index >= 0) {
+                        val target = chatRows.resolveNodeRow(nodes[index].id, fallbackIndex = index)
+                        val targetOffset = if (target.isCollapsedHeader) 0 else location.offset
                         skipSavedRestoreAnchor = mainAnchor
                         val pinNode = location.pinAnchorNodeId?.let { pinId ->
                             nodes.firstOrNull {
@@ -1321,16 +1650,17 @@ fun ChatPage(
                             }
                         }
                         if (pinNode != null) {
-                            reading.restorePinPadding(pinNode.id, index, location.offset, pinNode.currentMessage.id)
+                            reading.restorePinPadding(pinNode.id, target.rowIndex, targetOffset, pinNode.currentMessage.id)
                         } else {
                             reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                             reading.clearPinPadding()
-                            chatListState.scrollToItem(index, location.offset)
+                            chatListState.scrollToItem(target.rowIndex, targetOffset)
                         }
                         vm.chatListInitialized = true
                     } else {
                         val position = draft.positions[mainAnchor]
                         val anchor = draft.anchors[mainAnchor]
+                        val totalRows = chatRows.totalRowCount()
                         when (
                             val action = resolveChatResumeAction(
                                 position = position,
@@ -1344,9 +1674,11 @@ fun ChatPage(
                             )
                         ) {
                             ChatResumeAction.None, ChatResumeAction.ScrollToBottom -> {
-                                reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                                reading.requestScrollToBottom(totalRows + 5, minItems = totalRows + 1)
                             }
                             is ChatResumeAction.RestorePosition -> {
+                                val target = chatRows.resolveNodeRow(nodes, action.index)
+                                val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                                 skipSavedRestoreAnchor = mainAnchor
                                 val pinNode = position?.pinAnchorNodeId?.let { pinId ->
                                     nodes.firstOrNull {
@@ -1355,41 +1687,53 @@ fun ChatPage(
                                     }
                                 }
                                 if (pinNode != null) {
-                                    reading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
-                                    if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
-                                    else reading.cancel()
+                                    reading.restorePinPadding(pinNode.id, target.rowIndex, targetOffset, pinNode.currentMessage.id)
+                                    if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                                        reading.restore(target.rowIndex, position)
+                                    } else {
+                                        reading.cancel()
+                                    }
                                 } else {
                                     reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                                     reading.clearPinPadding()
-                                    if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
-                                    else reading.cancel()
-                                    chatListState.scrollToItem(action.index, action.offset)
+                                    if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                                        reading.restore(target.rowIndex, position)
+                                    } else {
+                                        reading.cancel()
+                                    }
+                                    chatListState.scrollToItem(target.rowIndex, targetOffset)
                                 }
                             }
                             is ChatResumeAction.RestoreLegacyAnchor -> {
+                                val target = chatRows.resolveNodeRow(nodes, action.index)
+                                val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                                 skipSavedRestoreAnchor = mainAnchor
                                 reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                                 reading.clearPinPadding()
-                                chatListState.scrollToItem(action.index, action.offset)
+                                chatListState.scrollToItem(target.rowIndex, targetOffset)
                             }
                             is ChatResumeAction.JumpToIndex -> {
+                                val targetNode = nodes.getOrNull(action.index)
+                                val rowIdx = if (targetNode != null) chatRows.revealForJump(nodeId = targetNode.id).takeIf { it >= 0 } ?: action.index else action.index
                                 skipSavedRestoreAnchor = mainAnchor
                                 reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                                 reading.clearPinPadding()
-                                chatListState.scrollToItem(action.index)
+                                chatListState.scrollToItem(rowIdx)
                             }
                         }
                         vm.chatListInitialized = true
                     }
                 }
                 locationMatches && location!!.atBottom -> {
+                    val totalRows = chatRows.totalRowCount()
                     skipSavedRestoreAnchor = mainAnchor
-                    reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                    reading.requestScrollToBottom(totalRows + 5, minItems = totalRows + 1)
                     vm.chatListInitialized = true
                 }
                 else -> {
                     val position = draft.positions[mainAnchor]
                     val anchor = draft.anchors[mainAnchor]
+                    val totalRows = chatRows.totalRowCount()
                     when (
                         val action = resolveChatResumeAction(
                             position = position,
@@ -1403,9 +1747,11 @@ fun ChatPage(
                         )
                     ) {
                         ChatResumeAction.None, ChatResumeAction.ScrollToBottom -> {
-                            reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                            reading.requestScrollToBottom(totalRows + 5, minItems = totalRows + 1)
                         }
                         is ChatResumeAction.RestorePosition -> {
+                            val target = chatRows.resolveNodeRow(nodes, action.index)
+                            val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                             skipSavedRestoreAnchor = mainAnchor
                             val pinNode = position?.pinAnchorNodeId?.let { pinId ->
                                 nodes.firstOrNull {
@@ -1414,28 +1760,38 @@ fun ChatPage(
                                 }
                             }
                             if (pinNode != null) {
-                                reading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
-                                if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
-                                else reading.cancel()
+                                reading.restorePinPadding(pinNode.id, target.rowIndex, targetOffset, pinNode.currentMessage.id)
+                                if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                                    reading.restore(target.rowIndex, position)
+                                } else {
+                                    reading.cancel()
+                                }
                             } else {
                                 reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                                 reading.clearPinPadding()
-                                if (action.restoreTextAnchor && position != null) reading.restore(action.index, position)
-                                else reading.cancel()
-                                chatListState.scrollToItem(action.index, action.offset)
+                                if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                                    reading.restore(target.rowIndex, position)
+                                } else {
+                                    reading.cancel()
+                                }
+                                chatListState.scrollToItem(target.rowIndex, targetOffset)
                             }
                         }
                         is ChatResumeAction.RestoreLegacyAnchor -> {
+                            val target = chatRows.resolveNodeRow(nodes, action.index)
+                            val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                             skipSavedRestoreAnchor = mainAnchor
                             reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                             reading.clearPinPadding()
-                            chatListState.scrollToItem(action.index, action.offset)
+                            chatListState.scrollToItem(target.rowIndex, targetOffset)
                         }
                         is ChatResumeAction.JumpToIndex -> {
+                            val targetNode = nodes.getOrNull(action.index)
+                            val rowIdx = if (targetNode != null) chatRows.revealForJump(nodeId = targetNode.id).takeIf { it >= 0 } ?: action.index else action.index
                             skipSavedRestoreAnchor = mainAnchor
                             reading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                             reading.clearPinPadding()
-                            chatListState.scrollToItem(action.index)
+                            chatListState.scrollToItem(rowIdx)
                         }
                     }
                     vm.chatListInitialized = true
@@ -1452,9 +1808,12 @@ fun ChatPage(
         when (action) {
             ChatResumeAction.None -> Unit
             ChatResumeAction.ScrollToBottom -> {
-                targetReading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                val totalRows = chatRows.totalRowCount()
+                targetReading.requestScrollToBottom(totalRows + 5, minItems = totalRows + 1)
             }
             is ChatResumeAction.RestorePosition -> {
+                val target = chatRows.resolveNodeRow(nodes, action.index)
+                val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                 val pinNode = position?.pinAnchorNodeId?.let { pinId ->
                     nodes.firstOrNull {
                         it.id == pinId &&
@@ -1462,32 +1821,36 @@ fun ChatPage(
                     }
                 }
                 if (pinNode != null) {
-                    targetReading.restorePinPadding(pinNode.id, action.index, action.offset, pinNode.currentMessage.id)
-                    if (action.restoreTextAnchor && position != null) {
-                        targetReading.restore(action.index, position)
+                    targetReading.restorePinPadding(pinNode.id, target.rowIndex, targetOffset, pinNode.currentMessage.id)
+                    if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                        targetReading.restore(target.rowIndex, position)
                     } else {
                         targetReading.cancel()
                     }
                 } else {
                     targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                     targetReading.clearPinPadding()
-                    if (action.restoreTextAnchor && position != null) {
-                        targetReading.restore(action.index, position)
+                    if (!target.isCollapsedHeader && action.restoreTextAnchor && position != null) {
+                        targetReading.restore(target.rowIndex, position)
                     } else {
                         targetReading.cancel()
                     }
-                    chatListState.requestScrollToItem(action.index, action.offset)
+                    chatListState.requestScrollToItem(target.rowIndex, targetOffset)
                 }
             }
             is ChatResumeAction.RestoreLegacyAnchor -> {
+                val target = chatRows.resolveNodeRow(nodes, action.index)
+                val targetOffset = if (target.isCollapsedHeader) 0 else action.offset
                 targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                 targetReading.clearPinPadding()
-                chatListState.requestScrollToItem(action.index, action.offset)
+                chatListState.requestScrollToItem(target.rowIndex, targetOffset)
             }
             is ChatResumeAction.JumpToIndex -> {
+                val targetNode = nodes.getOrNull(action.index)
+                val rowIdx = if (targetNode != null) chatRows.revealForJump(nodeId = targetNode.id).takeIf { it >= 0 } ?: action.index else action.index
                 targetReading.releaseScrollLocks(clearPin = true, suppressCurrentLayout = true, userInitiated = false)
                 targetReading.clearPinPadding()
-                chatListState.requestScrollToItem(action.index)
+                chatListState.requestScrollToItem(rowIdx)
             }
         }
     }
@@ -1593,12 +1956,13 @@ fun ChatPage(
                 val index = chatListState.firstVisibleItemIndex
                 val visibleItems = chatListState.layoutInfo.visibleItemsInfo
                 val key = visibleItems.firstOrNull { it.index == index }?.key
-                val first = liveNodes.getOrNull(index)
+                val savedAnchor = chatRows.anchorForSave(index, key)
                 val atBottom = reading.isEffectivelyAtBottom(chatListState)
                 val pinAnchor = reading.persistedPinAnchorNodeId()
                 val pinAnchorMsg = reading.persistedPinAnchorMessageId()
-                if (first != null && first.id == key) {
-                    val offset = chatListState.firstVisibleItemScrollOffset
+                if (savedAnchor != null) {
+                    val (first, preserveOffset) = savedAnchor
+                    val offset = if (preserveOffset) chatListState.firstVisibleItemScrollOffset else 0
                     val current = ChatDraft.Position(
                         first.id,
                         first.currentMessage.id,
@@ -2536,6 +2900,28 @@ private fun ChatPageContent(
         } else stringResource(R.string.freehand_phone)
         "${workspace.name} · ${stringResource(R.string.workspace_mode_short_freehand)} · $location"
     }
+    val contextDisplayToggle = remember(
+        assistant.followContextEdits,
+        freehandWorkspace == null,
+        chatRows.contextDisplay.isEmpty,
+        chatRows.showOriginalContext,
+        chatRows,
+        chatListState,
+    ) {
+        ContextDisplayToggle(
+            following = assistant.followContextEdits && freehandWorkspace == null,
+            hasChanges = !chatRows.contextDisplay.isEmpty,
+            showingOriginal = chatRows.showOriginalContext,
+            onToggle = {
+                chatRows.applyContextDisplayWithAnchor(
+                    nextDisplay = chatRows.contextDisplay,
+                    nextShowOriginal = !chatRows.showOriginalContext,
+                    listState = chatListState,
+                    reading = readingPosition,
+                )
+            },
+        )
+    }
     fun latestConversation(): Conversation = chatRows.currentFullConversation()
     val decideCompact = androidx.compose.runtime.key(conversation.id, stewardViewActive) { rememberCompactDecision() }
     var requestingCompact by remember(conversation.id) { mutableStateOf(false) }
@@ -2872,7 +3258,7 @@ private fun ChatPageContent(
                     }
                 }
                 AssistiveChatCommand.SCROLL_BOTTOM -> {
-                    val count = chatRows.currentVisibleNodes().size
+                    val count = chatRows.totalRowCount()
                     requestMainBottom(count + 5, minItems = count + 1)
                 }
                 AssistiveChatCommand.DICTATE -> Unit
@@ -3418,7 +3804,7 @@ private fun ChatPageContent(
         ImeLazyListAutoScroller(
             lazyListState = chatListState,
             allowsImeScroll = { delta -> readingPosition?.allowsImeScroll(delta) ?: true },
-            imeScrollDelta = { delta -> readingPosition?.computeImeScrollDelta(delta, chatRows.currentVisibleNodes().lastIndex) ?: delta },
+            imeScrollDelta = { delta -> readingPosition?.computeImeScrollDelta(delta, chatRows.lastMessageRowIndex()) ?: delta },
             onImeHeightChanged = { height -> readingPosition?.onImeHeightChanged(height) },
         )
     }
@@ -3554,7 +3940,12 @@ private fun ChatPageContent(
         )
     }
     val locateReply: (ReplyNote) -> Unit = { note ->
-        val index = chatRows.currentVisibleNodes().indexOfFirst { it.currentMessage.id == note.message }
+        val partIndex = note.spans.firstOrNull()?.block?.firstOrNull()
+        val index = chatRows.revealForJump(
+            messageId = note.message,
+            partIndex = partIndex,
+            revealAllParts = partIndex == null,
+        )
         if (index < 0) toaster.show(context.getString(R.string.reply_note_source_gone), type = ToastType.Info)
         else {
             requestMainItem(index)
@@ -4186,6 +4577,7 @@ private fun ChatPageContent(
                         inspectorRole = "main"
                         showContextBreakdownSheet = true
                     },
+                    LocalContextDisplayToggle provides contextDisplayToggle.takeUnless { stewardViewActive },
                     LocalInsertionDraft provides activeInput,
                     LocalSelectionActions provides selectionActions.takeUnless { stewardViewActive },
                     LocalWorkspaceImages provides chatWorkspaceImages,
@@ -4498,9 +4890,15 @@ private fun ChatPageContent(
             ChatFilesPickerSheet(
                 onOpenReading = {
                     showFilesSheet = false
-                    val nodes = if (stewardViewActive) activeContextConversation.messageNodes else chatRows.currentVisibleNodes()
-                    val list = if (stewardViewActive) stewardListState else chatListState
-                    val message = nodes.getOrNull(list.firstVisibleItemIndex)?.currentMessage ?: nodes.lastOrNull()?.currentMessage
+                    val message = if (stewardViewActive) {
+                        val nodes = activeContextConversation.messageNodes
+                        nodes.getOrNull(stewardListState.firstVisibleItemIndex)?.currentMessage
+                            ?: nodes.lastOrNull()?.currentMessage
+                    } else {
+                        val rowIndex = chatListState.firstVisibleItemIndex
+                        chatRows.sampleNodeAtRow(rowIndex)?.currentMessage
+                            ?: chatRows.currentVisibleNodes().lastOrNull()?.currentMessage
+                    }
                     readingSample = message?.parts?.firstNotNullOfOrNull { part ->
                         if (part is UIMessagePart.Text) message.displayTextOf(part).take(600) else null
                     }.orEmpty()
@@ -4682,7 +5080,7 @@ private fun ChatPageContent(
                         }
                     } else {
                         previewMode = false
-                        val idx = chatRows.currentVisibleNodes().indexOfFirst { it.id == targetNodeId }
+                        val idx = chatRows.revealForJump(nodeId = targetNodeId)
                         if (idx >= 0) {
                             requestMainItem(idx)
                         }
@@ -4767,7 +5165,8 @@ private fun ChatPageContent(
                 },
                 onSource = { section ->
                     val sourceId = section.messageId?.substringBefore("/tool/") ?: return@ContextUsageBreakdownSheet
-                    val index = chatRows.currentVisibleNodes().indexOfFirst { it.currentMessage.id.toString() == sourceId }
+                    val sourceUuid = Uuid.parseOrNull(sourceId)
+                    val index = if (sourceUuid != null) chatRows.revealForJump(messageId = sourceUuid) else -1
                     if (index >= 0) {
                         showContextBreakdownSheet = false
                         stewardViewActive = false
@@ -4778,6 +5177,7 @@ private fun ChatPageContent(
                         showContextRecordsSheet = true
                     }
                 },
+                contextDisplayToggle = contextDisplayToggle,
                 onLoad = {
                     val target = if (inspectorRole == "main") {
                         val seen = requireNotNull(workspaceTarget)

@@ -9,6 +9,7 @@ interface TextPartProps {
   isAnimating?: boolean;
   onClickCitation?: (id: string) => void;
   view?: { conversationId: string; messageId: string; part: number };
+  contextShortened?: boolean;
 }
 
 function InteractiveBlock({
@@ -63,8 +64,9 @@ function InteractiveBlock({
   );
 }
 
-export function TextPart({ text, isAnimating, onClickCitation, view }: TextPartProps) {
+export function TextPart({ text, isAnimating, onClickCitation, view, contextShortened }: TextPartProps) {
   if (!text) return null;
+  const shortenedAttr = contextShortened ? "true" : undefined;
   if (view) {
     const blocks = Array.from(
       text.matchAll(/^[ \t]*```(?:html|htm)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/gim),
@@ -87,7 +89,7 @@ export function TextPart({ text, isAnimating, onClickCitation, view }: TextPartP
       });
       const tail = text.slice(start);
       return (
-        <div data-part="text">
+        <div data-part="text" data-context-shortened={shortenedAttr}>
           {content}
           {tail.trim() && <Markdown content={tail} onClickCitation={onClickCitation} />}
         </div>
@@ -95,7 +97,7 @@ export function TextPart({ text, isAnimating, onClickCitation, view }: TextPartP
     }
   }
   return (
-    <div data-part="text">
+    <div data-part="text" data-context-shortened={shortenedAttr}>
       <Markdown content={text} isAnimating={isAnimating} onClickCitation={onClickCitation} />
     </div>
   );

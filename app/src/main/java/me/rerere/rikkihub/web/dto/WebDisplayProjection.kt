@@ -11,6 +11,7 @@ import me.rerere.rikkihub.data.ai.tavern.TavernRegexes
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.freehand.ContextDisplay
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.data.model.Conversation
@@ -99,12 +100,61 @@ class WebDisplayProjector(
         val context = contextFor(conversation.assistantId, conversation.characterId)
         if (context == null) return if (sources.isEmpty()) dto else dto.copy(linkedTavernSources = sources)
         val last = dto.messages.lastIndex
+        val projectedMessages = dto.messages.mapIndexed { index, node ->
+            projectNode(context, node, last - index, isGenerating)
+        }
+        val projectedContextPartDisplay = dto.contextDisplay?.let {
+            projectContextPartDisplay(context, it, dto.messages)
+        }
         return dto.copy(
             linkedTavernSources = sources,
-            messages = dto.messages.mapIndexed { index, node ->
-                projectNode(context, node, last - index, isGenerating)
-            }
+            messages = projectedMessages,
+            contextPartDisplay = projectedContextPartDisplay,
         )
+    }
+
+    private suspend fun projectContextPartDisplay(
+        context: Context,
+        display: ContextDisplay,
+        nodes: List<MessageNodeDto>,
+    ): Map<String, Map<Int, String>>? {
+        if (display.parts.isEmpty()) return null
+        val last = nodes.lastIndex
+        val metaByMsgId = HashMap<String, Pair<MessageRole, Int>>(nodes.size)
+        nodes.forEachIndexed { index, node ->
+            val depth = last - index
+            val selected = node.messages.getOrNull(node.selectIndex) ?: node.messages.firstOrNull() ?: return@forEachIndexed
+            val role = when (selected.role) {
+                MessageRole.USER.name -> MessageRole.USER
+                MessageRole.ASSISTANT.name -> MessageRole.ASSISTANT
+                else -> null
+            } ?: return@forEachIndexed
+            metaByMsgId[selected.id] = role to depth
+        }
+        val rendered = LinkedHashMap<String, Map<Int, String>>()
+        for ((msgId, marks) in display.parts) {
+            val (role, depth) = metaByMsgId[msgId] ?: continue
+            val perPart = LinkedHashMap<Int, String>()
+            marks.forEachIndexed { index, mark ->
+                if (mark.kind == ContextDisplay.Kind.TEXT && !mark.text.isNullOrEmpty()) {
+                    val transformed = shown(
+                        context = context,
+                        text = mark.text,
+                        role = role,
+                        reasoning = false,
+                        depthFromEnd = depth,
+                        isUnsettledStreaming = false,
+                    )
+                    if (transformed != mark.text) {
+                        perPart[index] = transformed
+                    }
+                }
+            }
+            if (perPart.isNotEmpty()) {
+                rendered[msgId] = perPart
+            }
+        }
+        return rendered.ifEmpty { null }
     }
 
     /** 一个节点（流式更新用）。 */

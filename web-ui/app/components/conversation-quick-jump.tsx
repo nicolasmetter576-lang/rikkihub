@@ -329,6 +329,8 @@ export interface ConversationQuickJumpItem {
 
 interface ConversationQuickJumpProps {
   items: ConversationQuickJumpItem[];
+  onJumpToMessage?: (messageId: string) => void;
+  resolveAnchorElement?: (messageId: string) => HTMLElement | null;
 }
 
 function getRoleLineClass(role: string, checkpointKind?: QuickJumpCheckpointKind): string {
@@ -383,7 +385,11 @@ function getRoleLabel(
   return t("quick_jump.role_message");
 }
 
-export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
+export function ConversationQuickJump({
+  items,
+  onJumpToMessage,
+  resolveAnchorElement,
+}: ConversationQuickJumpProps) {
   const { t } = useTranslation();
   const { scrollRef, stopScroll } = useStickToBottomContext();
   const [activeMessageId, setActiveMessageId] = React.useState<string | null>(null);
@@ -421,12 +427,15 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
     let last = items.length;
     while (first + 1 < last) {
       const middle = Math.floor((first + last) / 2);
-      const anchor = document.getElementById(getConversationMessageAnchorId(items[middle].id));
+      const anchor =
+        document.getElementById(getConversationMessageAnchorId(items[middle].id)) ??
+        resolveAnchorElement?.(items[middle].id) ??
+        null;
       if (anchor && anchor.getBoundingClientRect().top <= scrollTopLine) first = middle;
       else last = middle;
     }
     return items[first].id;
-  }, [items, scrollRef]);
+  }, [items, resolveAnchorElement, scrollRef]);
 
   React.useEffect(() => {
     if (!canQuickJump) {
@@ -465,6 +474,14 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
   }, [canQuickJump, resolveActiveMessageId, scrollRef]);
 
   const handleQuickJump = React.useCallback((messageId: string) => {
+    if (onJumpToMessage) {
+      stopConversationStickToBottom(scrollRef.current ?? null);
+      stopScroll();
+      setOpened(undefined);
+      setActiveMessageId(messageId);
+      onJumpToMessage(messageId);
+      return;
+    }
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (!anchor) return;
 
@@ -473,7 +490,7 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
     setOpened(undefined);
     setActiveMessageId(messageId);
     anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [scrollRef, stopScroll]);
+  }, [onJumpToMessage, scrollRef, stopScroll]);
 
   if (!canQuickJump) {
     return null;

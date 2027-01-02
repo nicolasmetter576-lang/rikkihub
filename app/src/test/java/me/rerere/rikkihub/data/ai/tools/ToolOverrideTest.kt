@@ -2,6 +2,9 @@ package me.rerere.rikkihub.data.ai.tools
 
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
+import me.rerere.common.prompt.PromptRegistry
+import me.rerere.common.prompt.PromptTexts
+import me.rerere.rikkihub.data.ai.tools.local.originalChatDescription
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,6 +16,27 @@ class ToolOverrideTest {
         description = BuiltinToolCatalog.require(BuiltinToolIds.EVAL_JAVASCRIPT).defaultDescription,
         execute = { emptyList() },
     )
+
+    @Test
+    fun contextDescriptionsFollowTheSettingButRespectCustomTemplatesAndOverrides() {
+        val tool = dummyTool.copy(name = BuiltinToolIds.MANAGE_CONTEXT)
+        val key = "tool.manage_context.description"
+        val data = PromptRegistry.data
+        for (template in data.builtins.values) {
+            val texts = PromptTexts.of(template, data, "Reader")
+            val normal = tool.applyBuiltinOverride(emptyMap(), texts = texts).description
+            val old = tool.applyBuiltinOverride(emptyMap(), texts = texts,
+                defaultDescriptionOverride = { texts.originalChatDescription() }).description
+            assertTrue(template.id, "收起" in normal || "collapsed" in normal)
+            assertTrue(template.id, "不会改变" in old || "does not change" in old)
+            assertEquals(normal.substringBeforeLast("\n\n"), old.substringBeforeLast("\n\n"))
+            val custom = PromptTexts.of(template.copy(id = "mine", base = template.id, entries = mapOf(key to "mine")), data, "Reader")
+            assertEquals("mine", tool.applyBuiltinOverride(emptyMap(), texts = custom,
+                defaultDescriptionOverride = { custom.originalChatDescription() }).description)
+            assertEquals("override", tool.applyBuiltinOverride(mapOf(tool.name to ToolOverride(description = "override")),
+                texts = texts, defaultDescriptionOverride = { texts.originalChatDescription() }).description)
+        }
+    }
 
     @Test
     fun coordinationDoesNotAcceptAnAliasOrLetAnotherToolTakeItsName() {

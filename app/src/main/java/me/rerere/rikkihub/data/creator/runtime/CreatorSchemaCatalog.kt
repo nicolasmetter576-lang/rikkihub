@@ -152,6 +152,7 @@ object CreatorSchemaCatalog {
             "enabled" to "false hides the assistant wherever an assistant is picked (chat drawer, move to assistant, share); " +
                 "it still works while it is the current assistant",
             "enabledSkills" to "SKILL names (not ids) the assistant may load",
+            "followContextEdits" to "show accepted context edits in chat, with the originals available",
             "localTools" to "device tools; each item is an object with only a type",
             "workspaceId" to "WORKSPACE id or null",
             "avatar" to "Emoji: {\"type\":\"${avatarType("Emoji")}\",\"content\":\"🦊\"}; images cannot be set here",

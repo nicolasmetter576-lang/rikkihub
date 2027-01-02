@@ -78,7 +78,9 @@
   <string name="assistant_page_local_tools_javascript_engine_desc">Execute JavaScript code with QuickJS engine for calculations and scripting</string>
   <string name="assistant_page_local_tools_javascript_engine_title">JavaScript Engine</string>
   <string name="assistant_page_local_tools_manage_context_title">Organize context</string>
-  <string name="assistant_page_local_tools_manage_context_desc">The assistant can shorten what is sent to it in long chats. Your chat stays as it is, and you can restore the original under Context breakdown. Turning this on or off during a chat rebuilds the prompt cache once.</string>
+  <string name="assistant_page_local_tools_manage_context_desc">The assistant can shorten what is sent to it in long chats. Original messages are never modified, and you can restore the original under Context breakdown. Turning this on or off during a chat rebuilds the prompt cache once.</string>
+  <string name="assistant_page_local_tools_follow_context_edits_title">Chat follows context edits</string>
+  <string name="assistant_page_local_tools_follow_context_edits_desc">Collapse omitted messages, show shortened text, and display assistant notes in the chat. You can expand the originals anytime. Turn off to keep the chat as it is.</string>
   <string name="assistant_page_local_tools_time_info_desc">Get current date, weekday, time, and timezone info from the device</string>
   <string name="assistant_page_local_tools_time_info_title">Time Info</string>
   <string name="assistant_page_local_tools_tts_desc">Let the AI read text aloud to you using your selected TTS service</string>
@@ -527,6 +529,48 @@
   <string name="chat_message_tool_context_tokens">About %1$s → %2$s tokens. Used for later requests only.</string>
   <string name="chat_message_tool_context_reason">Your context stayed as it was. Reason: %1$s</string>
   <string name="chat_message_tool_context_open">View working copy</string>
+  <string name="chat_message_tool_context_tokens_follow">About %1$s → %2$s tokens</string>
+  <string name="chat_context_show_original">Show original</string>
+  <string name="chat_context_show_organized">Show organized</string>
+  <string name="chat_context_note_title">Assistant\'s context note</string>
+  <string name="chat_context_shortened_view_original">Shortened · View original</string>
+  <string name="chat_context_original_view_shortened">Original · View shortened</string>
+  <string name="chat_context_collapsed_part">Collapsed</string>
+  <string name="chat_context_collapse_part">Collapse</string>
+  <string name="chat_context_collapsed_part_a11y">Collapsed content, tap to expand</string>
+  <string name="chat_context_expanded_part_a11y">Expanded content, tap to collapse</string>
+  <plurals name="chat_context_collapsed_messages">
+    <item quantity="one">%1$d message collapsed</item>
+    <item quantity="other">%1$d messages collapsed</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages">
+    <item quantity="one">Collapse %1$d message</item>
+    <item quantity="other">Collapse %1$d messages</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_messages_a11y">
+    <item quantity="one">%1$d message collapsed, tap to expand</item>
+    <item quantity="other">%1$d messages collapsed, tap to expand</item>
+  </plurals>
+  <plurals name="chat_context_expanded_messages_a11y">
+    <item quantity="one">%1$d message expanded, tap to collapse</item>
+    <item quantity="other">%1$d messages expanded, tap to collapse</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps">
+    <item quantity="one">%1$d step collapsed</item>
+    <item quantity="other">%1$d steps collapsed</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps">
+    <item quantity="one">Collapse %1$d step</item>
+    <item quantity="other">Collapse %1$d steps</item>
+  </plurals>
+  <plurals name="chat_context_collapsed_steps_a11y">
+    <item quantity="one">%1$d step collapsed, tap to expand</item>
+    <item quantity="other">%1$d steps collapsed, tap to expand</item>
+  </plurals>
+  <plurals name="chat_context_expanded_steps_a11y">
+    <item quantity="one">%1$d step expanded, tap to collapse</item>
+    <item quantity="other">%1$d steps expanded, tap to collapse</item>
+  </plurals>
   <string name="chat_message_tool_scrape_prefix">Scrape website: %1$s</string>
   <string name="chat_message_tool_scrape_web">Scrape web page</string>
   <string name="chat_message_tool_search_prefix">Search: %1$s</string>
@@ -3292,6 +3336,7 @@
   <string name="freehand_memory_original">Sending the original conversation</string>
   <string name="freehand_memory_counts">Omitted %1$d turns · Added %2$d blocks · %3$d images</string>
   <string name="freehand_memory_scope">Edited by the model for future sends only. Chat and files stay intact.</string>
+  <string name="freehand_memory_scope_following">Edited by the model for future sends, and the chat follows this view. Original messages and files stay intact.</string>
   <string name="freehand_memory_undo">Undo last edit</string>
   <string name="freehand_memory_restore">Send original text again</string>
   <string name="freehand_command_pending">Awaiting approval</string>
@@ -3313,6 +3358,8 @@
   <string name="freehand_context_busy">Finish this turn and any pending approvals before changing context.</string>
   <string name="freehand_memory_no_undo">No previous version is available. Restoring the original leaves workspace files unchanged.</string>
   <string name="freehand_memory_pending">Pending next send</string>
+  <string name="freehand_memory_retained">Collapsed view retained</string>
+  <string name="freehand_memory_retained_scope">The pre-compression edit is no longer sent, while the chat keeps its collapsed view. Tap “Send original text again” to expand everything.</string>
   <string name="workspace_codemode_short_off">Off</string>
   <string name="workspace_codemode_short_hybrid">Hybrid</string>
   <string name="workspace_codemode_short_only">Script</string>
