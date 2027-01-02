@@ -121,8 +121,8 @@ class CacheWarmReplayTest {
         assertEquals(1, provider.streamCalls.size)
         assertEquals(0, provider.generateCalls.size)
         val call = provider.streamCalls.single()
-        // 只有 maxTokens 改为 1，其余 params 字段原样
-        assertEquals(request.params.copy(maxTokens = 1), call.params)
+        // 除 maxTokens 改为 1 与禁用流式工具参数外，其余 params 字段原样
+        assertEquals(request.params.copy(maxTokens = 1, allowStreamedToolArguments = false), call.params)
         assertSame(request.messages, call.messages)
         assertSame(setting, call.providerSetting)
     }

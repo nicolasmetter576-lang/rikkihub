@@ -173,6 +173,7 @@ class VertexStreamedArgumentsTest {
         params: TextGenerationParams,
         responses: List<(Int) -> Response.Builder.() -> Unit>,
         observedKeys: MutableList<String?>? = null,
+        calls: Int = responses.size,
         paramsForAttempt: (Throwable?) -> TextGenerationParams = { params },
     ): Pair<List<JsonObject?>, List<Throwable?>> {
         val toolConfigs = mutableListOf<JsonObject?>()
@@ -187,7 +188,7 @@ class VertexStreamedArgumentsTest {
         val failures = mutableListOf<Throwable?>()
         val google = GoogleProvider(client)
         try {
-            repeat(responses.size) {
+            repeat(calls) {
                 val attemptParams = paramsForAttempt(failures.lastOrNull())
                 failures += runBlocking {
                     withTimeout(10_000) {
@@ -278,33 +279,54 @@ class VertexStreamedArgumentsTest {
     }
 
     @Test
-    fun `HTTP 400 before any event retries once without the field and remembers it`() {
+    fun `HTTP 400 before any event retries in place without the field and remembers on success`() {
         val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "k")
         val params = TextGenerationParams(model(), tools = listOf(writeFile))
-        val (configs, failures) = requests(vertex, params, listOf(http(400), ok(stop), ok(stop)))
-        assertTrue(failures[0] is StreamedArgumentsFallbackException)
-        assertNull((failures[0] as StreamedArgumentsFallbackException).code)
-        assertFalse(failures[0]!!.stackTraceToString().contains("synthetic-secret"))
-        assertNull(failures[1])
+        val (configs, failures) = requests(vertex, params, listOf(http(400), ok(stop), ok(stop)), calls = 2)
+        assertEquals(listOf<Throwable?>(null, null), failures)
         assertEquals(listOf(true, false, false), configs.map { it.streams() })
         // Rate limiting does not trigger this fallback.
         val (others, otherFailures) = requests(vertex, params, listOf(http(429)))
         assertTrue(others.single().streams())
+        assertEquals(429, (otherFailures.single() as? HttpException)?.statusCode)
         assertFalse(otherFailures.single()!!.message.orEmpty().contains("streamed tool arguments"))
+        assertFalse(otherFailures.single()!!.stackTraceToString().contains("synthetic-secret"))
     }
 
     @Test
-    fun `sticky HTTP 400 applies to the next credential and a second 400 is an ordinary error`() {
+    fun `pre-first-event HTTP 400 reuses credential, commits sticky only on success, and double 400 is HttpException`() {
         val vertex = ProviderSetting.Google(vertexAI = true, apiKey = "first,second")
         val params = TextGenerationParams(model(), tools = listOf(writeFile))
-        val keys = mutableListOf<String?>()
-        val (configs, failures) = requests(vertex, params, listOf(http(400), http(400)), observedKeys = keys)
 
-        assertEquals(listOf("first", "second"), keys)
-        assertTrue(failures[0] is StreamedArgumentsFallbackException)
-        assertEquals(400, (failures[1] as? HttpException)?.statusCode)
-        assertTrue(configs.first().streams())
-        assertNull(configs.last().functionConfig()?.get(fieldName))
+        // Double 400 reuses the first credential for the in-place retry, surfaces HttpException(400),
+        // and does not pollute sticky skips for subsequent calls.
+        val doubleKeys = mutableListOf<String?>()
+        val (doubleConfigs, doubleFailures) = requests(
+            vertex,
+            params,
+            listOf(http(400), http(400), ok(stop)),
+            observedKeys = doubleKeys,
+            calls = 2,
+        )
+        assertEquals(listOf("first", "first", "second"), doubleKeys)
+        assertEquals(400, (doubleFailures[0] as? HttpException)?.statusCode)
+        assertFalse(doubleFailures[0]!!.stackTraceToString().contains("synthetic-secret"))
+        assertNull(doubleFailures[1])
+        assertEquals(listOf(true, false, true), doubleConfigs.map { it.streams() })
+
+        // When the in-place retry succeeds, sticky skip applies to the next credential as well.
+        val stickyKeys = mutableListOf<String?>()
+        val (stickyConfigs, stickyFailures) = requests(
+            vertex,
+            params,
+            listOf(http(400), ok(stop), ok(stop)),
+            observedKeys = stickyKeys,
+            calls = 2,
+        )
+        assertEquals(listOf("first", "first", "second"), stickyKeys)
+        assertEquals(listOf<Throwable?>(null, null), stickyFailures)
+        assertEquals(listOf(true, false, false), stickyConfigs.map { it.streams() })
+        assertNull(stickyConfigs.last().functionConfig()?.get(fieldName))
     }
 
     @Test
@@ -365,7 +387,12 @@ class VertexStreamedArgumentsTest {
             model(), tools = listOf(writeFile), customBody = streamedArgumentsBody(true, withSiblings = true),
         )
         val malformed = ok(start, piece("$.text", "x"), frame("""{"text":""}""", "MALFORMED_FUNCTION_CALL"))
-        val (configs, failures) = requests(vertex, params, listOf(malformed, ok(stop), http(400), ok(stop))) { previous ->
+        val (configs, failures) = requests(
+            vertex,
+            params,
+            listOf(malformed, ok(stop), http(400), ok(stop), ok(stop)),
+            calls = 4,
+        ) { previous ->
             if (previous is StreamedArgumentsFallbackException && previous.code != null) {
                 params.copy(allowStreamedToolArguments = false)
             } else {
@@ -375,10 +402,10 @@ class VertexStreamedArgumentsTest {
 
         assertTrue(failures[0] is StreamedArgumentsFallbackException)
         assertNull(failures[1])
-        assertTrue(failures[2] is StreamedArgumentsFallbackException)
+        assertNull(failures[2])
         assertNull(failures[3])
-        assertEquals(listOf(true, false, true, false), configs.map { it.streams() })
-        for (config in listOf(configs[1], configs[3])) {
+        assertEquals(listOf(true, false, true, false, false), configs.map { it.streams() })
+        for (config in listOf(configs[1], configs[3], configs[4])) {
             assertNull(config.functionConfig()?.get(fieldName))
             assertEquals(JsonPrimitive("ANY"), config.functionConfig()?.get("mode"))
             assertEquals(buildJsonArray { add(JsonPrimitive(writeFile.name)) }, config.functionConfig()?.get("allowedFunctionNames"))

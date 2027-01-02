@@ -10,7 +10,9 @@ import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
@@ -71,7 +73,6 @@ import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
-import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
@@ -133,6 +134,8 @@ internal class InteractionsAPI(
         error("Vertex service account token provider is not configured")
     },
 ) {
+    private val stickyThinkingLevelFallbacks: MutableMap<String, String> = ConcurrentHashMap()
+
     private sealed interface InteractionsCredential {
         data class ApiKey(val key: String) : InteractionsCredential
         data class ServiceAccount(val account: VertexServiceAccount) : InteractionsCredential
@@ -172,7 +175,21 @@ internal class InteractionsAPI(
     ): TextGenerationResult = withContext(Dispatchers.IO) {
         val builtJson = buildRequestBody(messages, params, stream = false)
         val knownToolNames = interactionsClientToolNames(builtJson)
-        val requestBody = json.streamingJsonObjectBody(builtJson)
+        val initialThinkingLevel = currentInteractionsThinkingLevel(builtJson)
+        val thinkingFallbackKey = initialThinkingLevel?.let {
+            val routeScope = if (providerSetting.vertexAI) {
+                "vertex:${providerSetting.location.trim().lowercase()}"
+            } else {
+                "google:${providerSetting.baseUrl.trim()}"
+            }
+            "${providerSetting.id}/$routeScope/${params.model.modelId}/$it"
+        }
+        val cachedThinking = thinkingFallbackKey?.let { stickyThinkingLevelFallbacks[it] }
+        val initialBody = if (cachedThinking != null) {
+            withInteractionsThinkingLevel(builtJson, cachedThinking.takeIf { it.isNotEmpty() })
+        } else {
+            builtJson
+        }
         val candidates = credentialCandidates(providerSetting)
 
         credentialPool.executeWithFailover(
@@ -181,26 +198,68 @@ internal class InteractionsAPI(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            val request = buildRequest(providerSetting, params, requestBody, cred)
+            var currentBody = initialBody
+            var thinkingFallbacks = 0
+            var triedOpaqueXhighFallback = false
+            var pendingThinkingSticky: String? = null
+            var finalResult: TextGenerationResult? = null
 
-            // await() waits for the response headers; reading the body can still block.
-            client.newCall(request).await().use { response ->
-                if (!response.isSuccessful) {
-                    val message = if (providerSetting.vertexAI) {
-                        // Do not read error bodies on Vertex: upstream errors may echo credentials.
-                        "Vertex Interactions HTTP ${response.code}"
-                    } else {
-                        "Failed to get response: ${response.code} ${response.body.string()}"
+            while (finalResult == null) {
+                val requestBody = json.streamingJsonObjectBody(currentBody)
+                val request = buildRequest(providerSetting, params, requestBody, cred)
+
+                var nextRetryBody: JsonObject? = null
+                // await() waits for the response headers; reading the body can still block.
+                val result: TextGenerationResult? = client.newCall(request).await().use { response ->
+                    if (!response.isSuccessful) {
+                        val classification = classifyGoogleHttpError(response)
+                        if (response.code == 400) {
+                            val nextLevel = nextThinkingLevelFallbackForError(
+                                currentLevel = currentInteractionsThinkingLevel(currentBody),
+                                kind = classification.kind,
+                                thinkingFallbacks = thinkingFallbacks,
+                                triedOpaqueXhighFallback = triedOpaqueXhighFallback,
+                            )
+                            if (nextLevel != null) {
+                                val downgraded = withInteractionsThinkingLevel(currentBody, nextLevel.takeIf { it.isNotEmpty() })
+                                if (downgraded != currentBody) {
+                                    if (classification.kind == GoogleHttpErrorKind.UNKNOWN) {
+                                        triedOpaqueXhighFallback = true
+                                    }
+                                    thinkingFallbacks++
+                                    pendingThinkingSticky = nextLevel
+                                    nextRetryBody = downgraded
+                                    logger.warn(
+                                        "Interactions HTTP 400 ({}), retrying with thinking_level={}",
+                                        classification.kind,
+                                        nextLevel.ifEmpty { "omitted" },
+                                    )
+                                    return@use null
+                                }
+                            }
+                        }
+                        if (providerSetting.vertexAI) {
+                            throw googleHttpException(response, classification, defaultPrefix = "Vertex Interactions")
+                        }
+                        throw HttpException(
+                            "Failed to get response: ${response.code} ${response.body.string()}",
+                            statusCode = response.code,
+                            retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
+                        )
                     }
-                    throw HttpException(
-                        message,
-                        statusCode = response.code,
-                        retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
-                    )
+                    if (pendingThinkingSticky != null && thinkingFallbackKey != null) {
+                        stickyThinkingLevelFallbacks[thinkingFallbackKey] = pendingThinkingSticky
+                    }
+                    val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
+                    parseInteraction(bodyJson, fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
                 }
-                val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
-                parseInteraction(bodyJson, fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
+                if (result != null) {
+                    finalResult = result
+                } else {
+                    currentBody = checkNotNull(nextRetryBody)
+                }
             }
+            checkNotNull(finalResult)
         }
     }
 
@@ -211,7 +270,21 @@ internal class InteractionsAPI(
     ): Flow<StreamChunk> {
         val builtJson = buildRequestBody(messages, params, stream = true)
         val knownToolNames = interactionsClientToolNames(builtJson)
-        val requestBody = json.streamingJsonObjectBody(builtJson)
+        val initialThinkingLevel = currentInteractionsThinkingLevel(builtJson)
+        val thinkingFallbackKey = initialThinkingLevel?.let {
+            val routeScope = if (providerSetting.vertexAI) {
+                "vertex:${providerSetting.location.trim().lowercase()}"
+            } else {
+                "google:${providerSetting.baseUrl.trim()}"
+            }
+            "${providerSetting.id}/$routeScope/${params.model.modelId}/$it"
+        }
+        val cachedThinking = thinkingFallbackKey?.let { stickyThinkingLevelFallbacks[it] }
+        var initialBodyHolder: JsonObject? = if (cachedThinking != null) {
+            withInteractionsThinkingLevel(builtJson, cachedThinking.takeIf { it.isNotEmpty() })
+        } else {
+            builtJson
+        }
         val candidates = credentialCandidates(providerSetting)
         return credentialPool.streamWithFailover(
             providerId = providerSetting.id.toString(),
@@ -219,9 +292,67 @@ internal class InteractionsAPI(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            val request = buildRequest(providerSetting, params, requestBody, cred)
-            streamSingleRequest(params, request, knownToolNames, vertexAI = providerSetting.vertexAI)
-        }.releaseOnFirstChunk(requestBody)
+            flow {
+                var currentBody: JsonObject? = checkNotNull(initialBodyHolder) {
+                    "Interactions streamText flow cannot be re-collected after first chunk"
+                }
+                var thinkingFallbacks = 0
+                var triedOpaqueXhighFallback = false
+                var pendingThinkingSticky: String? = null
+
+                while (true) {
+                    val bodyForAttempt = checkNotNull(currentBody)
+                    val requestBody = json.streamingJsonObjectBody(bodyForAttempt)
+                    val request = buildRequest(providerSetting, params, requestBody, cred)
+                    val commitThinking = pendingThinkingSticky
+                    try {
+                        streamSingleRequest(
+                            params = params,
+                            request = request,
+                            knownToolNames = knownToolNames,
+                            vertexAI = providerSetting.vertexAI,
+                            onAccepted = {
+                                if (commitThinking != null && thinkingFallbackKey != null) {
+                                    stickyThinkingLevelFallbacks[thinkingFallbackKey] = commitThinking
+                                }
+                            },
+                        ).collect { chunk ->
+                            initialBodyHolder = null
+                            currentBody = null
+                            requestBody.releasePayload()
+                            emit(chunk)
+                        }
+                        return@flow
+                    } catch (error: PreFirstEventHttp400) {
+                        requestBody.releasePayload()
+                        val nextLevel = nextThinkingLevelFallbackForError(
+                            currentLevel = currentInteractionsThinkingLevel(bodyForAttempt),
+                            kind = error.kind,
+                            thinkingFallbacks = thinkingFallbacks,
+                            triedOpaqueXhighFallback = triedOpaqueXhighFallback,
+                        )
+                        if (nextLevel != null) {
+                            val downgraded = withInteractionsThinkingLevel(bodyForAttempt, nextLevel.takeIf { it.isNotEmpty() })
+                            if (downgraded != bodyForAttempt) {
+                                if (error.kind == GoogleHttpErrorKind.UNKNOWN) {
+                                    triedOpaqueXhighFallback = true
+                                }
+                                thinkingFallbacks++
+                                pendingThinkingSticky = nextLevel
+                                currentBody = downgraded
+                                logger.warn(
+                                    "Interactions stream HTTP 400 ({}), retrying with thinking_level={}",
+                                    error.kind,
+                                    nextLevel.ifEmpty { "omitted" },
+                                )
+                                continue
+                            }
+                        }
+                        throw error.httpException
+                    }
+                }
+            }
+        }
     }
 
     private fun streamSingleRequest(
@@ -229,8 +360,10 @@ internal class InteractionsAPI(
         request: Request,
         knownToolNames: Set<String>,
         vertexAI: Boolean,
+        onAccepted: () -> Unit = {},
     ): Flow<StreamChunk> = callbackFlow {
-
+        var receivedEvents = false
+        var accepted = false
         val decoder = InteractionsStreamDecoder(fallbackModel = params.model.modelId, knownToolNames = knownToolNames)
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
@@ -242,6 +375,26 @@ internal class InteractionsAPI(
             }
         }
 
+        fun buildStreamFailure(t: Throwable?, response: Response?): Throwable {
+            var exception = t
+            var bodyRaw: String? = null
+            try {
+                bodyRaw = if (vertexAI) null else response?.body?.stringSafe()
+                if (!bodyRaw.isNullOrBlank()) {
+                    exception = json.parseToJsonElement(bodyRaw).parseErrorDetail()
+                } else if (t == null && response != null) {
+                    exception = Exception("Unknown error: ${response.code}")
+                }
+            } catch (e: Throwable) {
+                if (params.sensitiveContent) {
+                    logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                } else {
+                    logger.warn("onFailure: failed to parse from $bodyRaw")
+                }
+            }
+            return httpFailure(exception, response, bodyRaw) ?: Exception("Stream failed")
+        }
+
         val listener = object : EventSourceListener() {
             override fun onEvent(
                 eventSource: EventSource,
@@ -249,11 +402,16 @@ internal class InteractionsAPI(
                 type: String?,
                 data: String
             ) {
+                receivedEvents = true
                 if (!params.sensitiveContent) {
                     logger.debug("onEvent: $id/$type $data")
                 }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    if (!accepted) {
+                        accepted = true
+                        onAccepted()
+                    }
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
@@ -270,25 +428,22 @@ internal class InteractionsAPI(
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 decoder.abort()
-                var exception = t
-
-                var bodyRaw: String? = null
-                try {
-                    bodyRaw = if (vertexAI) null else response?.body?.stringSafe()
-                    if (!bodyRaw.isNullOrBlank()) {
-                        exception = json.parseToJsonElement(bodyRaw).parseErrorDetail()
-                    } else if (t == null && response != null) {
-                        exception = Exception("Unknown error: ${response.code}")
-                    }
-                } catch (e: Throwable) {
-                    if (params.sensitiveContent) {
-                        logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                if (!receivedEvents && t == null && response?.code == 400) {
+                    val classification = classifyGoogleHttpError(response)
+                    val httpException = if (vertexAI) {
+                        googleHttpException(response, classification, defaultPrefix = "Vertex Interactions")
                     } else {
-                        logger.warn("onFailure: failed to parse from $bodyRaw")
+                        buildStreamFailure(null, response) as? HttpException
+                            ?: googleHttpException(response, classification, defaultPrefix = null)
                     }
-                } finally {
-                    close(httpFailure(exception, response, bodyRaw) ?: Exception("Stream failed"))
+                    close(PreFirstEventHttp400(classification.kind, httpException))
+                    return
                 }
+                if (vertexAI && t == null && response != null && !response.isSuccessful) {
+                    close(googleHttpException(response, classifyGoogleHttpError(response), defaultPrefix = "Vertex Interactions"))
+                    return
+                }
+                close(buildStreamFailure(t, response))
             }
 
             override fun onClosed(eventSource: EventSource) {

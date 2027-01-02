@@ -467,7 +467,7 @@ private class NavigatorController(
         collapseJob?.cancel()
         collapseJob = scope.launch {
             delay(EXPAND_COLLAPSE_DELAY_MS)
-            if (!active && !pointerDown && !a11yFocused && !listState.isScrollInProgress) {
+            if (!active && !pointerDown && !a11yFocused) {
                 expanded = false
             }
         }
@@ -490,7 +490,7 @@ private class NavigatorController(
         if (wasDragging) {
             reading?.updateNavigatorDragging(false)
         }
-        if (clearExpanded) {
+        if (clearExpanded || !a11yFocused) {
             cancelCollapse()
             expanded = false
         } else if (expanded) {
@@ -1499,11 +1499,14 @@ private class NavigatorController(
                         }
                     }
                 }
-                scheduleCollapse()
+                cancelCollapse()
+                if (!a11yFocused) {
+                    expanded = false
+                }
             }
         } else {
             if (!active) frozenGeometry = null
-            if (expanded && !a11yFocused && !listState.isScrollInProgress) {
+            if (expanded && !a11yFocused) {
                 scheduleCollapse()
             }
         }
@@ -1798,13 +1801,15 @@ internal fun BoxScope.ChatMessageNavigator(
         snapshotFlow { state.isScrollInProgress }
             .distinctUntilChanged()
             .collect { scrolling ->
-                if (scrolling) {
-                    if (!controller.active) {
-                        controller.cancelCollapse()
-                        controller.expanded = true
-                    }
-                } else if (controller.expanded && !controller.active && !controller.pointerDown && !controller.a11yFocused) {
-                    controller.scheduleCollapse()
+                if (scrolling &&
+                    controller.expanded &&
+                    !controller.active &&
+                    !controller.pointerDown &&
+                    !controller.a11yFocused &&
+                    !controller.pendingReleaseFlush
+                ) {
+                    controller.cancelCollapse()
+                    controller.expanded = false
                 }
             }
     }
@@ -1890,6 +1895,11 @@ internal fun BoxScope.ChatMessageNavigator(
             ),
             label = "ChatNavigatorActive",
         )
+        val idleActionProgressState = animateFloatAsState(
+            targetValue = if (controller.expanded && !controller.active) 1f else 0f,
+            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+            label = "ChatNavigatorIdleActions",
+        )
         val fineGridProgressState = animateFloatAsState(
             targetValue = if (controller.active && controller.isPerItemStage) 1f else 0f,
             animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
@@ -1926,6 +1936,7 @@ internal fun BoxScope.ChatMessageNavigator(
                 controller = controller,
                 expandProgress = expandProgressState.value,
                 activeProgress = activeProgressState.value,
+                idleActionProgress = idleActionProgressState.value,
                 fineGridProgress = fineGridProgressState.value,
                 precisionDepth = precisionDepthState.value,
                 state = state,
@@ -2493,6 +2504,7 @@ private fun DrawScope.drawNavigatorTicks(
     controller: NavigatorController,
     expandProgress: Float,
     activeProgress: Float,
+    idleActionProgress: Float,
     fineGridProgress: Float,
     precisionDepth: Float,
     state: LazyListState,
@@ -2548,6 +2560,7 @@ private fun DrawScope.drawNavigatorTicks(
             centerFraction = centerFraction,
             expandProgress = gridExpandProgress,
             activeProgress = activeProgress,
+            idleActionProgress = idleActionProgress,
             precisionDepth = precisionDepth,
             gridWeight = weight,
             zoomScaleAroundCenter = zoom,
@@ -2624,6 +2637,7 @@ private fun DrawScope.drawTickGrid(
     centerFraction: Float,
     expandProgress: Float,
     activeProgress: Float,
+    idleActionProgress: Float,
     precisionDepth: Float,
     gridWeight: Float,
     zoomScaleAroundCenter: Float,
@@ -2670,7 +2684,7 @@ private fun DrawScope.drawTickGrid(
 
         val isEndAction = (i == 0 || i == tickCount)
         val isAdjAction = !isEndAction && i in 2..(tickCount - 2) && abs(i - centerIndex) == 3
-        val actionWeight = if (isEndAction || isAdjAction) (1f - activeProgress) else 0f
+        val actionWeight = if (isEndAction || isAdjAction) idleActionProgress else 0f
 
         val restBaseLenDp = if (major) 11.5f else 5.8f
         val waveWidthDp = lerpF(restBaseLenDp, peakTargetLenDp, lift)

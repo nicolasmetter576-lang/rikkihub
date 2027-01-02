@@ -108,8 +108,15 @@ class CacheKeepAliveConfigTest {
         val replay = original.forCacheWarmReplay()
         assertEquals(CACHE_WARM_REPLAY_MAX_TOKENS, replay.maxTokens)
         assertEquals(1, replay.maxTokens)
-        // 除 maxTokens 外其余字段与原始参数一致
-        assertEquals(original, replay.copy(maxTokens = original.maxTokens))
+        // 除 maxTokens / allowStreamedToolArguments 外其余字段与原始参数一致
+        assertFalse(replay.allowStreamedToolArguments)
+        assertEquals(
+            original,
+            replay.copy(
+                maxTokens = original.maxTokens,
+                allowStreamedToolArguments = original.allowStreamedToolArguments,
+            ),
+        )
     }
 
     @Test
@@ -205,14 +212,16 @@ class CacheKeepAliveConfigTest {
     }
 
     @Test
-    fun `forCacheWarmReplay sets min maxTokens and disables conversation title request`() {
+    fun `forCacheWarmReplay sets min maxTokens and disables conversation title and streamed tool args`() {
         val params = TextGenerationParams(
             model = Model(modelId = "deepseek-flash"),
             maxTokens = 4096,
             requestConversationTitle = true,
+            allowStreamedToolArguments = true,
         )
         val replay = params.forCacheWarmReplay()
         assertEquals(CACHE_WARM_REPLAY_MAX_TOKENS, replay.maxTokens)
         assertFalse(replay.requestConversationTitle)
+        assertFalse(replay.allowStreamedToolArguments)
     }
 }

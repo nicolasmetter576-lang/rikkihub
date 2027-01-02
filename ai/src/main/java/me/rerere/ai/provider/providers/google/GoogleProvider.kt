@@ -3,7 +3,6 @@ package me.rerere.ai.provider.providers.google
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.parseRetryAfterMillis
-import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
@@ -176,6 +175,7 @@ class GoogleProvider(
     }
 
     private val stickyStreamedArgumentsSkips: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val stickyThinkingLevelFallbacks: MutableMap<String, String> = ConcurrentHashMap()
 
     private fun buildUrl(
         providerSetting: ProviderSetting.Google,
@@ -377,7 +377,22 @@ class GoogleProvider(
         if (providerSetting.usesInteractionsApi()) {
             return@withContext interactionsApi.generateText(providerSetting, messages, params)
         }
-        val requestBody = json.streamingJsonObjectBody(buildCompletionRequestBody(messages, params))
+        val builtJson = buildCompletionRequestBody(messages, params)
+        val initialThinkingLevel = currentGoogleThinkingLevel(builtJson)
+        val thinkingFallbackKey = initialThinkingLevel?.let {
+            val routeScope = if (providerSetting.vertexAI) {
+                "vertex:${providerSetting.location.trim().lowercase()}"
+            } else {
+                "google:${providerSetting.baseUrl.trim()}"
+            }
+            "${providerSetting.id}/$routeScope/${params.model.modelId}/$it"
+        }
+        val cachedThinking = thinkingFallbackKey?.let { stickyThinkingLevelFallbacks[it] }
+        val initialBody = if (cachedThinking != null) {
+            withGoogleThinkingLevel(builtJson, cachedThinking.takeIf { it.isNotEmpty() })
+        } else {
+            builtJson
+        }
         val path = if (providerSetting.vertexAI) {
             "publishers/google/models/${params.model.modelId}:generateContent"
         } else {
@@ -391,60 +406,101 @@ class GoogleProvider(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            val trace = currentCoroutineContext()[GenerationTrace]
-            val request = buildSignedRequest(
-                providerSetting = providerSetting,
-                credential = cred.value,
-                path = path,
-            ) { url ->
-                headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
-                tagSensitiveIf(params.sensitiveContent)
-                tag(GenerationTrace::class.java, trace)
-                captureTextRequest(params.requestCapture, "Gemini generateContent")
-                post(requestBody)
-                configureReferHeaders(providerSetting.baseUrl)
-            }
+            var currentBody = initialBody
+            var thinkingFallbacks = 0
+            var triedOpaqueXhighFallback = false
+            var pendingThinkingSticky: String? = null
+            var finalResult: TextGenerationResult? = null
 
-            generationCalls.newCall(request).await().use { response ->
-                if (!response.isSuccessful) {
-                    // Do not read error bodies: upstream errors may echo credentials.
-                    throw HttpException(
-                        "Google generateContent HTTP ${response.code}",
-                        statusCode = response.code,
-                        retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
+            while (finalResult == null) {
+                val requestBody = json.streamingJsonObjectBody(currentBody)
+                val trace = currentCoroutineContext()[GenerationTrace]
+                val request = buildSignedRequest(
+                    providerSetting = providerSetting,
+                    credential = cred.value,
+                    path = path,
+                ) { url ->
+                    headers(providerSetting.mergeCustomHeaders(params.customHeaders))
+                    configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
+                    tagSensitiveIf(params.sensitiveContent)
+                    tag(GenerationTrace::class.java, trace)
+                    captureTextRequest(params.requestCapture, "Gemini generateContent")
+                    post(requestBody)
+                    configureReferHeaders(providerSetting.baseUrl)
+                }
+
+                var nextRetryBody: JsonObject? = null
+                val result: TextGenerationResult? = generationCalls.newCall(request).await().use { response ->
+                    if (!response.isSuccessful) {
+                        val classification = classifyGoogleHttpError(response)
+                        if (response.code == 400) {
+                            val nextLevel = nextThinkingLevelFallbackForError(
+                                currentLevel = currentGoogleThinkingLevel(currentBody),
+                                kind = classification.kind,
+                                thinkingFallbacks = thinkingFallbacks,
+                                triedOpaqueXhighFallback = triedOpaqueXhighFallback,
+                            )
+                            if (nextLevel != null) {
+                                val downgraded = withGoogleThinkingLevel(currentBody, nextLevel.takeIf { it.isNotEmpty() })
+                                if (downgraded != currentBody) {
+                                    if (classification.kind == GoogleHttpErrorKind.UNKNOWN) {
+                                        triedOpaqueXhighFallback = true
+                                    }
+                                    thinkingFallbacks++
+                                    pendingThinkingSticky = nextLevel
+                                    nextRetryBody = downgraded
+                                    logger.warn(
+                                        "Google generateContent HTTP 400 ({}), retrying with thinkingLevel={}",
+                                        classification.kind,
+                                        nextLevel.ifEmpty { "omitted" },
+                                    )
+                                    return@use null
+                                }
+                            }
+                        }
+                        throw googleHttpException(response, classification, defaultPrefix = "Google generateContent")
+                    }
+
+                    if (pendingThinkingSticky != null && thinkingFallbackKey != null) {
+                        stickyThinkingLevelFallbacks[thinkingFallbackKey] = pendingThinkingSticky
+                    }
+
+                    val bodyStr = response.body?.string() ?: ""
+                    val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+                    val candidates = bodyJson["candidates"]
+                    val candidate = candidates?.takeUnless { it is JsonNull }?.jsonArray?.firstOrNull()?.jsonObject
+                    val block = (bodyJson["promptFeedback"] as? JsonObject)?.get("blockReason")
+                    val (message, reason) = if (candidate == null) {
+                        val blockReason = (block as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                        if (candidates is JsonNull) {
+                            check(bodyJson["error"].let { it == null || it is JsonNull } &&
+                                classifyProviderFinishReason(blockReason) == MessageStopReason.CONTENT_FILTER) {
+                                "Google candidates is null without a valid content block"
+                            }
+                        }
+                        UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()) to
+                            (blockReason ?: error("No candidates in response"))
+                    } else {
+                        parseMessage(candidate, block, bodyJson["error"])
+                    }
+                    val usage = GoogleUsageNormalizer().update(bodyJson["usageMetadata"] as? JsonObject).accumulateUsage()
+                    TextGenerationResult(
+                        id = Uuid.random().toString(),
+                        model = params.model.modelId,
+                        message = message,
+                        finishReason = reason,
+                        usage = usage.snapshot,
+                        hasCompleteUsage = usage.hasCompleteUsage,
                     )
                 }
-
-                val bodyStr = response.body?.string() ?: ""
-                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-                val candidates = bodyJson["candidates"]
-                val candidate = candidates?.takeUnless { it is JsonNull }?.jsonArray?.firstOrNull()?.jsonObject
-                val block = (bodyJson["promptFeedback"] as? JsonObject)?.get("blockReason")
-                val (message, reason) = if (candidate == null) {
-                    val blockReason = (block as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-                    if (candidates is JsonNull) {
-                        check(bodyJson["error"].let { it == null || it is JsonNull } &&
-                            classifyProviderFinishReason(blockReason) == MessageStopReason.CONTENT_FILTER) {
-                            "Google candidates is null without a valid content block"
-                        }
-                    }
-                    UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()) to
-                        (blockReason ?: error("No candidates in response"))
+                if (result != null) {
+                    finalResult = result
                 } else {
-                    parseMessage(candidate, block, bodyJson["error"])
+                    currentBody = checkNotNull(nextRetryBody)
                 }
-                val usage = GoogleUsageNormalizer().update(bodyJson["usageMetadata"] as? JsonObject).accumulateUsage()
-                TextGenerationResult(
-                    id = Uuid.random().toString(),
-                    model = params.model.modelId,
-                    message = message,
-                    finishReason = reason,
-                    usage = usage.snapshot,
-                    hasCompleteUsage = usage.hasCompleteUsage,
-                )
             }
+            checkNotNull(finalResult)
         }
     }
 
@@ -467,8 +523,21 @@ class GoogleProvider(
             streamFunctionCallArguments = streamArguments,
             stripStreamedToolArguments = providerSetting.vertexAI && forceDisableStreamedArguments,
         )
-        val effectiveStreamArguments = hasStreamFunctionCallArgumentsEnabled(builtJson)
-        val requestBody = json.streamingJsonObjectBody(builtJson)
+        val initialThinkingLevel = currentGoogleThinkingLevel(builtJson)
+        val thinkingFallbackKey = initialThinkingLevel?.let {
+            val routeScope = if (providerSetting.vertexAI) {
+                "vertex:${providerSetting.location.trim().lowercase()}"
+            } else {
+                "google:${providerSetting.baseUrl.trim()}"
+            }
+            "${providerSetting.id}/$routeScope/${params.model.modelId}/$it"
+        }
+        val cachedThinking = thinkingFallbackKey?.let { stickyThinkingLevelFallbacks[it] }
+        var initialBodyHolder: JsonObject? = if (cachedThinking != null) {
+            withGoogleThinkingLevel(builtJson, cachedThinking.takeIf { it.isNotEmpty() })
+        } else {
+            builtJson
+        }
         val path = if (providerSetting.vertexAI) {
             "publishers/google/models/${params.model.modelId}:streamGenerateContent"
         } else {
@@ -482,40 +551,120 @@ class GoogleProvider(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
-            val trace = currentCoroutineContext()[GenerationTrace]
-            val request = buildSignedRequest(
-                providerSetting = providerSetting,
-                credential = cred.value,
-                path = path,
-                configureUrl = { it.addQueryParameter("alt", "sse") },
-            ) { url ->
-                headers(providerSetting.mergeCustomHeaders(params.customHeaders))
-                configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
-                tagSensitiveIf(params.sensitiveContent)
-                tag(GenerationTrace::class.java, trace)
-                captureTextRequest(params.requestCapture, "Gemini generateContent")
-                post(requestBody)
-                configureReferHeaders(providerSetting.baseUrl)
-            }
+            flow {
+                var currentBody: JsonObject? = checkNotNull(initialBodyHolder) {
+                    "Google streamText flow cannot be re-collected after first chunk"
+                }
+                var thinkingFallbacks = 0
+                var triedOpaqueXhighFallback = false
+                var triedStreamedArgsFallback = false
+                var pendingThinkingSticky: String? = null
+                var pendingStreamedArgsSticky = false
 
-            streamSingleRequest(
-                providerSetting = providerSetting,
-                params = params,
-                request = request,
-                streamedArgumentsKey = streamedArgumentsKey,
-                effectiveStreamArguments = effectiveStreamArguments,
-            )
-        }.releaseOnFirstChunk(requestBody)
+                while (true) {
+                    val bodyForAttempt = checkNotNull(currentBody)
+                    val effectiveStreamArguments = hasStreamFunctionCallArgumentsEnabled(bodyForAttempt)
+                    val requestBody = json.streamingJsonObjectBody(bodyForAttempt)
+                    val trace = currentCoroutineContext()[GenerationTrace]
+                    val request = buildSignedRequest(
+                        providerSetting = providerSetting,
+                        credential = cred.value,
+                        path = path,
+                        configureUrl = { it.addQueryParameter("alt", "sse") },
+                    ) { url ->
+                        headers(providerSetting.mergeCustomHeaders(params.customHeaders))
+                        configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
+                        tagSensitiveIf(params.sensitiveContent)
+                        tag(GenerationTrace::class.java, trace)
+                        captureTextRequest(params.requestCapture, "Gemini generateContent")
+                        post(requestBody)
+                        configureReferHeaders(providerSetting.baseUrl)
+                    }
+
+                    val commitThinking = pendingThinkingSticky
+                    val commitStreamedArgs = pendingStreamedArgsSticky
+                    try {
+                        streamSingleRequest(
+                            providerSetting = providerSetting,
+                            params = params,
+                            request = request,
+                            effectiveStreamArguments = effectiveStreamArguments,
+                            onAccepted = {
+                                if (commitThinking != null && thinkingFallbackKey != null) {
+                                    stickyThinkingLevelFallbacks[thinkingFallbackKey] = commitThinking
+                                }
+                                if (commitStreamedArgs) {
+                                    stickyStreamedArgumentsSkips.add(streamedArgumentsKey)
+                                }
+                            },
+                        ).collect { chunk ->
+                            initialBodyHolder = null
+                            currentBody = null
+                            requestBody.releasePayload()
+                            emit(chunk)
+                        }
+                        return@flow
+                    } catch (error: PreFirstEventHttp400) {
+                        requestBody.releasePayload()
+                        val nextLevel = nextThinkingLevelFallbackForError(
+                            currentLevel = currentGoogleThinkingLevel(bodyForAttempt),
+                            kind = error.kind,
+                            thinkingFallbacks = thinkingFallbacks,
+                            triedOpaqueXhighFallback = triedOpaqueXhighFallback,
+                        )
+                        if (nextLevel != null) {
+                            val downgraded = withGoogleThinkingLevel(bodyForAttempt, nextLevel.takeIf { it.isNotEmpty() })
+                            if (downgraded != bodyForAttempt) {
+                                if (error.kind == GoogleHttpErrorKind.UNKNOWN) {
+                                    triedOpaqueXhighFallback = true
+                                }
+                                thinkingFallbacks++
+                                pendingThinkingSticky = nextLevel
+                                currentBody = downgraded
+                                logger.warn(
+                                    "Google streamGenerateContent HTTP 400 ({}), retrying with thinkingLevel={}",
+                                    error.kind,
+                                    nextLevel.ifEmpty { "omitted" },
+                                )
+                                continue
+                            }
+                        }
+
+                        val canFallbackStreamedArgs = providerSetting.vertexAI &&
+                            effectiveStreamArguments &&
+                            !triedStreamedArgsFallback &&
+                            (error.kind == GoogleHttpErrorKind.STREAMED_TOOL_ARGUMENTS_UNSUPPORTED ||
+                                error.kind == GoogleHttpErrorKind.UNKNOWN)
+                        if (canFallbackStreamedArgs) {
+                            val stripped = withoutStreamFunctionCallArguments(bodyForAttempt)
+                            if (stripped != bodyForAttempt) {
+                                triedStreamedArgsFallback = true
+                                pendingStreamedArgsSticky = true
+                                currentBody = stripped
+                                logger.warn(
+                                    "Vertex streamGenerateContent HTTP 400 ({}), retrying without streamFunctionCallArguments",
+                                    error.kind,
+                                )
+                                continue
+                            }
+                        }
+
+                        throw error.httpException
+                    }
+                }
+            }
+        }
     }
 
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
         request: Request,
-        streamedArgumentsKey: String,
         effectiveStreamArguments: Boolean,
+        onAccepted: () -> Unit = {},
     ): Flow<StreamChunk> = callbackFlow {
         var receivedEvents = false
+        var accepted = false
         val usesVertexStreamedArguments = providerSetting.vertexAI && effectiveStreamArguments
         val responseId = Uuid.random().toString()
         val decoder = GoogleStreamDecoder(responseId, params.model.modelId, vertexAI = providerSetting.vertexAI)
@@ -543,6 +692,10 @@ class GoogleProvider(
                 receivedEvents = true
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    if (!accepted) {
+                        accepted = true
+                        onAccepted()
+                    }
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
@@ -565,14 +718,16 @@ class GoogleProvider(
                 response: Response?
             ) {
                 if (isClosedForSend) return
-                if (usesVertexStreamedArguments && !receivedEvents && response?.code == 400) {
-                    // Blind fallback (error bodies stay unread): a real 400 fails again without the field.
-                    stickyStreamedArgumentsSkips.add(streamedArgumentsKey)
-                    close(StreamedArgumentsFallbackException("Vertex rejected streamed tool arguments (HTTP 400)"))
+                if (!receivedEvents && t == null && response?.code == 400) {
+                    val classification = classifyGoogleHttpError(response)
+                    val httpException = googleHttpException(response, classification, defaultPrefix = null)
+                    close(PreFirstEventHttp400(classification.kind, httpException))
                     return
                 }
-                // Do not read error bodies: upstream errors may echo credentials.
-                val exception = if (t == null && response != null) {
+                // Read at most 4 KiB to classify into controlled summaries; never echo raw upstream bodies.
+                val exception = if (t == null && response != null && !response.isSuccessful) {
+                    googleHttpException(response, classifyGoogleHttpError(response), defaultPrefix = null)
+                } else if (t == null && response != null) {
                     httpFailure(null, response) ?: Exception("Google stream failed: HTTP ${response.code}")
                 } else {
                     httpFailure(t, response) ?: Exception("Google stream failed")

@@ -26,6 +26,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.providers.devin.DevinApiException
+import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ThinkTagClosedCache
@@ -652,5 +653,36 @@ class SingleStepStreamExecutorTest {
             client.dispatcher.executorService.shutdownNow()
             client.connectionPool.evictAll()
         }
+    }
+
+    @Test
+    fun `streamed arguments fallback disables allowStreamedToolArguments on retry`() = runBlocking {
+        val observedAllow = CopyOnWriteArrayList<Boolean>()
+        val attempts = AtomicInteger()
+        val provider = stubProvider(
+            onStream = { _, _, params ->
+                observedAllow += params.allowStreamedToolArguments
+                flow {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw StreamedArgumentsFallbackException("malformed", code = "google_incomplete_tool_call")
+                    }
+                    emit(StreamChunk.TextDelta("t1", "recovered"))
+                    emit(StreamChunk.Finish("STOP"))
+                }
+            },
+        )
+        val result = SingleStepStreamExecutor().execute(
+            provider = provider,
+            providerSetting = providerSetting,
+            model = model,
+            history = listOf(UIMessage.user("hi")),
+            initialAssistant = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id),
+            params = TextGenerationParams(model = model, allowStreamedToolArguments = true),
+            config = SingleStepConfig(
+                networkRetryPolicy = NetworkRetryPolicy(maxRetries = 2, initialDelayMs = 1L),
+            ),
+        )
+        assertEquals("recovered", result.assistantMessage.textBody())
+        assertEquals(listOf(true, false), observedAllow.toList())
     }
 }

@@ -13,13 +13,17 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.datastore.NetworkSetting
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.freehand.isFreehandHistoryError
 import me.rerere.rikkihub.utils.JsonInstant
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -49,6 +53,109 @@ class VertexStreamedArgumentsFallbackLoopTest {
     @Test
     fun `network timeout after fallback keeps streamed arguments disabled for the next retry`() = runBlocking {
         exerciseFallback("MALFORMED_FUNCTION_CALL", timeoutOnFirstRetry = true)
+    }
+
+    @Test
+    fun `Vertex pre-first-event xhigh 400 and streamed args 400 recover transparently even with auto retry disabled`() = runBlocking {
+        val observedLevels = CopyOnWriteArrayList<String?>()
+        val observedStreamFlags = CopyOnWriteArrayList<Boolean>()
+        val calls = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val bodyJson = JsonInstant.parseToJsonElement(Buffer().also { request.body!!.writeTo(it) }.readUtf8()).jsonObject
+            val thinkingLevel = (bodyJson["generationConfig"] as? JsonObject)
+                ?.get("thinkingConfig")?.let { it as? JsonObject }
+                ?.get("thinkingLevel")?.let { (it as? JsonPrimitive)?.content }
+            val streams = (bodyJson["toolConfig"] as? JsonObject)
+                ?.get("functionCallingConfig")?.let { it as? JsonObject }
+                ?.get("streamFunctionCallArguments") == JsonPrimitive(true)
+            observedLevels += thinkingLevel
+            observedStreamFlags += streams
+
+            when (calls.incrementAndGet()) {
+                1 -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(400).message("Bad Request")
+                    .body(
+                        """{"error":{"code":400,"message":"Invalid value at 'generation_config.thinking_config.thinking_level' (TYPE_ENUM), \"xhigh\"","status":"INVALID_ARGUMENT"}}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    ).build()
+                2 -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(400).message("Bad Request")
+                    .body(
+                        """{"error":{"code":400,"message":"Streaming function call arguments is not supported.","status":"INVALID_ARGUMENT"}}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    ).build()
+                else -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("data: ${frame("""{"text":"recovered cleanly"}""", "STOP")}\n\n".toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+        }.build()
+
+        try {
+            val context = FakeContext(temp.newFolder())
+            val model = testChatModel().copy(
+                modelId = "gemini-4-argon",
+                abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+            )
+            val settings = Settings(
+                providers = listOf(ProviderSetting.Google(vertexAI = true, apiKey = "test", models = listOf(model))),
+                networkSetting = NetworkSetting(enableAutoRetry = false),
+            )
+            val manager = ProviderManager(client, context.cacheDir, context.filesDir).apply {
+                registerProvider("google", GoogleProvider(client))
+            }
+            val loop = GenerationLoop(context, manager, JsonInstant)
+            val assistant = testAssistant().copy(reasoningLevel = ReasoningLevel.XHIGH)
+            val chunks = withTimeout(10_000) {
+                loop.generateTextObserved(
+                    settings = settings,
+                    model = model,
+                    messages = listOf(UIMessage.user("hi")),
+                    assistant = assistant,
+                    tools = listOf(echoTool("echo_tool")),
+                    conversationId = Uuid.random(),
+                ).toList()
+            }
+            assertTrue(chunks.any { it is GenerationChunk.GenerationEnd })
+            val finalText = chunks.filterIsInstance<GenerationChunk.Messages>().last().messages.last().toText()
+            assertTrue(finalText.contains("recovered cleanly"))
+            assertEquals(listOf("xhigh", "high", "high"), observedLevels.toList())
+            assertEquals(listOf(true, true, false), observedStreamFlags.toList())
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `Vertex thought_signature 400 triggers isFreehandHistoryError without leaking raw body`() = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(400).message("Bad Request")
+                .body(
+                    """{"error":{"code":400,"message":"Function call is missing a thought_signature. synthetic-secret","status":"INVALID_ARGUMENT"}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                ).build()
+        }.build()
+        try {
+            val provider = GoogleProvider(client)
+            val setting = ProviderSetting.Google(vertexAI = true, apiKey = "test")
+            val model = testChatModel().copy(
+                modelId = "gemini-4-argon",
+                abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+            )
+            val err = runCatching {
+                withTimeout(5_000) {
+                    provider.streamText(
+                        setting,
+                        listOf(UIMessage.user("hi")),
+                        me.rerere.ai.provider.TextGenerationParams(model = model, reasoningLevel = ReasoningLevel.XHIGH),
+                    ).toList()
+                }
+            }.exceptionOrNull()
+            assertTrue("expected isFreehandHistoryError: $err", err != null && err.isFreehandHistoryError())
+            assertTrue(!err!!.stackTraceToString().contains("synthetic-"))
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+        }
     }
 
     private suspend fun exerciseFallback(finishReason: String, timeoutOnFirstRetry: Boolean = false) {

@@ -13,6 +13,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.StreamChunk
@@ -115,6 +116,7 @@ class SingleStepStreamExecutor(
             if (config.stream) {
                 val collector = StreamAttemptCollector(timeSource)
                 val thinkTagCache = if (config.applyThinkTagTransform) ThinkTagClosedCache() else null
+                var disableStreamedToolArguments = false
 
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -161,10 +163,15 @@ class SingleStepStreamExecutor(
 
                     try {
                         val started = timeSource.markNow()
+                        val attemptParams = if (disableStreamedToolArguments) {
+                            params.copy(allowStreamedToolArguments = false)
+                        } else {
+                            params
+                        }
                         val stream = provider.streamText(
                             providerSetting = providerSetting,
                             messages = history,
-                            params = params,
+                            params = attemptParams,
                         )
                         val outcome = collector.collectAttempt(
                             stream = stream,
@@ -221,6 +228,9 @@ class SingleStepStreamExecutor(
                     } catch (error: Throwable) {
                         val failure = failureState
                         val effectiveError = failure?.error ?: error
+                        if (effectiveError is StreamedArgumentsFallbackException) {
+                            disableStreamedToolArguments = true
+                        }
                         if (failure?.isCallbackError == true || effectiveError.hasProtocolErrorCause()) {
                             throw effectiveError
                         }
